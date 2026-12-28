@@ -179,10 +179,11 @@ build:
 	mkdir -p build; \
 	"$(ALIEN)" --check-only --strict-types --caps none --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/alien_harness/schema.aln; \
 	"$(ALIEN)" --check-only --strict-types --caps none --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/alien_harness/rpc_wire.aln; \
+	"$(ALIEN)" --check-only --strict-types --caps none --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/alien_harness/memory_ext.aln; \
 	"$(ALIEN)" --acr --strict-types -O2 --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/main.aln --out-elf build/alien-harness; \
-	"$(ALIEN)" --strict-types -O2 --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file tests/rpc_e2e_test.aln --out-elf build/rpc-e2e-test
+	"$(ALIEN)" --acr --strict-types -O2 --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file tests/rpc_e2e_test.aln --out-elf build/rpc-e2e-test
 
-# Full test suite: template gate + strict pure checks + 10-suite self-test + GC 64 KiB stress + live RPC E2E.
+# Full test suite: template gate + strict pure checks + 16-suite self-test + GC 64 KiB stress + live RPC E2E.
 test: check build
 	@set -eu; \
 	./build/alien-harness --self-test; \

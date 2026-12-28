@@ -17,8 +17,13 @@
     encode-set-model-resp encode-compact-resp encode-clear-queue-resp
     encode-prompt-resp encode-queued-resp encode-get-entries-resp encode-journal-entry
     encode-agent-start encode-turn-start encode-user-msg-start encode-user-msg-end
-    encode-assistant-start encode-text-start encode-text-delta encode-text-end
-    encode-assistant-end encode-turn-end encode-agent-end encode-agent-settled
+    encode-assistant-start encode-text-start encode-text-start-at encode-text-delta
+    encode-text-delta-at encode-thinking-start encode-thinking-delta encode-thinking-end
+    encode-text-end encode-text-end-at encode-tool-exec-start encode-tool-exec-end
+    map-stop-reason
+    encode-assistant-end encode-assistant-end-usage encode-assistant-end-full encode-assistant-end-blocks
+    encode-turn-end encode-turn-end-usage encode-turn-end-full encode-turn-end-blocks
+    encode-agent-end encode-agent-end-usage encode-agent-end-full encode-agent-end-blocks encode-agent-settled
     encode-lane-widget encode-activity-widget
     encode-call-report-status encode-call-send-message encode-call-ask-user)
 
@@ -204,10 +209,10 @@
         (sb-field-str t "source" "extension")
         (sb-raw "}")))
 
-  ;; Encode the `get_commands` response advertising all 10 built-in harness slash commands.
+  ;; Encode the `get_commands` response advertising all 18 built-in harness slash commands.
   (def encode-get-commands-resp ((id str)) -> str
     (strbuf-to-str
-      (sb-> (strbuf-new 896)
+      (sb-> (strbuf-new 1536)
           (sb-raw "{")
           (sb-field-str nil "id" id)
           (sb-field-str t "type" "response")
@@ -220,10 +225,18 @@
           (push-cmd-item t "reset" "Reset an escalated worker or clear a post-reboot unconfirmed worker")
           (push-cmd-item t "crash" "Inject a fault into a running actor worker to test recovery or failover")
           (push-cmd-item t "msg" "Send a durable cross-agent or remote-peer mailbox message")
-          (push-cmd-item t "note" "Save a durable blackboard note indexed live in BM25 FTS")
+          (push-cmd-item t "note" "Save a durable blackboard note indexed live in BM25 + SIMD vector FTS")
           (push-cmd-item t "recall" "Run BM25 full-text search across the AlienDB blackboard and compaction spills")
+          (push-cmd-item t "recall-hybrid" "Run Hybrid BM25 + SIMD Cosine Vector RRF search across AlienDB notes")
           (push-cmd-item t "lock" "Acquire or release an atomic fenced AlienDB lock")
-          (push-cmd-item t "checkpoint" "Trigger a crash-safe AlienDB WAL checkpoint (E -> E+1)")
+          (push-cmd-item t "checkpoint" "Trigger a crash-safe AlienDB WAL checkpoint (E -> E+1) and branch commit")
+          (push-cmd-item t "fork" "Create a durable copy-on-write AlienDB session branch fork")
+          (push-cmd-item t "switch" "Switch the active session branch and restore its blackboard state")
+          (push-cmd-item t "branches" "List copy-on-write session branches and their head LSNs")
+          (push-cmd-item t "diff" "Show row-level diff counts between two copy-on-write session branches")
+          (push-cmd-item t "merge" "Perform a 3-way row-level merge of two branches into a target branch")
+          (push-cmd-item t "rewind" "Time-travel restore a branch snapshot as of a historical LSN")
+          (push-cmd-item t "mcp" "List connected MCP servers and discovered tools")
           (sb-raw "]}}"))))
 
   ;; Encode a generic command response (`abort`, `set_thinking_level`, or errors).
@@ -406,9 +419,17 @@
           (sb-field-i64 t "timestamp" ts-ms)
           (sb-raw "}}"))))
 
+  ;; Encode a Pi-compatible token usage object with real input/output/total counts.
+  (def- usage-json ((in-tok i64) (out-tok i64)) -> str
+    (let ((it (if (fx< in-tok 0) 0 in-tok))
+          (ot (if (fx< out-tok 0) 0 out-tok)))
+      (cat "{\"input\":" (str it) ",\"output\":" (str ot)
+           ",\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":" (str (fx+ it ot))
+           ",\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}}")))
+
   ;; Zero-cost usage stub for local deterministic supervisor replies.
   (def- zero-usage-json () -> str
-    "{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}}")
+    (usage-json 0 0))
 
   ;; Encode assistant `message_start` event.
   (def encode-assistant-start ((provider str) (model-id str) (ts-ms i64)) -> str
@@ -423,75 +444,308 @@
           (sb-field-i64 t "timestamp" ts-ms)
           (sb-raw "}}"))))
 
-  ;; Encode assistant `text_start` message_update event.
-  (def encode-text-start () -> str
+  ;; Encode assistant `text_start` message_update event at explicit contentIndex.
+  (def encode-text-start-at ((idx i64)) -> str
     (cat "{\"type\":\"message_update\",\"usage\":" (zero-usage-json)
-         ",\"assistantMessageEvent\":{\"type\":\"text_start\",\"contentIndex\":0}}"))
+         ",\"assistantMessageEvent\":{\"type\":\"text_start\",\"contentIndex\":" (str idx) "}}"))
 
-  ;; Encode assistant `text_delta` message_update event.
-  (def encode-text-delta ((delta str)) -> str
+  ;; Encode assistant `text_start` message_update event at contentIndex 0.
+  (def encode-text-start () -> str (encode-text-start-at 0))
+
+  ;; Encode assistant `text_delta` message_update event at explicit contentIndex.
+  (def encode-text-delta-at ((idx i64) (delta str)) -> str
     (strbuf-to-str
       (sb-> (strbuf-new (fx+ (len delta) 192))
           (sb-raw "{\"type\":\"message_update\",\"usage\":")
           (sb-raw (zero-usage-json))
-          (sb-raw ",\"assistantMessageEvent\":{\"type\":\"text_delta\",\"contentIndex\":0")
+          (sb-raw ",\"assistantMessageEvent\":{\"type\":\"text_delta\"")
+          (sb-field-i64 t "contentIndex" idx)
           (sb-field-str t "delta" delta)
           (sb-raw "}}"))))
 
-  ;; Encode assistant `text_end` message_update event.
-  (def encode-text-end ((content str)) -> str
+  ;; Encode assistant `text_delta` message_update event at contentIndex 0.
+  (def encode-text-delta ((delta str)) -> str (encode-text-delta-at 0 delta))
+
+  ;; Encode assistant `thinking_start` message_update event at explicit contentIndex.
+  (def encode-thinking-start ((idx i64)) -> str
+    (cat "{\"type\":\"message_update\",\"usage\":" (zero-usage-json)
+         ",\"assistantMessageEvent\":{\"type\":\"thinking_start\",\"contentIndex\":" (str idx) "}}"))
+
+  ;; Encode assistant `thinking_delta` message_update event at explicit contentIndex.
+  (def encode-thinking-delta ((idx i64) (delta str)) -> str
+    (strbuf-to-str
+      (sb-> (strbuf-new (fx+ (len delta) 192))
+          (sb-raw "{\"type\":\"message_update\",\"usage\":")
+          (sb-raw (zero-usage-json))
+          (sb-raw ",\"assistantMessageEvent\":{\"type\":\"thinking_delta\"")
+          (sb-field-i64 t "contentIndex" idx)
+          (sb-field-str t "delta" delta)
+          (sb-raw "}}"))))
+
+  ;; Encode assistant `thinking_end` message_update event at explicit contentIndex.
+  (def encode-thinking-end ((idx i64) (content str)) -> str
     (strbuf-to-str
       (sb-> (strbuf-new (fx+ (len content) 192))
           (sb-raw "{\"type\":\"message_update\",\"usage\":")
           (sb-raw (zero-usage-json))
-          (sb-raw ",\"assistantMessageEvent\":{\"type\":\"text_end\",\"contentIndex\":0")
+          (sb-raw ",\"assistantMessageEvent\":{\"type\":\"thinking_end\"")
+          (sb-field-i64 t "contentIndex" idx)
           (sb-field-str t "content" content)
           (sb-raw "}}"))))
 
-  ;; Encode assistant `message_end` event.
-  (def encode-assistant-end ((provider str) (model-id str) (text str) (ts-ms i64)) -> str
+  ;; Encode assistant `text_end` message_update event at explicit contentIndex.
+  (def encode-text-end-at ((idx i64) (content str)) -> str
     (strbuf-to-str
-      (sb-> (strbuf-new (fx+ (len text) 320))
-          (sb-raw "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\"")
-          (sb-field-str t "text" text)
-          (sb-raw "}]")
-          (sb-field-str t "provider" provider)
-          (sb-field-str t "model" model-id)
-          (sb-raw ",\"usage\":")
+      (sb-> (strbuf-new (fx+ (len content) 192))
+          (sb-raw "{\"type\":\"message_update\",\"usage\":")
           (sb-raw (zero-usage-json))
-          (sb-field-str t "stopReason" "stop")
-          (sb-field-i64 t "timestamp" ts-ms)
+          (sb-raw ",\"assistantMessageEvent\":{\"type\":\"text_end\"")
+          (sb-field-i64 t "contentIndex" idx)
+          (sb-field-str t "content" content)
           (sb-raw "}}"))))
 
-  ;; Encode `turn_end` event.
-  (def encode-turn-end ((provider str) (model-id str) (text str) (ts-ms i64)) -> str
-    (strbuf-to-str
-      (sb-> (strbuf-new (fx+ (len text) 320))
-          (sb-raw "{\"type\":\"turn_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\"")
-          (sb-field-str t "text" text)
-          (sb-raw "}]")
-          (sb-field-str t "provider" provider)
-          (sb-field-str t "model" model-id)
-          (sb-raw ",\"usage\":")
-          (sb-raw (zero-usage-json))
-          (sb-field-str t "stopReason" "stop")
-          (sb-field-i64 t "timestamp" ts-ms)
-          (sb-raw "},\"toolResults\":[]}"))))
+  ;; Encode assistant `text_end` message_update event at contentIndex 0.
+  (def encode-text-end ((content str)) -> str (encode-text-end-at 0 content))
 
-  ;; Encode `agent_end` event carrying the completed assistant message.
-  (def encode-agent-end ((provider str) (model-id str) (text str) (ts-ms i64)) -> str
+  ;; Parse and canonicalize args-json as a structured JSON object for tool_execution_start, falling back to {}.
+  (def- safe-args-object-json ((args-json str)) -> str
+    (let ((r (js/json-parse (if (fx= (len args-json) 0) "{}" args-json))))
+      (if (and (car r) (mapp (cdr r))) (js/json-stringify (cdr r)) "{}")))
+
+  ;; Encode `tool_execution_start` RPC event emitting structured JSON object `args`.
+  (def encode-tool-exec-start ((call-id str) (tool-name str) (args-json str)) -> str
+    (let ((args-obj (safe-args-object-json args-json)))
+      (strbuf-to-str
+        (sb-> (strbuf-new (fx+ (len args-obj) 192))
+            (sb-raw "{\"type\":\"tool_execution_start\"")
+            (sb-field-str t "toolCallId" call-id)
+            (sb-field-str t "toolName" tool-name)
+            (sb-raw ",\"args\":")
+            (sb-raw args-obj)
+            (sb-raw "}")))))
+
+  ;; Encode `tool_execution_end` RPC event emitting structured Pi `AgentToolResult`.
+  (def encode-tool-exec-end ((call-id str) (tool-name str) (ok bool) (output str)) -> str
     (strbuf-to-str
-      (sb-> (strbuf-new (fx+ (len text) 320))
-          (sb-raw "{\"type\":\"agent_end\",\"messages\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"text\"")
-          (sb-field-str t "text" text)
-          (sb-raw "}]")
-          (sb-field-str t "provider" provider)
-          (sb-field-str t "model" model-id)
-          (sb-raw ",\"usage\":")
-          (sb-raw (zero-usage-json))
-          (sb-field-str t "stopReason" "stop")
-          (sb-field-i64 t "timestamp" ts-ms)
-          (sb-raw "}],\"willRetry\":false}"))))
+      (sb-> (strbuf-new (fx+ (len output) 224))
+          (sb-raw "{\"type\":\"tool_execution_end\"")
+          (sb-field-str t "toolCallId" call-id)
+          (sb-field-str t "toolName" tool-name)
+          (sb-field-bool t "isError" (not ok))
+          (sb-raw ",\"result\":{\"content\":[{\"type\":\"text\"")
+          (sb-field-str t "text" output)
+          (sb-raw "}],\"details\":{}}}"))))
+
+  ;; Map raw provider stop reasons onto canonical Pi protocol stopReason values
+  ;; ("stop", "length", "toolUse", "aborted", or "error").
+  (def map-stop-reason ((raw str)) -> str
+    (let ((r (string-downcase raw)))
+      (cond
+        ((or (fx= (len r) 0) (equal r "stop") (equal r "end_turn")) "stop")
+        ((or (equal r "length") (equal r "max_tokens")) "length")
+        ((or (equal r "tooluse") (equal r "tool_use") (equal r "tool_calls") (equal r "function_call")) "toolUse")
+        ((equal r "aborted") "aborted")
+        (t "error"))))
+
+  ;; Push ordered assistant content blocks (optional thinking block + text block) into sb.
+  (def- push-assistant-blocks ((out !strbuf) (thinking str) (text str)) -> !strbuf
+    (let* ((has-th (fx> (len thinking) 0))
+           ((o1 !strbuf) (sb-raw out "["))
+           ((o2 !strbuf)
+            (if has-th
+              (sb-> o1
+                  (sb-raw "{\"type\":\"thinking\"")
+                  (sb-field-str t "thinking" thinking)
+                  (sb-raw "}"))
+              o1))
+           ((o3 !strbuf)
+            (if (or (not has-th) (fx> (len text) 0))
+              (sb-> (if has-th (sb-raw o2 ",") o2)
+                  (sb-raw "{\"type\":\"text\"")
+                  (sb-field-str t "text" text)
+                  (sb-raw "}"))
+              o2)))
+      (sb-raw o3 "]")))
+
+  ;; Push Pi structured toolResults array items from (vec call-id name output is-err) tuples.
+  (def- push-tool-results-loop ((out !strbuf) (trs (list (tuple str str str bool))) (first bool)) -> !strbuf
+    (if (null trs)
+      out
+      (let* ((tr (car trs))
+             ((o1 !strbuf) (if first out (sb-raw out ",")))
+             ((o2 !strbuf)
+              (sb-> o1
+                  (sb-raw "{\"role\":\"toolResult\"")
+                  (sb-field-str t "toolCallId" (at tr 0))
+                  (sb-field-str t "toolName" (at tr 1))
+                  (sb-raw ",\"content\":[{\"type\":\"text\"")
+                  (sb-field-str t "text" (at tr 2))
+                  (sb-raw "}]")
+                  (sb-field-bool t "isError" (at tr 3))
+                  (sb-raw "}"))))
+        (push-tool-results-loop o2 (cdr trs) nil))))
+
+  ;; Push one ordered assistant block: ('thinking text "" ""), ('text text "" ""), or ('toolcall id name args-json).
+  (def- push-ordered-blocks-loop ((out !strbuf) (blks (list (tuple sym str str str))) (first bool)) -> !strbuf
+    (if (null blks)
+      out
+      (let* ((b (car blks))
+             (kind (at b 0))
+             ((o1 !strbuf) (if first out (sb-raw out ",")))
+             ((o2 !strbuf)
+              (cond
+                ((eq kind 'thinking)
+                 (sb-> o1 (sb-raw "{\"type\":\"thinking\"") (sb-field-str t "thinking" (at b 1)) (sb-raw "}")))
+                ((eq kind 'toolcall)
+                 (let* ((pr (js/json-parse (if (fx= (len (at b 3)) 0) "{}" (at b 3))))
+                        (args-raw (if (and (car pr) (mapp (cdr pr))) (js/json-stringify (cdr pr)) "{}")))
+                   (sb-> o1 (sb-raw "{\"type\":\"toolCall\"")
+                       (sb-field-str t "id" (at b 1))
+                       (sb-field-str t "name" (at b 2))
+                       (sb-raw ",\"arguments\":")
+                       (sb-raw args-raw)
+                       (sb-raw "}"))))
+                (t
+                 (sb-> o1 (sb-raw "{\"type\":\"text\"") (sb-field-str t "text" (at b 1)) (sb-raw "}"))))))
+        (push-ordered-blocks-loop o2 (cdr blks) nil))))
+
+  ;; Push ordered block list (falling back to single empty text block when empty).
+  (def- push-ordered-blocks ((out !strbuf) (blks (list (tuple sym str str str)))) -> !strbuf
+    (if (null blks)
+      (sb-raw out "[{\"type\":\"text\",\"text\":\"\"}]")
+      (sb-> (sb-raw out "[") (push-ordered-blocks-loop blks t) (sb-raw "]"))))
+
+  ;; Encode assistant `message_end` from exact arrival-ordered streamed blocks (thinking/text/toolCall).
+  (def encode-assistant-end-blocks ((provider str) (model-id str)
+                                    (blocks (list (tuple sym str str str))) (ts-ms i64)
+                                    (in-tok i64) (out-tok i64) (stop-reason str)) -> str
+    (let ((sr (map-stop-reason stop-reason)))
+      (strbuf-to-str
+        (sb-> (strbuf-new 512)
+            (sb-raw "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":")
+            (push-ordered-blocks blocks)
+            (sb-field-str t "provider" provider)
+            (sb-field-str t "model" model-id)
+            (sb-raw ",\"usage\":")
+            (sb-raw (usage-json in-tok out-tok))
+            (sb-field-str t "stopReason" sr)
+            (sb-field-i64 t "timestamp" ts-ms)
+            (sb-raw "}}")))))
+
+  ;; Encode `turn_end` from exact arrival-ordered streamed blocks + real toolResults.
+  (def encode-turn-end-blocks ((provider str) (model-id str)
+                               (blocks (list (tuple sym str str str)))
+                               (tool-results (list (tuple str str str bool)))
+                               (ts-ms i64) (in-tok i64) (out-tok i64) (stop-reason str)) -> str
+    (let ((sr (map-stop-reason stop-reason)))
+      (strbuf-to-str
+        (sb-> (strbuf-new 576)
+            (sb-raw "{\"type\":\"turn_end\",\"message\":{\"role\":\"assistant\",\"content\":")
+            (push-ordered-blocks blocks)
+            (sb-field-str t "provider" provider)
+            (sb-field-str t "model" model-id)
+            (sb-raw ",\"usage\":")
+            (sb-raw (usage-json in-tok out-tok))
+            (sb-field-str t "stopReason" sr)
+            (sb-field-i64 t "timestamp" ts-ms)
+            (sb-raw "},\"toolResults\":[")
+            (push-tool-results-loop tool-results t)
+            (sb-raw "]}")))))
+
+  ;; Encode `agent_end` from exact arrival-ordered streamed blocks.
+  (def encode-agent-end-blocks ((provider str) (model-id str)
+                                (blocks (list (tuple sym str str str))) (ts-ms i64)
+                                (in-tok i64) (out-tok i64) (stop-reason str)) -> str
+    (let ((sr (map-stop-reason stop-reason)))
+      (strbuf-to-str
+        (sb-> (strbuf-new 512)
+            (sb-raw "{\"type\":\"agent_end\",\"messages\":[{\"role\":\"assistant\",\"content\":")
+            (push-ordered-blocks blocks)
+            (sb-field-str t "provider" provider)
+            (sb-field-str t "model" model-id)
+            (sb-raw ",\"usage\":")
+            (sb-raw (usage-json in-tok out-tok))
+            (sb-field-str t "stopReason" sr)
+            (sb-field-i64 t "timestamp" ts-ms)
+            (sb-raw "}],\"willRetry\":false}")))))
+
+  ;; Encode assistant `message_end` event with ordered thinking+text blocks, usage, and canonical stopReason.
+  (def encode-assistant-end-full ((provider str) (model-id str) (thinking str) (text str) (ts-ms i64)
+                                  (in-tok i64) (out-tok i64) (stop-reason str)) -> str
+    (let ((sr (map-stop-reason stop-reason)))
+      (strbuf-to-str
+        (sb-> (strbuf-new (fx+ (fx+ (len text) (len thinking)) 384))
+            (sb-raw "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":")
+            (push-assistant-blocks thinking text)
+            (sb-field-str t "provider" provider)
+            (sb-field-str t "model" model-id)
+            (sb-raw ",\"usage\":")
+            (sb-raw (usage-json in-tok out-tok))
+            (sb-field-str t "stopReason" sr)
+            (sb-field-i64 t "timestamp" ts-ms)
+            (sb-raw "}}")))))
+
+  ;; Encode assistant `message_end` event with real token usage and canonical stopReason.
+  (def encode-assistant-end-usage ((provider str) (model-id str) (text str) (ts-ms i64)
+                                   (in-tok i64) (out-tok i64) (stop-reason str)) -> str
+    (encode-assistant-end-full provider model-id "" text ts-ms in-tok out-tok stop-reason))
+
+  ;; Encode assistant `message_end` event (zero-usage wrapper).
+  (def encode-assistant-end ((provider str) (model-id str) (text str) (ts-ms i64)) -> str
+    (encode-assistant-end-full provider model-id "" text ts-ms 0 0 "stop"))
+
+  ;; Encode `turn_end` event with ordered blocks, real toolResults, usage, and canonical stopReason.
+  (def encode-turn-end-full ((provider str) (model-id str) (thinking str) (text str)
+                             (tool-results (list (tuple str str str bool)))
+                             (ts-ms i64) (in-tok i64) (out-tok i64) (stop-reason str)) -> str
+    (let ((sr (map-stop-reason stop-reason)))
+      (strbuf-to-str
+        (sb-> (strbuf-new (fx+ (fx+ (len text) (len thinking)) 448))
+            (sb-raw "{\"type\":\"turn_end\",\"message\":{\"role\":\"assistant\",\"content\":")
+            (push-assistant-blocks thinking text)
+            (sb-field-str t "provider" provider)
+            (sb-field-str t "model" model-id)
+            (sb-raw ",\"usage\":")
+            (sb-raw (usage-json in-tok out-tok))
+            (sb-field-str t "stopReason" sr)
+            (sb-field-i64 t "timestamp" ts-ms)
+            (sb-raw "},\"toolResults\":[")
+            (push-tool-results-loop tool-results t)
+            (sb-raw "]}")))))
+
+  ;; Encode `turn_end` event with real token usage and canonical stopReason.
+  (def encode-turn-end-usage ((provider str) (model-id str) (text str) (ts-ms i64)
+                              (in-tok i64) (out-tok i64) (stop-reason str)) -> str
+    (encode-turn-end-full provider model-id "" text nil ts-ms in-tok out-tok stop-reason))
+
+  ;; Encode `turn_end` event (zero-usage wrapper).
+  (def encode-turn-end ((provider str) (model-id str) (text str) (ts-ms i64)) -> str
+    (encode-turn-end-full provider model-id "" text nil ts-ms 0 0 "stop"))
+
+  ;; Encode `agent_end` event carrying ordered thinking+text blocks, real usage, and canonical stopReason.
+  (def encode-agent-end-full ((provider str) (model-id str) (thinking str) (text str) (ts-ms i64)
+                              (in-tok i64) (out-tok i64) (stop-reason str)) -> str
+    (let ((sr (map-stop-reason stop-reason)))
+      (strbuf-to-str
+        (sb-> (strbuf-new (fx+ (fx+ (len text) (len thinking)) 384))
+            (sb-raw "{\"type\":\"agent_end\",\"messages\":[{\"role\":\"assistant\",\"content\":")
+            (push-assistant-blocks thinking text)
+            (sb-field-str t "provider" provider)
+            (sb-field-str t "model" model-id)
+            (sb-raw ",\"usage\":")
+            (sb-raw (usage-json in-tok out-tok))
+            (sb-field-str t "stopReason" sr)
+            (sb-field-i64 t "timestamp" ts-ms)
+            (sb-raw "}],\"willRetry\":false}")))))
+
+  ;; Encode `agent_end` event carrying real token usage and canonical stopReason.
+  (def encode-agent-end-usage ((provider str) (model-id str) (text str) (ts-ms i64)
+                               (in-tok i64) (out-tok i64) (stop-reason str)) -> str
+    (encode-agent-end-full provider model-id "" text ts-ms in-tok out-tok stop-reason))
+
+  ;; Encode `agent_end` event (zero-usage wrapper).
+  (def encode-agent-end ((provider str) (model-id str) (text str) (ts-ms i64)) -> str
+    (encode-agent-end-full provider model-id "" text ts-ms 0 0 "stop"))
 
   ;; Encode `agent_settled` record closing one RPC turn.
   (def encode-agent-settled ((aborted bool)) -> str

@@ -13,27 +13,44 @@
 (import result :as res)
 (import json :as js)
 (import sh :as sh)
+(import acr_supervisor :as sup)
 (import alien_harness.schema :as sch)
 (import alien_harness.rpc_wire :as wire)
+(import alien_harness.memory_ext :as mext)
 (import alien_harness.store :as store)
 (import alien_harness.fleet :as fl)
+(import alien_harness.tools :as tools)
+(import alien_harness.llm :as llm)
+(import alien_harness.mcp :as mcp)
+(import alien_harness.inspector :as insp)
+(import alien_harness.selftest_ext :as stext)
 
 ;; Yield briefly to let green actors process exits and restarts deterministically.
 (def- wait-ms ((ms i64)) -> bool !actors
   (recv-match ((:after ms) t)))
 
-;; Parse a positive integer string, returning 0 on empty or invalid input.
-(def- parse-i64-or-zero-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+;; Parse a strict non-negative integer string, returning -1 on empty or invalid input.
+(def- parse-nonneg-strict-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
   (if (fx>= i n)
     acc
     (let ((b (byte s i)))
-      (if (and (fx>= b 48) (fx<= b 57))
-        (parse-i64-or-zero-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)))
-        0))))
+      (if (and (fx>= b 48) (fx<= b 57) (fx<= acc 100000000))
+        (parse-nonneg-strict-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)))
+        -1))))
+
+;; Parse an explicit TCP port flag strictly (1..65535), returning -2 on invalid input.
+(def- parse-port-strict ((s str)) -> i64
+  (if (fx= (len s) 0)
+    -2
+    (let ((v (parse-nonneg-strict-loop s 0 (len s) 0)))
+      (if (and (fx>= v 1) (fx<= v 65535)) v -2))))
 
 ;; Parse positive integer argument from CLI slash command tokens.
 (def- parse-i64-or-zero ((s str)) -> i64
-  (if (fx= (len s) 0) 0 (parse-i64-or-zero-loop s 0 (len s) 0)))
+  (if (fx= (len s) 0)
+    0
+    (let ((v (parse-nonneg-strict-loop s 0 (len s) 0)))
+      (if (fx< v 0) 0 v))))
 
 ;; Split string s on ASCII whitespace into non-empty tokens.
 (def- split-words-loop ((s str) (i i64) (n i64) (start i64) (acc (list str))) -> (list str)
@@ -92,7 +109,134 @@
   (activity-key str)
   (call-proto str)
   (source-name str)
-  (ladder-spec str))
+  (ladder-spec str)
+  (api-base str)
+  (api-key-env str)
+  (live-llm bool)
+  (workspace str)
+  (web-port i64)
+  (web-token str)
+  (cli-err str)
+  (write-mode str)
+  (bash-mode str)
+  (max-turns i64)
+  (mcp-stdio-specs (list str))
+  (mcp-http-specs (list str))
+  (mcp-env-keys (list str))
+  (mcp-timeout-ms i64))
+
+;; Helper cloning CliOpts with updated extended network/tool/MCP fields cleanly.
+(def- cli-with-net ((o CliOpts) (ab str) (ake str) (ll bool) (ws str) (wp i64) (wt str) (ce str)
+                    (wm str) (bm str) (mt i64) (ms (list str)) (mh (list str))) -> CliOpts
+  (make-cliopts (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o) (cliopts-model o)
+    (cliopts-thinking o) (cliopts-lanes-key o) (cliopts-activity-key o) (cliopts-call-proto o)
+    (cliopts-source-name o) (cliopts-ladder-spec o) ab ake ll ws wp wt ce wm bm mt ms mh
+    (cliopts-mcp-env-keys o) (cliopts-mcp-timeout-ms o)))
+
+;; Helper cloning CliOpts updating MCP env passthrough keys and timeout.
+(def- cli-with-mcp-opts ((o CliOpts) (env-ks (list str)) (tmo i64)) -> CliOpts
+  (make-cliopts (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o) (cliopts-model o)
+    (cliopts-thinking o) (cliopts-lanes-key o) (cliopts-activity-key o) (cliopts-call-proto o)
+    (cliopts-source-name o) (cliopts-ladder-spec o) (cliopts-api-base o) (cliopts-api-key-env o)
+    (cliopts-live-llm o) (cliopts-workspace o) (cliopts-web-port o) (cliopts-web-token o)
+    (cliopts-cli-err o) (cliopts-write-mode o) (cliopts-bash-mode o) (cliopts-max-turns o)
+    (cliopts-mcp-stdio-specs o) (cliopts-mcp-http-specs o) env-ks tmo))
+
+;; Helper cloning CliOpts updating core wire/mode/db fields while preserving extended fields.
+(def- cli-with-core ((o CliOpts) (m str) (db str) (pr str) (md str) (th str) (lk str)
+                     (ak str) (cp str) (sn str) (ls str)) -> CliOpts
+  (make-cliopts m db pr md th lk ak cp sn ls (cliopts-api-base o) (cliopts-api-key-env o)
+    (cliopts-live-llm o) (cliopts-workspace o) (cliopts-web-port o) (cliopts-web-token o)
+    (cliopts-cli-err o) (cliopts-write-mode o) (cliopts-bash-mode o) (cliopts-max-turns o)
+    (cliopts-mcp-stdio-specs o) (cliopts-mcp-http-specs o)
+    (cliopts-mcp-env-keys o) (cliopts-mcp-timeout-ms o)))
+
+;; Handle network, tool-policy, web-inspector, and MCP CLI flags returning (remaining-args . updated-opts).
+(def- parse-cli-net-flag ((a str) (rest (list str)) (o CliOpts)) -> (? (pair (list str) CliOpts))
+  (cond
+    ((equal a "--live-llm")
+     (cons rest (cli-with-net o (cliopts-api-base o) (cliopts-api-key-env o) t
+                  (cliopts-workspace o) (cliopts-web-port o) (cliopts-web-token o)
+                  (cliopts-cli-err o) (cliopts-write-mode o) (cliopts-bash-mode o)
+                  (cliopts-max-turns o) (cliopts-mcp-stdio-specs o) (cliopts-mcp-http-specs o))))
+    ((and (equal a "--api-base") (not (null rest)))
+     (cons (cdr rest) (cli-with-net o (car rest) (cliopts-api-key-env o) t (cliopts-workspace o)
+                        (cliopts-web-port o) (cliopts-web-token o) (cliopts-cli-err o)
+                        (cliopts-write-mode o) (cliopts-bash-mode o)
+                        (cliopts-max-turns o) (cliopts-mcp-stdio-specs o) (cliopts-mcp-http-specs o))))
+    ((and (equal a "--api-key-env") (not (null rest)))
+     (cons (cdr rest) (cli-with-net o (cliopts-api-base o) (car rest) t (cliopts-workspace o)
+                        (cliopts-web-port o) (cliopts-web-token o) (cliopts-cli-err o)
+                        (cliopts-write-mode o) (cliopts-bash-mode o)
+                        (cliopts-max-turns o) (cliopts-mcp-stdio-specs o) (cliopts-mcp-http-specs o))))
+    ((and (equal a "--workspace") (not (null rest)))
+     (cons (cdr rest) (cli-with-net o (cliopts-api-base o) (cliopts-api-key-env o)
+                        (cliopts-live-llm o) (car rest)
+                        (cliopts-web-port o) (cliopts-web-token o) (cliopts-cli-err o)
+                        (cliopts-write-mode o) (cliopts-bash-mode o)
+                        (cliopts-max-turns o) (cliopts-mcp-stdio-specs o) (cliopts-mcp-http-specs o))))
+    ((and (equal a "--web-port") (not (null rest)))
+     (let* ((raw-p (car rest))
+            (p (parse-port-strict raw-p))
+            (err (if (fx< p 1) (cat "invalid --web-port (expected 1..65535): " raw-p) (cliopts-cli-err o))))
+       (cons (cdr rest) (cli-with-net o (cliopts-api-base o) (cliopts-api-key-env o)
+                          (cliopts-live-llm o) (cliopts-workspace o)
+                          (if (fx>= p 1) p -1) (cliopts-web-token o) err
+                          (cliopts-write-mode o) (cliopts-bash-mode o)
+                          (cliopts-max-turns o) (cliopts-mcp-stdio-specs o) (cliopts-mcp-http-specs o)))))
+    ((and (equal a "--web-token") (not (null rest)))
+     (cons (cdr rest) (cli-with-net o (cliopts-api-base o) (cliopts-api-key-env o)
+                        (cliopts-live-llm o) (cliopts-workspace o)
+                        (cliopts-web-port o) (car rest) (cliopts-cli-err o)
+                        (cliopts-write-mode o) (cliopts-bash-mode o)
+                        (cliopts-max-turns o) (cliopts-mcp-stdio-specs o) (cliopts-mcp-http-specs o))))
+    ((and (equal a "--ui") (not (null rest)) (equal (car rest) "web"))
+     (let ((wp (if (fx>= (cliopts-web-port o) 1) (cliopts-web-port o) 8080)))
+       (cons (cdr rest) (cli-with-net o (cliopts-api-base o) (cliopts-api-key-env o)
+                          (cliopts-live-llm o) (cliopts-workspace o) wp
+                          (cliopts-web-token o) (cliopts-cli-err o)
+                          (cliopts-write-mode o) (cliopts-bash-mode o)
+                          (cliopts-max-turns o) (cliopts-mcp-stdio-specs o) (cliopts-mcp-http-specs o)))))
+    ((equal a "--allow-write")
+     (cons rest (cli-with-net o (cliopts-api-base o) (cliopts-api-key-env o)
+                  (cliopts-live-llm o) (cliopts-workspace o)
+                  (cliopts-web-port o) (cliopts-web-token o) (cliopts-cli-err o)
+                  "allow" (cliopts-bash-mode o)
+                  (cliopts-max-turns o) (cliopts-mcp-stdio-specs o) (cliopts-mcp-http-specs o))))
+    ((equal a "--allow-bash")
+     (cons rest (cli-with-net o (cliopts-api-base o) (cliopts-api-key-env o)
+                  (cliopts-live-llm o) (cliopts-workspace o)
+                  (cliopts-web-port o) (cliopts-web-token o) (cliopts-cli-err o)
+                  (cliopts-write-mode o) "allow"
+                  (cliopts-max-turns o) (cliopts-mcp-stdio-specs o) (cliopts-mcp-http-specs o))))
+    ((and (equal a "--max-turns") (not (null rest)))
+     (cons (cdr rest) (cli-with-net o (cliopts-api-base o) (cliopts-api-key-env o)
+                        (cliopts-live-llm o) (cliopts-workspace o)
+                        (cliopts-web-port o) (cliopts-web-token o) (cliopts-cli-err o)
+                        (cliopts-write-mode o) (cliopts-bash-mode o)
+                        (parse-i64-or-zero (car rest)) (cliopts-mcp-stdio-specs o)
+                        (cliopts-mcp-http-specs o))))
+    ((and (equal a "--mcp-stdio") (not (null rest)))
+     (cons (cdr rest) (cli-with-net o (cliopts-api-base o) (cliopts-api-key-env o)
+                        (cliopts-live-llm o) (cliopts-workspace o)
+                        (cliopts-web-port o) (cliopts-web-token o) (cliopts-cli-err o)
+                        (cliopts-write-mode o) (cliopts-bash-mode o)
+                        (cliopts-max-turns o) (append (cliopts-mcp-stdio-specs o) (list (car rest)))
+                        (cliopts-mcp-http-specs o))))
+    ((and (equal a "--mcp-http") (not (null rest)))
+     (cons (cdr rest) (cli-with-net o (cliopts-api-base o) (cliopts-api-key-env o)
+                        (cliopts-live-llm o) (cliopts-workspace o)
+                        (cliopts-web-port o) (cliopts-web-token o) (cliopts-cli-err o)
+                        (cliopts-write-mode o) (cliopts-bash-mode o)
+                        (cliopts-max-turns o) (cliopts-mcp-stdio-specs o)
+                        (append (cliopts-mcp-http-specs o) (list (car rest))))))
+    ((and (equal a "--mcp-env") (not (null rest)))
+     (cons (cdr rest) (cli-with-mcp-opts o (append (cliopts-mcp-env-keys o) (list (car rest)))
+                        (cliopts-mcp-timeout-ms o))))
+    ((and (equal a "--mcp-timeout-ms") (not (null rest)))
+     (let ((tmo (parse-i64-or-zero (car rest))))
+       (cons (cdr rest) (cli-with-mcp-opts o (cliopts-mcp-env-keys o) (if (fx> tmo 0) tmo 15000)))))
+    (t nil)))
 
 ;; Parse argv flags cleanly, ignoring host-specific flags like --extension or --tools.
 (def- parse-cli-loop ((args (list str)) (o CliOpts)) -> CliOpts
@@ -101,62 +245,62 @@
     (let ((a (car args)) (rest (cdr args)))
       (cond
         ((equal a "--self-test")
-         (parse-cli-loop rest (make-cliopts "self-test" (cliopts-db-dir o) (cliopts-provider o)
+         (parse-cli-loop rest (cli-with-core o "self-test" (cliopts-db-dir o) (cliopts-provider o)
                                 (cliopts-model o) (cliopts-thinking o) (cliopts-lanes-key o)
                                 (cliopts-activity-key o) (cliopts-call-proto o)
                                 (cliopts-source-name o) (cliopts-ladder-spec o))))
         ((equal a "--bench")
-         (parse-cli-loop rest (make-cliopts "bench" (cliopts-db-dir o) (cliopts-provider o)
+         (parse-cli-loop rest (cli-with-core o "bench" (cliopts-db-dir o) (cliopts-provider o)
                                 (cliopts-model o) (cliopts-thinking o) (cliopts-lanes-key o)
                                 (cliopts-activity-key o) (cliopts-call-proto o)
                                 (cliopts-source-name o) (cliopts-ladder-spec o))))
         ((and (equal a "--mode") (not (null rest)))
-         (parse-cli-loop (cdr rest) (make-cliopts (car rest) (cliopts-db-dir o) (cliopts-provider o)
+         (parse-cli-loop (cdr rest) (cli-with-core o (car rest) (cliopts-db-dir o) (cliopts-provider o)
                                       (cliopts-model o) (cliopts-thinking o) (cliopts-lanes-key o)
                                       (cliopts-activity-key o) (cliopts-call-proto o)
                                       (cliopts-source-name o) (cliopts-ladder-spec o))))
         ((and (equal a "--db") (not (null rest)))
-         (parse-cli-loop (cdr rest) (make-cliopts (cliopts-mode o) (car rest) (cliopts-provider o)
+         (parse-cli-loop (cdr rest) (cli-with-core o (cliopts-mode o) (car rest) (cliopts-provider o)
                                       (cliopts-model o) (cliopts-thinking o) (cliopts-lanes-key o)
                                       (cliopts-activity-key o) (cliopts-call-proto o)
                                       (cliopts-source-name o) (cliopts-ladder-spec o))))
         ((and (equal a "--provider") (not (null rest)))
-         (parse-cli-loop (cdr rest) (make-cliopts (cliopts-mode o) (cliopts-db-dir o) (car rest)
+         (parse-cli-loop (cdr rest) (cli-with-core o (cliopts-mode o) (cliopts-db-dir o) (car rest)
                                       (cliopts-model o) (cliopts-thinking o) (cliopts-lanes-key o)
                                       (cliopts-activity-key o) (cliopts-call-proto o)
                                       (cliopts-source-name o) (cliopts-ladder-spec o))))
         ((and (equal a "--model") (not (null rest)))
-         (parse-cli-loop (cdr rest) (make-cliopts (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o)
+         (parse-cli-loop (cdr rest) (cli-with-core o (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o)
                                       (car rest) (cliopts-thinking o) (cliopts-lanes-key o)
                                       (cliopts-activity-key o) (cliopts-call-proto o)
                                       (cliopts-source-name o) (cliopts-ladder-spec o))))
         ((and (equal a "--thinking") (not (null rest)))
-         (parse-cli-loop (cdr rest) (make-cliopts (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o)
+         (parse-cli-loop (cdr rest) (cli-with-core o (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o)
                                       (cliopts-model o) (car rest) (cliopts-lanes-key o)
                                       (cliopts-activity-key o) (cliopts-call-proto o)
                                       (cliopts-source-name o) (cliopts-ladder-spec o))))
         ((and (equal a "--lanes-widget-key") (not (null rest)))
-         (parse-cli-loop (cdr rest) (make-cliopts (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o)
+         (parse-cli-loop (cdr rest) (cli-with-core o (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o)
                                       (cliopts-model o) (cliopts-thinking o) (car rest)
                                       (cliopts-activity-key o) (cliopts-call-proto o)
                                       (cliopts-source-name o) (cliopts-ladder-spec o))))
         ((and (equal a "--activity-widget-key") (not (null rest)))
-         (parse-cli-loop (cdr rest) (make-cliopts (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o)
+         (parse-cli-loop (cdr rest) (cli-with-core o (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o)
                                       (cliopts-model o) (cliopts-thinking o) (cliopts-lanes-key o)
                                       (car rest) (cliopts-call-proto o)
                                       (cliopts-source-name o) (cliopts-ladder-spec o))))
         ((and (equal a "--call-protocol") (not (null rest)))
-         (parse-cli-loop (cdr rest) (make-cliopts (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o)
+         (parse-cli-loop (cdr rest) (cli-with-core o (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o)
                                       (cliopts-model o) (cliopts-thinking o) (cliopts-lanes-key o)
                                       (cliopts-activity-key o) (car rest)
                                       (cliopts-source-name o) (cliopts-ladder-spec o))))
         ((and (equal a "--source") (not (null rest)))
-         (parse-cli-loop (cdr rest) (make-cliopts (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o)
+         (parse-cli-loop (cdr rest) (cli-with-core o (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o)
                                       (cliopts-model o) (cliopts-thinking o) (cliopts-lanes-key o)
                                       (cliopts-activity-key o) (cliopts-call-proto o)
                                       (car rest) (cliopts-ladder-spec o))))
         ((and (equal a "--failover-ladder") (not (null rest)))
-         (parse-cli-loop (cdr rest) (make-cliopts (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o)
+         (parse-cli-loop (cdr rest) (cli-with-core o (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o)
                                       (cliopts-model o) (cliopts-thinking o) (cliopts-lanes-key o)
                                       (cliopts-activity-key o) (cliopts-call-proto o)
                                       (cliopts-source-name o) (car rest))))
@@ -164,13 +308,17 @@
                   (equal a "--session-dir"))
               (not (null rest)))
          (parse-cli-loop (cdr rest) o))
-        (t (parse-cli-loop rest o))))))
+        (t
+         (let ((nr (parse-cli-net-flag a rest o)))
+           (if (not (null nr))
+             (parse-cli-loop (car nr) (cdr nr))
+             (parse-cli-loop rest o))))))))
 
 ;; ================================================================
 ;; Interactive Formatting & RPC Turn Execution
 ;; ================================================================
 
-;; Runtime session state held by the RPC stdin loop, including steering/follow-up queues and journal.
+;; Runtime session state held by the RPC coordinator, including LLM config, tools, McpHub, and inspector.
 (struct RpcCtx
   (session-id str)
   (db-dir str)
@@ -186,14 +334,36 @@
   (leaf-id str)
   (entries-rev (list (pair str str)))
   (steering-q (list str))
-  (followup-q (list str)))
+  (followup-q (list str))
+  (live-llm bool)
+  (primary-provider str)
+  (primary-api-base str)
+  (primary-api-key-env str)
+  (max-turns i64)
+  (tool-pol tools/ToolPolicy)
+  (chat-history (list llm/ChatMsg))
+  (mcp-hub mcp/McpHubPid)
+  (inspector (? insp/InspectorHandle)))
 
 ;; Rebuild RpcCtx updating dynamic session fields while keeping fixed handles intact.
 (def- ctx-with ((ctx RpcCtx) (prov str) (mod str) (think str) (cnt i64)
                 (leaf str) (ents (list (pair str str))) (sq (list str)) (fq (list str))) -> RpcCtx
   (make-rpcctx (rpcctx-session-id ctx) (rpcctx-db-dir ctx) (rpcctx-cleanup-db ctx)
     (rpcctx-clock-off ctx) (rpcctx-store ctx) (rpcctx-emitter ctx) (rpcctx-fleet ctx)
-    prov mod think cnt leaf ents sq fq))
+    prov mod think cnt leaf ents sq fq (rpcctx-live-llm ctx) (rpcctx-primary-provider ctx)
+    (rpcctx-primary-api-base ctx) (rpcctx-primary-api-key-env ctx)
+    (rpcctx-max-turns ctx) (rpcctx-tool-pol ctx) (rpcctx-chat-history ctx)
+    (rpcctx-mcp-hub ctx) (rpcctx-inspector ctx)))
+
+;; Rebuild RpcCtx also updating conversation history after a live LLM turn.
+(def- ctx-with-llm ((ctx RpcCtx) (prov str) (mod str) (hist (list llm/ChatMsg))) -> RpcCtx
+  (make-rpcctx (rpcctx-session-id ctx) (rpcctx-db-dir ctx) (rpcctx-cleanup-db ctx)
+    (rpcctx-clock-off ctx) (rpcctx-store ctx) (rpcctx-emitter ctx) (rpcctx-fleet ctx)
+    prov mod (rpcctx-thinking ctx) (rpcctx-msg-count ctx) (rpcctx-leaf-id ctx)
+    (rpcctx-entries-rev ctx) (rpcctx-steering-q ctx) (rpcctx-followup-q ctx)
+    (rpcctx-live-llm ctx) (rpcctx-primary-provider ctx) (rpcctx-primary-api-base ctx)
+    (rpcctx-primary-api-key-env ctx) (rpcctx-max-turns ctx)
+    (rpcctx-tool-pol ctx) hist (rpcctx-mcp-hub ctx) (rpcctx-inspector ctx)))
 
 ;; Look up a LiveView by worker name.
 (def- view-by-name ((vs (list fl/LiveView)) (name str)) -> (? fl/LiveView)
@@ -312,19 +482,99 @@
                  (_ "task enqueued")))))))))
     (_ "failed to enqueue task")))
 
+;; Execute branch slash commands (/fork, /switch, /branches, /diff, /merge, /rewind, /checkpoint).
+(def- handle-branch-slash ((ctx RpcCtx) (cmd str) (toks (list str)) (ts i64)) -> (? str) (!io !actors)
+  (cond
+    ((equal cmd "/fork")
+     (let ((new-b (list-at-or toks 1 ""))
+           (par-b (list-at-or toks 2 "")))
+       (match (store/store-call (rpcctx-store ctx) (store/ReqBranchFork par-b new-b) 3000)
+         ((store/RespOk _)
+          (cat "Forked copy-on-write AlienDB branch " new-b
+            (if (fx> (len par-b) 0) (cat " from " par-b) " from active branch")))
+         ((store/RespErr e) (cat "fork error: " e))
+         (_ "fork failed"))))
+    ((equal cmd "/switch")
+     (let ((target-b (list-at-or toks 1 "main")))
+       (match (store/store-call (rpcctx-store ctx) (store/ReqBranchSwitch target-b ts) 3000)
+         ((store/RespOk _) (cat "Switched active AlienDB session branch to " target-b))
+         ((store/RespErr e) (cat "switch error: " e))
+         (_ "switch failed"))))
+    ((equal cmd "/branches")
+     (match (store/store-call (rpcctx-store ctx) (store/ReqBranchList) 3000)
+       ((store/RespBranches bs) (fmt-branches-loop bs (strbuf-new 256)))
+       ((store/RespErr e) (cat "branches error: " e))
+       (_ "(no branches)")))
+    ((equal cmd "/diff")
+     (let ((ba (list-at-or toks 1 "main"))
+           (bb (list-at-or toks 2 "main")))
+       (match (store/store-call (rpcctx-store ctx) (store/ReqBranchDiff ba bb) 3000)
+         ((store/RespDiff df)
+          (cat "Branch diff (" ba " -> " bb "): inserted=" (str (mext/diffsummary-inserted df))
+            " updated=" (str (mext/diffsummary-updated df))
+            " deleted=" (str (mext/diffsummary-deleted df))))
+         ((store/RespErr e) (cat "diff error: " e))
+         (_ "diff failed"))))
+    ((equal cmd "/merge")
+     ;; Usage: /merge <base> <ours> <theirs> [target]
+     (let ((base-b (list-at-or toks 1 ""))
+           (ours-b (list-at-or toks 2 ""))
+           (theirs-b (list-at-or toks 3 ""))
+           (tgt-raw (list-at-or toks 4 "")))
+       (if (or (fx= (len base-b) 0) (fx= (len ours-b) 0) (fx= (len theirs-b) 0))
+         "merge error: usage: /merge <base> <ours> <theirs> [target]"
+         (let ((target-b (if (fx> (len tgt-raw) 0) tgt-raw ours-b)))
+           (match (store/store-call (rpcctx-store ctx)
+                    (store/ReqBranchMerge base-b ours-b theirs-b target-b ts) 3000)
+             ((store/RespMerge ok conflicts lsn)
+              (if ok
+                (cat "Merged branches (" ours-b " + " theirs-b " onto " target-b " via base " base-b ") at LSN=" (str lsn))
+                (cat "Merge conflict between " ours-b " and " theirs-b ": " (str conflicts) " conflict(s)")))
+             ((store/RespErr e) (cat "merge error: " e))
+             (_ "merge failed"))))))
+    ((equal cmd "/rewind")
+     (let ((bn (list-at-or toks 1 "main"))
+           (lsn (parse-i64-or-zero (list-at-or toks 2 ""))))
+       (match (store/store-call (rpcctx-store ctx) (store/ReqBranchRewind bn lsn) 3000)
+         ((store/RespRewind cnt rlsn)
+          (cat "Time-travel snapshot on " bn " as of LSN " (str rlsn) ": blackboard notes=" (str cnt)))
+         ((store/RespErr e) (cat "rewind error: " e))
+         (_ "rewind failed"))))
+    ((equal cmd "/checkpoint")
+     (let ((bname (list-at-or toks 1 "")))
+       (match (store/store-call (rpcctx-store ctx) (store/ReqCheckpoint) 5000)
+         ((store/RespOk _)
+          (match (store/store-call (rpcctx-store ctx) (store/ReqBranchCheckpoint bname ts) 3000)
+            ((store/RespBranchLsn l)
+             (cat "AlienDB checkpoint complete (branch "
+               (if (fx> (len bname) 0) bname "active")
+               " LSN=" (str l) ").\n"
+               (build-fleet-report ctx)))
+            ((store/RespErr e)
+             (cat "AlienDB WAL checkpoint succeeded, but branch checkpoint failed: " e))
+            (_ "AlienDB WAL checkpoint succeeded, but branch checkpoint failed.")))
+         ((store/RespErr e) (cat "checkpoint error: " e))
+         (_ "checkpoint failed"))))
+    (t nil)))
+
 ;; Execute one prompt (slash command or supervised task dispatch) and return reply text.
-(def- handle-prompt-body ((ctx RpcCtx) (msg str)) -> str (!io !actors)
+(def- handle-prompt-body ((ctx RpcCtx) (msg str)) -> str (!io !exec !actors)
   (let* ((toks (split-words msg))
          (cmd (list-at-or toks 0 ""))
-         (ts (fl/wall-now-ms (rpcctx-clock-off ctx))))
+         (ts (fl/wall-now-ms (rpcctx-clock-off ctx)))
+         (br-reply (handle-branch-slash ctx cmd toks ts)))
     (cond
+      ((not (null br-reply)) br-reply)
       ((equal cmd "/fleet") (build-fleet-report ctx))
       ((equal cmd "/spawn")
        (let* ((wname (list-at-or toks 1 "worker-1"))
               (strat (list-at-or toks 2 "one-for-one"))
               (sub-argv (list-drop toks 3))
               (is-sub (not (null sub-argv)))
-              (kind (if is-sub (fl/KindSubproc sub-argv) (fl/KindActor)))
+              (ws (tools/toolpolicy-workspace (rpcctx-tool-pol ctx)))
+              (excl (tools/toolpolicy-exclude-env (rpcctx-tool-pol ctx)))
+              (clean-argv (if is-sub (tools/build-clean-env-argv-ex ws nil excl sub-argv) nil))
+              (kind (if is-sub (fl/KindSubproc clean-argv) (fl/KindActor)))
               (policy (if is-sub "transient" "permanent"))
               (sp (fl/make-workerspec wname "worker" strat policy
                     (rpcctx-provider ctx) (rpcctx-model ctx) 3 60000 t kind)))
@@ -392,12 +642,452 @@
                 (cat "Lock busy: " lname " held by " (sch/lockrec-holder lk) " (epoch=" (str (sch/lockrec-epoch lk)) ")")))
              ((store/RespErr e) (cat "Lock error: " e))
              (_ "acquire failed")))))
-      ((equal cmd "/checkpoint")
-       (match (store/store-call (rpcctx-store ctx) (store/ReqCheckpoint) 5000)
-         ((store/RespOk _) (cat "AlienDB checkpoint complete.\n" (build-fleet-report ctx)))
-         ((store/RespErr e) (cat "checkpoint error: " e))
-         (_ "checkpoint failed")))
+      ((equal cmd "/recall-hybrid")
+       (let ((q (join-words (list-drop toks 1))))
+         (match (store/store-call (rpcctx-store ctx) (store/ReqSearchHybrid q 5) 3000)
+           ((store/RespHits hits)
+            (if (null hits)
+              (cat "No AlienDB Hybrid BM25+Vector matches for: " q)
+              (cat "AlienDB Hybrid BM25+Vector recall for \"" q "\":\n" (fmt-hits-loop hits (strbuf-new 256)))))
+           ((store/RespErr e) (cat "hybrid recall error: " e))
+           (_ "no hits"))))
+      ((equal cmd "/mcp")
+       (fmt-mcp-hub (rpcctx-mcp-hub ctx)))
       (t (dispatch-default-prompt ctx msg ts)))))
+
+;; Format copy-on-write session branch summaries for /branches.
+(def- fmt-branches-loop ((bs (list mext/BranchSummary)) (out !strbuf)) -> str
+  (if (null bs)
+    (let ((s (strbuf-to-str out))) (if (fx= (len s) 0) "(no branches)" s))
+    (let* ((b (car bs))
+           (line (cat "- " (mext/branchsummary-name b) " (lsn=" (str (mext/branchsummary-head-lsn b)) ")\n")))
+      (fmt-branches-loop (cdr bs) (strbuf-push-str! out line)))))
+
+;; Format connected MCP server count and discovered tool list from McpHub for /mcp.
+(def- fmt-mcp-hub ((hub mcp/McpHubPid)) -> str (!io !actors)
+  (let ((cnt (mcp/mcp-hub-count hub))
+        (ts (mcp/mcp-hub-specs hub)))
+    (if (fx= cnt 0)
+      "No MCP servers connected. Pass --mcp-stdio name=/path/to/bin or --mcp-http name=http://url."
+      (cat "Connected MCP servers: " (str cnt) " (" (str (len ts)) " discovered tools)\n"
+        (fmt-mcp-spec-names ts (strbuf-new 256))))))
+
+;; Append discovered MCP tool names into !strbuf.
+(def- fmt-mcp-spec-names ((ts (list tools/ToolSpec)) (out !strbuf)) -> str
+  (if (null ts)
+    (strbuf-to-str out)
+    (fmt-mcp-spec-names (cdr ts)
+      (strbuf-push-str! out (cat "- " (tools/toolspec-name (car ts)) "\n")))))
+
+;; Build a policy-checked, workspace-confined, allowlist-env argv for subprocess spawn_subagent.
+(def- build-subproc-cmd-argv ((ws str) (excl (list str)) (cmd str)) -> (list str) !exec
+  (tools/build-clean-env-argv-ex ws nil excl
+    (list "/bin/sh" "-c" "cd -- \"$1\" || exit 126; exec /bin/sh -c \"$2\"" "_" ws cmd)))
+
+;; Inner fail-closed tool execution dispatch (wrapped in xa-try by execute-agent-tool).
+(def- execute-agent-tool-inner ((ctx RpcCtx) (ctl TurnCtlPid) (tc tools/ToolCall))
+    -> tools/ToolResult (!io !fs !fs-ro !exec !actors !try)
+  (let* ((cid (tools/toolcall-id tc))
+         (nm (tools/toolcall-name tc))
+         (args (tools/toolcall-args-json tc))
+         (pol (rpcctx-tool-pol ctx)))
+    (cond
+      ((ctl-is-aborted ctl)
+       (tools/make-toolresult cid nil "aborted" nil))
+      ((equal nm "spawn_subagent")
+       (match (tools/require-json-str-arg args "name")
+         ((res/Err e) (tools/make-toolresult cid nil e nil))
+         ((res/Ok wn)
+          (let* ((st (tools/extract-json-str-arg args "strategy" "one-for-one"))
+                 (cmd (tools/extract-json-str-arg args "command" "")))
+            (if (and (fx> (len cmd) 0) (not (equal (tools/toolpolicy-bash-mode pol) "allow")))
+              (tools/make-toolresult cid nil
+                "policy denied spawn_subagent with command (pass --allow-bash to enable)" nil)
+              (let* ((kind (if (fx> (len cmd) 0)
+                             (fl/KindSubproc (build-subproc-cmd-argv (tools/toolpolicy-workspace pol)
+                                               (tools/toolpolicy-exclude-env pol) cmd))
+                             (fl/KindActor)))
+                     (rpol (if (fx> (len cmd) 0) "transient" "permanent"))
+                     (sp (fl/make-workerspec wn "subagent" st rpol (rpcctx-provider ctx)
+                           (rpcctx-model ctx) 3 60000 t kind)))
+                (match (fl/fleet-start-worker (rpcctx-fleet ctx) sp)
+                  ((fl/SupOk m) (tools/make-toolresult cid t m nil))
+                  ((fl/SupErr e) (tools/make-toolresult cid nil e nil))
+                  (_ (tools/make-toolresult cid t "spawned" nil)))))))))
+      ((equal nm "send_message")
+       (match (tools/require-json-str-arg args "to")
+         ((res/Err e) (tools/make-toolresult cid nil e nil))
+         ((res/Ok to)
+          (match (tools/require-json-str-arg args "body")
+            ((res/Err e) (tools/make-toolresult cid nil e nil))
+            ((res/Ok body)
+             (match (fl/fleet-send-msg (rpcctx-fleet ctx) "agent" to "tool_msg" body)
+               ((fl/SupOk m) (tools/make-toolresult cid t m nil))
+               ((fl/SupErr e) (tools/make-toolresult cid nil e nil))
+               (_ (tools/make-toolresult cid t "sent" nil))))))))
+      ((equal nm "list_subagents")
+       (tools/make-toolresult cid t
+         (fmt-workers-loop (fl/fleet-list-live (rpcctx-fleet ctx)) (strbuf-new 256)) nil))
+      ((equal nm "stop_subagent")
+       (match (tools/require-json-str-arg args "name")
+         ((res/Err e) (tools/make-toolresult cid nil e nil))
+         ((res/Ok wn)
+          (match (fl/fleet-stop-worker (rpcctx-fleet ctx) wn)
+            ((fl/SupOk m) (tools/make-toolresult cid t m nil))
+            ((fl/SupErr e) (tools/make-toolresult cid nil e nil))
+            (_ (tools/make-toolresult cid t "stopped" nil))))))
+      ((equal nm "recall_memory")
+       (match (tools/require-json-str-arg args "query")
+         ((res/Err e) (tools/make-toolresult cid nil e nil))
+         ((res/Ok q)
+          (let ((lim (tools/extract-json-int-arg args "limit" 5)))
+            (match (store/store-call (rpcctx-store ctx) (store/ReqSearchHybrid q lim) 3000)
+              ((store/RespHits hs)
+               (tools/make-toolresult cid t (if (null hs) "(no matches)" (fmt-hits-loop hs (strbuf-new 256))) nil))
+              ((store/RespErr e) (tools/make-toolresult cid nil e nil))
+              (_ (tools/make-toolresult cid nil "recall failed" nil)))))))
+      ((mcp/mcp-hub-has-tool (rpcctx-mcp-hub ctx) nm)
+       (mcp/mcp-hub-call-abort (rpcctx-mcp-hub ctx) cid nm args
+         (lambda () -> bool (ctl-is-aborted ctl))))
+      (t
+       (tools/execute-core-tool-ex pol tc
+         (lambda ((_t str) (_s str)) nil)
+         (lambda ((pg i64)) (ctl-set-pgid ctl pg))
+         (lambda () (ctl-is-aborted ctl)))))))
+
+;; Execute one LLM-requested tool safely under xa-try (prevents any tool error from crashing RPC).
+(def- execute-agent-tool ((ctx RpcCtx) (ctl TurnCtlPid) (tc tools/ToolCall))
+    -> tools/ToolResult (!io !fs !fs-ro !exec !actors !try)
+  (let* ((em (rpcctx-emitter ctx))
+         (cid (tools/toolcall-id tc))
+         (nm (tools/toolcall-name tc))
+         (args (tools/toolcall-args-json tc)))
+    (fl/emitter-emit em (wire/encode-tool-exec-start cid nm args))
+    (fl/emitter-flush em)
+    (let* ((wrapped (xa-try (lambda () -> tools/ToolResult (execute-agent-tool-inner ctx ctl tc))))
+           (tr (if (eq (at wrapped 0) 'ok)
+                 (at wrapped 1)
+                 (tools/make-toolresult cid nil (cat "tool runtime error: " (str (at wrapped 1))) nil))))
+      (fl/emitter-emit em (wire/encode-tool-exec-end cid nm (tools/toolresult-ok tr) (tools/toolresult-output tr)))
+      (fl/emitter-flush em)
+      tr)))
+
+;; True when provider has a built-in known default HTTPS/HTTP endpoint URL.
+(def- known-default-endpoint-p ((prov str)) -> bool
+  (let ((p (string-downcase prov)))
+    (or (equal p "anthropic") (equal p "openai") (equal p "google") (equal p "gemini")
+        (equal p "groq") (equal p "openrouter") (equal p "together") (equal p "mistral")
+        (equal p "deepseek") (equal p "ollama") (equal p "vllm"))))
+
+;; Resolve an isolated LlmConfig keyed by EXACT provider identity (never dialect), verifying BOTH
+;; credentials AND a valid base/endpoint URL (no query/fragment on api-base) before admitting.
+(def- resolve-live-cfg ((ctx RpcCtx) (prov str) (mod str)) -> (? llm/LlmConfig) !exec
+  (let* ((same-p (equal (string-downcase prov) (string-downcase (rpcctx-primary-provider ctx))))
+         (key-env (if same-p (rpcctx-primary-api-key-env ctx) ""))
+         (key (llm/resolve-provider-api-key prov key-env))
+         (base (if same-p (rpcctx-primary-api-base ctx) ""))
+         (base-ok (or (fx= (len base) 0) (llm/valid-api-base-url-p base)))
+         (ep-ok (and base-ok (or (fx> (len base) 0) (known-default-endpoint-p prov))))
+         (url (if ep-ok (llm/resolve-endpoint-url prov mod base) "")))
+    (if (or (fx= (len key) 0) (not ep-ok) (match (llm/parse-url url) ((res/Ok _) nil) ((res/Err _) t)))
+      nil
+      (llm/make-llmconfig prov mod key base 4096 60000
+        "You are Alien Harness, a Pure-Alien supervised coding agent."
+        (rpcctx-max-turns ctx)))))
+
+;; Walk AIMD failover ladder skipping any candidate providers that lack configured credentials.
+(def- pick-configured-failover ((ctx RpcCtx) (cur-p str) (cur-m str) (why str)
+                                (now i64) (tried (map str bool)) (hops i64))
+    -> (? llm/LlmConfig) (!io !exec !actors)
+  (if (fx<= hops 0)
+    nil
+    (let* ((k0 (cat cur-p "/" cur-m))
+           (tried1 (put tried k0 t)))
+      (store/store-call (rpcctx-store ctx) (store/ReqRecordProviderFault cur-p cur-m why 5000 now) 3000)
+      (match (store/store-call (rpcctx-store ctx) (store/ReqPickProvider cur-p cur-m now) 3000)
+        ((store/RespProvider p2 m2)
+         (let ((k2 (cat p2 "/" m2)))
+           (if (has tried1 k2)
+             nil
+             (let ((cfg2 (resolve-live-cfg ctx p2 m2)))
+               (if (not (null cfg2))
+                 cfg2
+                 (pick-configured-failover ctx p2 m2 "no_api_key" now tried1 (fx- hops 1)))))))
+        (_ nil)))))
+
+;; True when live LLM inference is enabled and user-text is not a slash command.
+(def- use-live-llm-p ((ctx RpcCtx) (user-text str)) -> bool
+  (and (rpcctx-live-llm ctx)
+       (not (and (fx> (len user-text) 0) (fx= (byte user-text 0) 47)))))
+
+;; ================================================================
+;; Per-Turn Stream Content-Block Tracker & Concurrent Turn Control
+;; ================================================================
+
+;; Messages handled by StreamBlockActor to emit clean separate thinking/text contentIndex blocks
+;; and record exact arrival-ordered (thinking, text, validated toolcall) blocks for closing frames.
+(data BlockReq
+  (BlkDelta (ref i64) (kind sym) (text str) (reply (pid (tuple sym i64 bool))))
+  (BlkToolCall (ref i64) (cid str) (name str) (args str) (reply (pid (tuple sym i64 bool))))
+  (BlkCommitTools (ref i64) (reply (pid (tuple sym i64 bool))))
+  (BlkClearStaged (ref i64) (reply (pid (tuple sym i64 bool))))
+  (BlkFlush (ref i64) (reply (pid (tuple sym i64 bool))))
+  (BlkStop (ref i64) (reply (pid (tuple sym i64 (list (tuple sym str str str)))))))
+
+;; Close current open block (if any) and prepend it to blocks-rev.
+(def- close-open-block ((em fl/EmitterPid) (cur-kind sym) (cur-idx i64) (cur-buf str)
+                        (blks (list (tuple sym str str str))))
+    -> (list (tuple sym str str str)) (!io !actors)
+  (cond
+    ((eq cur-kind 'thinking)
+     (fl/emitter-emit em (wire/encode-thinking-end cur-idx cur-buf))
+     (cons (vec 'thinking cur-buf "" "") blks))
+    ((eq cur-kind 'text)
+     (fl/emitter-emit em (wire/encode-text-end-at cur-idx cur-buf))
+     (cons (vec 'text cur-buf "" "") blks))
+    (t blks)))
+
+;; Apply one text or thinking delta to the live block state, returning (next-idx, cur-kind, cur-idx, cur-buf, blks).
+(def- apply-live-delta ((em fl/EmitterPid) (next-idx i64) (cur-kind sym) (cur-idx i64)
+                        (cur-buf str) (blks (list (tuple sym str str str))) (kind sym) (tx str))
+    -> (tuple i64 sym i64 str (list (tuple sym str str str))) (!io !actors)
+  (if (eq kind cur-kind)
+    (progn
+      (if (eq kind 'thinking)
+        (fl/emitter-emit em (wire/encode-thinking-delta cur-idx tx))
+        (fl/emitter-emit em (wire/encode-text-delta-at cur-idx tx)))
+      (vec next-idx cur-kind cur-idx (cat cur-buf tx) blks))
+    (let ((blks1 (close-open-block em cur-kind cur-idx cur-buf blks)))
+      (if (eq kind 'thinking)
+        (progn
+          (fl/emitter-emit em (wire/encode-thinking-start next-idx))
+          (fl/emitter-emit em (wire/encode-thinking-delta next-idx tx)))
+        (progn
+          (fl/emitter-emit em (wire/encode-text-start-at next-idx))
+          (fl/emitter-emit em (wire/encode-text-delta-at next-idx tx))))
+      (vec (fx+ next-idx 1) kind next-idx tx blks1))))
+
+;; Replay buffered arrival-ordered entries (keep-tools=t commits toolcalls at their arrival index;
+;; keep-tools=nil drops uncommitted toolcalls and replays only text/thinking at unbroken indices).
+(def- replay-staged-entries ((em fl/EmitterPid) (xs (list (tuple sym str str str))) (keep-tools bool)
+                             (next-idx i64) (cur-kind sym) (cur-idx i64) (cur-buf str)
+                             (blks (list (tuple sym str str str))))
+    -> (tuple i64 sym i64 str (list (tuple sym str str str))) (!io !actors)
+  (if (null xs)
+    (vec next-idx cur-kind cur-idx cur-buf blks)
+    (let* ((it (car xs))
+           (k (at it 0)))
+      (cond
+        ((eq k 'toolcall)
+         (if keep-tools
+           (let ((blks1 (close-open-block em cur-kind cur-idx cur-buf blks)))
+             (replay-staged-entries em (cdr xs) keep-tools (fx+ next-idx 1) 'none 0 ""
+               (cons it blks1)))
+           (replay-staged-entries em (cdr xs) keep-tools next-idx cur-kind cur-idx cur-buf blks)))
+        (t
+         (let ((st (apply-live-delta em next-idx cur-kind cur-idx cur-buf blks k (at it 1))))
+           (replay-staged-entries em (cdr xs) keep-tools
+             (at st 0) (at st 1) (at st 2) (at st 3) (at st 4))))))))
+
+;; Actor loop tracking committed contentIndex blocks and arrival-ordered staged batches,
+;; guaranteeing streamed contentIndex values ALWAYS match exact positions in the final content array.
+(def- block-actor-loop ((em fl/EmitterPid) (next-idx i64) (cur-kind sym) (cur-idx i64)
+                        (cur-buf str) (blks (list (tuple sym str str str)))
+                        (staged (list (tuple sym str str str)))) -> bool (!io !actors)
+  (match (recv)
+    ((BlkDelta ref kind tx r)
+      (if (not (null staged))
+        (progn
+          (send r (vec 'blk-ack ref t))
+          (block-actor-loop em next-idx cur-kind cur-idx cur-buf blks
+            (cons (vec kind tx "" "") staged)))
+        (let ((st (apply-live-delta em next-idx cur-kind cur-idx cur-buf blks kind tx)))
+          (fl/emitter-flush em)
+          (send r (vec 'blk-ack ref t))
+          (block-actor-loop em (at st 0) (at st 1) (at st 2) (at st 3) (at st 4) nil))))
+    ((BlkToolCall ref cid nm ag r)
+      ;; Close any open text/thinking block on first staged toolcall so later text never merges across it!
+      (let ((blks1 (if (null staged) (close-open-block em cur-kind cur-idx cur-buf blks) blks)))
+        (if (null staged) (fl/emitter-flush em) t)
+        (send r (vec 'blk-ack ref t))
+        (block-actor-loop em next-idx 'none 0 "" blks1
+          (cons (vec 'toolcall cid nm ag) staged))))
+    ((BlkCommitTools ref r)
+      (let* ((st (replay-staged-entries em (reverse staged) t next-idx cur-kind cur-idx cur-buf blks))
+             (blks2 (close-open-block em (at st 1) (at st 2) (at st 3) (at st 4))))
+        (fl/emitter-flush em)
+        (send r (vec 'blk-ack ref t))
+        (block-actor-loop em (at st 0) 'none 0 "" blks2 nil)))
+    ((BlkClearStaged ref r)
+      (let ((st (replay-staged-entries em (reverse staged) nil next-idx cur-kind cur-idx cur-buf blks)))
+        (fl/emitter-flush em)
+        (send r (vec 'blk-ack ref t))
+        (block-actor-loop em (at st 0) (at st 1) (at st 2) (at st 3) (at st 4) nil)))
+    ((BlkFlush ref r)
+      (let ((blks1 (close-open-block em cur-kind cur-idx cur-buf blks)))
+        (fl/emitter-flush em)
+        (send r (vec 'blk-ack ref t))
+        (block-actor-loop em next-idx 'none 0 "" blks1 staged)))
+    ((BlkStop ref r)
+      (let* ((st (replay-staged-entries em (reverse staged) nil next-idx cur-kind cur-idx cur-buf blks))
+             (blks1 (close-open-block em (at st 1) (at st 2) (at st 3) (at st 4))))
+        (fl/emitter-flush em)
+        (send r (vec 'blk-done ref (reverse blks1)))
+        t))))
+
+;; Push a typed delta ('thinking or 'text) into StreamBlockActor (ref-correlated).
+(def- blk-delta ((bp (pid BlockReq)) (kind sym) (tx str)) -> bool (!io !actors)
+  (let ((me (self)) (ref (sys-time-ns)))
+    (send bp (BlkDelta ref kind tx me))
+    (recv-match ((vec 'blk-ack r v) :when (fx= r ref) v))))
+
+;; Record a completed toolCall block in exact arrival order before tool execution.
+(def- blk-tool-call ((bp (pid BlockReq)) (cid str) (nm str) (ag str)) -> bool (!io !actors)
+  (let ((me (self)) (ref (sys-time-ns)))
+    (send bp (BlkToolCall ref cid nm ag me))
+    (recv-match ((vec 'blk-ack r v) :when (fx= r ref) v))))
+
+;; Close any open contentIndex block, stop StreamBlockActor, and return exact arrival-ordered blocks.
+(def- blk-stop ((bp (pid BlockReq))) -> (list (tuple sym str str str)) (!io !actors)
+  (let ((me (self)) (ref (sys-time-ns)))
+    (send bp (BlkStop ref me))
+    (recv-match ((vec 'blk-done r bs) :when (fx= r ref) bs))))
+
+;; Promote staged toolcall blocks to committed blocks inside StreamBlockActor.
+(def- blk-commit-tools ((bp (pid BlockReq))) -> bool (!io !actors)
+  (let ((me (self)) (ref (sys-time-ns)))
+    (send bp (BlkCommitTools ref me))
+    (recv-match ((vec 'blk-ack r v) :when (fx= r ref) v))))
+
+;; Discard staged uncommitted toolcalls (e.g. before retrying on provider failover).
+(def- blk-clear-staged ((bp (pid BlockReq))) -> bool (!io !actors)
+  (let ((me (self)) (ref (sys-time-ns)))
+    (send bp (BlkClearStaged ref me))
+    (recv-match ((vec 'blk-ack r v) :when (fx= r ref) v))))
+
+;; Shared control actor for atomic turn-busy gating, live steering, follow-ups, bash PGID & abort.
+(data TurnCtlReq
+  (CtlStartTurn (ref i64) (reply (pid (tuple sym i64 bool))))
+  (CtlTryPushSteer (ref i64) (msg str) (reply (pid (tuple sym i64 bool))))
+  (CtlDrainSteers (ref i64) (reply (pid (tuple sym i64 (list str)))))
+  (CtlTryPushFollowUp (ref i64) (msg str) (reply (pid (tuple sym i64 bool))))
+  (CtlSetPgid (ref i64) (pgid i64) (reply (pid (tuple sym i64 bool))))
+  (CtlAbort (ref i64) (reply (pid (tuple sym i64 bool))))
+  (CtlIsAborted (ref i64) (reply (pid (tuple sym i64 bool))))
+  (CtlTakeNextOrFinish (ref i64) (reply (pid (tuple sym i64 (tuple bool bool str (list str))))))
+  (CtlStop (ref i64) (reply (pid (tuple sym i64 bool)))))
+
+(type TurnCtlPid (pid TurnCtlReq))
+
+;; Actor loop holding atomic busy state, abort flag, steers, follow-ups, and active child PGID.
+;; CtlTakeNextOrFinish atomically pops the next follow-up (staying busy=t) OR closes busy=nil.
+(def- turn-ctl-loop ((busy bool) (aborted bool) (steers (list str)) (fups (list str)) (pgid i64))
+    -> bool (!fs-ro !exec !actors !try)
+  (match (recv)
+    ((CtlStartTurn ref r)
+     (send r (vec 'ctl-bool ref t))
+     (turn-ctl-loop t nil steers fups 0))
+    ((CtlTryPushSteer ref m r)
+     (if busy
+       (progn
+         (send r (vec 'ctl-bool ref t))
+         (turn-ctl-loop busy aborted (append steers (list m)) fups pgid))
+       (progn
+         (send r (vec 'ctl-bool ref nil))
+         (turn-ctl-loop busy aborted steers fups pgid))))
+    ((CtlDrainSteers ref r)
+     (send r (vec 'ctl-list ref steers))
+     (turn-ctl-loop busy aborted nil fups pgid))
+    ((CtlTryPushFollowUp ref m r)
+     (if busy
+       (progn
+         (send r (vec 'ctl-bool ref t))
+         (turn-ctl-loop busy aborted steers (append fups (list m)) pgid))
+       (progn
+         (send r (vec 'ctl-bool ref nil))
+         (turn-ctl-loop busy aborted steers fups pgid))))
+    ((CtlSetPgid ref p r)
+     (if (and aborted (fx> p 1)) (tools/kill-pgrp! p) t)
+     (send r (vec 'ctl-bool ref t))
+     (turn-ctl-loop busy aborted steers fups (if aborted 0 p)))
+    ((CtlAbort ref r)
+     (if (fx> pgid 1) (tools/kill-pgrp! pgid) t)
+     (send r (vec 'ctl-bool ref t))
+     (turn-ctl-loop busy t nil nil 0))
+    ((CtlIsAborted ref r)
+     (send r (vec 'ctl-bool ref aborted))
+     (turn-ctl-loop busy aborted steers fups pgid))
+    ((CtlTakeNextOrFinish ref r)
+     ;; Atomically take the next queued follow-up (staying busy!) OR settle (busy=nil) with final aborted flag!
+     (if (and (not aborted) (not (null fups)))
+       (progn
+         (send r (vec 'ctl-next ref (vec nil nil (car fups) nil)))
+         (turn-ctl-loop t nil steers (cdr fups) 0))
+       (progn
+         (send r (vec 'ctl-next ref (vec t aborted "" (if aborted nil steers))))
+         (turn-ctl-loop nil nil nil nil 0))))
+    ((CtlStop ref r)
+     (if (fx> pgid 1) (tools/kill-pgrp! pgid) t)
+     (send r (vec 'ctl-bool ref t))
+     t)))
+
+;; Spawn TurnCtl actor for concurrent mid-turn abort, steering, follow-ups, and PGID reaping.
+(def- start-turn-ctl () -> TurnCtlPid (!fs-ro !exec !actors !try)
+  (spawn (lambda () -> bool (turn-ctl-loop nil nil nil nil 0)) nil))
+
+;; Mark live turn open inside TurnCtl before launching a turn worker (ref-correlated).
+(def- ctl-start-turn ((ctl TurnCtlPid)) -> bool (!io !actors)
+  (let ((me (self)) (ref (sys-time-ns)))
+    (send ctl (CtlStartTurn ref me))
+    (recv-match ((vec 'ctl-bool r v) :when (fx= r ref) v))))
+
+;; Atomically try to push one mid-turn steer (returns nil if the turn already settled).
+(def- ctl-try-push-steer ((ctl TurnCtlPid) (msg str)) -> bool (!io !actors)
+  (let ((me (self)) (ref (sys-time-ns)))
+    (send ctl (CtlTryPushSteer ref msg me))
+    (recv-match ((vec 'ctl-bool r v) :when (fx= r ref) v))))
+
+;; Atomically drain all queued steering messages from TurnCtl (ref-correlated).
+(def- ctl-drain-steers ((ctl TurnCtlPid)) -> (list str) (!io !actors)
+  (let ((me (self)) (ref (sys-time-ns)))
+    (send ctl (CtlDrainSteers ref me))
+    (recv-match ((vec 'ctl-list r v) :when (fx= r ref) v))))
+
+;; Atomically try to push one mid-turn follow_up (returns nil if the turn already settled).
+(def- ctl-try-push-followup ((ctl TurnCtlPid) (msg str)) -> bool (!io !actors)
+  (let ((me (self)) (ref (sys-time-ns)))
+    (send ctl (CtlTryPushFollowUp ref msg me))
+    (recv-match ((vec 'ctl-bool r v) :when (fx= r ref) v))))
+
+;; Atomically take the next follow-up (staying busy=t) or settle #(done aborted next-msg leftover-steers).
+(def- ctl-take-next-or-finish ((ctl TurnCtlPid)) -> (tuple bool bool str (list str)) (!io !actors)
+  (let ((me (self)) (ref (sys-time-ns)))
+    (send ctl (CtlTakeNextOrFinish ref me))
+    (recv-match ((vec 'ctl-next r v) :when (fx= r ref) v))))
+
+;; Record or clear the active bash process-group ID on TurnCtl (ref-correlated).
+(def- ctl-set-pgid ((ctl TurnCtlPid) (pgid i64)) -> bool (!io !actors)
+  (let ((me (self)) (ref (sys-time-ns)))
+    (send ctl (CtlSetPgid ref pgid me))
+    (recv-match ((vec 'ctl-bool r v) :when (fx= r ref) v))))
+
+;; Signal cooperative abort on TurnCtl and immediately kill any active bash PGID (ref-correlated).
+(def- ctl-abort ((ctl TurnCtlPid)) -> bool (!io !actors)
+  (let ((me (self)) (ref (sys-time-ns)))
+    (send ctl (CtlAbort ref me))
+    (recv-match ((vec 'ctl-bool r v) :when (fx= r ref) v))))
+
+;; Query whether the current turn has been aborted (ref-correlated).
+(def- ctl-is-aborted ((ctl TurnCtlPid)) -> bool (!io !actors)
+  (let ((me (self)) (ref (sys-time-ns)))
+    (send ctl (CtlIsAborted ref me))
+    (recv-match ((vec 'ctl-bool r v) :when (fx= r ref) v))))
+
+;; Stop TurnCtl cleanly on shutdown (ref-correlated).
+(def- ctl-stop ((ctl TurnCtlPid)) -> bool (!io !actors)
+  (let ((me (self)) (ref (sys-time-ns)))
+    (send ctl (CtlStop ref me))
+    (recv-match ((vec 'ctl-bool r v) :when (fx= r ref) v))))
 
 ;; Join serialized JSON entries after an optional cursor `since` (returns (found-p . json)).
 (def- collect-entries-after ((ents (list (pair str str))) (since str) (seen bool)
@@ -411,56 +1101,140 @@
           (collect-entries-after (cdr ents) since t nil o2))
         (collect-entries-after (cdr ents) since (equal id since) t out)))))
 
-;; Execute one agent turn lifecycle (`agent_start` .. `agent_settled`) and record journal entries.
-(def- run-turn-core ((ctx RpcCtx) (user-text str)) -> RpcCtx (!io !actors)
+;; Execute one agent turn lifecycle (`agent_start` .. `agent_end`), streaming live LLM when configured.
+(def- run-turn-core ((ctx RpcCtx) (ctl TurnCtlPid) (user-text str)) -> RpcCtx (!io !fs !fs-ro !exec !actors !try)
   (let* ((em (rpcctx-emitter ctx))
          (ts-start (fl/wall-now-ms (rpcctx-clock-off ctx)))
-         (prov (rpcctx-provider ctx))
-         (mod (rpcctx-model ctx)))
+         (prov0 (rpcctx-provider ctx))
+         (mod0 (rpcctx-model ctx)))
     (fl/emitter-emit em (wire/encode-agent-start))
     (fl/emitter-emit em (wire/encode-turn-start))
     (fl/emitter-emit em (wire/encode-user-msg-start user-text ts-start))
     (fl/emitter-emit em (wire/encode-user-msg-end user-text ts-start))
     (fl/emitter-flush em)
-    (let* ((reply-text (handle-prompt-body ctx user-text))
-           (ts-end (fl/wall-now-ms (rpcctx-clock-off ctx)))
-           (uid (cat "e-" (str (fx+ (rpcctx-msg-count ctx) 1))))
-           (aid (cat "e-" (str (fx+ (rpcctx-msg-count ctx) 2))))
-           (u-ent (wire/encode-journal-entry uid (rpcctx-leaf-id ctx) "user" user-text ts-start))
-           (a-ent (wire/encode-journal-entry aid uid "assistant" reply-text ts-end)))
-      (fl/emitter-emit em (wire/encode-assistant-start prov mod ts-end))
-      (fl/emitter-emit em (wire/encode-text-start))
-      (fl/emitter-emit em (wire/encode-text-delta reply-text))
-      (fl/emitter-emit em (wire/encode-text-end reply-text))
-      (fl/emitter-emit em (wire/encode-assistant-end prov mod reply-text ts-end))
-      (fl/emitter-emit em (wire/encode-turn-end prov mod reply-text ts-end))
-      (fl/emitter-emit em (wire/encode-agent-end prov mod reply-text ts-end))
-      (fl/emitter-flush em)
-      (ctx-with ctx prov mod (rpcctx-thinking ctx) (fx+ (rpcctx-msg-count ctx) 2)
-        aid (cons (cons aid a-ent) (cons (cons uid u-ent) (rpcctx-entries-rev ctx)))
-        (rpcctx-steering-q ctx) (rpcctx-followup-q ctx)))))
+    (if (use-live-llm-p ctx user-text)
+      (let ((cfg-opt (resolve-live-cfg ctx prov0 mod0)))
+        (if (null cfg-opt)
+          (let* ((err-txt (cat "LLM error: no API key configured for provider " prov0))
+                 (ts-end (fl/wall-now-ms (rpcctx-clock-off ctx))))
+            (fl/emitter-emit em (wire/encode-assistant-start prov0 mod0 ts-start))
+            (fl/emitter-emit em (wire/encode-text-start))
+            (fl/emitter-emit em (wire/encode-text-delta err-txt))
+            (fl/emitter-emit em (wire/encode-text-end err-txt))
+            (fl/emitter-emit em (wire/encode-assistant-end-usage prov0 mod0 err-txt ts-end 0 0 "error"))
+            (fl/emitter-emit em (wire/encode-turn-end-usage prov0 mod0 err-txt ts-end 0 0 "error"))
+            (fl/emitter-emit em (wire/encode-agent-end-usage prov0 mod0 err-txt ts-end 0 0 "error"))
+            (fl/emitter-flush em)
+            ctx)
+          (let* ((specs (append (tools/all-builtin-tool-specs) (mcp/mcp-hub-specs (rpcctx-mcp-hub ctx))))
+                 (bp (spawn (lambda () -> bool (block-actor-loop em 0 'none 0 "" nil nil)) nil))
+                 (_st (fl/emitter-emit em (wire/encode-assistant-start prov0 mod0 ts-start)))
+                 (_fl (fl/emitter-flush em))
+                 (out (llm/run-agent-loop cfg-opt (rpcctx-chat-history ctx) user-text specs
+                        (lambda ((d llm/StreamDelta))
+                          (match d
+                            ((llm/DeltaText tx) (blk-delta bp 'text tx))
+                            ((llm/DeltaThinking tk) (blk-delta bp 'thinking tk))
+                            ((llm/DeltaToolCall tc)
+                             (blk-tool-call bp (tools/toolcall-id tc) (tools/toolcall-name tc)
+                               (tools/toolcall-args-json tc)))
+                            (_ t)))
+                        (lambda ((tc tools/ToolCall))
+                          (blk-commit-tools bp)
+                          (execute-agent-tool ctx ctl tc))
+                        (lambda () (ctl-drain-steers ctl))
+                        (lambda () (ctl-is-aborted ctl))
+                        (lambda ((p str) (m str) (why str))
+                          (blk-clear-staged bp)
+                          (pick-configured-failover ctx p m why
+                            (fl/wall-now-ms (rpcctx-clock-off ctx)) (map) 8))))
+                 (ok-p (llm/agentturnoutcome-ok out))
+                 (s-rsn (llm/agentturnoutcome-stop-reason out))
+                 (aborted-p (equal s-rsn "aborted"))
+                 (raw-text (llm/agentturnoutcome-text out))
+                 (trs (llm/agentturnoutcome-tool-results out))
+                 (err-note (if (or ok-p aborted-p) "" (cat "LLM error: " (llm/agentturnoutcome-err out))))
+                 (reply-text (cond
+                               (ok-p raw-text)
+                               (aborted-p raw-text)
+                               ((fx> (len raw-text) 0) (cat raw-text "\n[" err-note "]"))
+                               (t err-note)))
+                 (prov (llm/agentturnoutcome-provider out))
+                 (mod (llm/agentturnoutcome-model out))
+                 (in-tok (llm/agentturnoutcome-in-tokens out))
+                 (out-tok (llm/agentturnoutcome-out-tokens out))
+                 (ts-end (fl/wall-now-ms (rpcctx-clock-off ctx)))
+                 (uid (cat "e-" (str (fx+ (rpcctx-msg-count ctx) 1))))
+                 (aid (cat "e-" (str (fx+ (rpcctx-msg-count ctx) 2))))
+                 (u-ent (wire/encode-journal-entry uid (rpcctx-leaf-id ctx) "user" user-text ts-start))
+                 (a-ent (wire/encode-journal-entry aid uid "assistant" reply-text ts-end)))
+            (if (and (not ok-p) (not aborted-p))
+              (blk-delta bp 'text (if (fx> (len raw-text) 0) (cat "\n[" err-note "]") err-note))
+              t)
+            (let ((blocks (blk-stop bp)))
+              (fl/emitter-emit em (wire/encode-assistant-end-blocks prov mod blocks ts-end in-tok out-tok s-rsn))
+              (fl/emitter-emit em (wire/encode-turn-end-blocks prov mod blocks trs ts-end in-tok out-tok s-rsn))
+              (fl/emitter-emit em (wire/encode-agent-end-blocks prov mod blocks ts-end in-tok out-tok s-rsn))
+              (fl/emitter-flush em)
+              (ctx-with-llm
+                (ctx-with ctx prov mod (rpcctx-thinking ctx) (fx+ (rpcctx-msg-count ctx) 2)
+                  aid (cons (cons aid a-ent) (cons (cons uid u-ent) (rpcctx-entries-rev ctx)))
+                  (rpcctx-steering-q ctx) (rpcctx-followup-q ctx))
+                prov mod (llm/agentturnoutcome-history out))))))
+      (let* ((reply-text (handle-prompt-body ctx user-text))
+             (ts-end (fl/wall-now-ms (rpcctx-clock-off ctx)))
+             (uid (cat "e-" (str (fx+ (rpcctx-msg-count ctx) 1))))
+             (aid (cat "e-" (str (fx+ (rpcctx-msg-count ctx) 2))))
+             (u-ent (wire/encode-journal-entry uid (rpcctx-leaf-id ctx) "user" user-text ts-start))
+             (a-ent (wire/encode-journal-entry aid uid "assistant" reply-text ts-end)))
+        (fl/emitter-emit em (wire/encode-assistant-start prov0 mod0 ts-end))
+        (fl/emitter-emit em (wire/encode-text-start))
+        (fl/emitter-emit em (wire/encode-text-delta reply-text))
+        (fl/emitter-emit em (wire/encode-text-end reply-text))
+        (fl/emitter-emit em (wire/encode-assistant-end prov0 mod0 reply-text ts-end))
+        (fl/emitter-emit em (wire/encode-turn-end prov0 mod0 reply-text ts-end))
+        (fl/emitter-emit em (wire/encode-agent-end prov0 mod0 reply-text ts-end))
+        (fl/emitter-flush em)
+        (ctx-with ctx prov0 mod0 (rpcctx-thinking ctx) (fx+ (rpcctx-msg-count ctx) 2)
+          aid (cons (cons aid a-ent) (cons (cons uid u-ent) (rpcctx-entries-rev ctx)))
+          (rpcctx-steering-q ctx) (rpcctx-followup-q ctx))))))
 
-;; Execute a FIFO list of queued messages sequentially as full turns.
-(def- drain-msg-queue ((ctx RpcCtx) (qs (list str))) -> RpcCtx (!io !actors)
-  (if (null qs)
+;; Execute a FIFO list of queued messages sequentially as full turns (stopping cleanly on abort).
+(def- drain-msg-queue ((ctx RpcCtx) (ctl TurnCtlPid) (qs (list str))) -> RpcCtx (!io !fs !fs-ro !exec !actors !try)
+  (if (or (null qs) (ctl-is-aborted ctl))
     ctx
-    (drain-msg-queue (run-turn-core ctx (car qs)) (cdr qs))))
+    (drain-msg-queue (run-turn-core ctx ctl (car qs)) ctl (cdr qs))))
 
-;; Execute a prompt turn draining steering before and follow-ups after, emitting agent_settled ONCE.
-(def- run-full-turn ((ctx RpcCtx) (req-id str) (user-text str)) -> RpcCtx (!io !actors)
+;; Atomically take each queued follow-up while keeping TurnCtl busy=t, or settle atomically.
+(def- drain-or-finish-turn ((ctx RpcCtx) (ctl TurnCtlPid)) -> (pair RpcCtx bool) (!io !fs !fs-ro !exec !actors !try)
+  (let ((res (ctl-take-next-or-finish ctl)))
+    (if (at res 0)
+      (let* ((ab (at res 1))
+             (left-st (at res 3))
+             (ctx2 (if (or ab (null left-st))
+                     ctx
+                     (ctx-with ctx (rpcctx-provider ctx) (rpcctx-model ctx) (rpcctx-thinking ctx)
+                       (rpcctx-msg-count ctx) (rpcctx-leaf-id ctx) (rpcctx-entries-rev ctx)
+                       (append (rpcctx-steering-q ctx) left-st) (rpcctx-followup-q ctx)))))
+        (cons ctx2 ab))
+      (drain-or-finish-turn (run-turn-core ctx ctl (at res 2)) ctl))))
+
+;; Execute a prompt turn inside a worker actor, staying busy across all follow-up turns until
+;; CtlTakeNextOrFinish atomically closes the window with the final aborted flag & leftover steers.
+(def- run-full-turn-worker ((ctx RpcCtx) (ctl TurnCtlPid) (user-text str))
+    -> (pair RpcCtx bool) (!io !fs !fs-ro !exec !actors !try)
   (let* ((em (rpcctx-emitter ctx))
          (sq (rpcctx-steering-q ctx))
          (fq (rpcctx-followup-q ctx))
          (ctx0 (ctx-with ctx (rpcctx-provider ctx) (rpcctx-model ctx) (rpcctx-thinking ctx)
-                 (rpcctx-msg-count ctx) (rpcctx-leaf-id ctx) (rpcctx-entries-rev ctx) nil nil)))
-    (fl/emitter-emit em (wire/encode-prompt-resp req-id "started"))
+                 (rpcctx-msg-count ctx) (rpcctx-leaf-id ctx) (rpcctx-entries-rev ctx) nil nil))
+         (ctx1 (drain-msg-queue ctx0 ctl sq))
+         (ctx2 (if (ctl-is-aborted ctl) ctx1 (run-turn-core ctx1 ctl user-text)))
+         (ctx3 (if (ctl-is-aborted ctl) ctx2 (drain-msg-queue ctx2 ctl fq)))
+         (done-pr (drain-or-finish-turn ctx3 ctl)))
+    (fl/emitter-emit em (wire/encode-agent-settled (cdr done-pr)))
     (fl/emitter-flush em)
-    (let* ((ctx1 (drain-msg-queue ctx0 sq))
-           (ctx2 (run-turn-core ctx1 user-text))
-           (ctx3 (drain-msg-queue ctx2 fq)))
-      (fl/emitter-emit em (wire/encode-agent-settled nil))
-      (fl/emitter-flush em)
-      ctx3)))
+    done-pr))
 
 ;; Handle RpcCompact failing closed whenever spill write or AlienDB checkpoint reports an error.
 (def- handle-rpc-compact ((ctx RpcCtx) (id str) (instr str)) -> bool (!io !actors)
@@ -495,102 +1269,303 @@
     ((fl/SupErr e) (cons nil e))
     (_ (cons t ""))))
 
-;; Main stdin JSONL loop for `--mode rpc` (exits non-zero if orderly fleet shutdown fails).
-(def- rpc-loop ((ctx RpcCtx)) -> i64 (!io !fs !exec !actors !try)
-  (let ((line (read-line)))
-    (cond
-      ((null line)
-       (let ((sd (fl/fleet-shutdown (rpcctx-fleet ctx))))
-         (store/store-stop (rpcctx-store ctx))
-         (fl/emitter-stop (rpcctx-emitter ctx))
-         (if (rpcctx-cleanup-db ctx) (sh/rm-rf (rpcctx-db-dir ctx)) nil)
-         (match sd
-           ((fl/SupErr e) (print-err (cat "alien-harness shutdown error: " e)) 1)
-           (_ 0))))
-      ((fx= (len line) 0) (rpc-loop ctx))
-      (t
-       (let ((em (rpcctx-emitter ctx)))
-         (match (wire/parse-rpc-cmd line)
-           ((wire/RpcGetState id)
-            (let ((pend (fx+ (len (rpcctx-steering-q ctx)) (len (rpcctx-followup-q ctx)))))
-              (fl/emitter-emit em (wire/encode-get-state-resp id (rpcctx-session-id ctx)
-                                    (rpcctx-provider ctx) (rpcctx-model ctx)
-                                    (rpcctx-thinking ctx) nil (rpcctx-msg-count ctx) pend))
-              (fl/emitter-flush em)
-              (rpc-loop ctx)))
-           ((wire/RpcGetCommands id)
-            (fl/emitter-emit em (wire/encode-get-commands-resp id))
-            (fl/emitter-flush em)
-            (rpc-loop ctx))
-           ((wire/RpcPrompt id message _)
-            (rpc-loop (run-full-turn ctx id message)))
-           ((wire/RpcSteer id message)
-            (fl/emitter-emit em (wire/encode-queued-resp id "steer"))
-            (fl/emitter-flush em)
-            (rpc-loop (ctx-with ctx (rpcctx-provider ctx) (rpcctx-model ctx) (rpcctx-thinking ctx)
-                        (rpcctx-msg-count ctx) (rpcctx-leaf-id ctx) (rpcctx-entries-rev ctx)
-                        (append (rpcctx-steering-q ctx) (list message)) (rpcctx-followup-q ctx))))
-           ((wire/RpcFollowUp id message)
-            (fl/emitter-emit em (wire/encode-queued-resp id "follow_up"))
-            (fl/emitter-flush em)
-            (rpc-loop (ctx-with ctx (rpcctx-provider ctx) (rpcctx-model ctx) (rpcctx-thinking ctx)
-                        (rpcctx-msg-count ctx) (rpcctx-leaf-id ctx) (rpcctx-entries-rev ctx)
-                        (rpcctx-steering-q ctx) (append (rpcctx-followup-q ctx) (list message)))))
-           ((wire/RpcSetModel id prov mid)
-            (if (or (fx= (len prov) 0) (fx= (len mid) 0))
+;; Events received by the concurrent RPC coordinator loop (stdin frames + async turn completion).
+(data RpcEv
+  (EvStdinLine (line str))
+  (EvStdinEof)
+  (EvTurnDone (turn-id i64) (next-ctx RpcCtx) (aborted bool)))
+
+;; Distinct typed entries queued while a turn is active (zero in-band string sentinels).
+(data PendingInput
+  (PendRawLine (line str))
+  (PendLateFollowUp (message str)))
+
+;; Coordinator state for concurrent stdin handling + active background turn execution.
+(struct RpcLoopSt
+  (ctx RpcCtx)
+  (ctl TurnCtlPid)
+  (active-id i64)
+  (active-pid (? (pid bool)))
+  (active-live bool)
+  (next-turn-id i64)
+  (pending-lines (list PendingInput))
+  (eof-seen bool))
+
+;; Dedicated stdin reader actor forwarding every JSONL frame immediately so abort/steer never block.
+(def- stdin-reader-loop ((owner (pid RpcEv))) -> bool (!io !actors)
+  (let ((ln (read-line)))
+    (if (null ln)
+      (progn (send owner (EvStdinEof)) t)
+      (progn (send owner (EvStdinLine ln)) (stdin-reader-loop owner)))))
+
+;; Perform orderly shutdown of inspector, McpHub, TurnCtl, pinned workspace FD, FleetSup, Store & Emitter.
+(def- shutdown-rpc ((ctx RpcCtx) (ctl TurnCtlPid)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((ih (rpcctx-inspector ctx)))
+    (if (not (null ih)) (insp/inspector-stop ih) t))
+  (mcp/mcp-hub-close (rpcctx-mcp-hub ctx))
+  (ctl-stop ctl)
+  (tools/close-tool-policy (rpcctx-tool-pol ctx))
+  (let ((sd (fl/fleet-shutdown (rpcctx-fleet ctx))))
+    (store/store-stop (rpcctx-store ctx))
+    (fl/emitter-stop (rpcctx-emitter ctx))
+    (if (rpcctx-cleanup-db ctx) (sh/rm-rf (rpcctx-db-dir ctx)) nil)
+    (match sd
+      ((fl/SupErr e) (print-err (cat "alien-harness shutdown error: " e)) 1)
+      (_ 0))))
+
+;; Spawn one background prompt turn worker and mark it active on RpcLoopSt.
+(def- launch-turn-worker ((st RpcLoopSt) (owner (pid RpcEv)) (req-id str) (message str))
+    -> RpcLoopSt (!io !fs !fs-ro !exec !actors !try)
+  (let* ((ctx (rpcloopst-ctx st))
+         (ctl (rpcloopst-ctl st))
+         (em (rpcctx-emitter ctx))
+         (tid (rpcloopst-next-turn-id st)))
+    (fl/emitter-emit em (wire/encode-prompt-resp req-id "started"))
+    (fl/emitter-flush em)
+    (ctl-start-turn ctl)
+    (let ((wp (spawn (lambda () -> bool
+                       (let ((pr (run-full-turn-worker ctx ctl message)))
+                         (send owner (EvTurnDone tid (car pr) (cdr pr)))
+                         t))
+                nil))
+          (is-live (use-live-llm-p ctx message)))
+      (make-rpcloopst ctx ctl tid wp is-live (fx+ tid 1) (rpcloopst-pending-lines st) (rpcloopst-eof-seen st)))))
+
+;; Launch an async turn worker for an already-acknowledged late follow_up (no prompt resp).
+(def- launch-followup-worker ((st RpcLoopSt) (owner (pid RpcEv)) (message str))
+    -> RpcLoopSt (!io !fs !fs-ro !exec !actors !try)
+  (let* ((ctx (rpcloopst-ctx st))
+         (ctl (rpcloopst-ctl st))
+         (tid (rpcloopst-next-turn-id st)))
+    (ctl-start-turn ctl)
+    (let ((wp (spawn (lambda () -> bool
+                       (let ((pr (run-full-turn-worker ctx ctl message)))
+                         (send owner (EvTurnDone tid (car pr) (cdr pr)))
+                         t))
+                nil))
+          (is-live (use-live-llm-p ctx message)))
+      (make-rpcloopst ctx ctl tid wp is-live (fx+ tid 1) (rpcloopst-pending-lines st) (rpcloopst-eof-seen st)))))
+
+;; Handle one parsed stdin RPC line: live control frames run concurrently during an active LLM
+;; turn while sequential session commands queue in exact FIFO order until the turn settles.
+(def- handle-rpc-line ((st RpcLoopSt) (owner (pid RpcEv)) (line str)) -> RpcLoopSt (!io !fs !fs-ro !exec !actors !try)
+  (if (fx= (len line) 0)
+    st
+    (let* ((ctx (rpcloopst-ctx st))
+           (ctl (rpcloopst-ctl st))
+           (em (rpcctx-emitter ctx))
+           (busy (fx> (rpcloopst-active-id st) 0))
+           (live-busy (and busy (rpcloopst-active-live st)))
+           (cmd (wire/parse-rpc-cmd line)))
+      (match cmd
+        ((wire/RpcAbort id)
+         (if busy
+           (progn
+             ;; Cooperative abort: immediately signals TurnCtl (killing active bash PGID) and lets the
+             ;; worker close sockets/blocks, emit closing stopReason="aborted" frames, and commit partial history.
+             (ctl-abort ctl)
+             (fl/emitter-emit em (wire/encode-simple-resp id "abort" t ""))
+             (fl/emitter-flush em)
+             st)
+           (progn
+             (fl/emitter-emit em (wire/encode-simple-resp id "abort" t ""))
+             (fl/emitter-flush em)
+             st)))
+        ((wire/RpcExtUiResp id val canc)
+         (fl/fleet-handle-ui-resp (rpcctx-fleet ctx) id val canc)
+         (fl/emitter-flush em)
+         st)
+        ((wire/RpcSteer id message)
+          (cond
+            (live-busy
+             (if (ctl-try-push-steer ctl message)
+               (progn
+                 (fl/emitter-emit em (wire/encode-queued-resp id "steer"))
+                 (fl/emitter-flush em)
+                 st)
+               ;; Worker already closed TurnCtl window: replay sequentially once EvTurnDone lands!
+               (make-rpcloopst ctx ctl (rpcloopst-active-id st) (rpcloopst-active-pid st)
+                 (rpcloopst-active-live st) (rpcloopst-next-turn-id st)
+                 (append (rpcloopst-pending-lines st) (list (PendRawLine line))) (rpcloopst-eof-seen st))))
+            (busy
+             (make-rpcloopst ctx ctl (rpcloopst-active-id st) (rpcloopst-active-pid st)
+               (rpcloopst-active-live st) (rpcloopst-next-turn-id st)
+               (append (rpcloopst-pending-lines st) (list (PendRawLine line))) (rpcloopst-eof-seen st)))
+            (t
+             (progn
+               (fl/emitter-emit em (wire/encode-queued-resp id "steer"))
+               (fl/emitter-flush em)
+               (make-rpcloopst
+                 (ctx-with ctx (rpcctx-provider ctx) (rpcctx-model ctx) (rpcctx-thinking ctx)
+                   (rpcctx-msg-count ctx) (rpcctx-leaf-id ctx) (rpcctx-entries-rev ctx)
+                   (append (rpcctx-steering-q ctx) (list message)) (rpcctx-followup-q ctx))
+                 ctl 0 nil nil (rpcloopst-next-turn-id st)
+                 (rpcloopst-pending-lines st) (rpcloopst-eof-seen st))))))
+        ((wire/RpcFollowUp id message)
+          (cond
+            (live-busy
+             (if (ctl-try-push-followup ctl message)
+               (progn
+                 (fl/emitter-emit em (wire/encode-queued-resp id "follow_up"))
+                 (fl/emitter-flush em)
+                 st)
+               ;; Worker already settled TurnCtl: ack follow_up and auto-dispatch right after EvTurnDone!
+               (progn
+                 (fl/emitter-emit em (wire/encode-queued-resp id "follow_up"))
+                 (fl/emitter-flush em)
+                 (make-rpcloopst ctx ctl (rpcloopst-active-id st) (rpcloopst-active-pid st)
+                   (rpcloopst-active-live st) (rpcloopst-next-turn-id st)
+                   (append (rpcloopst-pending-lines st) (list (PendLateFollowUp message)))
+                   (rpcloopst-eof-seen st)))))
+            (busy
+             (make-rpcloopst ctx ctl (rpcloopst-active-id st) (rpcloopst-active-pid st)
+               (rpcloopst-active-live st) (rpcloopst-next-turn-id st)
+               (append (rpcloopst-pending-lines st) (list (PendRawLine line))) (rpcloopst-eof-seen st)))
+            (t
+             (progn
+               (fl/emitter-emit em (wire/encode-queued-resp id "follow_up"))
+               (fl/emitter-flush em)
+               (make-rpcloopst
+                 (ctx-with ctx (rpcctx-provider ctx) (rpcctx-model ctx) (rpcctx-thinking ctx)
+                   (rpcctx-msg-count ctx) (rpcctx-leaf-id ctx) (rpcctx-entries-rev ctx)
+                   (rpcctx-steering-q ctx) (append (rpcctx-followup-q ctx) (list message)))
+                 ctl 0 nil nil (rpcloopst-next-turn-id st)
+                 (rpcloopst-pending-lines st) (rpcloopst-eof-seen st))))))
+        ((wire/RpcGetState id)
+         (if (and busy (not live-busy))
+           (make-rpcloopst ctx ctl (rpcloopst-active-id st) (rpcloopst-active-pid st)
+             (rpcloopst-active-live st) (rpcloopst-next-turn-id st)
+             (append (rpcloopst-pending-lines st) (list (PendRawLine line))) (rpcloopst-eof-seen st))
+           (let ((pend (fx+ (len (rpcctx-steering-q ctx)) (len (rpcctx-followup-q ctx)))))
+             (fl/emitter-emit em (wire/encode-get-state-resp id (rpcctx-session-id ctx)
+                                   (rpcctx-provider ctx) (rpcctx-model ctx)
+                                   (rpcctx-thinking ctx) busy (rpcctx-msg-count ctx) pend))
+             (fl/emitter-flush em)
+             st)))
+        (_
+         (if busy
+           (make-rpcloopst ctx ctl (rpcloopst-active-id st) (rpcloopst-active-pid st)
+             (rpcloopst-active-live st) (rpcloopst-next-turn-id st)
+             (append (rpcloopst-pending-lines st) (list (PendRawLine line))) (rpcloopst-eof-seen st))
+           (handle-idle-cmd st owner cmd)))))))
+
+;; Dispatch a sequential RPC command when no turn is currently running.
+(def- handle-idle-cmd ((st RpcLoopSt) (owner (pid RpcEv)) (cmd wire/RpcCmd))
+    -> RpcLoopSt (!io !fs !fs-ro !exec !actors !try)
+  (let* ((ctx (rpcloopst-ctx st))
+         (ctl (rpcloopst-ctl st))
+         (em (rpcctx-emitter ctx)))
+    (match cmd
+      ((wire/RpcGetCommands id)
+       (fl/emitter-emit em (wire/encode-get-commands-resp id))
+       (fl/emitter-flush em)
+       st)
+      ((wire/RpcPrompt id message _)
+       (launch-turn-worker st owner id message))
+      ((wire/RpcFollowUp id message)
+       (fl/emitter-emit em (wire/encode-queued-resp id "follow_up"))
+       (fl/emitter-flush em)
+       (make-rpcloopst
+         (ctx-with ctx (rpcctx-provider ctx) (rpcctx-model ctx) (rpcctx-thinking ctx)
+           (rpcctx-msg-count ctx) (rpcctx-leaf-id ctx) (rpcctx-entries-rev ctx)
+           (rpcctx-steering-q ctx) (append (rpcctx-followup-q ctx) (list message)))
+         ctl 0 nil nil (rpcloopst-next-turn-id st) (rpcloopst-pending-lines st) (rpcloopst-eof-seen st)))
+      ((wire/RpcSetModel id prov mid)
+       (cond
+         ((or (fx= (len prov) 0) (fx= (len mid) 0))
+          (fl/emitter-emit em (wire/encode-simple-resp id "set_model" nil "provider and modelId are required"))
+          (fl/emitter-flush em)
+          st)
+         ((and (rpcctx-live-llm ctx) (null (resolve-live-cfg ctx prov mid)))
+          (fl/emitter-emit em (wire/encode-simple-resp id "set_model" nil
+                                (cat "no API key configured for provider: " prov)))
+          (fl/emitter-flush em)
+          st)
+         (t
+          (let ((rb (rebind-builder-model ctx prov mid)))
+            (if (not (car rb))
               (progn
-                (fl/emitter-emit em (wire/encode-simple-resp id "set_model" nil "provider and modelId are required"))
+                (fl/emitter-emit em (wire/encode-simple-resp id "set_model" nil (cdr rb)))
                 (fl/emitter-flush em)
-                (rpc-loop ctx))
-              (let ((rb (rebind-builder-model ctx prov mid)))
-                (if (not (car rb))
-                  (progn
-                    (fl/emitter-emit em (wire/encode-simple-resp id "set_model" nil (cdr rb)))
-                    (fl/emitter-flush em)
-                    (rpc-loop ctx))
-                  (progn
-                    (fl/emitter-emit em (wire/encode-set-model-resp id prov mid))
-                    (fl/emitter-flush em)
-                    (rpc-loop (ctx-with ctx prov mid (rpcctx-thinking ctx) (rpcctx-msg-count ctx)
-                                (rpcctx-leaf-id ctx) (rpcctx-entries-rev ctx)
-                                (rpcctx-steering-q ctx) (rpcctx-followup-q ctx))))))))
-           ((wire/RpcSetThinking id lvl)
-            (fl/emitter-emit em (wire/encode-simple-resp id "set_thinking_level" t ""))
-            (fl/emitter-flush em)
-            (rpc-loop (ctx-with ctx (rpcctx-provider ctx) (rpcctx-model ctx) lvl
-                        (rpcctx-msg-count ctx) (rpcctx-leaf-id ctx) (rpcctx-entries-rev ctx)
-                        (rpcctx-steering-q ctx) (rpcctx-followup-q ctx))))
-           ((wire/RpcCompact id instr)
-            (handle-rpc-compact ctx id instr)
-            (rpc-loop ctx))
-           ((wire/RpcAbort id)
-            (fl/emitter-emit em (wire/encode-simple-resp id "abort" t ""))
-            (fl/emitter-flush em)
-            (rpc-loop ctx))
-           ((wire/RpcClearQueue id)
-            (fl/emitter-emit em (wire/encode-clear-queue-resp id
-                                  (rpcctx-steering-q ctx) (rpcctx-followup-q ctx)))
-            (fl/emitter-flush em)
-            (rpc-loop (ctx-with ctx (rpcctx-provider ctx) (rpcctx-model ctx) (rpcctx-thinking ctx)
-                        (rpcctx-msg-count ctx) (rpcctx-leaf-id ctx) (rpcctx-entries-rev ctx)
-                        nil nil)))
-           ((wire/RpcGetEntries id since)
-            (let* ((ordered (reverse (rpcctx-entries-rev ctx)))
-                   (pr (collect-entries-after ordered since (fx= (len since) 0) t (strbuf-new 256))))
-              (if (car pr)
-                (fl/emitter-emit em (wire/encode-get-entries-resp id (rpcctx-leaf-id ctx) (cdr pr)))
-                (fl/emitter-emit em (wire/encode-simple-resp id "get_entries" nil
-                                      (cat "unknown since entry id: " since))))
-              (fl/emitter-flush em)
-              (rpc-loop ctx)))
-           ((wire/RpcExtUiResp id val canc)
-            (fl/fleet-handle-ui-resp (rpcctx-fleet ctx) id val canc)
-            (fl/emitter-flush em)
-            (rpc-loop ctx))
-           ((wire/RpcUnknown id kind _)
-            (fl/emitter-emit em (wire/encode-simple-resp id kind nil (cat "unsupported command: " kind)))
-            (fl/emitter-flush em)
-            (rpc-loop ctx))))))))
+                st)
+              (progn
+                (fl/emitter-emit em (wire/encode-set-model-resp id prov mid))
+                (fl/emitter-flush em)
+                (make-rpcloopst
+                  (ctx-with ctx prov mid (rpcctx-thinking ctx) (rpcctx-msg-count ctx)
+                    (rpcctx-leaf-id ctx) (rpcctx-entries-rev ctx)
+                    (rpcctx-steering-q ctx) (rpcctx-followup-q ctx))
+                  ctl 0 nil nil (rpcloopst-next-turn-id st)
+                  (rpcloopst-pending-lines st) (rpcloopst-eof-seen st))))))))
+      ((wire/RpcSetThinking id lvl)
+       (fl/emitter-emit em (wire/encode-simple-resp id "set_thinking_level" t ""))
+       (fl/emitter-flush em)
+       (make-rpcloopst
+         (ctx-with ctx (rpcctx-provider ctx) (rpcctx-model ctx) lvl
+           (rpcctx-msg-count ctx) (rpcctx-leaf-id ctx) (rpcctx-entries-rev ctx)
+           (rpcctx-steering-q ctx) (rpcctx-followup-q ctx))
+         ctl 0 nil nil (rpcloopst-next-turn-id st) (rpcloopst-pending-lines st) (rpcloopst-eof-seen st)))
+      ((wire/RpcCompact id instr)
+       (handle-rpc-compact ctx id instr)
+       st)
+      ((wire/RpcClearQueue id)
+       (fl/emitter-emit em (wire/encode-clear-queue-resp id
+                             (rpcctx-steering-q ctx) (rpcctx-followup-q ctx)))
+       (fl/emitter-flush em)
+       (make-rpcloopst
+         (ctx-with ctx (rpcctx-provider ctx) (rpcctx-model ctx) (rpcctx-thinking ctx)
+           (rpcctx-msg-count ctx) (rpcctx-leaf-id ctx) (rpcctx-entries-rev ctx)
+           nil nil)
+         ctl 0 nil nil (rpcloopst-next-turn-id st) (rpcloopst-pending-lines st) (rpcloopst-eof-seen st)))
+      ((wire/RpcGetEntries id since)
+       (let* ((ordered (reverse (rpcctx-entries-rev ctx)))
+              (pr (collect-entries-after ordered since (fx= (len since) 0) t (strbuf-new 256))))
+         (if (car pr)
+           (fl/emitter-emit em (wire/encode-get-entries-resp id (rpcctx-leaf-id ctx) (cdr pr)))
+           (fl/emitter-emit em (wire/encode-simple-resp id "get_entries" nil
+                                 (cat "unknown since entry id: " since))))
+         (fl/emitter-flush em)
+         st))
+      ((wire/RpcUnknown id kind _)
+       (fl/emitter-emit em (wire/encode-simple-resp id kind nil (cat "unsupported command: " kind)))
+       (fl/emitter-flush em)
+       st)
+      (_ st))))
+
+;; Replay queued FIFO sequential commands while idle (stops as soon as a turn launches).
+(def- drain-pending-lines ((st RpcLoopSt) (owner (pid RpcEv))) -> RpcLoopSt (!io !fs !fs-ro !exec !actors !try)
+  (if (or (fx> (rpcloopst-active-id st) 0) (null (rpcloopst-pending-lines st)))
+    st
+    (let* ((item (car (rpcloopst-pending-lines st)))
+           (rest (cdr (rpcloopst-pending-lines st)))
+           (st0 (make-rpcloopst (rpcloopst-ctx st) (rpcloopst-ctl st) 0 nil nil
+                  (rpcloopst-next-turn-id st) rest (rpcloopst-eof-seen st)))
+           (st1 (match item
+                  ((PendLateFollowUp msg) (launch-followup-worker st0 owner msg))
+                  ((PendRawLine ln) (handle-rpc-line st0 owner ln)))))
+      (drain-pending-lines st1 owner))))
+
+;; Concurrent event loop for `--mode rpc`: multiplexes stdin commands and async turn completions.
+(def- rpc-loop ((st RpcLoopSt) (owner (pid RpcEv))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((st1 (drain-pending-lines st owner)))
+    (if (and (rpcloopst-eof-seen st1) (fx= (rpcloopst-active-id st1) 0) (null (rpcloopst-pending-lines st1)))
+      (shutdown-rpc (rpcloopst-ctx st1) (rpcloopst-ctl st1))
+      (match (recv)
+        ((EvStdinLine ln)
+         (rpc-loop (handle-rpc-line st1 owner ln) owner))
+        ((EvStdinEof)
+         (rpc-loop
+           (make-rpcloopst (rpcloopst-ctx st1) (rpcloopst-ctl st1)
+             (rpcloopst-active-id st1) (rpcloopst-active-pid st1) (rpcloopst-active-live st1)
+             (rpcloopst-next-turn-id st1) (rpcloopst-pending-lines st1) t)
+           owner))
+        ((EvTurnDone tid next-ctx _ab)
+         (if (fx= tid (rpcloopst-active-id st1))
+           (rpc-loop
+             (make-rpcloopst next-ctx (rpcloopst-ctl st1) 0 nil nil
+               (rpcloopst-next-turn-id st1) (rpcloopst-pending-lines st1) (rpcloopst-eof-seen st1))
+             owner)
+           (rpc-loop st1 owner)))))))
 
 ;; Relaunch persisted green-actor workers recovered from an unclean supervisor shutdown.
 (def- relaunch-recovered-workers ((fp fl/FleetPid) (ws (list sch/WorkerRec))) -> bool (!io !actors)
@@ -605,37 +1580,142 @@
         nil)
       (relaunch-recovered-workers fp (cdr ws)))))
 
-;; Boot the AlienDB Store, reconcile & relaunch persisted green actors, replay remote outbox, and run RPC.
+;; Resolve opt-in --mcp-env variable names into explicit (KEY . VAL) pairs from current env.
+(def- resolve-mcp-extra-env ((ks (list str)) (excl (list str)) (acc (list (pair str str))))
+    -> (list (pair str str)) !exec
+  (if (null ks)
+    (reverse acc)
+    (let* ((k (car ks))
+           (blocked (or (and (not (null excl)) (equal k (car excl))) (fx= (len k) 0)))
+           (v (if blocked nil (sh/getenv k))))
+      (if (and (not (null v)) (fx> (len v) 0))
+        (resolve-mcp-extra-env (cdr ks) excl (cons (cons k v) acc))
+        (resolve-mcp-extra-env (cdr ks) excl acc)))))
+
+;; Connect configured --mcp-stdio "name=cmd arg1 ..." specs with opt-in env, exclusions & timeout.
+(def- connect-stdio-mcps ((specs (list str)) (extra-env (list (pair str str)))
+                          (exclude-env (list str)) (tmo i64) (acc (list mcp/McpClient)))
+    -> (list mcp/McpClient) (!io !fs !fs-ro !exec !actors !try)
+  (if (null specs)
+    (reverse acc)
+    (let* ((s (car specs))
+           (eq (string-find s "=" 0)))
+      (if (fx<= eq 0)
+        (connect-stdio-mcps (cdr specs) extra-env exclude-env tmo acc)
+        (let ((nm (sub s 0 eq))
+              (argv (split-words (sub s (fx+ eq 1) (len s)))))
+          (match (mcp/mcp-connect-stdio-cfg nm argv extra-env exclude-env tmo)
+            ((res/Ok cl) (connect-stdio-mcps (cdr specs) extra-env exclude-env tmo (cons cl acc)))
+            ((res/Err e)
+             (print-err (cat "alien-harness: MCP stdio '" nm "' skipped: " e))
+             (connect-stdio-mcps (cdr specs) extra-env exclude-env tmo acc))))))))
+
+;; Connect configured --mcp-http "name=http://..." specs with timeout cleanly at startup.
+(def- connect-http-mcps ((specs (list str)) (tmo i64) (acc (list mcp/McpClient)))
+    -> (list mcp/McpClient) (!io !fs-ro !actors !try)
+  (if (null specs)
+    (reverse acc)
+    (let* ((s (car specs))
+           (eq (string-find s "=" 0)))
+      (if (fx<= eq 0)
+        (connect-http-mcps (cdr specs) tmo acc)
+        (let ((nm (sub s 0 eq))
+              (url (sub s (fx+ eq 1) (len s))))
+          (match (mcp/mcp-connect-http-timeout nm url nil tmo)
+            ((res/Ok cl) (connect-http-mcps (cdr specs) tmo (cons cl acc)))
+            ((res/Err e)
+             (print-err (cat "alien-harness: MCP http '" nm "' skipped: " e))
+             (connect-http-mcps (cdr specs) tmo acc))))))))
+
+;; True when a custom --api-key-env collides with a core runtime env variable.
+(def- core-runtime-env-p ((k str)) -> bool
+  (or (equal k "PATH") (equal k "HOME") (equal k "LC_ALL") (equal k "TERM")))
+
+;; Boot AlienDB Store, validate CLI flags fail-closed, pin workspace FD once, and run concurrent RPC.
 (def- run-rpc-mode ((opts CliOpts)) -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let* ((sid (cat "alien-harness-" (sh/rand-hex 8)))
-         (has-db (fx> (len (cliopts-db-dir opts)) 0))
-         (db-dir (if has-db (cliopts-db-dir opts) (cat "/tmp/alien-harness-db-" (sh/rand-hex 6))))
-         (clk (fl/init-clock-offset-ms))
-         (wcfg (wire/make-wireconfig (cliopts-lanes-key opts) (cliopts-activity-key opts)
-                 (cliopts-call-proto opts) (cliopts-source-name opts)))
-         (ladder (sch/parse-provider-ladder (cliopts-ladder-spec opts))))
-    (match (store/store-start db-dir ladder)
-      ((res/Err msg) (print-err (cat "alien-harness: " msg)) 1)
-      ((res/Ok st-pid)
-       (match (store/store-call st-pid (store/ReqReconcileBoot (fl/wall-now-ms clk)) 5000)
-         ((store/RespReconcile rw _)
-          (let* ((em (fl/emitter-start t))
-                 (fp (fl/fleet-start st-pid em wcfg ladder clk sid))
-                 (_rl (relaunch-recovered-workers fp rw))
-                 (_rm (fl/fleet-replay-remote fp))
-                 (ctx (make-rpcctx sid db-dir (not has-db) clk st-pid em fp
-                        (cliopts-provider opts) (cliopts-model opts) (cliopts-thinking opts) 0 "" nil nil nil)))
-            (rpc-loop ctx)))
-         ((store/RespErr e)
-          (store/store-stop st-pid)
-          (if (not has-db) (sh/rm-rf db-dir) nil)
-          (print-err (cat "alien-harness: boot reconciliation failed: " e))
-          1)
-         (_
-          (store/store-stop st-pid)
-          (if (not has-db) (sh/rm-rf db-dir) nil)
-          (print-err "alien-harness: boot reconciliation failed")
-          1))))))
+  (cond
+    ((fx> (len (cliopts-cli-err opts)) 0)
+     (print-err (cat "alien-harness: " (cliopts-cli-err opts)))
+     2)
+    ((core-runtime-env-p (cliopts-api-key-env opts))
+     (print-err (cat "alien-harness: --api-key-env cannot name core runtime variable '"
+                  (cliopts-api-key-env opts) "'"))
+     2)
+    ((and (fx> (len (cliopts-api-base opts)) 0)
+          (not (llm/valid-api-base-url-p (cliopts-api-base opts))))
+     (print-err "alien-harness: invalid --api-base URL (must be http/https host[:port][/path] with no query or fragment)")
+     2)
+    ((and (cliopts-live-llm opts)
+          (fx= (len (llm/resolve-provider-api-key (cliopts-provider opts) (cliopts-api-key-env opts))) 0))
+     (print-err (cat "alien-harness: --live-llm requires a non-empty API key for provider '"
+                  (cliopts-provider opts) "' (set " (llm/resolve-provider-env-key (cliopts-provider opts))
+                  " or --api-key-env)"))
+     2)
+    (t
+     (let* ((sid (cat "alien-harness-" (sh/rand-hex 8)))
+            (has-db (fx> (len (cliopts-db-dir opts)) 0))
+            (db-dir (if has-db (cliopts-db-dir opts) (cat "/tmp/alien-harness-db-" (sh/rand-hex 6))))
+            (clk (fl/init-clock-offset-ms))
+            (wcfg (wire/make-wireconfig (cliopts-lanes-key opts) (cliopts-activity-key opts)
+                    (cliopts-call-proto opts) (cliopts-source-name opts)))
+            (ladder (sch/parse-provider-ladder (cliopts-ladder-spec opts)))
+            (ws0 (if (fx> (len (cliopts-workspace opts)) 0)
+                   (cliopts-workspace opts)
+                   (let ((c (sh/cwd))) (if (null c) "." c))))
+            (excl-env (if (fx> (len (cliopts-api-key-env opts)) 0)
+                        (list (cliopts-api-key-env opts))
+                        nil)))
+       (match (tools/open-anchored-tool-policy ws0 (cliopts-write-mode opts)
+                (cliopts-bash-mode opts) 65536 30 excl-env)
+         ((res/Err e) (print-err (cat "alien-harness: failed to pin workspace root: " e)) 1)
+         ((res/Ok tpol)
+          (match (store/store-start db-dir ladder)
+            ((res/Err msg) (tools/close-tool-policy tpol) (print-err (cat "alien-harness: " msg)) 1)
+            ((res/Ok st-pid)
+             (match (store/store-call st-pid (store/ReqReconcileBoot (fl/wall-now-ms clk)) 5000)
+               ((store/RespReconcile rw _)
+                (let* ((em (fl/emitter-start t))
+                       (fp (fl/fleet-start-ex st-pid em wcfg ladder clk sid excl-env))
+                       (_rl (relaunch-recovered-workers fp rw))
+                       (_rm (fl/fleet-replay-remote fp))
+                       (mcp-env (resolve-mcp-extra-env (cliopts-mcp-env-keys opts) excl-env nil))
+                       (mcp-tmo (cliopts-mcp-timeout-ms opts))
+                       (mcps (append (connect-stdio-mcps (cliopts-mcp-stdio-specs opts) mcp-env excl-env mcp-tmo nil)
+                               (connect-http-mcps (cliopts-mcp-http-specs opts) mcp-tmo nil)))
+                       (hub (mcp/start-mcp-hub mcps))
+                       (insp-h (if (fx>= (cliopts-web-port opts) 1)
+                                 (match (insp/inspector-start-with-token (cliopts-web-port opts)
+                                          (cliopts-web-token opts) fp st-pid clk)
+                                   ((res/Ok srv)
+                                    (print-err (cat "alien-harness: live inspector listening on http://127.0.0.1:"
+                                                 (str (insp/inspector-port srv))
+                                                 " (X-Inspector-Token / HTTP Basic password: " (insp/inspector-token srv) ")"))
+                                    srv)
+                                   ((res/Err e)
+                                    (print-err (cat "alien-harness: web inspector failed: " e))
+                                    nil))
+                                 nil))
+                       (ctx (make-rpcctx sid db-dir (not has-db) clk st-pid em fp
+                              (cliopts-provider opts) (cliopts-model opts) (cliopts-thinking opts)
+                              0 "" nil nil nil (cliopts-live-llm opts) (cliopts-provider opts)
+                              (cliopts-api-base opts) (cliopts-api-key-env opts)
+                              (cliopts-max-turns opts) tpol nil hub insp-h))
+                       (ctl (start-turn-ctl))
+                       ((me (pid RpcEv)) (self))
+                       (_rd (spawn (lambda () -> bool (stdin-reader-loop me)) nil)))
+                  (rpc-loop (make-rpcloopst ctx ctl 0 nil nil 1 nil nil) me)))
+               ((store/RespErr e)
+                (tools/close-tool-policy tpol)
+                (store/store-stop st-pid)
+                (if (not has-db) (sh/rm-rf db-dir) nil)
+                (print-err (cat "alien-harness: boot reconciliation failed: " e))
+                1)
+               (_
+                (tools/close-tool-policy tpol)
+                (store/store-stop st-pid)
+                (if (not has-db) (sh/rm-rf db-dir) nil)
+                (print-err "alien-harness: boot reconciliation failed")
+                1))))))))))
 
 ;; ================================================================
 ;; Self-Test Suite (10 Live End-to-End & Regression Suites)
@@ -1072,7 +2152,9 @@
               (f7 (check-case "T7: Atomic durable mailbox + remote:* guard + strict remote outbox UI ack"
                     (t7-durable-mailbox fp st-pid em) f6))
               (f8 (check-case "T8: Atomic SI claim + fenced ReqFinishTask + strict epoch ReqReleaseLock + Store guard"
-                    (t8-si-task-and-locks st-pid clk) f7)))
+                    (t8-si-task-and-locks st-pid clk) f7))
+              (ext-passed (stext/run-ext-self-tests root fp st-pid clk))
+              (f-ext (fx+ f8 (fx- 6 ext-passed))))
          (store/store-call st-pid
            (store/ReqPutNote "arch" "supervisor" "blackboard" "harness-store"
              "actor supervision tree backed by aliendb tier2 wal and bm25 recall" (fl/wall-now-ms clk)) 3000)
@@ -1080,11 +2162,11 @@
          (store/store-stop st-pid)
          (fl/emitter-stop em)
          (let* ((f9 (check-case "T9: WAL reopen + reconcile (kind_tag preserved, exhausted->failed) + O(N) fts-build"
-                      (t9-wal-reopen-and-fts db-dir ladder clk) f8))
+                      (t9-wal-reopen-and-fts db-dir ladder clk) f-ext))
                 (f10 (check-case "T10: RPC JSONL codec, nested widgetLines[0] & placeholder, steer/clear_queue, rolling window"
                        (t10-rpc-wire) f9)))
            (sh/rm-rf root)
-           (print (cat "Self-test summary: " (str (fx- 10 f10)) "/10 passed"))
+           (print (cat "Self-test summary: " (str (fx- 16 f10)) "/16 passed"))
            (if (fx= f10 0) 0 1)))))))
 
 ;; ================================================================
@@ -1176,7 +2258,8 @@
                      (wire/wireconfig-lanes-widget-key dw)
                      (wire/wireconfig-activity-widget-key dw)
                      (wire/wireconfig-call-protocol dw)
-                     (wire/wireconfig-source-name dw) ""))
+                     (wire/wireconfig-source-name dw) ""
+                     "" "" nil "" -1 "" "" "deny" "deny" 12 nil nil nil 15000))
          (opts (parse-cli-loop args def-opts)))
     (cond
       ((equal (cliopts-mode opts) "self-test") (run-self-test))

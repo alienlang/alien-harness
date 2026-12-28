@@ -1,0 +1,379 @@
+;;; src/alien_harness/inspector.aln -- Zero-dependency embedded --ui web HTTP live inspector
+;;; Built directly on Alien's stdlib web.server, web.types, and web.html (XSS-proof SafeHtml SSR).
+;;; Enforces read-only GET, strict loopback Host validation (defeating DNS rebinding), CSPRNG bearer
+;;; token authentication, strict RFC 3986 percent-decoding, and validated search modes.
+
+(module alien_harness.inspector
+  (export
+    InspectorHandle inspector-start inspector-start-with-token
+    inspector-port inspector-token inspector-stop)
+
+  (import result :as res)
+  (import json :as js)
+  (import sh :as sh)
+  (import web.types :as wt)
+  (import web.html :as html)
+  (import web.server :as ws)
+  (import alien_harness.schema :as sch)
+  (import alien_harness.memory_ext :as mext)
+  (import alien_harness.store :as store)
+  (import alien_harness.fleet :as fl)
+
+  ;; Handle wrapping the running AlienWeb HTTP server and its required auth token.
+  (struct InspectorHandle
+    (srv ws/WebServer)
+    (token str))
+
+  ;; Format a list of LiveView workers as a JSON array string.
+  (def- encode-fleet-json ((vs (list fl/LiveView)) (first bool) (sb !strbuf)) -> str
+    (if (null vs)
+      (strbuf-to-str (strbuf-push-str! sb "]"))
+      (let* ((v (car vs))
+             (item (cat (if first "" ",")
+                     "{\"name\":" (js/json-quote-str (fl/liveview-name v))
+                     ",\"role\":" (js/json-quote-str (fl/liveview-role v))
+                     ",\"state\":" (js/json-quote-str (fl/liveview-state v))
+                     ",\"provider\":" (js/json-quote-str (fl/liveview-provider v))
+                     ",\"model\":" (js/json-quote-str (fl/liveview-model v))
+                     ",\"generation\":" (str (fl/liveview-generation v))
+                     ",\"restarts\":" (str (fl/liveview-restarts v))
+                     ",\"strategy\":" (js/json-quote-str (fl/liveview-strategy v)) "}")))
+        (encode-fleet-json (cdr vs) nil (strbuf-push-str! sb item)))))
+
+  ;; Format a list of audit EventRec records as a JSON array string.
+  (def- encode-events-json ((evs (list sch/EventRec)) (first bool) (sb !strbuf)) -> str
+    (if (null evs)
+      (strbuf-to-str (strbuf-push-str! sb "]"))
+      (let* ((ev (car evs))
+             (item (cat (if first "" ",")
+                     "{\"pk\":" (str (sch/eventrec-pk ev))
+                     ",\"ts_ms\":" (str (sch/eventrec-ts-ms ev))
+                     ",\"actor\":" (js/json-quote-str (sch/eventrec-actor ev))
+                     ",\"kind\":" (js/json-quote-str (sch/eventrec-kind ev))
+                     ",\"detail\":" (js/json-quote-str (sch/eventrec-detail ev)) "}")))
+        (encode-events-json (cdr evs) nil (strbuf-push-str! sb item)))))
+
+  ;; Format a list of BranchSummary records as a JSON array string.
+  (def- encode-branches-json ((bs (list mext/BranchSummary)) (first bool) (sb !strbuf)) -> str
+    (if (null bs)
+      (strbuf-to-str (strbuf-push-str! sb "]"))
+      (let* ((b (car bs))
+             (item (cat (if first "" ",")
+                     "{\"name\":" (js/json-quote-str (mext/branchsummary-name b))
+                     ",\"head_lsn\":" (str (mext/branchsummary-head-lsn b))
+                     ",\"timestamp\":" (str (mext/branchsummary-timestamp b)) "}")))
+        (encode-branches-json (cdr bs) nil (strbuf-push-str! sb item)))))
+
+  ;; Format a list of RecallHit records as a JSON array string.
+  (def- encode-hits-json ((hs (list sch/RecallHit)) (first bool) (sb !strbuf)) -> str
+    (if (null hs)
+      (strbuf-to-str (strbuf-push-str! sb "]"))
+      (let* ((h (car hs))
+             (nt (sch/recallhit-note h))
+             (item (cat (if first "" ",")
+                     "{\"pk\":" (str (sch/noterec-pk nt))
+                     ",\"namespace\":" (js/json-quote-str (sch/noterec-ns nt))
+                     ",\"author\":" (js/json-quote-str (sch/noterec-author nt))
+                     ",\"key\":" (js/json-quote-str (sch/noterec-key-name nt))
+                     ",\"content\":" (js/json-quote-str (sch/noterec-content nt))
+                     ",\"score\":" (str (sch/recallhit-score h)) "}")))
+        (encode-hits-json (cdr hs) nil (strbuf-push-str! sb item)))))
+
+  ;; ================================================================
+  ;; Security Guards: Loopback Host, Bearer Token & Full %HH Decode
+  ;; ================================================================
+
+  ;; Convert one ASCII hex byte to 0..15, or -1 if invalid.
+  (def- hex-digit-val ((b i64)) -> i64
+    (cond
+      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+      ((and (fx>= b 65) (fx<= b 70)) (fx+ 10 (fx- b 65)))
+      ((and (fx>= b 97) (fx<= b 102)) (fx+ 10 (fx- b 97)))
+      (t -1)))
+
+  ;; Single-pass RFC 3986 percent-decoding (+ -> space, %HH -> raw byte); rejects malformed escapes.
+  (def- percent-decode-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> (res/Result str str)
+    (if (fx>= i n)
+      (res/Ok (strbuf-to-str sb))
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 43) (percent-decode-loop s (fx+ i 1) n (strbuf-push-byte! sb 32)))
+          ((fx= b 37)
+           (if (fx> (fx+ i 3) n)
+             (res/Err "truncated percent escape in query parameter")
+             (let ((hi (hex-digit-val (byte s (fx+ i 1))))
+                   (lo (hex-digit-val (byte s (fx+ i 2)))))
+               (if (or (fx< hi 0) (fx< lo 0))
+                 (res/Err "invalid hex digits in percent escape")
+                 (let ((val (fx+ (fx* hi 16) lo)))
+                   (if (fx= val 0)
+                     (res/Err "NUL byte rejected in query parameter")
+                     (percent-decode-loop s (fx+ i 3) n (strbuf-push-byte! sb val))))))))
+          (t (percent-decode-loop s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+  ;; True when every byte of s[i..n) is an ASCII decimal digit.
+  (def- all-digits-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) (fx> n 0))
+      ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (all-digits-p s (fx+ i 1) n))
+      (t nil)))
+
+  ;; Validate that Host header strictly targets loopback (127.0.0.1, localhost, [::1]) and exact bound port.
+  (def- host-loopback-ok-p ((req wt/WebReq) (expected-port i64)) -> bool
+    (let ((h0 (wt/req-header-get req "host")))
+      (if (null h0)
+        nil
+        (let ((h (string-downcase h0)))
+          (if (fx> expected-port 0)
+            (let ((ps (cat ":" (str expected-port))))
+              (or (equal h (cat "127.0.0.1" ps))
+                  (equal h (cat "localhost" ps))
+                  (equal h (cat "[::1]" ps))))
+            (let ((p1 (if (string-eq-at h 0 "127.0.0.1:") (sub h 10 (len h)) ""))
+                  (p2 (if (string-eq-at h 0 "localhost:") (sub h 10 (len h)) ""))
+                  (p3 (if (string-eq-at h 0 "[::1]:") (sub h 6 (len h)) "")))
+              (or (equal h "127.0.0.1")
+                  (equal h "localhost")
+                  (equal h "[::1]")
+                  (all-digits-p p1 0 (len p1))
+                  (all-digits-p p2 0 (len p2))
+                  (all-digits-p p3 0 (len p3)))))))))
+
+  ;; Constant-time byte comparison for bearer token verification.
+  (def- ct-eq-loop ((a str) (b str) (i i64) (n i64) (diff i64)) -> bool
+    (if (fx>= i n)
+      (fx= diff 0)
+      (ct-eq-loop a b (fx+ i 1) n (fxor diff (fxxor (byte a i) (byte b i))))))
+
+  ;; Constant-time equality check over equal-length strings.
+  (def- ct-equal-p ((a str) (b str)) -> bool
+    (and (fx= (len a) (len b)) (fx> (len a) 0) (ct-eq-loop a b 0 (len a) 0)))
+
+  ;; Decode one Base64 character into 0..63, or -1 if invalid.
+  (def- b64-val ((c i64)) -> i64
+    (cond
+      ((and (fx>= c 65) (fx<= c 90)) (fx- c 65))
+      ((and (fx>= c 97) (fx<= c 122)) (fx+ (fx- c 97) 26))
+      ((and (fx>= c 48) (fx<= c 57)) (fx+ (fx- c 48) 52))
+      ((fx= c 43) 62)
+      ((fx= c 47) 63)
+      (t -1)))
+
+  ;; Decode standard RFC 4648 Base64 string into raw bytes, returning nil on invalid input.
+  (def- b64-decode-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> (? str)
+    (cond
+      ((fx>= i n) (strbuf-to-str sb))
+      ((fx> (fx+ i 4) n) nil)
+      (t
+       (let* ((a (b64-val (byte s i)))
+              (b (b64-val (byte s (fx+ i 1))))
+              (c2 (byte s (fx+ i 2)))
+              (c3 (byte s (fx+ i 3)))
+              (pad2 (fx= c2 61))
+              (pad3 (fx= c3 61))
+              (c (if pad2 0 (b64-val c2)))
+              (d (if pad3 0 (b64-val c3))))
+         (if (or (fx< a 0) (fx< b 0) (fx< c 0) (fx< d 0) (and pad2 (not pad3)))
+           nil
+           (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxor (fxshl a 2) (fxshr b 4))))
+                  ((s2 !strbuf) (if pad2 s1 (strbuf-push-byte! s1 (fxand (fxor (fxshl b 4) (fxshr c 2)) 255))))
+                  ((s3 !strbuf) (if pad3 s2 (strbuf-push-byte! s2 (fxand (fxor (fxshl c 6) d) 255)))))
+             (b64-decode-loop s (fx+ i 4) n s3)))))))
+
+  ;; Check HTTP Basic auth credential (accepts user==expected or pass==expected in constant time).
+  (def- basic-auth-ok-p ((auth-hdr str) (expected str)) -> bool
+    (if (not (and (fx> (len auth-hdr) 6) (equal (string-downcase (sub auth-hdr 0 6)) "basic ")))
+      nil
+      (let* ((b64 (sub auth-hdr 6 (len auth-hdr)))
+             (dec (if (fx> (len b64) 512) nil (b64-decode-loop b64 0 (len b64) (strbuf-new (len b64))))))
+        (if (null dec)
+          nil
+          (let ((col (string-find dec ":" 0)))
+            (if (fx< col 0)
+              nil
+              (let ((user (sub dec 0 col))
+                    (pass (sub dec (fx+ col 1) (len dec))))
+                (or (ct-equal-p pass expected) (ct-equal-p user expected)))))))))
+
+  ;; Verify request carries the inspector token via X-Inspector-Token, Authorization Bearer,
+  ;; or browser-compatible Authorization Basic headers ONLY (URL query tokens are refused).
+  (def- auth-token-ok-p ((req wt/WebReq) (expected str)) -> bool
+    (let* ((hdr-tok (wt/req-header-get req "x-inspector-token"))
+           (auth-hdr (wt/req-header-get req "authorization"))
+           (bearer (if (and (not (null auth-hdr)) (fx> (len auth-hdr) 7)
+                            (equal (string-downcase (sub auth-hdr 0 7)) "bearer "))
+                     (sub auth-hdr 7 (len auth-hdr))
+                     "")))
+      (or (and (not (null hdr-tok)) (ct-equal-p hdr-tok expected))
+          (and (fx> (len bearer) 0) (ct-equal-p bearer expected))
+          (and (not (null auth-hdr)) (basic-auth-ok-p auth-hdr expected)))))
+
+  ;; Attach Cache-Control: no-store to every authenticated inspector response.
+  (def- no-store-resp ((r wt/WebResp)) -> wt/WebResp
+    (wt/resp-with-header r "cache-control" "no-store"))
+
+  ;; ================================================================
+  ;; SafeHtml SSR & Read-Only JSON Endpoints
+  ;; ================================================================
+
+  ;; Build XSS-safe HTML list items for live workers.
+  (def- render-worker-items ((vs (list fl/LiveView)) (acc (list html/HtmlNode))) -> (list html/HtmlNode)
+    (if (null vs)
+      (if (null acc) (list (html/HElem 'li nil (list (html/HText "(no active workers)")))) (reverse acc))
+      (let* ((v (car vs))
+             (line (cat (fl/liveview-name v) " [" (fl/liveview-state v) "] "
+                     (fl/liveview-provider v) "/" (fl/liveview-model v)
+                     " gen=" (str (fl/liveview-generation v))
+                     " restarts=" (str (fl/liveview-restarts v))
+                     " strategy=" (fl/liveview-strategy v))))
+        (render-worker-items (cdr vs) (cons (html/HElem 'li nil (list (html/HText line))) acc)))))
+
+  ;; Build XSS-safe HTML list items for session branches.
+  (def- render-branch-items ((bs (list mext/BranchSummary)) (acc (list html/HtmlNode))) -> (list html/HtmlNode)
+    (if (null bs)
+      (if (null acc) (list (html/HElem 'li nil (list (html/HText "main")))) (reverse acc))
+      (let* ((b (car bs))
+             (line (cat (mext/branchsummary-name b) " (lsn=" (str (mext/branchsummary-head-lsn b)) ")")))
+        (render-branch-items (cdr bs) (cons (html/HElem 'li nil (list (html/HText line))) acc)))))
+
+  ;; Render the read-only SafeHtml live supervisor & AlienDB dashboard page for GET /.
+  (def- handle-index ((fp fl/FleetPid) (st-pid store/StorePid)) -> wt/WebResp (!io !actors)
+    (let* ((vs (fl/fleet-list-live fp))
+           (bs (match (store/store-call st-pid (store/ReqBranchList) 3000)
+                 ((store/RespBranches xs) xs)
+                 (_ nil)))
+           (doc (html/HElem 'html nil
+                  (list
+                    (html/HElem 'head nil
+                      (list (html/HElem 'title nil (list (html/HText "Alien Harness Live Inspector")))))
+                    (html/HElem 'body nil
+                      (list
+                        (html/HElem 'h1 nil (list (html/HText "Alien Harness Live Inspector")))
+                        (html/HElem 'p nil
+                          (list (html/HText "Pure-Alien supervised multi-agent harness (read-only live view).")))
+                        (html/HElem 'h2 nil (list (html/HText "Supervised Workers")))
+                        (html/HElem 'ul nil (render-worker-items vs nil))
+                        (html/HElem 'h2 nil (list (html/HText "Session Branches")))
+                        (html/HElem 'ul nil (render-branch-items bs nil))
+                        (html/HElem 'h2 nil (list (html/HText "JSON API Endpoints")))
+                        (html/HElem 'ul nil
+                          (list
+                            (html/HElem 'li nil (list (html/HText "/api/health")))
+                            (html/HElem 'li nil (list (html/HText "/api/fleet")))
+                            (html/HElem 'li nil (list (html/HText "/api/events")))
+                            (html/HElem 'li nil (list (html/HText "/api/branches")))
+                            (html/HElem 'li nil (list (html/HText "/api/search?q=query&mode=hybrid")))))))))))
+      (wt/resp-html-safe 200 nil (html/html-render-safe doc))))
+
+  ;; Handle GET /api/health returning minimal liveness status when unauthenticated or full counters when authenticated.
+  (def- handle-health ((st-pid store/StorePid) (clk i64) (authed bool)) -> wt/WebResp (!io !actors)
+    (if (not authed)
+      (wt/resp-json 200 "{\"ok\":true,\"version\":\"0.4.0\"}")
+      (let* ((st-res (store/store-call st-pid (store/ReqStats (fl/wall-now-ms clk)) 3000))
+             (br-cnt (match (store/store-call st-pid (store/ReqBranchList) 3000)
+                       ((store/RespBranches xs) (len xs))
+                       (_ 0))))
+        (match st-res
+          ((store/RespStats fs)
+           (wt/resp-json 200
+             (cat "{\"ok\":true,\"version\":\"0.4.0\",\"workers\":" (str (sch/fleetstats-workers-running fs))
+               ",\"queuedTasks\":" (str (sch/fleetstats-tasks-queued fs))
+               ",\"doneTasks\":" (str (sch/fleetstats-tasks-done fs))
+               ",\"notes\":" (str (sch/fleetstats-notes-total fs))
+               ",\"branches\":" (str br-cnt) "}")))
+          (_ (wt/resp-json 503 "{\"ok\":false,\"error\":\"store unavailable\"}"))))))
+
+  ;; Handle GET /api/search?q=...&mode=hybrid|bm25 with strict %HH decoding & mode validation.
+  (def- handle-search ((st-pid store/StorePid) (req wt/WebReq)) -> wt/WebResp (!io !actors)
+    (let ((q0 (wt/req-query-get req "q"))
+          (m0 (wt/req-query-get req "mode")))
+      (cond
+        ((or (null q0) (fx= (len q0) 0))
+         (wt/resp-json 400 "{\"error\":\"missing q parameter\"}"))
+        ((and (not (null m0)) (not (equal m0 "")) (not (equal m0 "hybrid")) (not (equal m0 "bm25")))
+         (wt/resp-json 400 "{\"error\":\"invalid mode: expected hybrid or bm25\"}"))
+        (t
+         (match (percent-decode-loop q0 0 (len q0) (strbuf-new (len q0)))
+           ((res/Err msg)
+            (wt/resp-json 400 (cat "{\"error\":" (js/json-quote-str msg) "}")))
+           ((res/Ok q)
+            (if (fx= (len q) 0)
+              (wt/resp-json 400 "{\"error\":\"empty q parameter\"}")
+              (let* ((mode (if (or (null m0) (equal m0 "")) "hybrid" m0))
+                     (res (store/store-call st-pid
+                            (if (equal mode "bm25")
+                              (store/ReqSearchNotes q 10)
+                              (store/ReqSearchHybrid q 10))
+                            3000)))
+                (match res
+                  ((store/RespHits hs)
+                   (wt/resp-json 200
+                     (cat "{\"mode\":" (js/json-quote-str mode)
+                       ",\"query\":" (js/json-quote-str q)
+                       ",\"hits\":" (encode-hits-json hs t (strbuf-push-str! (strbuf-new 256) "[")) "}")))
+                  (_ (wt/resp-json 503 "{\"error\":\"search failed\"}")))))))))))
+
+  ;; Dispatch read-only HTTP inspector requests enforcing loopback Host & bearer authentication.
+  (def- dispatch-request ((fp fl/FleetPid) (st-pid store/StorePid) (clk i64)
+                          (expected-port i64) (token str)
+                          (req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp (!io !actors)
+    (cond
+      ((not (equal (wt/webreq-method req) "GET"))
+       (wt/resp-text 405 "Method Not Allowed (inspector is strictly read-only)"))
+      ((not (host-loopback-ok-p req expected-port))
+       (wt/resp-json 403 "{\"error\":\"forbidden host header (loopback required)\"}"))
+      (t
+       (let ((p (wt/webreq-path req))
+             (authed (auth-token-ok-p req token)))
+         (cond
+           ((equal p "/api/health")
+            (let ((r (handle-health st-pid clk authed)))
+              (if authed (no-store-resp r) r)))
+           ((not authed)
+            (wt/resp-with-header
+              (no-store-resp
+                (wt/resp-json 401 "{\"error\":\"unauthorized: provide X-Inspector-Token, Authorization Bearer, or HTTP Basic password\"}"))
+              "www-authenticate" "Basic realm=\"alien-harness\""))
+           ((equal p "/") (no-store-resp (handle-index fp st-pid)))
+           ((equal p "/api/fleet")
+            (no-store-resp (wt/resp-json 200 (encode-fleet-json (fl/fleet-list-live fp) t (strbuf-push-str! (strbuf-new 256) "[")))))
+           ((equal p "/api/events")
+            (no-store-resp
+              (match (store/store-call st-pid (store/ReqTailEvents 50) 3000)
+                ((store/RespEvents evs)
+                 (wt/resp-json 200 (encode-events-json evs t (strbuf-push-str! (strbuf-new 512) "["))))
+                (_ (wt/resp-json 503 "{\"error\":\"events unavailable\"}")))))
+           ((equal p "/api/branches")
+            (no-store-resp
+              (match (store/store-call st-pid (store/ReqBranchList) 3000)
+                ((store/RespBranches bs)
+                 (wt/resp-json 200 (encode-branches-json bs t (strbuf-push-str! (strbuf-new 256) "["))))
+                (_ (wt/resp-json 503 "{\"error\":\"branches unavailable\"}")))))
+           ((equal p "/api/search") (no-store-resp (handle-search st-pid req)))
+           (t (no-store-resp (wt/resp-json 404 "{\"error\":\"not found\"}"))))))))
+
+  ;; Start the embedded live HTTP inspector on port with an explicit non-empty bearer token.
+  (def inspector-start-with-token ((port i64) (token str) (fp fl/FleetPid) (st-pid store/StorePid) (clk i64))
+      -> (res/Result InspectorHandle str) (!io !fs-ro !exec !actors !try)
+    (let ((tok (if (fx> (len token) 0) token (sh/rand-hex 16))))
+      (match (ws/web-server-start port (lambda ((req wt/WebReq) (env wt/ReqEnv))
+                                         (dispatch-request fp st-pid clk port tok req env)))
+        ((res/Err e) (res/Err e))
+        ((res/Ok srv) (res/Ok (make-inspectorhandle srv tok))))))
+
+  ;; Start the embedded live HTTP inspector on port generating a fresh CSPRNG bearer token.
+  (def inspector-start ((port i64) (fp fl/FleetPid) (st-pid store/StorePid) (clk i64))
+      -> (res/Result InspectorHandle str) (!io !fs-ro !exec !actors !try)
+    (inspector-start-with-token port "" fp st-pid clk))
+
+  ;; Return the actual TCP port bound by the running inspector.
+  (def inspector-port ((h InspectorHandle)) -> i64
+    (ws/web-server-port (inspectorhandle-srv h)))
+
+  ;; Return the required bearer token for authenticating against the inspector.
+  (def inspector-token ((h InspectorHandle)) -> str
+    (inspectorhandle-token h))
+
+  ;; Cleanly stop the embedded HTTP inspector server.
+  (def inspector-stop ((h InspectorHandle)) -> bool !actors
+    (ws/web-server-stop (inspectorhandle-srv h))))

@@ -1,0 +1,404 @@
+;;; src/alien_harness/memory_ext.aln -- Copy-on-write session branching (db.branch) & Hybrid BM25+Vector recall (db.vector)
+;;; 100% pure (--strict-types). Uses AlienDB's persistent structural-sharing Branch snapshots for O(1) forks,
+;;; row-level diffs, 3-way merges, and time-travel rewind, plus SIMD AVX2/NEON cosine FlatVecIndex + RRF fusion.
+
+(module alien_harness.memory_ext
+  (export
+    EMBED-DIM embed-text-64
+    HybridMem make-hybridmem hybridmem-vec-idx hybridmem-live-pks hybridmem-deleted-cnt
+    hybrid-new hybrid-insert hybrid-insert-with-vec hybrid-mark-deleted hybrid-search-vec hybrid-rrf-merge
+    BranchSummary make-branchsummary branchsummary-name branchsummary-head-lsn branchsummary-timestamp
+    DiffSummary make-diffsummary diffsummary-inserted diffsummary-updated diffsummary-deleted
+    BranchSet make-branchset branchset-active branchset-branches branchset-next-lsn
+    branchset-init branchset-empty branchset-checkpoint branchset-fork branchset-switch
+    branchset-set-active branchset-set-next-lsn branchset-snap-dirty-p
+    branchset-list branchset-diff branchset-merge branchset-rewind branchset-get-head
+    branchset-restore-rev branchset-restore-fork-at branchset-prune-branch)
+
+  (import result :as res)
+  (import db.store :as st)
+  (import db.types :as dbt)
+  (import db.branch :as br)
+  (import db.vector :as dvec)
+
+  ;; ================================================================
+  ;; Deterministic 64-Dim Trigram + Token Dense Embedding (SIMD Cosine)
+  ;; ================================================================
+
+  ;; Fixed 64-dimensional embedding width aligned to 8-wide AVX2/NEON SIMD lanes.
+  (def EMBED-DIM () -> i64 64)
+
+  ;; Lowercase ASCII byte cleanly.
+  (def- lower-byte ((b i64)) -> i64
+    (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+
+  ;; True when ASCII byte is alphanumeric or underscore.
+  (def- tok-byte-p ((b i64)) -> bool
+    (or (and (fx>= b 48) (fx<= b 57))
+        (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 97) (fx<= b 122))
+        (fx= b 95)))
+
+  ;; Intentional 61-bit wrapping mix before masking to 60 bits.
+  (def- hash-step ((h i64) (b i64)) -> i64
+    (fxand (fx* (fxxor h b) 16777619) 1152921504606846975))
+
+  ;; Accumulate signed feature weight into one of 64 lanes of an affine !f32-vec.
+  (def- accum-feature ((v !f32-vec) (h i64) (w f64)) -> !f32-vec
+    (let* ((bucket (fxand h 63))
+           (sign (if (fx= (fxand (fxshr h 6) 1) 0) w (f64- 0.0 w)))
+           (cur (f32-vec-ref v bucket)))
+      (f32-vec-set v bucket (f64+ cur sign))))
+
+  ;; Hash word tokens and overlapping 3-character trigrams into 64 dense lanes.
+  (def- embed-scan-loop ((s str) (i i64) (n i64) (tok-h i64) (tok-len i64) (v !f32-vec)) -> !f32-vec
+    (if (fx>= i n)
+      (if (fx> tok-len 0) (accum-feature v tok-h 1.5) v)
+      (let* ((b (lower-byte (byte s i)))
+             (is-t (tok-byte-p b))
+             ((v1 !f32-vec)
+              (if (and is-t (fx<= (fx+ i 3) n))
+                (let* ((b1 (lower-byte (byte s (fx+ i 1))))
+                       (b2 (lower-byte (byte s (fx+ i 2)))))
+                  (if (and (tok-byte-p b1) (tok-byte-p b2))
+                    (let ((th (hash-step (hash-step (hash-step 2166136261 b) b1) b2)))
+                      (accum-feature v th 1.0))
+                    v))
+                v)))
+        (if is-t
+          (embed-scan-loop s (fx+ i 1) n (hash-step (if (fx= tok-len 0) 2166136261 tok-h) b)
+            (fx+ tok-len 1) v1)
+          (let (((v2 !f32-vec) (if (fx> tok-len 0) (accum-feature v1 tok-h 1.5) v1)))
+            (embed-scan-loop s (fx+ i 1) n 0 0 v2))))))
+
+  ;; Produce a deterministic L2-normalized 64-dim dense embedding for any text string using SIMD dot/scale.
+  (def embed-text-64 ((text str)) -> f32-vec
+    (let* ((raw (embed-scan-loop text 0 (len text) 0 0 (f32-vec-make (EMBED-DIM) 0.0)))
+           (nsq (f32-vec-dot raw raw)))
+      (if (not (f64> nsq 0.000000001))
+        (f32-vec-set (f32-vec-make (EMBED-DIM) 0.0) 0 1.0)
+        (f32-vec-scale raw (f64/ 1.0 (f64sqrt nsq))))))
+
+  ;; ================================================================
+  ;; Hybrid BM25 + SIMD Cosine Vector Memory Index
+  ;; ================================================================
+
+  ;; SIMD FlatVecIndex paired with active-PK tombstone tracking for live deletions.
+  (struct HybridMem
+    (vec-idx dvec/FlatVecIndex)
+    (live-pks (map i64 bool))
+    (deleted-cnt i64))
+
+  ;; Create an empty 64-dim cosine HybridMem index.
+  (def hybrid-new () -> HybridMem
+    (make-hybridmem (dvec/flat-vec-new (dvec/VecDistCosine) (EMBED-DIM)) (map) 0))
+
+  ;; Insert a note PK with an explicit embedding vector (idempotent: tracks replaced PK as tombstone).
+  (def hybrid-insert-with-vec ((hm HybridMem) (pk i64) (emb f32-vec)) -> HybridMem
+    (let ((was-live (has (hybridmem-live-pks hm) pk)))
+      (make-hybridmem
+        (dvec/flat-vec-insert (hybridmem-vec-idx hm) pk emb)
+        (put (hybridmem-live-pks hm) pk t)
+        (if was-live (fx+ (hybridmem-deleted-cnt hm) 1) (hybridmem-deleted-cnt hm)))))
+
+  ;; Embed text deterministically into 64 dims and insert into HybridMem.
+  (def hybrid-insert ((hm HybridMem) (pk i64) (text str)) -> HybridMem
+    (hybrid-insert-with-vec hm pk (embed-text-64 text)))
+
+  ;; Mark a compacted/deleted note PK inactive so vector search filters it out cleanly.
+  (def hybrid-mark-deleted ((hm HybridMem) (pk i64)) -> HybridMem
+    (if (has (hybridmem-live-pks hm) pk)
+      (make-hybridmem (hybridmem-vec-idx hm) (del (hybridmem-live-pks hm) pk)
+        (fx+ (hybridmem-deleted-cnt hm) 1))
+      hm))
+
+  ;; Filter top-k vector results to currently live, relevant PKs (deduped, cosine distance <= 0.85).
+  (def- filter-live-vec-hits ((hits (list (pair i64 f64))) (live (map i64 bool)) (seen (map i64 bool))
+                              (k i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+    (if (or (null hits) (fx<= k 0))
+      (reverse acc)
+      (let* ((h (car hits))
+             (pk (car h))
+             (dist (cdr h)))
+        (if (and (has live pk) (not (has seen pk)) (not (f64> dist 0.85)))
+          (filter-live-vec-hits (cdr hits) live (put seen pk t) (fx- k 1) (cons h acc))
+          (filter-live-vec-hits (cdr hits) live seen k acc)))))
+
+  ;; Run SIMD cosine search over HybridMem for a non-empty text query returning live relevant (pk . dist).
+  (def hybrid-search-vec ((hm HybridMem) (query str) (k i64)) -> (list (pair i64 f64))
+    (if (fx= (len query) 0)
+      nil
+      (let* ((ck (cond ((fx<= k 0) 5) ((fx> k 100) 100) (t k)))
+             (over0 (fx+ (fx+ ck (hybridmem-deleted-cnt hm)) 8))
+             (over (if (fx> over0 512) 512 over0))
+             (raw (dvec/flat-vec-search (hybridmem-vec-idx hm) (embed-text-64 query) over)))
+        (filter-live-vec-hits raw (hybridmem-live-pks hm) (map) ck nil))))
+
+  ;; Add Reciprocal Rank Fusion contributions 1 / (60 + rank) for ranked PKs into score map.
+  (def- rrf-add-pks ((pks (list i64)) (rank i64) (weight f64) (scores (map i64 f64))) -> (map i64 f64)
+    (if (null pks)
+      scores
+      (let* ((pk (car pks))
+             (prev (get-or scores pk 0.0))
+             (add (f64/ weight (f64+ 60.0 (f64 rank)))))
+        (rrf-add-pks (cdr pks) (fx+ rank 1) weight (put scores pk (f64+ prev add))))))
+
+  ;; Extract PKs from vector search (pk . dist) pairs.
+  (def- vec-hit-pks ((hs (list (pair i64 f64))) (acc (list i64))) -> (list i64)
+    (if (null hs) (reverse acc) (vec-hit-pks (cdr hs) (cons (car (car hs)) acc))))
+
+  ;; Insert (pk . score) descending into a bounded sorted list retaining at most rem items.
+  (def- insert-desc-bounded ((item (pair i64 f64)) (xs (list (pair i64 f64))) (rem i64))
+      -> (list (pair i64 f64))
+    (cond
+      ((fx<= rem 0) nil)
+      ((null xs) (list item))
+      ((not (f64< (cdr item) (cdr (car xs))))
+       (cons item (take-pairs xs (fx- rem 1) nil)))
+      (t (cons (car xs) (insert-desc-bounded item (cdr xs) (fx- rem 1))))))
+
+  ;; Convert score map into bounded top-k descending (pk . score) list in O(N * top-k) time.
+  (def- sort-scores-loop ((ks (list i64)) (scores (map i64 f64)) (top-k i64) (acc (list (pair i64 f64))))
+      -> (list (pair i64 f64))
+    (if (null ks)
+      acc
+      (let ((k (car ks)))
+        (sort-scores-loop (cdr ks) scores top-k
+          (insert-desc-bounded (cons k (get-or scores k 0.0)) acc top-k)))))
+
+  ;; Take first k elements of a list.
+  (def- take-pairs ((xs (list (pair i64 f64))) (k i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+    (if (or (null xs) (fx<= k 0))
+      (reverse acc)
+      (take-pairs (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+  ;; Fuse BM25 ranked PKs and SIMD vector ranked hits via Reciprocal Rank Fusion (RRF, k=60, top-k <= 100).
+  (def hybrid-rrf-merge ((bm25-pks (list i64)) (vec-hits (list (pair i64 f64))) (top-k i64))
+      -> (list (pair i64 f64))
+    (let* ((ck (cond ((fx<= top-k 0) 5) ((fx> top-k 100) 100) (t top-k)))
+           (s1 (rrf-add-pks bm25-pks 1 1.2 (map)))
+           (s2 (rrf-add-pks (vec-hit-pks vec-hits nil) 1 1.0 s1)))
+      (sort-scores-loop (map-keys s2) s2 ck nil)))
+
+  ;; ================================================================
+  ;; Copy-on-Write Session Branching Manager (db.branch)
+  ;; ================================================================
+
+  ;; Concise summary of one persistent session branch.
+  (struct BranchSummary
+    (name str)
+    (head-lsn i64)
+    (timestamp i64))
+
+  ;; Row-level counts for a branch diff between two snapshots.
+  (struct DiffSummary
+    (inserted i64)
+    (updated i64)
+    (deleted i64))
+
+  ;; Persistent map of copy-on-write AlienDB session branches rooted at immutable DbSnaps.
+  (struct BranchSet
+    (active str)
+    (branches (map str br/Branch))
+    (next-lsn i64))
+
+  ;; Initialize an empty BranchSet for exact WAL rehydration (does not fabricate an LSN 0 main).
+  (def branchset-empty () -> BranchSet
+    (make-branchset "main" (map) 1))
+
+  ;; Initialize a BranchSet with a single "main" branch rooted at snap.
+  (def branchset-init ((snap st/DbSnap) (now-ms i64)) -> BranchSet
+    (let ((b0 (br/branch-create "main" snap now-ms)))
+      (make-branchset "main" (put (map) "main" b0) (fx+ (st/dbsnap-lsn snap) 1))))
+
+  ;; Stamp an immutable DbSnap with exact persisted LSN so restored branches keep exact LSNs.
+  (def- snap-with-lsn ((snap st/DbSnap) (lsn i64)) -> st/DbSnap
+    (st/make-dbsnap (st/dbsnap-db-uuid snap) (st/dbsnap-tx-id snap) lsn
+      (st/dbsnap-tables snap) (st/dbsnap-name-to-id snap)))
+
+  ;; Read head revision timestamp of branch b via exported branch-revision-as-of.
+  (def- branch-head-ts ((b br/Branch)) -> i64
+    (let ((r (br/branch-revision-as-of b (st/dbsnap-lsn (br/branch-head b)))))
+      (if (null r) 0 (br/revision-timestamp r))))
+
+  ;; Return true when live-snap has row differences relative to branch name's current head.
+  (def branchset-snap-dirty-p ((bs BranchSet) (name str) (live-snap st/DbSnap)) -> bool
+    (let ((b0 (get (branchset-branches bs) name)))
+      (if (null b0)
+        t
+        (not (null (br/branch-diff (br/branch-head b0) live-snap))))))
+
+  ;; Commit snap as a new monotonic revision on branch name WITHOUT mutating active branch pointer.
+  (def branchset-checkpoint ((bs BranchSet) (name str) (snap st/DbSnap) (now-ms i64))
+      -> (res/Result (pair BranchSet i64) str)
+    (let ((b0 (get (branchset-branches bs) name)))
+      (if (null b0)
+        (res/Err (cat "unknown branch: " name))
+        (let* ((cur-lsn (st/dbsnap-lsn (br/branch-head b0)))
+               (base-lsn (branchset-next-lsn bs))
+               (lsn (if (fx> base-lsn cur-lsn) base-lsn (fx+ cur-lsn 1)))
+               (ts (let ((prev-ts (branch-head-ts b0))) (if (fx>= now-ms prev-ts) now-ms prev-ts))))
+          (match (br/branch-commit b0 snap lsn ts)
+            ((res/Err e) (res/Err (dbt/db-err-msg e)))
+            ((res/Ok b1)
+             (res/Ok (cons (make-branchset (branchset-active bs) (put (branchset-branches bs) name b1) (fx+ lsn 1)) lsn))))))))
+
+  ;; Create a zero-copy structural-sharing fork new-name from parent-name.
+  (def branchset-fork ((bs BranchSet) (parent-name str) (new-name str)) -> (res/Result BranchSet str)
+    (cond
+      ((fx= (len new-name) 0) (res/Err "branch name cannot be empty"))
+      ((has (branchset-branches bs) new-name) (res/Err (cat "branch already exists: " new-name)))
+      (t
+       (let ((par (get (branchset-branches bs) parent-name)))
+         (if (null par)
+           (res/Err (cat "unknown parent branch: " parent-name))
+           (let ((child (br/branch-fork par new-name)))
+             (res/Ok (make-branchset new-name (put (branchset-branches bs) new-name child)
+                       (branchset-next-lsn bs)))))))))
+
+  ;; Switch the active branch pointer to an existing branch name.
+  (def branchset-switch ((bs BranchSet) (name str)) -> (res/Result BranchSet str)
+    (if (not (has (branchset-branches bs) name))
+      (res/Err (cat "unknown branch: " name))
+      (res/Ok (make-branchset name (branchset-branches bs) (branchset-next-lsn bs)))))
+
+  ;; Set active branch name directly during boot rehydration (if present in branches map).
+  (def branchset-set-active ((bs BranchSet) (name str)) -> BranchSet
+    (if (has (branchset-branches bs) name)
+      (make-branchset name (branchset-branches bs) (branchset-next-lsn bs))
+      bs))
+
+  ;; Advance next-lsn high-water mark directly during boot rehydration.
+  (def branchset-set-next-lsn ((bs BranchSet) (min-lsn i64)) -> BranchSet
+    (if (fx> min-lsn (branchset-next-lsn bs))
+      (make-branchset (branchset-active bs) (branchset-branches bs) min-lsn)
+      bs))
+
+  ;; Restore a forked child branch from parent-name at exact fork-lsn during LSN-ordered boot replay.
+  ;; Fails closed if parent is missing, child already exists, or parent head != exact fork-lsn.
+  (def branchset-restore-fork-at ((bs BranchSet) (parent-name str) (child-name str) (fork-lsn i64))
+      -> (res/Result BranchSet str)
+    (let* ((bm (branchset-branches bs))
+           (par (get bm parent-name)))
+      (cond
+        ((null par) (res/Err (cat "corrupt branch ancestry: missing parent " parent-name)))
+        ((has bm child-name) (res/Err (cat "corrupt branch ancestry: duplicate child " child-name)))
+        ((not (fx= (st/dbsnap-lsn (br/branch-head par)) fork-lsn))
+         (res/Err (cat "corrupt branch ancestry: parent " parent-name " head "
+                       (str (st/dbsnap-lsn (br/branch-head par))) " != fork-lsn " (str fork-lsn))))
+        (t
+         (res/Ok (make-branchset (branchset-active bs) (put bm child-name (br/branch-fork par child-name))
+                   (branchset-next-lsn bs)))))))
+
+  ;; Replay one persisted revision (name, snap, exact lsn, exact ts) into BranchSet on boot.
+  ;; Fails closed on duplicate/out-of-order LSN or commit failure; permits exact fork-point mirror when flagged.
+  (def branchset-restore-rev ((bs BranchSet) (name str) (snap st/DbSnap) (lsn i64) (ts i64)
+                              (allow-mirror bool)) -> (res/Result BranchSet str)
+    (let* ((bm (branchset-branches bs))
+           (cur (get bm name))
+           (stamped (snap-with-lsn snap lsn))
+           (next-lsn (if (fx>= lsn (branchset-next-lsn bs)) (fx+ lsn 1) (branchset-next-lsn bs))))
+      (cond
+        ((null cur)
+         (let ((b0 (br/branch-create name stamped ts)))
+           (res/Ok (make-branchset (branchset-active bs) (put bm name b0) next-lsn))))
+        ((and allow-mirror (fx= lsn (st/dbsnap-lsn (br/branch-head cur))))
+         (if (null (br/branch-diff (br/branch-head cur) stamped))
+           (res/Ok (make-branchset (branchset-active bs) bm next-lsn))
+           (res/Err (cat "corrupt branch fork mirror mismatch: " name "@" (str lsn)))))
+        ((fx<= lsn (st/dbsnap-lsn (br/branch-head cur)))
+         (res/Err (cat "out-of-order or duplicate branch revision: " name "@" (str lsn))))
+        (t
+         (let ((ts2 (let ((prev-ts (branch-head-ts cur))) (if (fx>= ts prev-ts) ts prev-ts))))
+           (match (br/branch-commit cur stamped lsn ts2)
+             ((res/Err e) (res/Err (cat "branch revision replay failed for " name "@" (str lsn) ": " (dbt/db-err-msg e))))
+             ((res/Ok b1) (res/Ok (make-branchset (branchset-active bs) (put bm name b1) next-lsn)))))))))
+
+  ;; Collect retained Revisions at sorted ascending LSNs from an existing Branch via branch-revision-as-of.
+  (def- rebuild-branch-loop ((cur br/Branch) (src br/Branch) (lsns (list i64))) -> br/Branch
+    (if (null lsns)
+      cur
+      (let* ((lsn (car lsns))
+             (r (br/branch-revision-as-of src lsn)))
+        (if (or (null r) (not (fx= (st/dbsnap-lsn (br/revision-snap r)) lsn)))
+          (rebuild-branch-loop cur src (cdr lsns))
+          (let* ((prev-ts (branch-head-ts cur))
+                 (ts (let ((rt (br/revision-timestamp r))) (if (fx>= rt prev-ts) rt prev-ts))))
+            (match (br/branch-commit cur (br/revision-snap r) lsn ts)
+              ((res/Ok b1) (rebuild-branch-loop b1 src (cdr lsns)))
+              ((res/Err _) (rebuild-branch-loop cur src (cdr lsns)))))))))
+
+  ;; Prune in-memory history of branch name down to the supplied ascending retained LSN list.
+  (def branchset-prune-branch ((bs BranchSet) (name str) (keep-lsns (list i64))) -> BranchSet
+    (let* ((bm (branchset-branches bs))
+           (cur (get bm name)))
+      (if (or (null cur) (null keep-lsns))
+        bs
+        (let* ((r0 (br/branch-revision-as-of cur (car keep-lsns))))
+          (if (or (null r0) (not (fx= (st/dbsnap-lsn (br/revision-snap r0)) (car keep-lsns))))
+            bs
+            (let* ((b0 (br/branch-create name (br/revision-snap r0) (br/revision-timestamp r0)))
+                   (b1 (rebuild-branch-loop b0 cur (cdr keep-lsns))))
+              (make-branchset (branchset-active bs) (put bm name b1) (branchset-next-lsn bs))))))))
+
+  ;; Return the head DbSnap of branch name, or nil if unknown.
+  (def branchset-get-head ((bs BranchSet) (name str)) -> (? st/DbSnap)
+    (let ((b (get (branchset-branches bs) name)))
+      (if (null b) nil (br/branch-head b))))
+
+  ;; Tally Inserted / Updated / Deleted row deltas from br/branch-diff.
+  (def- count-diff-loop ((cs (list br/RowChange)) (ins i64) (upd i64) (del-c i64)) -> DiffSummary
+    (if (null cs)
+      (make-diffsummary ins upd del-c)
+      (match (car cs)
+        ((br/Inserted _ _) (count-diff-loop (cdr cs) (fx+ ins 1) upd del-c))
+        ((br/Updated _ _ _) (count-diff-loop (cdr cs) ins (fx+ upd 1) del-c))
+        ((br/Deleted _ _) (count-diff-loop (cdr cs) ins upd (fx+ del-c 1))))))
+
+  ;; Compute exact row-level diff counts between the heads of branch name-a and name-b.
+  (def branchset-diff ((bs BranchSet) (name-a str) (name-b str)) -> (res/Result DiffSummary str)
+    (let ((sa (branchset-get-head bs name-a))
+          (sb (branchset-get-head bs name-b)))
+      (cond
+        ((null sa) (res/Err (cat "unknown branch: " name-a)))
+        ((null sb) (res/Err (cat "unknown branch: " name-b)))
+        (t (res/Ok (count-diff-loop (br/branch-diff sa sb) 0 0 0))))))
+
+  ;; Run exact 3-way row-level merge of (base-name, ours-name, theirs-name) via db.branch/branch-merge.
+  (def branchset-merge ((bs BranchSet) (base-name str) (ours-name str) (theirs-name str))
+      -> (res/Result br/MergeOutcome str)
+    (let ((sbase (branchset-get-head bs base-name))
+          (sours (branchset-get-head bs ours-name))
+          (stheirs (branchset-get-head bs theirs-name)))
+      (cond
+        ((null sbase) (res/Err (cat "unknown base branch: " base-name)))
+        ((null sours) (res/Err (cat "unknown ours branch: " ours-name)))
+        ((null stheirs) (res/Err (cat "unknown theirs branch: " theirs-name)))
+        (t
+         (match (br/branch-merge sbase sours stheirs)
+           ((res/Err e) (res/Err (dbt/db-err-msg e)))
+           ((res/Ok out) (res/Ok out)))))))
+
+  ;; Time-travel lookup returning the exact historical DbSnap of branch name as of target-lsn.
+  (def branchset-rewind ((bs BranchSet) (name str) (target-lsn i64)) -> (res/Result st/DbSnap str)
+    (let ((b (get (branchset-branches bs) name)))
+      (if (null b)
+        (res/Err (cat "unknown branch: " name))
+        (let ((snap (br/branch-as-of b target-lsn)))
+          (if (null snap)
+            (res/Err (cat "no revision at or before LSN " (str target-lsn) " on branch " name))
+            (res/Ok snap))))))
+
+  ;; Build BranchSummary entries for all branches in bs.
+  (def- list-branches-loop ((ks (list str)) (bm (map str br/Branch)) (acc (list BranchSummary)))
+      -> (list BranchSummary)
+    (if (null ks)
+      (reverse acc)
+      (let* ((k (car ks))
+             (b (get bm k)))
+        (list-branches-loop (cdr ks) bm
+          (cons (make-branchsummary k (st/dbsnap-lsn (br/branch-head b)) (branch-head-ts b)) acc)))))
+
+  ;; Return summaries for every copy-on-write session branch currently tracked.
+  (def branchset-list ((bs BranchSet)) -> (list BranchSummary)
+    (list-branches-loop (map-keys (branchset-branches bs)) (branchset-branches bs) nil)))

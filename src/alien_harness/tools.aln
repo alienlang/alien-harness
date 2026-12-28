@@ -1,0 +1,1522 @@
+;;; src/alien_harness/tools.aln -- Pure-Alien FD-confined coding toolset & policy gate
+;;; Provides FD-pinned workspace traversal (openat O_DIRECTORY|O_NOFOLLOW + fd-readdir +
+;;; fd-renameat2), streaming read/grep, atomic mode-preserving write/edit, allowlist-env
+;;; setsid bash with abortable PGID & bounded file capture, and O(P*S) DP glob find.
+
+(module alien_harness.tools
+  (export
+    ToolSpec make-toolspec toolspec-name toolspec-description toolspec-schema-json
+    ToolCall make-toolcall toolcall-id toolcall-name toolcall-args-json
+    ToolResult make-toolresult toolresult-call-id toolresult-ok toolresult-output toolresult-truncated
+    ToolPolicy make-toolpolicy toolpolicy-workspace toolpolicy-write-mode toolpolicy-bash-mode
+    toolpolicy-max-output-bytes toolpolicy-bash-timeout-s toolpolicy-root-fd toolpolicy-exclude-env
+    default-tool-policy open-anchored-tool-policy close-tool-policy
+    core-tool-specs subagent-tool-specs all-builtin-tool-specs
+    build-clean-env-argv build-clean-env-argv-ex kill-pgrp!
+    resolve-safe-path
+    tool-read tool-write tool-edit tool-bash tool-bash-ex tool-grep tool-find
+    execute-core-tool execute-core-tool-ex
+    extract-json-str-arg extract-json-int-arg extract-json-bool-arg
+    require-json-str-arg validate-json-object-str)
+
+  (import result :as res)
+  (import sh :as sh)
+  (import json :as json)
+  (import acr_supervisor :as sup)
+
+  ;; ================================================================
+  ;; Data Types & Policy
+  ;; ================================================================
+
+  ;; Tool metadata and JSON Schema published to LLM providers.
+  (struct ToolSpec
+    (name str)
+    (description str)
+    (schema-json str))
+
+  ;; Structured tool invocation decoded from an LLM stream.
+  (struct ToolCall
+    (id str)
+    (name str)
+    (args-json str))
+
+  ;; Tool execution result returned back to the LLM turn loop.
+  (struct ToolResult
+    (call-id str)
+    (ok bool)
+    (output str)
+    (truncated bool))
+
+  ;; Execution workspace confinement and permission policy ("allow", "ask", or "deny"),
+  ;; optionally holding a pre-opened workspace root directory FD (root-fd >= 0) and
+  ;; excluded credential env variable names (e.g. custom --api-key-env).
+  (struct ToolPolicy
+    (workspace str)
+    (write-mode str)
+    (bash-mode str)
+    (max-output-bytes i64)
+    (bash-timeout-s i64)
+    (root-fd i64)
+    (exclude-env (list str)))
+
+  ;; Default read-only safe policy scoped to workspace with 64 KiB output cap and 30 s bash timeout.
+  (def default-tool-policy ((workspace str)) -> ToolPolicy
+    (make-toolpolicy workspace "deny" "deny" 65536 30 -1 nil))
+
+  ;; Open workspace root ONCE as a pinned O_DIRECTORY fd; fails closed if the root cannot be pinned.
+  (def open-anchored-tool-policy ((workspace str) (write-mode str) (bash-mode str)
+                                  (max-bytes i64) (timeout-s i64) (exclude-env (list str)))
+      -> (res/Result ToolPolicy str) (!fs !fs-ro !exec !try)
+    (match (open-ws-root-fd workspace)
+      ((res/Err e) (res/Err e))
+      ((res/Ok rfd)
+       (let* ((real-ws (safe-realpath workspace))
+              (canon (if (null real-ws) workspace (strip-slash real-ws))))
+         (res/Ok (make-toolpolicy canon write-mode bash-mode max-bytes timeout-s rfd exclude-env))))))
+
+  ;; Close the pinned workspace root directory FD on a ToolPolicy when no longer needed.
+  (def close-tool-policy ((pol ToolPolicy)) -> bool (!fs !try)
+    (close-fd-quiet (toolpolicy-root-fd pol)))
+
+  ;; ================================================================
+  ;; Built-in Tool Specifications (JSON Schemas)
+  ;; ================================================================
+
+  ;; Core coding tool schemas (read, write, edit, bash, grep, find).
+  (def core-tool-specs () -> (list ToolSpec)
+    (list
+      (make-toolspec "read"
+        "Read a text file from the workspace with 1-based line numbers."
+        "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Relative or workspace file path\"},\"offset\":{\"type\":\"integer\",\"description\":\"1-based starting line\"},\"limit\":{\"type\":\"integer\",\"description\":\"Max lines to read\"}},\"required\":[\"path\"]}")
+      (make-toolspec "write"
+        "Create or atomically overwrite a file inside the workspace."
+        "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Relative or workspace file path\"},\"content\":{\"type\":\"string\",\"description\":\"Full file content\"}},\"required\":[\"path\",\"content\"]}")
+      (make-toolspec "edit"
+        "Replace one exact unique substring inside a workspace file atomically."
+        "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Relative or workspace file path\"},\"old_text\":{\"type\":\"string\",\"description\":\"Exact unique text to match\"},\"new_text\":{\"type\":\"string\",\"description\":\"Replacement text\"}},\"required\":[\"path\",\"old_text\",\"new_text\"]}")
+      (make-toolspec "bash"
+        "Execute a bounded shell command inside the workspace with an explicit environment allowlist."
+        "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\",\"description\":\"Shell command to run\"},\"timeout\":{\"type\":\"integer\",\"description\":\"Timeout in seconds (1..300)\"}},\"required\":[\"command\"]}")
+      (make-toolspec "grep"
+        "Search text files under the workspace for a substring match."
+        "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Search text\"},\"path\":{\"type\":\"string\",\"description\":\"Optional subdirectory\"},\"ignore_case\":{\"type\":\"boolean\",\"description\":\"Case-insensitive match\"},\"limit\":{\"type\":\"integer\",\"description\":\"Max matches (default 100)\"}},\"required\":[\"pattern\"]}")
+      (make-toolspec "find"
+        "Find files under the workspace matching a path glob or substring."
+        "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"Filename glob (supports * and **) or substring\"},\"path\":{\"type\":\"string\",\"description\":\"Optional subdirectory\"},\"limit\":{\"type\":\"integer\",\"description\":\"Max paths (default 200)\"}},\"required\":[\"pattern\"]}")))
+
+  ;; First-class subagent supervision & hybrid memory recall tools exposed to LLMs.
+  (def subagent-tool-specs () -> (list ToolSpec)
+    (list
+      (make-toolspec "spawn_subagent"
+        "Spawn a supervised child worker (actor or, when bash is allowed, subprocess) in the local fleet."
+        "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Unique worker name\"},\"role\":{\"type\":\"string\",\"description\":\"Worker role label\"},\"command\":{\"type\":\"string\",\"description\":\"Optional shell command (requires --allow-bash)\"}},\"required\":[\"name\"]}")
+      (make-toolspec "send_message"
+        "Send a durable blackboard mail message to another supervised worker."
+        "{\"type\":\"object\",\"properties\":{\"to\":{\"type\":\"string\",\"description\":\"Recipient worker name\"},\"body\":{\"type\":\"string\",\"description\":\"Message payload\"},\"from\":{\"type\":\"string\",\"description\":\"Sender label\"}},\"required\":[\"to\",\"body\"]}")
+      (make-toolspec "list_subagents"
+        "List all supervised workers and their current lifecycle states."
+        "{\"type\":\"object\",\"properties\":{}}")
+      (make-toolspec "stop_subagent"
+        "Stop a running supervised child worker by name."
+        "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Worker name to stop\"}},\"required\":[\"name\"]}")
+      (make-toolspec "recall_memory"
+        "Search embedded AlienDB memory using hybrid BM25 + SIMD vector RRF recall."
+        "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Search query\"},\"limit\":{\"type\":\"integer\",\"description\":\"Max results (default 8)\"}},\"required\":[\"query\"]}")))
+
+  ;; All built-in tool specifications exposed to LLM inference turns.
+  (def all-builtin-tool-specs () -> (list ToolSpec)
+    (append (core-tool-specs) (subagent-tool-specs)))
+
+  ;; ================================================================
+  ;; Explicit Child Environment Allowlist
+  ;; ================================================================
+
+  ;; True when target equals any string in xs.
+  (def- str-in-list-p ((target str) (xs (list str))) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal target (car xs)) t)
+      (t (str-in-list-p target (cdr xs)))))
+
+  ;; Append KEY=VAL from current environment unless key is excluded (e.g. custom --api-key-env).
+  (def- push-env-if-set ((key str) (fallback str) (exclude (list str)) (acc (list str))) -> (list str) !exec
+    (if (str-in-list-p key exclude)
+      acc
+      (let ((v (sh/getenv key)))
+        (cond
+          ((and (not (null v)) (fx> (len v) 0)) (cons (cat key "=" v) acc))
+          ((fx> (len fallback) 0) (cons (cat key "=" fallback) acc))
+          (t acc)))))
+
+  ;; Append extra explicit KEY=VAL pairs unless excluded by exclude-keys (canonical filter point).
+  (def- push-extra-env ((pairs (list (pair str str))) (exclude (list str)) (acc (list str))) -> (list str)
+    (if (null pairs)
+      acc
+      (let ((p (car pairs)))
+        (if (str-in-list-p (car p) exclude)
+          (push-extra-env (cdr pairs) exclude acc)
+          (push-extra-env (cdr pairs) exclude (cons (cat (car p) "=" (cdr p)) acc))))))
+
+  ;; Return first existing absolute executable path from candidates (falls back to last entry).
+  (def- resolve-sys-exe ((cands (list str))) -> str !fs-ro
+    (cond
+      ((null cands) "/bin/sh")
+      ((null (cdr cands)) (car cands))
+      ((sh/exists-p (car cands)) (car cands))
+      (t (resolve-sys-exe (cdr cands)))))
+
+  ;; Wrap cmd-argv in `/usr/bin/env -i` with a minimal safe allowlist, explicitly excluding any
+  ;; configured credential env names (so even `--api-key-env USER` or `TMPDIR` never leaks).
+  (def build-clean-env-argv-ex ((workspace str) (extra-env (list (pair str str)))
+                                (exclude-keys (list str)) (cmd-argv (list str))) -> (list str) !exec
+    (let* ((e0 (push-env-if-set "PATH" "/usr/local/bin:/usr/bin:/bin" exclude-keys nil))
+           (e1 (push-env-if-set "USER" "" exclude-keys e0))
+           (e2 (push-env-if-set "LANG" "C" exclude-keys e1))
+           (e3 (push-env-if-set "TMPDIR" "/tmp" exclude-keys e2))
+           (e4 (cons "LC_ALL=C" (cons "TERM=dumb"
+                 (cons (cat "HOME=" (if (fx> (len workspace) 0) workspace "/tmp")) e3))))
+           (e5 (push-extra-env extra-env exclude-keys e4)))
+      (cons "/usr/bin/env" (cons "-i" (append (reverse e5) cmd-argv)))))
+
+  ;; Wrap cmd-argv in `/usr/bin/env -i` with default allowlist (zero extra exclusions).
+  (def build-clean-env-argv ((workspace str) (extra-env (list (pair str str))) (cmd-argv (list str)))
+      -> (list str) !exec
+    (build-clean-env-argv-ex workspace extra-env nil cmd-argv))
+
+  ;; ================================================================
+  ;; Strict JSON Tool-Argument Validation & Extraction
+  ;; ================================================================
+
+  ;; Parse a JSON object string strictly into a map, or nil if invalid or non-object.
+  (def- (parse-args-map v) ((args-json str)) -> (? (map str v))
+    (if (fx= (len args-json) 0)
+      (map)
+      (let ((r (json/json-parse args-json)))
+        (if (and (car r) (mapp (cdr r))) (cdr r) nil))))
+
+  ;; Validate that raw JSON text parses as a single JSON object and return canonical serialized JSON.
+  (def validate-json-object-str ((args-json str)) -> (res/Result str str)
+    (let* ((s (if (fx= (len args-json) 0) "{}" args-json))
+           (r (json/json-parse s)))
+      (if (and (car r) (mapp (cdr r)))
+        (res/Ok (json/json-stringify (cdr r)))
+        (res/Err "tool arguments must be a valid JSON object"))))
+
+  ;; Require a string field in a JSON object argument string (rejects missing or non-string fields).
+  (def require-json-str-arg ((args-json str) (key str)) -> (res/Result str str)
+    (let ((m (parse-args-map args-json)))
+      (cond
+        ((null m) (res/Err "tool arguments must be a valid JSON object"))
+        ((not (has m key)) (res/Err (cat "missing required string argument: " key)))
+        (t
+         (let ((v (get m key)))
+           (if (stringp v)
+             (res/Ok v)
+             (res/Err (cat "argument must be a string: " key))))))))
+
+  ;; Extract a string field from a JSON tool argument object with fallback default.
+  (def extract-json-str-arg ((args-json str) (key str) (fallback str)) -> str
+    (let ((m (parse-args-map args-json)))
+      (if (null m)
+        fallback
+        (let ((v (get m key)))
+          (if (stringp v) v fallback)))))
+
+  ;; Extract an integer field from a JSON tool argument object with fallback default.
+  (def extract-json-int-arg ((args-json str) (key str) (fallback i64)) -> i64
+    (let ((m (parse-args-map args-json)))
+      (if (null m)
+        fallback
+        (let ((v (get m key)))
+          (cond
+            ((numberp v) v)
+            ((f64p v) (int v))
+            (t fallback))))))
+
+  ;; Extract a boolean field from a JSON tool argument object with fallback default.
+  (def extract-json-bool-arg ((args-json str) (key str) (fallback bool)) -> bool
+    (let ((m (parse-args-map args-json)))
+      (if (null m)
+        fallback
+        (let ((v (get m key)))
+          (cond
+            ((json/json-true-p v) t)
+            ((json/json-false-p v) nil)
+            (t fallback))))))
+
+  ;; ================================================================
+  ;; Fail-Closed FD-Pinned Workspace Confinement
+  ;; ================================================================
+
+  ;; Return true when s contains a NUL byte (0).
+  (def- has-nul-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((fx= (byte s i) 0) t)
+      (t (has-nul-loop s (fx+ i 1) n))))
+
+  ;; Fail-closed sys-stat wrapper catching ELOOP/EACCES cleanly.
+  (def- safe-stat ((p str)) -> (? (list i64)) (!fs-ro !try)
+    (if (or (fx= (len p) 0) (has-nul-loop p 0 (len p)))
+      nil
+      (let ((r (xa-try (lambda () -> (? (list i64)) (sys-stat p)))))
+        (if (eq (at r 0) 'ok) (at r 1) nil))))
+
+  ;; Fail-closed realpath-existing wrapper catching ELOOP/EACCES cleanly.
+  (def- safe-realpath ((p str)) -> (? str) (!fs-ro !exec !try)
+    (let ((r (xa-try (lambda () -> (? str) (sh/realpath-existing p)))))
+      (if (eq (at r 0) 'ok) (at r 1) nil)))
+
+  ;; True when sys-stat list represents a directory (S_IFDIR = 16384).
+  (def- stat-dir-p ((st (? (list i64)))) -> bool
+    (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 16384)))
+
+  ;; True when fd-fstat/fd-fstatat vector represents a regular file (S_IFREG = 32768).
+  (def- fdstat-reg-p ((st (or i64 (vec i64)))) -> bool
+    (and (vecp st) (fx= (fxand (at st 3) 61440) 32768)))
+
+  ;; True when fd-fstat/fd-fstatat vector represents a directory (S_IFDIR = 16384).
+  (def- fdstat-dir-p ((st (or i64 (vec i64)))) -> bool
+    (and (vecp st) (fx= (fxand (at st 3) 61440) 16384)))
+
+  ;; True when fd-fstat/fd-fstatat vector represents a symbolic link (S_IFLNK = 40960).
+  (def- fdstat-symlink-p ((st (or i64 (vec i64)))) -> bool
+    (and (vecp st) (fx= (fxand (at st 3) 61440) 40960)))
+
+  ;; Strip trailing '/' and '/.' segments while preserving "/".
+  (def- strip-slash ((p str)) -> str
+    (let ((n (len p)))
+      (cond
+        ((and (fx> n 1) (fx= (byte p (fx- n 1)) 47))
+         (strip-slash (sub p 0 (fx- n 1))))
+        ((and (fx> n 2) (string-eq-at p (fx- n 2) "/."))
+         (strip-slash (sub p 0 (fx- n 2))))
+        (t p))))
+
+  ;; Split a relative path into clean non-empty segments, rejecting ".." and NUL.
+  (def- split-segs-loop ((s str) (i i64) (n i64) (acc (list str))) -> (res/Result (list str) str)
+    (if (fx>= i n)
+      (res/Ok (reverse acc))
+      (let* ((sl (string-find s "/" i))
+             (e (if (fx< sl 0) n sl))
+             (seg (sub s i e))
+             (nxt (if (fx< sl 0) n (fx+ sl 1))))
+        (cond
+          ((or (fx= (len seg) 0) (equal seg "."))
+           (split-segs-loop s nxt n acc))
+          ((equal seg "..")
+           (res/Err "path traversal '..' is not allowed"))
+          (t
+           (split-segs-loop s nxt n (cons seg acc)))))))
+
+  ;; Convert raw-path (relative or under workspace root) into clean relative segments WITHOUT
+  ;; re-resolving workspace on disk when anchored (eliminates resolve-then-reopen pathname race).
+  (def- parse-confined-segs-fast ((root str) (anchored bool) (raw-path str))
+      -> (res/Result (pair str (list str)) str) (!fs-ro !exec !try)
+    (cond
+      ((or (fx= (len root) 0) (has-nul-loop root 0 (len root)))
+       (res/Err "invalid workspace root"))
+      ((or (fx= (len raw-path) 0) (has-nul-loop raw-path 0 (len raw-path)))
+       (res/Err "invalid empty or NUL path"))
+      (t
+       (let ((rroot-opt (if anchored
+                          (strip-slash root)
+                          (let ((rr (safe-realpath root))) (if (null rr) nil (strip-slash rr))))))
+         (if (null rroot-opt)
+           (res/Err (cat "workspace root does not exist: " root))
+           (let* ((rroot rroot-opt)
+                  (rel-res
+                    (if (fx= (byte raw-path 0) 47)
+                      (let ((c (strip-slash raw-path)))
+                        (cond
+                          ((equal c rroot) (res/Ok ""))
+                          ((and (fx> (len c) (len rroot))
+                                (string-eq-at c 0 rroot)
+                                (or (equal rroot "/") (fx= (byte c (len rroot)) 47)))
+                           (res/Ok (sub c (if (equal rroot "/") 1 (fx+ (len rroot) 1)) (len c))))
+                          (t (res/Err (cat "path escapes workspace: " raw-path)))))
+                      (res/Ok raw-path))))
+             (match rel-res
+               ((res/Err e) (res/Err e))
+               ((res/Ok rel)
+                (match (split-segs-loop rel 0 (len rel) nil)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok segs) (res/Ok (cons rroot segs))))))))))))
+
+  ;; Compatibility wrapper parsing segments relative to root.
+  (def- parse-confined-segs ((root str) (raw-path str)) -> (res/Result (pair str (list str)) str) (!fs-ro !exec !try)
+    (parse-confined-segs-fast root nil raw-path))
+
+  ;; Safely close an fd >= 0, ignoring close errors.
+  (def- close-fd-quiet ((fd i64)) -> bool (!fs !try)
+    (if (fx< fd 0)
+      t
+      (let ((_ (xa-try (lambda () -> i64 (fd-close fd))))) t)))
+
+  ;; Open workspace root directory pinned ONCE as an O_DIRECTORY fd (flags 512) and verify S_ISDIR.
+  (def- open-ws-root-fd ((path str)) -> (res/Result i64 str) (!fs !fs-ro !try)
+    (let ((r (xa-try (lambda () -> i64 (fd-open path 512 0)))))
+      (if (or (not (eq (at r 0) 'ok)) (fx< (at r 1) 0))
+        (res/Err (cat "failed to open workspace directory: " path))
+        (let* ((fd (at r 1))
+               (st (safe-fstat fd)))
+          (if (fdstat-dir-p st)
+            (res/Ok fd)
+            (let ((_ (close-fd-quiet fd)))
+              (res/Err (cat "workspace path is not a directory: " path))))))))
+
+  ;; Safely open a directory or file via fd-openat, returning negative errno on failure.
+  (def- safe-openat ((dfd i64) (name str) (flags i64) (mode i64)) -> i64 (!fs !try)
+    (match (res/from-try (xa-try (lambda () -> i64 (fd-openat dfd name flags mode))))
+      ((res/Ok v) v)
+      ((res/Err _) -22)))
+
+  ;; Safely inspect entry name inside dfd via fd-fstatat, returning -22 on exception.
+  (def- safe-fstatat ((dfd i64) (name str) (flags i64)) -> (or i64 (vec i64)) (!fs-ro !try)
+    (match (res/from-try (xa-try (lambda () -> (or i64 (vec i64)) (fd-fstatat dfd name flags))))
+      ((res/Ok v) v)
+      ((res/Err _) -22)))
+
+  ;; Safely inspect an open descriptor via fd-fstat, returning -22 on exception.
+  (def- safe-fstat ((fd i64)) -> (or i64 (vec i64)) (!fs-ro !try)
+    (match (res/from-try (xa-try (lambda () -> (or i64 (vec i64)) (fd-fstat fd))))
+      ((res/Ok v) v)
+      ((res/Err _) -22)))
+
+  ;; Safely read directory entries from pinned dirfd via fd-readdir, returning nil on failure.
+  (def- safe-fd-readdir ((dfd i64)) -> (list str) (!fs-ro !try)
+    (match (res/from-try (xa-try (lambda () -> (or i64 (list str)) (fd-readdir dfd))))
+      ((res/Ok v) (if (numberp v) nil v))
+      ((res/Err _) nil)))
+
+  ;; Walk directory segments from pinned dirfd using O_DIRECTORY|O_NOFOLLOW (576), optionally
+  ;; creating missing directories with mode 0700 (448); keeps caller-owned root fd open when keep-first=t.
+  (def- walk-dirfd-segs-ex ((cur-fd i64) (keep-first bool) (segs (list str)) (create-p bool))
+      -> (res/Result (pair i64 bool) str) (!fs !try)
+    (if (null segs)
+      (res/Ok (cons cur-fd (not keep-first)))
+      (let* ((seg (car segs))
+             (fd0 (safe-openat cur-fd seg 576 0))
+             (fd1
+               (if (and create-p (fx= fd0 -2))
+                 (let ((mrc (match (res/from-try (xa-try (lambda () -> i64 (fd-mkdirat cur-fd seg 448))))
+                              ((res/Ok v) v)
+                              ((res/Err _) -22))))
+                   (if (or (fx= mrc 0) (fx= mrc -17))
+                     (safe-openat cur-fd seg 576 0)
+                     mrc))
+                 fd0))
+             (_cl (if keep-first t (close-fd-quiet cur-fd))))
+        (if (fx< fd1 0)
+          (res/Err (cat "cannot open confined directory segment '" seg "' (errno " (str fd1) ")"))
+          (walk-dirfd-segs-ex fd1 nil (cdr segs) create-p)))))
+
+  ;; Walk directory segments closing every intermediate fd (including initial ws-fd).
+  (def- walk-dirfd-segs ((cur-fd i64) (segs (list str)) (create-p bool))
+      -> (res/Result i64 str) (!fs !try)
+    (match (walk-dirfd-segs-ex cur-fd nil segs create-p)
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr) (res/Ok (car pr)))))
+
+  ;; Split a non-empty segment list into (parent-segs . leaf).
+  (def- split-parent-leaf ((segs (list str)) (acc (list str))) -> (pair (list str) str)
+    (if (null (cdr segs))
+      (cons (reverse acc) (car segs))
+      (split-parent-leaf (cdr segs) (cons (car segs) acc))))
+
+  ;; Walk parent segments from pre-pinned root-fd (when >= 0) or a fresh root open; returns
+  ;; #(dirfd must-close? leaf abs-parent-dir).
+  (def- open-parent-dirfd-ex ((root-fd i64) (root str) (raw-path str) (create-p bool))
+      -> (res/Result (tuple i64 bool str str) str) (!fs !fs-ro !exec !try)
+    (let ((anchored (fx>= root-fd 0)))
+      (match (parse-confined-segs-fast root anchored raw-path)
+        ((res/Err e) (res/Err e))
+        ((res/Ok pr)
+         (let ((rroot (car pr))
+               (segs (cdr pr)))
+           (if (null segs)
+             (res/Err (cat "path refers to workspace root directory: " raw-path))
+             (let* ((pl (split-parent-leaf segs nil))
+                    (psegs (car pl))
+                    (leaf (cdr pl))
+                    (pdir (if (null psegs) rroot (cat rroot "/" (string-join psegs "/")))))
+               (if anchored
+                 (match (walk-dirfd-segs-ex root-fd t psegs create-p)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok dp) (res/Ok (vec (car dp) (cdr dp) leaf pdir))))
+                 (match (open-ws-root-fd root)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok ws-fd)
+                    (match (walk-dirfd-segs-ex ws-fd nil psegs create-p)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok dp) (res/Ok (vec (car dp) (cdr dp) leaf pdir))))))))))))))
+
+  ;; Resolve and validate a workspace path without following symlinks inside the workspace.
+  (def resolve-safe-path ((root str) (raw-path str)) -> (res/Result str str) (!fs !fs-ro !exec !try)
+    (match (parse-confined-segs root raw-path)
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr)
+       (let ((rroot (car pr))
+             (segs (cdr pr)))
+         (if (null segs)
+           (res/Ok rroot)
+           (let ((pl (split-parent-leaf segs nil)))
+             (match (open-ws-root-fd rroot)
+               ((res/Err e) (res/Err e))
+               ((res/Ok ws-fd)
+                (match (walk-dirfd-segs ws-fd (car pl) nil)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok dfd)
+                   (let* ((leaf (cdr pl))
+                          (st (safe-fstatat dfd leaf 1))
+                          (_cl (close-fd-quiet dfd)))
+                     (if (fdstat-symlink-p st)
+                       (res/Err (cat "symlink not permitted inside workspace: " raw-path))
+                       (res/Ok (cat rroot "/" (string-join segs "/")))))))))))))))
+
+  ;; ================================================================
+  ;; UTF-8 Sanitization, Bounded I/O & String Helpers
+  ;; ================================================================
+
+  ;; Replace non-UTF-8 or NUL bytes with '?' so JSONL RPC frames always stay valid UTF-8.
+  (def- sanitize-utf8-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((c (byte s i)))
+        (cond
+          ((fx= c 0) (sanitize-utf8-loop s (fx+ i 1) n (strbuf-push-byte! sb 63)))
+          ((fx< c 128) (sanitize-utf8-loop s (fx+ i 1) n (strbuf-push-byte! sb c)))
+          ((and (fx>= c 194) (fx<= c 223) (fx< (fx+ i 1) n)
+                (fx= (fxand (byte s (fx+ i 1)) 192) 128))
+           (sanitize-utf8-loop s (fx+ i 2) n (strbuf-push-str! sb (sub s i (fx+ i 2)))))
+          ((and (fx>= c 224) (fx<= c 239) (fx< (fx+ i 2) n)
+                (fx= (fxand (byte s (fx+ i 1)) 192) 128)
+                (fx= (fxand (byte s (fx+ i 2)) 192) 128))
+           (sanitize-utf8-loop s (fx+ i 3) n (strbuf-push-str! sb (sub s i (fx+ i 3)))))
+          ((and (fx>= c 240) (fx<= c 244) (fx< (fx+ i 3) n)
+                (fx= (fxand (byte s (fx+ i 1)) 192) 128)
+                (fx= (fxand (byte s (fx+ i 2)) 192) 128)
+                (fx= (fxand (byte s (fx+ i 3)) 192) 128))
+           (sanitize-utf8-loop s (fx+ i 4) n (strbuf-push-str! sb (sub s i (fx+ i 4)))))
+          (t (sanitize-utf8-loop s (fx+ i 1) n (strbuf-push-byte! sb 63)))))))
+
+  ;; Read at most max-bytes from an open fd via fd-pread without loading whole files into RAM.
+  (def- pread-bounded-loop ((fd i64) (off i64) (rem i64) (sb !strbuf)) -> (pair bool str) (!fs-ro !try)
+    (if (fx<= rem 0)
+      (cons t (strbuf-to-str sb))
+      (let* ((want (if (fx< rem 32768) rem 32768))
+             (r (xa-try (lambda () -> str (fd-pread fd want off)))))
+        (if (not (eq (at r 0) 'ok))
+          (cons nil "")
+          (let ((chunk (at r 1)))
+            (if (fx= (len chunk) 0)
+              (cons t (strbuf-to-str sb))
+              (pread-bounded-loop fd (fx+ off (len chunk)) (fx- rem (len chunk))
+                (strbuf-push-str! sb chunk))))))))
+
+  ;; Write all bytes of data to fd using fd-pwrite from offset off.
+  (def- pwrite-all-loop ((fd i64) (data str) (off i64)) -> bool (!fs !try)
+    (if (fx>= off (len data))
+      t
+      (let ((r (xa-try (lambda () -> i64 (fd-pwrite fd (sub data off (len data)) off)))))
+        (if (or (not (eq (at r 0) 'ok)) (fx<= (at r 1) 0))
+          nil
+          (pwrite-all-loop fd data (fx+ off (at r 1)))))))
+
+  ;; Truncate output s to at most max-bytes, returning (text . truncated?).
+  (def- cap-output ((s str) (max-bytes i64)) -> (pair str bool)
+    (let ((cap (if (fx<= max-bytes 0) 65536 max-bytes)))
+      (if (fx<= (len s) cap)
+        (cons s nil)
+        (cons (cat (sub s 0 cap) "\n...[truncated]") t))))
+
+  ;; Lowercase ASCII letters in s for case-insensitive grep matching.
+  (def- ascii-lower-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let* ((c (byte s i))
+             (lc (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c)))
+        (ascii-lower-loop s (fx+ i 1) n (strbuf-push-byte! sb lc)))))
+
+  ;; Convert ASCII uppercase letters to lowercase.
+  (def- ascii-lower-str ((s str)) -> str
+    (ascii-lower-loop s 0 (len s) (strbuf-new (len s))))
+
+  ;; ================================================================
+  ;; Tool 1: read (FD-confined streaming chunk reader past arbitrary offsets)
+  ;; ================================================================
+
+  ;; Process complete lines inside carry+chunk, appending formatted lines in [start-line..end-line).
+  (def- read-chunk-lines ((buf str) (pos i64) (n i64) (line-no i64) (start-line i64) (end-line i64)
+                          (max-b i64) (acc (list str)) (used i64) (hit-cap bool))
+      -> (tuple str i64 (list str) i64 bool)
+    (let ((nl (string-find buf "\n" pos)))
+      (if (fx< nl 0)
+        (vec (sub buf pos n) line-no acc used hit-cap)
+        (let* ((ln (sub buf pos nl))
+               (in-range (and (fx>= line-no start-line) (fx< line-no end-line))))
+          (if (not in-range)
+            (read-chunk-lines buf (fx+ nl 1) n (fx+ line-no 1) start-line end-line max-b acc used hit-cap)
+            (let* ((fmt (cat (str line-no) ": " (sanitize-utf8-loop ln 0 (len ln) (strbuf-new (len ln))) "\n"))
+                   (need (len fmt)))
+              (if (fx> (fx+ used need) max-b)
+                (vec "" (fx+ line-no 1) acc used t)
+                (read-chunk-lines buf (fx+ nl 1) n (fx+ line-no 1) start-line end-line max-b
+                  (cons fmt acc) (fx+ used need) hit-cap))))))))
+
+  ;; Stream 64 KiB chunks from fd via fd-pread until end-line, EOF, byte cap, or 64 MiB scan cap.
+  ;; Skips arbitrarily long (> 256 KiB) lines cleanly without halting reads of later requested offsets.
+  (def- stream-read-fd ((fd i64) (off i64) (scan-cap i64) (carry str) (skip-long bool) (line-no i64)
+                        (start-line i64) (end-line i64) (max-b i64) (acc (list str)) (used i64) (any-trunc bool))
+      -> (tuple str bool bool) (!fs-ro !try)
+    (cond
+      ((fx>= line-no end-line) (vec (string-join (reverse acc) "") any-trunc nil))
+      ((fx>= off scan-cap) (vec (string-join (reverse acc) "") t t))
+      (t
+       (let ((r (xa-try (lambda () -> str (fd-pread fd 65536 off)))))
+         (if (not (eq (at r 0) 'ok))
+           (vec (string-join (reverse acc) "") any-trunc nil)
+           (let ((chunk (at r 1)))
+             (cond
+               ((fx= (len chunk) 0)
+                (if (and (not skip-long) (fx> (len carry) 0) (fx>= line-no start-line) (fx< line-no end-line))
+                  (let* ((fmt (cat (str line-no) ": "
+                                (sanitize-utf8-loop carry 0 (len carry) (strbuf-new (len carry)))))
+                         (room (fx- max-b used)))
+                    (if (fx> (len fmt) room)
+                      (vec (string-join (reverse (if (fx> room 0) (cons (sub fmt 0 room) acc) acc)) "") t nil)
+                      (vec (string-join (reverse (cons fmt acc)) "") any-trunc nil)))
+                  (vec (string-join (reverse acc) "") any-trunc nil)))
+               (skip-long
+                (let ((nl (string-find chunk "\n" 0)))
+                  (if (fx< nl 0)
+                    (stream-read-fd fd (fx+ off (len chunk)) scan-cap "" t line-no
+                      start-line end-line max-b acc used any-trunc)
+                    (let* ((rest (sub chunk (fx+ nl 1) (len chunk)))
+                           (st (read-chunk-lines rest 0 (len rest) (fx+ line-no 1)
+                                 start-line end-line max-b acc used nil)))
+                      (if (at st 4)
+                        (vec (string-join (reverse (at st 2)) "") t nil)
+                        (stream-read-fd fd (fx+ off (len chunk)) scan-cap (at st 0) nil (at st 1)
+                          start-line end-line max-b (at st 2) (at st 3) any-trunc))))))
+               (t
+                (let* ((joined (if (fx= (len carry) 0) chunk (cat carry chunk)))
+                       (st (read-chunk-lines joined 0 (len joined) line-no start-line end-line max-b acc used nil))
+                       (carry2 (at st 0))
+                       (ln2 (at st 1))
+                       (acc2 (at st 2))
+                       (used2 (at st 3))
+                       (hit-cap (at st 4)))
+                  (cond
+                    (hit-cap (vec (string-join (reverse acc2) "") t nil))
+                    ((fx> (len carry2) 262144)
+                     ;; Long line (> 256 KiB): skip remainder to next newline; emit snippet only if in range!
+                     (if (and (fx>= ln2 start-line) (fx< ln2 end-line))
+                       (let* ((snip (sanitize-utf8-loop (sub carry2 0 4096) 0 4096 (strbuf-new 4096)))
+                              (fmt (cat (str ln2) ": " snip "...[long line truncated]\n"))
+                              (room (fx- max-b used2)))
+                         (if (fx> (len fmt) room)
+                           (vec (string-join (reverse (if (fx> room 0) (cons (sub fmt 0 room) acc2) acc2)) "") t nil)
+                           (stream-read-fd fd (fx+ off (len chunk)) scan-cap "" t ln2
+                             start-line end-line max-b (cons fmt acc2) (fx+ used2 (len fmt)) t)))
+                       (stream-read-fd fd (fx+ off (len chunk)) scan-cap "" t ln2
+                         start-line end-line max-b acc2 used2 any-trunc)))
+                    (t
+                     (stream-read-fd fd (fx+ off (len chunk)) scan-cap carry2 nil ln2
+                       start-line end-line max-b acc2 used2 any-trunc))))))))))))
+
+  ;; Read lines [offset .. offset+limit) from a regular workspace file using optional pinned root-fd.
+  (def- tool-read-pinned ((root-fd i64) (root str) (raw-path str) (offset i64) (limit i64) (max-bytes i64))
+      -> ToolResult (!fs !fs-ro !exec !try)
+    (match (open-parent-dirfd-ex root-fd root raw-path nil)
+      ((res/Err e) (make-toolresult "" nil e nil))
+      ((res/Ok tv)
+       (let* ((dfd (at tv 0))
+              (close-d (at tv 1))
+              (leaf (at tv 2))
+              (fd-r (xa-try (lambda () -> i64 (fd-openat dfd leaf 448 0))))
+              (_cld (if close-d (close-fd-quiet dfd) t)))
+         (if (or (not (eq (at fd-r 0) 'ok)) (fx< (at fd-r 1) 0))
+           (make-toolresult "" nil (cat "cannot open regular file (missing, dir, or symlink): " raw-path) nil)
+           (let* ((fd (at fd-r 1))
+                  (start (if (fx< offset 1) 1 offset))
+                  (lim (cond ((fx<= limit 0) 400) ((fx> limit 2000) 2000) (t limit)))
+                  (cap (if (fx<= max-bytes 0) 65536 max-bytes))
+                  (st (stream-read-fd fd 0 67108864 "" nil 1 start (fx+ start lim) cap nil 0 nil))
+                  (_clf (close-fd-quiet fd))
+                  (body0 (at st 0))
+                  (trunc (at st 1))
+                  (scan-trunc (at st 2))
+                  (body (if trunc
+                          (cat body0 (if scan-trunc "\n...[truncated: 64 MiB scan limit]" "\n...[truncated]"))
+                          body0)))
+             (make-toolresult "" t body trunc)))))))
+
+  ;; Read lines [offset .. offset+limit) from a regular workspace file via FD-confined openat.
+  (def tool-read ((root str) (raw-path str) (offset i64) (limit i64) (max-bytes i64))
+      -> ToolResult (!fs !fs-ro !exec !try)
+    (tool-read-pinned -1 root raw-path offset limit max-bytes))
+
+  ;; ================================================================
+  ;; Tool 2 & 3: FD-Confined Atomic Mode-Preserving write & edit
+  ;; ================================================================
+
+  ;; Format a stat vector's (dev, ino) pair as "dev:ino" for kernel-inode identity verification.
+  (def- stat-dev-ino-str ((st (vec i64))) -> str
+    (cat (str (at st 0)) ":" (str (at st 1))))
+
+  ;; Restore exact mode bits (e.g. 0775 masked by umask) directly on open fd via fd-fchmod;
+  ;; never reopens any mutable pathname and works regardless of process umask.
+  (def- restore-exact-mode-if-masked ((fd i64) (perm i64)) -> bool (!fs !fs-ro !try)
+    (let ((fst (safe-fstat fd)))
+      (cond
+        ((not (vecp fst)) nil)
+        ((fx= (fxand (at fst 3) 511) perm) t)
+        (t
+         (let* ((r (xa-try (lambda () -> i64 (fd-fchmod fd perm))))
+                (fst2 (safe-fstat fd)))
+           (and (eq (at r 0) 'ok) (fx= (at r 1) 0)
+                (vecp fst2) (fx= (fxand (at fst2 3) 511) perm)))))))
+
+  ;; Atomically write content to leaf inside pinned directory dfd via O_CREAT|O_EXCL|O_NOFOLLOW
+  ;; temp file + fd-fchmod exact-mode restore + fsync + fd-renameat2, refusing symlinks/non-regular targets.
+  (def- atomic-write-in-dirfd ((dfd i64) (leaf str) (content str))
+      -> (res/Result i64 str) (!fs !fs-ro !try)
+    (let ((old-st (safe-fstatat dfd leaf 1)))
+      (cond
+        ((and (not (equal old-st -2)) (not (fdstat-reg-p old-st)))
+         (res/Err (cat "refusing to overwrite symlink or non-regular file: " leaf)))
+        (t
+         (let* ((perm (if (vecp old-st) (fxand (at old-st 3) 511) 384))
+                (tmp (cat ".ah-tmp-" (sh/rand-hex 8)))
+                (fd (safe-openat dfd tmp 77 perm)))
+           (if (fx< fd 0)
+             (res/Err (cat "failed to create temp file for atomic write: " leaf))
+             (let* ((wrote (pwrite-all-loop fd content 0))
+                    (mode-ok (if wrote (restore-exact-mode-if-masked fd perm) nil))
+                    (synced (if mode-ok
+                              (match (res/from-try (xa-try (lambda () -> i64 (fd-fsync fd))))
+                                ((res/Ok v) (fx= v 0))
+                                ((res/Err _) nil))
+                              nil))
+                    (_clf (close-fd-quiet fd))
+                    (old2-st (safe-fstatat dfd leaf 1))
+                    (still-ok (or (equal old2-st -2) (fdstat-reg-p old2-st))))
+               (if (not (and wrote mode-ok synced still-ok))
+                 (let ((_u (xa-try (lambda () -> i64 (fd-unlinkat dfd tmp 0)))))
+                   (res/Err (cat "atomic write aborted for: " leaf)))
+                 (let ((rn-ok (match (res/from-try (xa-try (lambda () -> i64 (fd-renameat2 dfd tmp dfd leaf 0))))
+                                ((res/Ok v) (fx= v 0))
+                                ((res/Err _) nil))))
+                   (if (not rn-ok)
+                     (let ((_u (xa-try (lambda () -> i64 (fd-unlinkat dfd tmp 0)))))
+                       (res/Err (cat "failed atomic rename for: " leaf)))
+                     (let ((_ds (xa-try (lambda () -> i64 (fd-fsync dfd)))))
+                       (res/Ok (len content)))))))))))))
+
+  ;; Create or atomically overwrite a file using optional pinned root-fd (preserves exact mode; 0600 new).
+  (def- tool-write-pinned ((root-fd i64) (root str) (raw-path str) (content str))
+      -> ToolResult (!fs !fs-ro !exec !try)
+    (match (open-parent-dirfd-ex root-fd root raw-path t)
+      ((res/Err e) (make-toolresult "" nil e nil))
+      ((res/Ok tv)
+       (let* ((dfd (at tv 0))
+              (close-d (at tv 1))
+              (leaf (at tv 2))
+              (pdir (at tv 3))
+              (wr (atomic-write-in-dirfd dfd leaf content))
+              (_cld (if close-d (close-fd-quiet dfd) t)))
+         (match wr
+           ((res/Err e) (make-toolresult "" nil e nil))
+           ((res/Ok n) (make-toolresult "" t (cat "wrote " (str n) " bytes to " raw-path) nil)))))))
+
+  ;; Create or atomically overwrite a file inside workspace (preserves exact mode; 0600 new).
+  (def tool-write ((root str) (raw-path str) (content str)) -> ToolResult (!fs !fs-ro !exec !try)
+    (tool-write-pinned -1 root raw-path content))
+
+  ;; Count occurrences of needle in hay advancing by 1 byte so overlapping matches are detected.
+  (def- count-substr-loop ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+    (if (fx= (len needle) 0)
+      0
+      (let ((idx (string-find hay needle pos)))
+        (if (fx< idx 0) acc (count-substr-loop hay needle (fx+ idx 1) (fx+ acc 1))))))
+
+  ;; Replace one exact unique occurrence of old-text with new-text using optional pinned root-fd.
+  (def- tool-edit-pinned ((root-fd i64) (root str) (raw-path str) (old-text str) (new-text str))
+      -> ToolResult (!fs !fs-ro !exec !try)
+    (if (fx= (len old-text) 0)
+      (make-toolresult "" nil "old_text must be non-empty" nil)
+      (match (open-parent-dirfd-ex root-fd root raw-path nil)
+        ((res/Err e) (make-toolresult "" nil e nil))
+        ((res/Ok tv)
+         (let* ((dfd (at tv 0))
+                (close-d (at tv 1))
+                (leaf (at tv 2))
+                (fd (safe-openat dfd leaf 448 0)))
+           (if (fx< fd 0)
+             (let ((_cld (if close-d (close-fd-quiet dfd) t)))
+               (make-toolresult "" nil (cat "cannot open regular file for edit: " raw-path) nil))
+             (let* ((fst (safe-fstat fd))
+                    (fsize (if (vecp fst) (at fst 4) -1)))
+               (cond
+                 ((or (fx< fsize 0) (fx> fsize 4194304))
+                  (let ((_c1 (close-fd-quiet fd)) (_c2 (if close-d (close-fd-quiet dfd) t)))
+                    (make-toolresult "" nil "file exceeds 4 MiB edit limit" nil)))
+                 (t
+                  (let* ((pr2 (pread-bounded-loop fd 0 (fx+ fsize 1) (strbuf-new (if (fx< fsize 65536) fsize 65536))))
+                         (_c1 (close-fd-quiet fd)))
+                    (if (not (car pr2))
+                      (let ((_c2 (if close-d (close-fd-quiet dfd) t)))
+                        (make-toolresult "" nil (cat "failed to read file: " raw-path) nil))
+                      (let* ((raw (cdr pr2))
+                             (hits (count-substr-loop raw old-text 0 0)))
+                        (cond
+                          ((fx= hits 0)
+                           (let ((_c2 (if close-d (close-fd-quiet dfd) t)))
+                             (make-toolresult "" nil "old_text not found in file" nil)))
+                          ((fx> hits 1)
+                           (let ((_c2 (if close-d (close-fd-quiet dfd) t)))
+                             (make-toolresult "" nil (cat "old_text is not unique (" (str hits) " occurrences)") nil)))
+                          (t
+                           (let* ((idx (string-find raw old-text 0))
+                                  (updated (cat (sub raw 0 idx) new-text (sub raw (fx+ idx (len old-text)) (len raw))))
+                                  (wr (atomic-write-in-dirfd dfd leaf updated))
+                                  (_c2 (if close-d (close-fd-quiet dfd) t)))
+                             (match wr
+                               ((res/Err e) (make-toolresult "" nil e nil))
+                               ((res/Ok n)
+                                (make-toolresult "" t (cat "edited " raw-path " (" (str n) " bytes)") nil))))))))))))))))))
+
+  ;; Replace one exact unique occurrence of old-text with new-text atomically via pinned dirfd.
+  (def tool-edit ((root str) (raw-path str) (old-text str) (new-text str))
+      -> ToolResult (!fs !fs-ro !exec !try)
+    (tool-edit-pinned -1 root raw-path old-text new-text))
+
+  ;; ================================================================
+  ;; Tool 4: bash (Allowlist Env, Setsid PGID, Abortable & Bounded File Capture)
+  ;; ================================================================
+
+  ;; Parse decimal digits in s[i..end) strictly, returning -1 on any non-digit.
+  (def- parse-dec-loop ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end)
+      acc
+      (let ((c (byte s i)))
+        (if (and (fx>= c 48) (fx<= c 57))
+          (parse-dec-loop s (fx+ i 1) end (fx+ (fx* acc 10) (fx- c 48)))
+          -1))))
+
+  ;; Parse positive integer PID/PGID from a trimmed line, returning 0 if invalid.
+  (def- parse-pos-pid ((s str)) -> i64
+    (let* ((n (len s))
+           (end (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 13)) (fx- n 1) n)))
+      (if (or (fx<= end 0) (fx> end 12))
+        0
+        (let ((v (parse-dec-loop s 0 end 0)))
+          (if (fx> v 1) v 0)))))
+
+  ;; Parse non-negative exit code from a small text file, returning fallback on failure.
+  (def- parse-rc-str ((s str) (fallback i64)) -> i64
+    (let* ((nl (string-find s "\n" 0))
+           (raw (if (fx>= nl 0) (sub s 0 nl) s))
+           (n (len raw))
+           (end (if (and (fx> n 0) (fx= (byte raw (fx- n 1)) 13)) (fx- n 1) n)))
+      (if (or (fx<= end 0) (fx> end 6))
+        fallback
+        (let ((v (parse-dec-loop raw 0 end 0)))
+          (if (fx>= v 0) v fallback)))))
+
+  ;; Send SIGTERM only to an entire process group when pgid > 1 (used to release bg pipe holders while
+  ;; keeping the SIGTERM-ignoring capture writer alive to finish flushing output and emit CAPEOF).
+  (def- kill-pgrp-term! ((pgid i64)) -> bool (!fs-ro !exec !try)
+    (if (fx<= pgid 1)
+      t
+      (let* ((kill-bin (resolve-sys-exe (list "/usr/bin/kill" "/bin/kill")))
+             (neg (cat "-" (str pgid)))
+             (_1 (xa-try (lambda () -> (tuple i64 str str) (sh/exec-cmd (list kill-bin "-TERM" "--" neg) "")))))
+        t)))
+
+  ;; Kill an entire process group cleanly (TERM then KILL) via absolute kill binary when pgid > 1.
+  (def kill-pgrp! ((pgid i64)) -> bool (!fs-ro !exec !try)
+    (if (fx<= pgid 1)
+      t
+      (let* ((kill-bin (resolve-sys-exe (list "/usr/bin/kill" "/bin/kill")))
+             (neg (cat "-" (str pgid)))
+             (_1 (xa-try (lambda () -> (tuple i64 str str) (sh/exec-cmd (list kill-bin "-TERM" "--" neg) ""))))
+             (_2 (xa-try (lambda () -> (tuple i64 str str) (sh/exec-cmd (list kill-bin "-KILL" "--" neg) "")))))
+        t)))
+
+  ;; Create a private 0600 temp file under /tmp via O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW (77).
+  (def- make-private-tmp ((prefix str)) -> (? str) (!fs !try)
+    (let* ((p (cat "/tmp/" prefix "-" (sh/rand-hex 8)))
+           (r (xa-try (lambda () -> i64 (fd-open p 77 384)))))
+      (if (or (not (eq (at r 0) 'ok)) (fx< (at r 1) 0))
+        nil
+        (let ((_cl (close-fd-quiet (at r 1)))) p))))
+
+  ;; Unlink a temp file silently.
+  (def- unlink-quiet ((p str)) -> bool (!fs !try)
+    (let ((_ (xa-try (lambda () -> i64 (fd-unlinkat -100 p 0))))) t))
+
+  ;; Read up to max-bytes from file path via fd-pread and return (sanitized-text . truncated?).
+  (def- read-bounded-tmp ((p str) (max-bytes i64)) -> (pair str bool) (!fs !fs-ro !try)
+    (let ((r (xa-try (lambda () -> i64 (fd-open p 448 0)))))
+      (if (or (not (eq (at r 0) 'ok)) (fx< (at r 1) 0))
+        (cons "" nil)
+        (let* ((fd (at r 1))
+               (cap (if (fx<= max-bytes 0) 65536 max-bytes))
+               (pr (pread-bounded-loop fd 0 (fx+ cap 1) (strbuf-new (if (fx< cap 65536) cap 65536))))
+               (_cl (close-fd-quiet fd))
+               (raw (if (car pr) (cdr pr) ""))
+               (trunc (fx> (len raw) cap))
+               (body (if trunc (sub raw 0 cap) raw)))
+          (cons (sanitize-utf8-loop body 0 (len body) (strbuf-new (len body))) trunc)))))
+
+  ;; Read one line from subprocess ph with a deadline using an isolated waiter actor.
+  (def- proc-read-line-deadline ((ph i64) (ms i64)) -> (tuple sym str) (!io !exec !actors !try)
+    (if (fx<= ms 0)
+      (vec 'timeout "")
+      (let* ((caller (self))
+             (cref (sys-time-ns)))
+        (spawn
+          (lambda () -> bool
+            (let* ((wme (self))
+                   (wref (sys-time-ns))
+                   (rd (spawn (lambda () -> bool
+                                (let ((r (xa-try (lambda () -> (? str) (proc-read-line ph)))))
+                                  (send wme (vec 'bash-line wref r))
+                                  t))
+                         nil))
+                   (ans (recv-match
+                          ((vec 'bash-line r v) :when (fx= r wref)
+                           (if (not (eq (at v 0) 'ok))
+                             (vec 'err "proc-read-line failed")
+                             (let ((ln (at v 1)))
+                               (if (null ln) (vec 'eof "") (vec 'line ln)))))
+                          ((:after ms)
+                           (let ((_k (xa-try (lambda () -> bool (sup/exit-actor rd 'kill)))))
+                             (vec 'timeout ""))))))
+              (send caller (vec 'bash-rd-ans cref ans))
+              t))
+          nil)
+        (recv-match ((vec 'bash-rd-ans r v) :when (fx= r cref) v)))))
+
+  ;; Wait for subprocess handle ph with a bounded deadline, returning (vec 'ok rc) | (vec 'timeout 0) | (vec 'err 0).
+  (def- proc-wait-typed ((ph i64) (ms i64)) -> (tuple sym i64) (!io !exec !actors !try)
+    (let* ((caller (self))
+           (cref (sys-time-ns)))
+      (spawn
+        (lambda () -> bool
+          (let* ((wme (self))
+                 (wref (sys-time-ns))
+                 (wt (spawn (lambda () -> bool
+                              (let ((r (xa-try (lambda () -> i64 (proc-wait ph)))))
+                                (send wme (vec 'bash-wait wref r))
+                                t))
+                       nil))
+                 (res (recv-match
+                        ((vec 'bash-wait r v) :when (fx= r wref)
+                         (if (eq (at v 0) 'ok) (vec 'ok (at v 1)) (vec 'err 0)))
+                        ((:after ms)
+                         (let ((_k (xa-try (lambda () -> bool (sup/exit-actor wt 'kill)))))
+                           (vec 'timeout 0))))))
+            (send caller (vec 'bash-wt-ans cref res))
+            t))
+        nil)
+      (recv-match ((vec 'bash-wt-ans r v) :when (fx= r cref) v))))
+
+  ;; Check current byte size of temp file p via fd-fstatat, returning 0 on error.
+  (def- tmp-file-size ((p str)) -> i64 (!fs-ro !try)
+    (let ((st (safe-fstatat -100 p 1)))
+      (if (vecp st) (at st 4) 0)))
+
+  ;; Poll running bash wrapper via one background EOF/DONE reader actor, checking abort,
+  ;; deadline, and hard 4 MiB output kill cap every 25 ms; returns 'done/'aborted/'timeout/'outcap.
+  (def- (wait-bash-done !e) ((done-ch-ref i64) (dl-ns i64) (out-path str) (hard-cap i64)
+                             (abort-check (fn () bool !e))) -> sym (!io !fs-ro !actors !try !e)
+    (cond
+      ((abort-check) 'aborted)
+      ((fx>= (sys-time-ns) dl-ns) 'timeout)
+      ((fx> (tmp-file-size out-path) hard-cap) 'outcap)
+      (t
+       (recv-match
+         ((vec 'bash-done r _ _) :when (fx= r done-ch-ref) 'done)
+         ((:after 25) (wait-bash-done done-ch-ref dl-ns out-path hard-cap abort-check))))))
+
+  ;; Drain control pipe FD 3: notify bash-done on DONE, track CAPEOF, and send (bash-eof ref clean-eof saw-capeof).
+  (def- bash-ctrl-read-loop ((ph i64) (me (pid (tuple sym i64 bool bool))) (dref i64)
+                             (sent-done bool) (saw-cap bool))
+      -> bool (!io !exec !actors !try)
+    (let ((r (xa-try (lambda () -> (? str) (proc-read-line ph)))))
+      (if (not (eq (at r 0) 'ok))
+        (progn (send me (vec 'bash-eof dref nil saw-cap)) t)
+        (let ((ln (at r 1)))
+          (cond
+            ((or (null ln) (equal ln ""))
+             (if (not sent-done) (send me (vec 'bash-done dref t nil)) t)
+             (send me (vec 'bash-eof dref t saw-cap))
+             t)
+            ((and (not sent-done) (equal ln "DONE"))
+             (send me (vec 'bash-done dref t nil))
+             (bash-ctrl-read-loop ph me dref t saw-cap))
+            ((equal ln "CAPEOF")
+             (bash-ctrl-read-loop ph me dref sent-done t))
+            (t (bash-ctrl-read-loop ph me dref sent-done saw-cap)))))))
+
+  ;; Execute a shell command verified against root-fd's kernel (dev, ino) (immune to Yama ptrace_scope=1),
+  ;; passing dir/root-id as argv (newline-safe) and requiring confirmed capture completion & typed reap.
+  (def- (tool-bash-impl !e1 !e2) ((root-fd i64) (root str) (cmd str) (timeout-s i64) (max-bytes i64)
+                                  (exclude-env (list str))
+                                  (on-pgid (fn (i64) bool !e1)) (abort-check (fn () bool !e2)))
+      -> ToolResult (!io !fs !fs-ro !exec !actors !try !e1 !e2)
+    (let* ((root-st (if (fx>= root-fd 0) (safe-fstat root-fd) nil))
+           (root-id (if (vecp root-st) (stat-dev-ino-str root-st) "")))
+      (cond
+        ((fx= (len cmd) 0) (make-toolresult "" nil "command must be non-empty" nil))
+        ((and (fx>= root-fd 0) (or (not (vecp root-st)) (fx= (len root-id) 0)))
+         (make-toolresult "" nil "pinned workspace root-fd identity failed; refusing unanchored bash" nil))
+        ((and (fx< root-fd 0) (not (stat-dir-p (safe-stat root))))
+         (make-toolresult "" nil (cat "workspace directory missing: " root) nil))
+        (t
+         (let* ((secs (cond ((fx<= timeout-s 0) 30) ((fx> timeout-s 300) 300) (t timeout-s)))
+                (cap (if (fx<= max-bytes 0) 65536 max-bytes))
+                (hard-cap
+                  (let ((h (fx* cap 64)))
+                    (cond
+                      ((fx< h 262144) 262144)
+                      ((fx> h 8388608) 8388608)
+                      (t h))))
+                (real-root (safe-realpath root))
+                (dir (if (null real-root) root real-root))
+                (pinned-flag (if (fx>= root-fd 0) "1" "0"))
+                (out-file (make-private-tmp "ah-bout"))
+                (rc-file (make-private-tmp "ah-brc")))
+           (if (or (null out-file) (null rc-file))
+             (let ((_1 (if (null out-file) t (unlink-quiet out-file)))
+                   (_2 (if (null rc-file) t (unlink-quiet rc-file))))
+               (make-toolresult "" nil "failed to allocate temporary bash capture files" nil))
+             (let* ((head-bin (resolve-sys-exe (list "/usr/bin/head" "/bin/head")))
+                    (stat-bin (resolve-sys-exe (list "/usr/bin/stat" "/bin/stat" "stat")))
+                    (cap-cmd (if (sh/exists-p "/usr/bin/stdbuf")
+                               (cat "/usr/bin/stdbuf -o0 " head-bin)
+                               head-bin))
+                    ;; $1=cmd, $2=WD (newline-safe argv!), $3=RID, $4=stat-bin, $5=pinned("1"/"0").
+                    ;; Stdin carries only internal mktemp paths OF/RF and numeric LIM.
+                    ;; Native proc-spawn-pgrp establishes PGID == child PID in the kernel before exec.
+                    ;; Outer shell + capture writer ignore SIGTERM so a post-DONE SIGTERM releases any
+                    ;; bg grandchildren holding the pipe while head finishes flushing and emits CAPEOF.
+                    (script (cat "trap '' TERM; exec 3>&1; IFS= read -r OF; IFS= read -r RF; IFS= read -r LIM; "
+                              "echo \"$$\" >&3; "
+                              "cd -P -- \"$2\" || { printf '126\\n' >\"$RF\"; echo DONE >&3; echo CAPEOF >&3; exit 126; }; "
+                              "if [ \"$5\" = \"1\" ]; then "
+                              "CUR=$(\"$4\" -c '%d:%i' . 2>/dev/null || \"$4\" -f '%d:%i' . 2>/dev/null); "
+                              "{ [ -n \"$3\" ] && [ \"$CUR\" = \"$3\" ]; } || { printf '126\\n' >\"$RF\"; echo DONE >&3; echo CAPEOF >&3; exit 126; }; fi; "
+                              "{ trap - TERM; /bin/sh -c \"$1\" </dev/null 3>&- 2>&1; printf '%d\\n' \"$?\" >\"$RF\"; echo DONE >&3; } | "
+                              "{ " cap-cmd " -c \"$LIM\" >\"$OF\" 3>&- && echo CAPEOF >&3; }"))
+                    (argv (build-clean-env-argv-ex dir nil exclude-env
+                            (list "/bin/sh" "-c" script "_" cmd dir root-id stat-bin pinned-flag)))
+                    (sp (xa-try (lambda () -> i64 (proc-spawn-pgrp argv)))))
+               (if (not (eq (at sp 0) 'ok))
+                 (let ((_1 (unlink-quiet out-file)) (_2 (unlink-quiet rc-file)))
+                   (make-toolresult "" nil (cat "failed to spawn bash: " (str (at sp 1))) nil))
+                 (let* ((ph (at sp 1))
+                        (cfg-in (cat out-file "\n" rc-file "\n" (str (fx+ hard-cap 1)) "\n"))
+                        (_w-in (xa-try (lambda () -> bool (proc-write ph cfg-in))))
+                        (_cl-in (xa-try (lambda () -> bool (proc-write ph nil))))
+                        (dl-ns (fx+ (sys-time-ns) (fx* secs 1000000000)))
+                        (hdr-r (proc-read-line-deadline ph (if (fx< secs 2) (fx* secs 1000) 2000)))
+                        (pgid (if (eq (at hdr-r 0) 'line) (parse-pos-pid (at hdr-r 1)) 0))
+                        (_reg (if (fx> pgid 1) (on-pgid pgid) t))
+                        (me (self))
+                        (dref (sys-time-ns))
+                        (rdr (spawn
+                               (lambda () -> bool
+                                 (bash-ctrl-read-loop ph me dref nil nil))
+                               nil))
+                        (status0 (if (eq (at hdr-r 0) 'timeout)
+                                   'timeout
+                                   (wait-bash-done dref dl-ns out-file hard-cap abort-check)))
+                        ;; Normal path: wait up to 250 ms for capture writer to emit CAPEOF & close FD 3.
+                        ;; If a bg child still holds the pipe, send SIGTERM (capture writer ignores TERM)
+                        ;; and give 500 ms for full flush + CAPEOF before hard SIGKILL.
+                        (early-st (if (eq status0 'done)
+                                    (recv-match
+                                      ((vec 'bash-eof r clean saw-cap) :when (fx= r dref)
+                                       (if (and clean saw-cap) 'ok-cap 'early-fail))
+                                      ((:after 250) 'still-open))
+                                    'still-open))
+                        (term-st (if (and (eq status0 'done) (eq early-st 'still-open))
+                                   (let ((_tm (kill-pgrp-term! pgid)))
+                                     (recv-match
+                                       ((vec 'bash-eof r clean saw-cap) :when (fx= r dref)
+                                        (if (and clean saw-cap) 'ok-cap 'early-fail))
+                                       ((:after 500) 'still-open)))
+                                   early-st))
+                        (_kill-h (xa-try (lambda () -> bool (proc-kill-pgrp ph))))
+                        (_kill (kill-pgrp! pgid))
+                        (_clr (if (fx> pgid 1) (on-pgid 0) t))
+                        (wres (proc-wait-typed ph 1000))
+                        ;; For normal exit ('done), ALWAYS require confirmed CAPEOF (never accept
+                        ;; incomplete capture as exit_code=0 success); non-'done paths fail regardless.
+                        (eof-ok (cond
+                                  ((eq term-st 'ok-cap) t)
+                                  ((eq term-st 'early-fail) nil)
+                                  (t (recv-match
+                                       ((vec 'bash-eof r clean saw-cap) :when (fx= r dref)
+                                        (if (eq status0 'done) (and clean saw-cap) clean))
+                                       ((:after 500) nil)))))
+                        (_krdr (xa-try (lambda () -> bool (sup/exit-actor rdr 'kill))))
+                        (reaped-ok (and (eq (at wres 0) 'ok) eof-ok))
+                        (wrc (at wres 1)))
+                   (if (not reaped-ok)
+                     (let ((_u1 (unlink-quiet out-file)) (_u2 (unlink-quiet rc-file)))
+                       (make-toolresult "" nil "bash cleanup error: failed to confirm capture writer exit and reap" nil))
+                     (let* ((status (if (and (eq status0 'done) (fx> (tmp-file-size out-file) hard-cap))
+                                      'outcap
+                                      status0))
+                            (rc-txt (car (read-bounded-tmp rc-file 32)))
+                            (out-pr (read-bounded-tmp out-file cap))
+                            (_u1 (unlink-quiet out-file))
+                            (_u2 (unlink-quiet rc-file))
+                            (text (car out-pr))
+                            (trunc (or (cdr out-pr) (eq status 'outcap)))
+                            (rc (cond
+                                  ((eq status 'timeout) 124)
+                                  ((eq status 'aborted) 130)
+                                  ((eq status 'outcap) 141)
+                                  (t (parse-rc-str rc-txt wrc))))
+                            (note (cond
+                                    ((eq status 'timeout) " (timed out)")
+                                    ((eq status 'aborted) " (aborted)")
+                                    ((eq status 'outcap) (cat " (killed: output exceeded " (str hard-cap) " byte cap)"))
+                                    (t "")))
+                            (ok (and (eq status 'done) (fx= rc 0)))
+                            (body (cat "exit_code=" (str rc) note "\n" text
+                                    (if trunc "\n...[truncated]" ""))))
+                       (make-toolresult "" ok body trunc))))))))))))
+
+  ;; Execute a shell command inside workspace with explicit env allowlist, setsid PGID tracking,
+  ;; cooperative abort, hard wall-clock deadline, and writer-enforced output cap.
+  (def (tool-bash-ex !e1 !e2) ((root str) (cmd str) (timeout-s i64) (max-bytes i64)
+                               (on-pgid (fn (i64) bool !e1)) (abort-check (fn () bool !e2)))
+      -> ToolResult (!io !fs !fs-ro !exec !actors !try !e1 !e2)
+    (tool-bash-impl -1 root cmd timeout-s max-bytes nil on-pgid abort-check))
+
+  ;; Execute a shell command inside workspace using default no-op abort/PGID hooks.
+  (def tool-bash ((root str) (cmd str) (timeout-s i64) (max-bytes i64))
+      -> ToolResult (!io !fs !fs-ro !exec !actors !try)
+    (tool-bash-ex root cmd timeout-s max-bytes
+      (lambda ((_p i64)) -> bool t)
+      (lambda () -> bool nil)))
+
+  ;; ================================================================
+  ;; Tool 5 & 6: FD-Confined Tree Walker, Streaming grep & O(P*S) DP Glob find
+  ;; ================================================================
+
+  ;; Skip heavy/hidden build or VCS directories during workspace traversal.
+  (def- skip-dir-name-p ((name str)) -> bool
+    (or (equal name ".") (equal name "..") (equal name ".git")
+        (equal name "node_modules") (equal name "build") (equal name "target")
+        (equal name "__pycache__") (equal name ".hg") (equal name ".sl")))
+
+  ;; Join relative prefix and child entry name without leading "./".
+  (def- join-rel ((rel str) (name str)) -> str
+    (if (fx= (len rel) 0) name (cat rel "/" name)))
+
+  ;; Walk a pinned directory fd via fd-readdir + fd-fstatat(NOFOLLOW) + fd-openat(O_DIRECTORY|O_NOFOLLOW),
+  ;; collecting clean relative paths without pathname TOCTOU races.
+  (def- walk-fd-entries ((dfd i64) (rel str) (depth i64) (es (list str))
+                         (max-files i64) (max-dirs i64) (dirs-seen i64) (acc (list str)) (trunc bool))
+      -> (tuple (list str) i64 bool) (!fs !fs-ro !try)
+    (cond
+      ((null es) (vec acc dirs-seen trunc))
+      ((fx>= (len acc) max-files) (vec acc dirs-seen t))
+      (t
+       (let ((name (car es)))
+         (if (skip-dir-name-p name)
+           (walk-fd-entries dfd rel depth (cdr es) max-files max-dirs dirs-seen acc trunc)
+           (let* ((st (safe-fstatat dfd name 1))
+                  (crel (join-rel rel name)))
+             (cond
+               ((or (not (vecp st)) (fdstat-symlink-p st))
+                (walk-fd-entries dfd rel depth (cdr es) max-files max-dirs dirs-seen acc trunc))
+               ((fdstat-reg-p st)
+                (walk-fd-entries dfd rel depth (cdr es) max-files max-dirs dirs-seen (cons crel acc) trunc))
+               ((fdstat-dir-p st)
+                (if (or (fx>= depth 16) (fx>= dirs-seen max-dirs))
+                  (walk-fd-entries dfd rel depth (cdr es) max-files max-dirs dirs-seen acc t)
+                  (let ((sfd (safe-openat dfd name 576 0)))
+                    (if (fx< sfd 0)
+                      (walk-fd-entries dfd rel depth (cdr es) max-files max-dirs (fx+ dirs-seen 1) acc trunc)
+                      (let* ((sub-res (walk-fd-entries sfd crel (fx+ depth 1) (safe-fd-readdir sfd)
+                                        max-files max-dirs (fx+ dirs-seen 1) acc trunc))
+                             (_cls (close-fd-quiet sfd)))
+                        (walk-fd-entries dfd rel depth (cdr es) max-files max-dirs
+                          (at sub-res 1) (at sub-res 0) (at sub-res 2)))))))
+               (t (walk-fd-entries dfd rel depth (cdr es) max-files max-dirs dirs-seen acc trunc)))))))))
+
+  ;; Walk files starting at optional sub-path using pre-pinned root-fd (when >= 0) or fresh open.
+  (def- walk-confined-files-ex ((root-fd i64) (root str) (sub-path str))
+      -> (res/Result (pair (list str) bool) str) (!fs !fs-ro !exec !try)
+    (let ((raw (if (fx= (len sub-path) 0) "." sub-path))
+          (anchored (fx>= root-fd 0)))
+      (match (parse-confined-segs-fast root anchored raw)
+        ((res/Err e) (res/Err e))
+        ((res/Ok pr)
+         (let ((segs (cdr pr))
+               (ws-res (if anchored (res/Ok root-fd) (open-ws-root-fd root))))
+           (match ws-res
+             ((res/Err e) (res/Err e))
+             ((res/Ok ws-fd)
+              (if (null segs)
+                (let* ((res0 (walk-fd-entries ws-fd "" 0 (safe-fd-readdir ws-fd) 2000 5000 1 nil nil))
+                       (_cl (if anchored t (close-fd-quiet ws-fd))))
+                  (res/Ok (cons (reverse (at res0 0)) (at res0 2))))
+                (let ((pl (split-parent-leaf segs nil)))
+                  (match (walk-dirfd-segs-ex ws-fd anchored (car pl) nil)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok dp)
+                     (let* ((pdfd (car dp))
+                            (close-p (cdr dp))
+                            (leaf (cdr pl))
+                            (rel0 (string-join segs "/"))
+                            (st (safe-fstatat pdfd leaf 1)))
+                       (cond
+                         ((fdstat-symlink-p st)
+                          (let ((_c (if close-p (close-fd-quiet pdfd) t)))
+                            (res/Err (cat "symlink not permitted: " raw))))
+                         ((fdstat-reg-p st)
+                          (let ((_c (if close-p (close-fd-quiet pdfd) t)))
+                            (res/Ok (cons (list rel0) nil))))
+                         ((fdstat-dir-p st)
+                          (let ((sfd (safe-openat pdfd leaf 576 0))
+                                (_c1 (if close-p (close-fd-quiet pdfd) t)))
+                            (if (fx< sfd 0)
+                              (res/Err (cat "cannot open directory: " raw))
+                              (let* ((res0 (walk-fd-entries sfd rel0 0 (safe-fd-readdir sfd) 2000 5000 1 nil nil))
+                                     (_c2 (close-fd-quiet sfd)))
+                                (res/Ok (cons (reverse (at res0 0)) (at res0 2)))))))
+                         (t
+                          (let ((_c (if close-p (close-fd-quiet pdfd) t)))
+                            (res/Err (cat "path does not exist: " raw)))))))))))))))))
+
+  ;; Format one grep hit line, slicing a focused snippet when the matching line exceeds 512 bytes.
+  (def- format-grep-hit ((rel str) (line-no i64) (ln str) (mpos i64) (nlen i64)) -> str
+    (let* ((disp (if (fx> (len ln) 512)
+                   (let* ((s0 (if (fx> mpos 80) (fx- mpos 80) 0))
+                          (e1 (fx+ (fx+ mpos nlen) 80))
+                          (e0 (if (fx< e1 (len ln)) e1 (len ln))))
+                     (cat "..." (sub ln s0 e0) "..."))
+                   ln)))
+      (cat rel ":" (str line-no) ": " (sanitize-utf8-loop disp 0 (len disp) (strbuf-new (len disp))))))
+
+  ;; Scan complete lines inside chunk buffer for needle, emitting at most one hit per line number.
+  (def- grep-chunk-lines ((rel str) (buf str) (pos i64) (n i64) (line-no i64) (matched-ln i64)
+                          (needle str) (icase bool) (lim i64) (acc (list str)))
+      -> (tuple str i64 i64 (list str))
+    (if (fx>= (len acc) lim)
+      (vec "" line-no matched-ln acc)
+      (let ((nl (string-find buf "\n" pos)))
+        (if (fx< nl 0)
+          (vec (sub buf pos n) line-no matched-ln acc)
+          (let* ((ln (sub buf pos nl))
+                 (hay (if icase (ascii-lower-str ln) ln))
+                 (mpos (if (fx= line-no matched-ln) -1 (string-find hay needle 0)))
+                 (hit-p (fx>= mpos 0))
+                 (acc2 (if hit-p (cons (format-grep-hit rel line-no ln mpos (len needle)) acc) acc))
+                 (mln2 (if hit-p line-no matched-ln)))
+            (grep-chunk-lines rel buf (fx+ nl 1) n (fx+ line-no 1) mln2 needle icase lim acc2))))))
+
+  ;; Stream 64 KiB chunks from open fd up to 8 MiB per file; searches long (> 256 KiB) lines
+  ;; with overlap, emitting at most one focused snippet per line and recording truncation.
+  (def- grep-stream-fd ((fd i64) (rel str) (off i64) (scan-cap i64) (carry str) (line-no i64)
+                        (matched-ln i64) (needle str) (icase bool) (lim i64)
+                        (acc (list str)) (line-trunc bool))
+      -> (pair (list str) bool) (!fs-ro !try)
+    (cond
+      ((fx>= (len acc) lim) (cons acc line-trunc))
+      ((fx>= off scan-cap) (cons acc t))
+      (t
+       (let ((r (xa-try (lambda () -> str (fd-pread fd 65536 off)))))
+         (if (not (eq (at r 0) 'ok))
+           (cons acc line-trunc)
+           (let ((chunk (at r 1)))
+             (cond
+               ((fx= (len chunk) 0)
+                (if (or (fx= (len carry) 0) (fx= line-no matched-ln))
+                  (cons acc line-trunc)
+                  (let* ((hay (if icase (ascii-lower-str carry) carry))
+                         (mpos (string-find hay needle 0))
+                         (acc2 (if (fx>= mpos 0)
+                                 (cons (format-grep-hit rel line-no carry mpos (len needle)) acc)
+                                 acc)))
+                    (cons acc2 line-trunc))))
+               ((and (fx= off 0) (has-nul-loop chunk 0 (if (fx< (len chunk) 512) (len chunk) 512)))
+                (cons acc line-trunc))
+               (t
+                (let* ((joined (if (fx= (len carry) 0) chunk (cat carry chunk)))
+                       (st (grep-chunk-lines rel joined 0 (len joined) line-no matched-ln needle icase lim acc))
+                       (carry2 (at st 0))
+                       (ln2 (at st 1))
+                       (mln2 (at st 2))
+                       (acc2 (at st 3)))
+                  (if (fx> (len carry2) 262144)
+                    (let* ((hay (if icase (ascii-lower-str carry2) carry2))
+                           (mpos (if (fx= ln2 mln2) -1 (string-find hay needle 0)))
+                           (hit-p (and (fx>= mpos 0) (fx< (len acc2) lim)))
+                           (acc3 (if hit-p (cons (format-grep-hit rel ln2 carry2 mpos (len needle)) acc2) acc2))
+                           (mln3 (if hit-p ln2 mln2))
+                           (ov (if (fx> (len needle) 1) (fx- (len needle) 1) 1))
+                           (tail (if (fx> (len carry2) ov) (sub carry2 (fx- (len carry2) ov) (len carry2)) "")))
+                      (grep-stream-fd fd rel (fx+ off (len chunk)) scan-cap tail ln2 mln3
+                        needle icase lim acc3 t))
+                    (grep-stream-fd fd rel (fx+ off (len chunk)) scan-cap carry2 ln2 mln2
+                      needle icase lim acc2 line-trunc)))))))))))
+
+  ;; Stream-grep each relative file via optional pinned root-fd up to 8 MiB per file.
+  (def- grep-files-loop ((root-fd i64) (root str) (rels (list str)) (needle str) (icase bool) (lim i64)
+                         (acc (list str)) (file-trunc bool)) -> (pair (list str) bool) (!fs !fs-ro !exec !try)
+    (if (or (null rels) (fx>= (len acc) lim))
+      (cons (reverse acc) file-trunc)
+      (let ((rel (car rels)))
+        (match (open-parent-dirfd-ex root-fd root rel nil)
+          ((res/Err _) (grep-files-loop root-fd root (cdr rels) needle icase lim acc file-trunc))
+          ((res/Ok tv)
+           (let* ((dfd (at tv 0))
+                  (close-d (at tv 1))
+                  (leaf (at tv 2))
+                  (fd-r (xa-try (lambda () -> i64 (fd-openat dfd leaf 448 0))))
+                  (_cld (if close-d (close-fd-quiet dfd) t)))
+             (if (or (not (eq (at fd-r 0) 'ok)) (fx< (at fd-r 1) 0))
+               (grep-files-loop root-fd root (cdr rels) needle icase lim acc file-trunc)
+               (let* ((fd (at fd-r 1))
+                      (gr (grep-stream-fd fd rel 0 8388608 "" 1 0 needle icase lim acc nil))
+                      (_clf (close-fd-quiet fd)))
+                 (grep-files-loop root-fd root (cdr rels) needle icase lim (car gr) (or file-trunc (cdr gr)))))))))))
+
+  ;; Pure-Alien FD-confined streaming workspace grep using optional pinned root-fd.
+  (def- tool-grep-pinned ((root-fd i64) (root str) (pattern str) (sub-path str) (icase bool)
+                          (lim i64) (max-bytes i64)) -> ToolResult (!fs !fs-ro !exec !try)
+    (if (fx= (len pattern) 0)
+      (make-toolresult "" nil "pattern must be non-empty" nil)
+      (let ((cap-lim (cond ((fx<= lim 0) 100) ((fx> lim 500) 500) (t lim))))
+        (match (walk-confined-files-ex root-fd root sub-path)
+          ((res/Err e) (make-toolresult "" nil e nil))
+          ((res/Ok walked)
+           (let* ((files (car walked))
+                  (walk-trunc (cdr walked))
+                  (needle (if icase (ascii-lower-str pattern) pattern))
+                  (gr (grep-files-loop root-fd root files needle icase cap-lim nil nil))
+                  (hits (car gr))
+                  (file-trunc (cdr gr))
+                  (any-trunc (or walk-trunc file-trunc))
+                  (base-out (if (null hits) "(no matches)" (string-join hits "\n")))
+                  (with-note (if any-trunc
+                               (cat base-out "\n...[truncated: scan limit reached]")
+                               base-out))
+                  (capped (cap-output with-note max-bytes)))
+             (make-toolresult "" t (car capped) (or (cdr capped) any-trunc))))))))
+
+  ;; Pure-Alien FD-confined streaming workspace grep returning "relpath:line: text" matches.
+  (def tool-grep ((root str) (pattern str) (sub-path str) (icase bool) (lim i64) (max-bytes i64))
+      -> ToolResult (!fs !fs-ro !exec !try)
+    (tool-grep-pinned -1 root pattern sub-path icase lim max-bytes))
+
+  ;; ================================================================
+  ;; O(P * S) Polynomial-Time Iterative DP Glob Matcher
+  ;; ================================================================
+
+  ;; True when pat[pi-1..pi+2) is "**/", meaning pi is the dedicated mid-segment scanning state.
+  (def- glob-in-dstar-scan-p ((pat str) (pn i64) (pi i64)) -> bool
+    (and (fx> pi 0) (fx< (fx+ pi 1) pn) (string-eq-at pat (fx- pi 1) "**/")))
+
+  ;; Propagate epsilon transitions ("**/" start, standalone "**", "*") over DP reachability;
+  ;; mid-segment scan state (pi+1 inside "**/") takes no epsilon so "**/foo" rejects "xfoo".
+  (def- glob-eps-loop ((pat str) (pn i64) (pi i64) (row (map i64 bool))) -> (map i64 bool)
+    (cond
+      ((fx>= pi pn) row)
+      ((not (has row pi)) (glob-eps-loop pat pn (fx+ pi 1) row))
+      ((glob-in-dstar-scan-p pat pn pi)
+       (glob-eps-loop pat pn (fx+ pi 1) row))
+      ((and (fx< (fx+ pi 2) pn) (string-eq-at pat pi "**/"))
+       (glob-eps-loop pat pn (fx+ pi 1) (put row (fx+ pi 3) t)))
+      ((and (fx< (fx+ pi 1) pn) (fx= (byte pat pi) 42) (fx= (byte pat (fx+ pi 1)) 42))
+       (glob-eps-loop pat pn (fx+ pi 1) (put row (fx+ pi 2) t)))
+      ((fx= (byte pat pi) 42)
+       (glob-eps-loop pat pn (fx+ pi 1) (put row (fx+ pi 1) t)))
+      (t (glob-eps-loop pat pn (fx+ pi 1) row))))
+
+  ;; Advance one character c = s[si] across reachable pattern states in O(P) time, separating
+  ;; "**/" zero-segment start (pi) from mid-segment scan (pi+1, returning to pi only on '/').
+  (def- glob-step-char ((pat str) (pn i64) (c i64) (pi i64) (cur (map i64 bool)) (nxt (map i64 bool))) -> (map i64 bool)
+    (cond
+      ((fx>= pi pn) nxt)
+      ((not (has cur pi)) (glob-step-char pat pn c (fx+ pi 1) cur nxt))
+      ((glob-in-dstar-scan-p pat pn pi)
+       (let ((n1 (if (fx= c 47) (put nxt (fx- pi 1) t) (put nxt pi t))))
+         (glob-step-char pat pn c (fx+ pi 1) cur n1)))
+      ((and (fx< (fx+ pi 2) pn) (string-eq-at pat pi "**/"))
+       (let ((n1 (if (fx= c 47) (put nxt pi t) (put nxt (fx+ pi 1) t))))
+         (glob-step-char pat pn c (fx+ pi 1) cur n1)))
+      ((and (fx< (fx+ pi 1) pn) (fx= (byte pat pi) 42) (fx= (byte pat (fx+ pi 1)) 42))
+       (glob-step-char pat pn c (fx+ pi 1) cur (put nxt pi t)))
+      ((fx= (byte pat pi) 42)
+       (glob-step-char pat pn c (fx+ pi 1) cur (if (not (fx= c 47)) (put nxt pi t) nxt)))
+      ((or (fx= (byte pat pi) 63) (fx= (byte pat pi) c))
+       (glob-step-char pat pn c (fx+ pi 1) cur (put nxt (fx+ pi 1) t)))
+      (t (glob-step-char pat pn c (fx+ pi 1) cur nxt))))
+
+  ;; Run O(P * S) DP over string s[si..sn) from reachability set cur.
+  (def- glob-dp-loop ((pat str) (pn i64) (s str) (si i64) (sn i64) (cur (map i64 bool))) -> bool
+    (let ((closed (glob-eps-loop pat pn 0 cur)))
+      (if (fx>= si sn)
+        (has closed pn)
+        (let ((nxt (glob-step-char pat pn (byte s si) 0 closed (map))))
+          (if (fx= (len nxt) 0) nil (glob-dp-loop pat pn s (fx+ si 1) sn nxt))))))
+
+  ;; Polynomial-time O(P * S) glob matcher supporting "**/", "**", "*", and "?".
+  (def- glob-match-dp ((pat str) (s str)) -> bool
+    (let ((pn (len pat))
+          (sn (len s)))
+      (if (or (fx> pn 512) (fx> sn 4096))
+        nil
+        (glob-dp-loop pat pn s 0 sn (put (map) 0 t)))))
+
+  ;; True when pat contains glob wildcards ('*' or '?').
+  (def- has-glob-meta-p ((pat str)) -> bool
+    (or (fx>= (string-find pat "*" 0) 0) (fx>= (string-find pat "?" 0) 0)))
+
+  ;; Match a normalized relative path against a glob (with * / **) or plain substring.
+  (def- find-path-match-p ((rel str) (pat str)) -> bool
+    (let* ((clean-pat (if (and (fx>= (len pat) 2) (string-eq-at pat 0 "./")) (sub pat 2 (len pat)) pat))
+           (bn (sh/basename rel)))
+      (if (has-glob-meta-p clean-pat)
+        (if (fx>= (string-find clean-pat "/" 0) 0)
+          (glob-match-dp clean-pat rel)
+          (or (glob-match-dp clean-pat bn) (glob-match-dp clean-pat rel)))
+        (or (fx>= (string-find rel clean-pat 0) 0) (fx>= (string-find bn clean-pat 0) 0)))))
+
+  ;; Filter walked relative paths by find-path-match-p up to lim.
+  (def- filter-find-files ((rels (list str)) (pat str) (lim i64) (acc (list str))) -> (list str)
+    (if (or (null rels) (fx>= (len acc) lim))
+      (reverse acc)
+      (let ((rel (car rels)))
+        (filter-find-files (cdr rels) pat lim (if (find-path-match-p rel pat) (cons rel acc) acc)))))
+
+  ;; Pure-Alien FD-confined workspace file finder using optional pinned root-fd.
+  (def- tool-find-pinned ((root-fd i64) (root str) (pattern str) (sub-path str) (lim i64) (max-bytes i64))
+      -> ToolResult (!fs !fs-ro !exec !try)
+    (if (fx= (len pattern) 0)
+      (make-toolresult "" nil "pattern must be non-empty" nil)
+      (let ((cap-lim (cond ((fx<= lim 0) 200) ((fx> lim 1000) 1000) (t lim))))
+        (match (walk-confined-files-ex root-fd root sub-path)
+          ((res/Err e) (make-toolresult "" nil e nil))
+          ((res/Ok walked)
+           (let* ((rels (car walked))
+                  (walk-trunc (cdr walked))
+                  (hits (filter-find-files rels pattern cap-lim nil))
+                  (base-out (if (null hits) "(no files found)" (string-join hits "\n")))
+                  (with-note (if walk-trunc (cat base-out "\n...[truncated: scan limit reached]") base-out))
+                  (capped (cap-output with-note max-bytes)))
+             (make-toolresult "" t (car capped) (or (cdr capped) walk-trunc))))))))
+
+  ;; Pure-Alien FD-confined workspace file finder (rejects empty pattern, O(P*S) glob).
+  (def tool-find ((root str) (pattern str) (sub-path str) (lim i64) (max-bytes i64))
+      -> ToolResult (!fs !fs-ro !exec !try)
+    (tool-find-pinned -1 root pattern sub-path lim max-bytes))
+
+  ;; ================================================================
+  ;; Policy-Checked Core Tool Dispatcher (strict required-arg validation)
+  ;; ================================================================
+
+  ;; Check whether mode ("allow"/"ask"/"deny") permits action, consulting confirm-fn on "ask".
+  (def- (check-policy !e) ((mode str) (tool-name str) (summary str)
+                           (confirm-fn (fn (str str) bool !e))) -> bool !e
+    (cond
+      ((equal mode "allow") t)
+      ((equal mode "ask") (confirm-fn tool-name summary))
+      (t nil)))
+
+  ;; Dispatch write after validating required string arguments path and content.
+  (def- (dispatch-write !e) ((pol ToolPolicy) (cid str) (args str)
+                             (confirm-fn (fn (str str) bool !e))) -> ToolResult (!fs !fs-ro !exec !try !e)
+    (match (require-json-str-arg args "path")
+      ((res/Err e) (make-toolresult cid nil e nil))
+      ((res/Ok p)
+       (match (require-json-str-arg args "content")
+         ((res/Err e) (make-toolresult cid nil e nil))
+         ((res/Ok content)
+          (if (check-policy (toolpolicy-write-mode pol) "write" (cat "write " p) confirm-fn)
+            (tool-write-pinned (toolpolicy-root-fd pol) (toolpolicy-workspace pol) p content)
+            (make-toolresult cid nil (cat "policy denied write to " p) nil)))))))
+
+  ;; Dispatch edit after validating required string arguments path, old_text, and new_text.
+  (def- (dispatch-edit !e) ((pol ToolPolicy) (cid str) (args str)
+                            (confirm-fn (fn (str str) bool !e))) -> ToolResult (!fs !fs-ro !exec !try !e)
+    (match (require-json-str-arg args "path")
+      ((res/Err e) (make-toolresult cid nil e nil))
+      ((res/Ok p)
+       (match (require-json-str-arg args "old_text")
+         ((res/Err e) (make-toolresult cid nil e nil))
+         ((res/Ok old-t)
+          (match (require-json-str-arg args "new_text")
+            ((res/Err e) (make-toolresult cid nil e nil))
+            ((res/Ok new-t)
+             (if (check-policy (toolpolicy-write-mode pol) "edit" (cat "edit " p) confirm-fn)
+               (tool-edit-pinned (toolpolicy-root-fd pol) (toolpolicy-workspace pol) p old-t new-t)
+               (make-toolresult cid nil (cat "policy denied edit to " p) nil)))))))))
+
+  ;; Execute one of the 6 core coding tools with pinned workspace root-fd, abort & PGID tracking hooks.
+  (def (execute-core-tool-ex !e1 !e2 !e3) ((pol ToolPolicy) (call ToolCall)
+                                           (confirm-fn (fn (str str) bool !e1))
+                                           (on-pgid (fn (i64) bool !e2))
+                                           (abort-check (fn () bool !e3)))
+      -> ToolResult (!io !fs !fs-ro !exec !actors !try !e1 !e2 !e3)
+    (let* ((cid (toolcall-id call))
+           (name (toolcall-name call))
+           (args (toolcall-args-json call))
+           (root (toolpolicy-workspace pol))
+           (rfd (toolpolicy-root-fd pol))
+           (excl (toolpolicy-exclude-env pol))
+           (max-b (toolpolicy-max-output-bytes pol))
+           (res
+             (cond
+               ((equal name "read")
+                (match (require-json-str-arg args "path")
+                  ((res/Err e) (make-toolresult cid nil e nil))
+                  ((res/Ok p)
+                   (tool-read-pinned rfd root p (extract-json-int-arg args "offset" 1)
+                     (extract-json-int-arg args "limit" 400) max-b))))
+               ((equal name "write") (dispatch-write pol cid args confirm-fn))
+               ((equal name "edit") (dispatch-edit pol cid args confirm-fn))
+               ((equal name "bash")
+                (match (require-json-str-arg args "command")
+                  ((res/Err e) (make-toolresult cid nil e nil))
+                  ((res/Ok cmd)
+                   (if (check-policy (toolpolicy-bash-mode pol) "bash" cmd confirm-fn)
+                     (tool-bash-impl rfd root cmd (extract-json-int-arg args "timeout" (toolpolicy-bash-timeout-s pol))
+                       max-b excl on-pgid abort-check)
+                     (make-toolresult cid nil "policy denied bash execution" nil)))))
+               ((equal name "grep")
+                (match (require-json-str-arg args "pattern")
+                  ((res/Err e) (make-toolresult cid nil e nil))
+                  ((res/Ok pat)
+                   (tool-grep-pinned rfd root pat (extract-json-str-arg args "path" "")
+                     (extract-json-bool-arg args "ignore_case" nil)
+                     (extract-json-int-arg args "limit" 100) max-b))))
+               ((equal name "find")
+                (match (require-json-str-arg args "pattern")
+                  ((res/Err e) (make-toolresult cid nil e nil))
+                  ((res/Ok pat)
+                   (tool-find-pinned rfd root pat (extract-json-str-arg args "path" "")
+                     (extract-json-int-arg args "limit" 200) max-b))))
+               (t
+                (make-toolresult cid nil (cat "unknown core tool: " name) nil)))))
+      (make-toolresult cid (toolresult-ok res) (toolresult-output res) (toolresult-truncated res))))
+
+  ;; Execute one of the 6 core coding tools with default no-op abort/PGID hooks.
+  (def (execute-core-tool !e) ((pol ToolPolicy) (call ToolCall)
+                               (confirm-fn (fn (str str) bool !e)))
+      -> ToolResult (!io !fs !fs-ro !exec !actors !try !e)
+    (execute-core-tool-ex pol call confirm-fn
+      (lambda ((_p i64)) -> bool t)
+      (lambda () -> bool nil))))
