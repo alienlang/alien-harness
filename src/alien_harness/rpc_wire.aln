@@ -1,0 +1,614 @@
+;;; alien_harness/rpc_wire.aln -- Pure RFC 8259 JSONL codec for the open Pi-compatible
+;;; RPC wire protocol and configurable host lane/activity/call extension frames.
+;;; Verifies cleanly with --strict-types --caps none.
+
+(module alien_harness.rpc_wire
+  (export
+    WireConfig make-wireconfig wireconfig-lanes-widget-key wireconfig-activity-widget-key
+    wireconfig-call-protocol wireconfig-source-name default-wire-config
+    LaneInfo make-laneinfo laneinfo-id laneinfo-agent laneinfo-model laneinfo-thinking
+    laneinfo-state laneinfo-background
+    ActivityInfo make-activityinfo activityinfo-id activityinfo-seq activityinfo-label
+    activityinfo-tool activityinfo-turns activityinfo-tools activityinfo-ts-ms
+    RpcCmd RpcGetState RpcGetCommands RpcPrompt RpcSteer RpcFollowUp RpcAbort RpcCompact
+    RpcSetModel RpcSetThinking RpcGetEntries RpcClearQueue RpcExtUiResp RpcUnknown
+    sanitize-lane-text format-iso8601-ms parse-rpc-cmd
+    encode-get-state-resp encode-get-commands-resp encode-simple-resp
+    encode-set-model-resp encode-compact-resp encode-clear-queue-resp
+    encode-prompt-resp encode-queued-resp encode-get-entries-resp encode-journal-entry
+    encode-agent-start encode-turn-start encode-user-msg-start encode-user-msg-end
+    encode-assistant-start encode-text-start encode-text-delta encode-text-end
+    encode-assistant-end encode-turn-end encode-agent-end encode-agent-settled
+    encode-lane-widget encode-activity-widget
+    encode-call-report-status encode-call-send-message encode-call-ask-user)
+
+  (import json :as js)
+
+  ;; Configurable host extension keys so any RPC client can bind its own widget/call names.
+  (struct WireConfig
+    (lanes-widget-key str)
+    (activity-widget-key str)
+    (call-protocol str)
+    (source-name str))
+
+  ;; Default open widget and host-call keys used by alien-harness.
+  (def default-wire-config () -> WireConfig
+    (make-wireconfig "alien.harness.lanes.v1" "alien.harness.activity.v1"
+      "alien:call:v1" "alien-harness"))
+
+  ;; Live worker lane row emitted in lane snapshot frames.
+  (struct LaneInfo
+    (id str)
+    (agent str)
+    (model str)
+    (thinking str)
+    (state str)
+    (background bool))
+
+  ;; Live tool activity step emitted in activity frames.
+  (struct ActivityInfo
+    (id str)
+    (seq i64)
+    (label str)
+    (tool str)
+    (turns i64)
+    (tools i64)
+    (ts-ms i64))
+
+  ;; Decoded stdin JSONL RPC command.
+  (data RpcCmd
+    (RpcGetState (id str))
+    (RpcGetCommands (id str))
+    (RpcPrompt (id str) (message str) (behavior str))
+    (RpcSteer (id str) (message str))
+    (RpcFollowUp (id str) (message str))
+    (RpcAbort (id str))
+    (RpcCompact (id str) (instructions str))
+    (RpcSetModel (id str) (provider str) (model-id str))
+    (RpcSetThinking (id str) (level str))
+    (RpcGetEntries (id str) (since str))
+    (RpcClearQueue (id str))
+    (RpcExtUiResp (id str) (value str) (cancelled bool))
+    (RpcUnknown (id str) (kind str) (raw str)))
+
+  ;; Retain strictly printable 7-bit ASCII bytes [32..126] up to max-len (never splitting UTF-8).
+  (def- sanitize-loop ((s str) (i i64) (n i64) (limit i64) (written i64) (out !strbuf)) -> str
+    (if (or (fx>= i n) (fx>= written limit))
+      (strbuf-to-str out)
+      (let ((b (byte s i)))
+        (if (and (fx>= b 32) (fx< b 127))
+          (sanitize-loop s (fx+ i 1) n limit (fx+ written 1) (strbuf-push-byte! out b))
+          (sanitize-loop s (fx+ i 1) n limit written out)))))
+
+  ;; Sanitize lane text to strictly printable 7-bit ASCII within [1, max-len], using fallback when empty.
+  (def sanitize-lane-text ((s str) (max-len i64) (fallback str)) -> str
+    (let ((clean (sanitize-loop s 0 (len s) max-len 0 (strbuf-new (if (fx< max-len 64) max-len 64)))))
+      (if (fx= (len clean) 0) fallback clean)))
+
+  ;; Thread an affine !strbuf as the first argument through a sequence of builder calls.
+  (defmacro sb-> (x &rest forms)
+    (if (null forms)
+      x
+      (let ((f (car forms)))
+        (cons 'sb-> (cons (cons (car f) (cons x (cdr f))) (cdr forms))))))
+
+  ;; Append raw ASCII bytes into an affine string builder.
+  (def- sb-raw ((out !strbuf) (s str)) -> !strbuf
+    (strbuf-push-str! out s))
+
+  ;; Append a JSON string field `"k":"escaped-v"` with optional leading comma.
+  (def- sb-field-str ((out !strbuf) (comma bool) (k str) (v str)) -> !strbuf
+    (js/strbuf-push-json-str!
+      (sb-raw
+        (js/strbuf-push-json-str! (if comma (sb-raw out ",") out) k)
+        ":")
+      v))
+
+  ;; Append a JSON integer field `"k":123` with optional leading comma.
+  (def- sb-field-i64 ((out !strbuf) (comma bool) (k str) (v i64)) -> !strbuf
+    (js/strbuf-push-json-i64!
+      (sb-raw
+        (js/strbuf-push-json-str! (if comma (sb-raw out ",") out) k)
+        ":")
+      v))
+
+  ;; Append a JSON boolean field `"k":true|false` with optional leading comma.
+  (def- sb-field-bool ((out !strbuf) (comma bool) (k str) (v bool)) -> !strbuf
+    (sb-raw
+      (sb-raw
+        (js/strbuf-push-json-str! (if comma (sb-raw out ",") out) k)
+        ":")
+      (if v "true" "false")))
+
+  ;; Safely read a string property from a parsed JSON object map.
+  (def- (obj-str v) ((obj (map str v)) (k str) (fallback str)) -> str
+    (let ((val (get obj k)))
+      (if (stringp val) val fallback)))
+
+  ;; Safely read a boolean property from a parsed JSON object map.
+  (def- (obj-bool v) ((obj (map str v)) (k str) (fallback bool)) -> bool
+    (let ((val (get obj k)))
+      (cond
+        ((js/json-true-p val) t)
+        ((js/json-false-p val) nil)
+        (t fallback))))
+
+  ;; Parse one incoming JSONL RPC command line into a typed RpcCmd.
+  (def parse-rpc-cmd ((line str)) -> RpcCmd
+    (let ((parsed (js/parse line)))
+      (if (not (car parsed))
+        (RpcUnknown "" "parse_error" line)
+        (let ((v (cdr parsed)))
+          (if (not (mapp v))
+            (RpcUnknown "" "non_object" line)
+            (let* ((id (obj-str v "id" ""))
+                   (kind (obj-str v "type" "")))
+              (cond
+                ((equal kind "get_state") (RpcGetState id))
+                ((equal kind "get_commands") (RpcGetCommands id))
+                ((equal kind "prompt")
+                 (RpcPrompt id (obj-str v "message" "") (obj-str v "streamingBehavior" "followUp")))
+                ((equal kind "steer") (RpcSteer id (obj-str v "message" "")))
+                ((equal kind "follow_up") (RpcFollowUp id (obj-str v "message" "")))
+                ((equal kind "abort") (RpcAbort id))
+                ((equal kind "compact") (RpcCompact id (obj-str v "customInstructions" "")))
+                ((equal kind "set_model")
+                 (RpcSetModel id (obj-str v "provider" "") (obj-str v "modelId" "")))
+                ((equal kind "set_thinking_level") (RpcSetThinking id (obj-str v "level" "medium")))
+                ((equal kind "get_entries") (RpcGetEntries id (obj-str v "since" "")))
+                ((equal kind "clear_queue") (RpcClearQueue id))
+                ((equal kind "extension_ui_response")
+                 (RpcExtUiResp id (obj-str v "value" "") (obj-bool v "cancelled" nil)))
+                (t (RpcUnknown id kind line)))))))))
+
+  ;; Append a Pi-compatible model descriptor object `{id, name, provider, reasoning, input, contextWindow, maxTokens, cost}`.
+  (def- sb-model-obj ((out !strbuf) (provider str) (model-id str)) -> !strbuf
+    (sb-> out
+        (sb-raw "{")
+        (sb-field-str nil "id" model-id)
+        (sb-field-str t "name" model-id)
+        (sb-field-str t "provider" provider)
+        (sb-field-bool t "reasoning" t)
+        (sb-raw ",\"input\":[\"text\"],\"contextWindow\":200000,\"maxTokens\":64000")
+        (sb-raw ",\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0}}")))
+
+  ;; Encode the opening `get_state` handshake response with live pending queue count.
+  (def encode-get-state-resp ((id str) (session-id str) (provider str) (model-id str)
+                              (thinking str) (streaming bool) (msg-count i64) (pending-cnt i64)) -> str
+    (strbuf-to-str
+      (sb-> (strbuf-new 512)
+          (sb-raw "{")
+          (sb-field-str nil "id" id)
+          (sb-field-str t "type" "response")
+          (sb-field-str t "command" "get_state")
+          (sb-field-bool t "success" t)
+          (sb-raw ",\"data\":{\"model\":")
+          (sb-model-obj provider model-id)
+          (sb-field-str t "thinkingLevel" thinking)
+          (sb-field-bool t "isStreaming" streaming)
+          (sb-field-bool t "isCompacting" nil)
+          (sb-field-str t "steeringMode" "one-at-a-time")
+          (sb-field-str t "followUpMode" "one-at-a-time")
+          (sb-field-str t "sessionId" session-id)
+          (sb-field-bool t "autoCompactionEnabled" t)
+          (sb-field-i64 t "messageCount" msg-count)
+          (sb-field-i64 t "pendingMessageCount" pending-cnt)
+          (sb-raw "}}"))))
+
+  ;; Encode one command row inside `get_commands`.
+  (def- push-cmd-item ((out !strbuf) (comma bool) (name str) (desc str)) -> !strbuf
+    (sb-> (if comma (sb-raw out ",") out)
+        (sb-raw "{")
+        (sb-field-str nil "name" name)
+        (sb-field-str t "description" desc)
+        (sb-field-str t "source" "extension")
+        (sb-raw "}")))
+
+  ;; Encode the `get_commands` response advertising all 10 built-in harness slash commands.
+  (def encode-get-commands-resp ((id str)) -> str
+    (strbuf-to-str
+      (sb-> (strbuf-new 896)
+          (sb-raw "{")
+          (sb-field-str nil "id" id)
+          (sb-field-str t "type" "response")
+          (sb-field-str t "command" "get_commands")
+          (sb-field-bool t "success" t)
+          (sb-raw ",\"data\":{\"commands\":[")
+          (push-cmd-item nil "fleet" "Show supervised actor fleet, provider health, locks, and AlienDB WAL stats")
+          (push-cmd-item t "spawn" "Spawn a supervised worker actor or streaming OS subprocess")
+          (push-cmd-item t "stop" "Cleanly stop a supervised worker")
+          (push-cmd-item t "reset" "Reset an escalated worker or clear a post-reboot unconfirmed worker")
+          (push-cmd-item t "crash" "Inject a fault into a running actor worker to test recovery or failover")
+          (push-cmd-item t "msg" "Send a durable cross-agent or remote-peer mailbox message")
+          (push-cmd-item t "note" "Save a durable blackboard note indexed live in BM25 FTS")
+          (push-cmd-item t "recall" "Run BM25 full-text search across the AlienDB blackboard and compaction spills")
+          (push-cmd-item t "lock" "Acquire or release an atomic fenced AlienDB lock")
+          (push-cmd-item t "checkpoint" "Trigger a crash-safe AlienDB WAL checkpoint (E -> E+1)")
+          (sb-raw "]}}"))))
+
+  ;; Encode a generic command response (`abort`, `set_thinking_level`, or errors).
+  (def encode-simple-resp ((id str) (cmd str) (ok bool) (err-msg str)) -> str
+    (let (((base !strbuf) (sb-> (strbuf-new 192)
+                              (sb-raw "{")
+                              (sb-field-str nil "id" id)
+                              (sb-field-str t "type" "response")
+                              (sb-field-str t "command" cmd)
+                              (sb-field-bool t "success" ok))))
+      (strbuf-to-str
+        (sb-raw (if ok (sb-raw base ",\"data\":{}") (sb-field-str base t "error" err-msg)) "}"))))
+
+  ;; Encode a Pi-compatible `set_model` response returning the complete model descriptor object.
+  (def encode-set-model-resp ((id str) (provider str) (model-id str)) -> str
+    (strbuf-to-str
+      (sb-> (strbuf-new 320)
+          (sb-raw "{")
+          (sb-field-str nil "id" id)
+          (sb-field-str t "type" "response")
+          (sb-field-str t "command" "set_model")
+          (sb-field-bool t "success" t)
+          (sb-raw ",\"data\":")
+          (sb-model-obj provider model-id)
+          (sb-raw "}"))))
+
+  ;; Encode a Pi-compatible `compact` response returning the compaction summary payload.
+  (def encode-compact-resp ((id str) (summary str) (tokens-before i64)) -> str
+    (strbuf-to-str
+      (sb-> (strbuf-new (fx+ (len summary) 256))
+          (sb-raw "{")
+          (sb-field-str nil "id" id)
+          (sb-field-str t "type" "response")
+          (sb-field-str t "command" "compact")
+          (sb-field-bool t "success" t)
+          (sb-raw ",\"data\":{")
+          (sb-field-str nil "summary" summary)
+          (sb-field-i64 t "tokensBefore" tokens-before)
+          (sb-raw "}}"))))
+
+  ;; Encode a Pi-compatible `clear_queue` response returning cleared steering and followUp string lists.
+  (def- push-json-str-list ((out !strbuf) (xs (list str)) (first bool)) -> !strbuf
+    (if (null xs)
+      out
+      (let* (((o1 !strbuf) (if first out (sb-raw out ",")))
+             ((o2 !strbuf) (js/strbuf-push-json-str! o1 (car xs))))
+        (push-json-str-list o2 (cdr xs) nil))))
+
+  ;; Encode a Pi-compatible `clear_queue` response returning cleared steering and followUp arrays.
+  (def encode-clear-queue-resp ((id str) (steering (list str)) (follow-ups (list str))) -> str
+    (strbuf-to-str
+      (sb-> (strbuf-new 256)
+          (sb-raw "{")
+          (sb-field-str nil "id" id)
+          (sb-field-str t "type" "response")
+          (sb-field-str t "command" "clear_queue")
+          (sb-field-bool t "success" t)
+          (sb-raw ",\"data\":{\"steering\":[")
+          (push-json-str-list steering t)
+          (sb-raw "],\"followUp\":[")
+          (push-json-str-list follow-ups t)
+          (sb-raw "]}}"))))
+
+  ;; Encode the `prompt` acceptance response with disposition (`started` or `handled`).
+  (def encode-prompt-resp ((id str) (disposition str)) -> str
+    (strbuf-to-str
+      (sb-> (strbuf-new 192)
+          (sb-raw "{")
+          (sb-field-str nil "id" id)
+          (sb-field-str t "type" "response")
+          (sb-field-str t "command" "prompt")
+          (sb-field-bool t "success" t)
+          (sb-raw ",\"data\":{")
+          (sb-field-str nil "disposition" disposition)
+          (sb-raw "}}"))))
+
+  ;; Encode a `steer` or `follow_up` acceptance response with its own command name and `queued` disposition.
+  (def encode-queued-resp ((id str) (cmd str)) -> str
+    (strbuf-to-str
+      (sb-> (strbuf-new 192)
+          (sb-raw "{")
+          (sb-field-str nil "id" id)
+          (sb-field-str t "type" "response")
+          (sb-field-str t "command" cmd)
+          (sb-field-bool t "success" t)
+          (sb-raw ",\"data\":{\"disposition\":\"queued\"}}"))))
+
+  ;; Format a non-negative integer zero-padded to w digits (2, 3, or 4).
+  (def- pad-zeros ((v i64) (w i64)) -> str
+    (let ((s (str (if (fx< v 0) 0 v))))
+      (cond
+        ((fx= w 2) (if (fx< (len s) 2) (cat "0" s) s))
+        ((fx= w 3) (cond ((fx= (len s) 1) (cat "00" s)) ((fx= (len s) 2) (cat "0" s)) (t s)))
+        ((fx= w 4)
+         (cond ((fx= (len s) 1) (cat "000" s))
+               ((fx= (len s) 2) (cat "00" s))
+               ((fx= (len s) 3) (cat "0" s))
+               (t s)))
+        (t s))))
+
+  ;; Convert Unix epoch milliseconds to an RFC 3339 / ISO 8601 UTC timestamp string.
+  (def format-iso8601-ms ((ts-ms i64)) -> str
+    (let* ((safe-ms (if (fx< ts-ms 0) 0 ts-ms))
+           (sec (fx/ safe-ms 1000))
+           (ms-rem (fxmod safe-ms 1000))
+           (days (fx/ sec 86400))
+           (sod (fxmod sec 86400))
+           (hh (fx/ sod 3600))
+           (mm (fx/ (fxmod sod 3600) 60))
+           (ss (fxmod sod 60))
+           (z (fx+ days 719468))
+           (era (fx/ z 146097))
+           (doe (fx- z (fx* era 146097)))
+           (yoe (fx/ (fx- (fx- (fx+ doe (fx/ doe 36524)) (fx/ doe 1460)) (fx/ doe 146096)) 365))
+           (y0 (fx+ yoe (fx* era 400)))
+           (doy (fx- doe (fx- (fx+ (fx* 365 yoe) (fx/ yoe 4)) (fx/ yoe 100))))
+           (mp (fx/ (fx+ (fx* 5 doy) 2) 153))
+           (dd (fx+ (fx- doy (fx/ (fx+ (fx* 153 mp) 2) 5)) 1))
+           (mo (if (fx< mp 10) (fx+ mp 3) (fx- mp 9)))
+           (yr (if (fx<= mo 2) (fx+ y0 1) y0)))
+      (cat (pad-zeros yr 4) "-" (pad-zeros mo 2) "-" (pad-zeros dd 2) "T"
+           (pad-zeros hh 2) ":" (pad-zeros mm 2) ":" (pad-zeros ss 2) "."
+           (pad-zeros ms-rem 3) "Z")))
+
+  ;; Encode one message journal entry object for `get_entries` with ISO 8601 UTC timestamp.
+  (def encode-journal-entry ((entry-id str) (parent-id str) (role str) (text str) (ts-ms i64)) -> str
+    (let (((base !strbuf) (sb-> (strbuf-new (fx+ (len text) 192))
+                              (sb-raw "{\"type\":\"message\"")
+                              (sb-field-str t "id" entry-id))))
+      (strbuf-to-str
+        (sb-> (if (fx> (len parent-id) 0) (sb-field-str base t "parentId" parent-id) (sb-raw base ",\"parentId\":null"))
+            (sb-field-str t "timestamp" (format-iso8601-ms ts-ms))
+            (sb-raw ",\"message\":{")
+            (sb-field-str nil "role" role)
+            (sb-raw ",\"content\":[{\"type\":\"text\"")
+            (sb-field-str t "text" text)
+            (sb-raw "}]")
+            (sb-field-i64 t "timestamp" ts-ms)
+            (sb-raw "}}")))))
+
+  ;; Encode a `get_entries` response with leafId and serialized entries array.
+  (def encode-get-entries-resp ((id str) (leaf-id str) (entries-json str)) -> str
+    (let (((base !strbuf) (sb-> (strbuf-new (fx+ (len entries-json) 256))
+                              (sb-raw "{")
+                              (sb-field-str nil "id" id)
+                              (sb-field-str t "type" "response")
+                              (sb-field-str t "command" "get_entries")
+                              (sb-field-bool t "success" t)
+                              (sb-raw ",\"data\":{\"entries\":[")
+                              (sb-raw entries-json)
+                              (sb-raw "]"))))
+      (strbuf-to-str
+        (sb-raw
+          (if (fx> (len leaf-id) 0) (sb-field-str base t "leafId" leaf-id) (sb-raw base ",\"leafId\":null"))
+          "}}"))))
+
+  ;; Encode `agent_start` event.
+  (def encode-agent-start () -> str "{\"type\":\"agent_start\"}")
+
+  ;; Encode `turn_start` event.
+  (def encode-turn-start () -> str "{\"type\":\"turn_start\"}")
+
+  ;; Encode user `message_start` event.
+  (def encode-user-msg-start ((text str) (ts-ms i64)) -> str
+    (strbuf-to-str
+      (sb-> (strbuf-new (fx+ (len text) 160))
+          (sb-raw "{\"type\":\"message_start\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\"")
+          (sb-field-str t "text" text)
+          (sb-raw "}]")
+          (sb-field-i64 t "timestamp" ts-ms)
+          (sb-raw "}}"))))
+
+  ;; Encode user `message_end` event.
+  (def encode-user-msg-end ((text str) (ts-ms i64)) -> str
+    (strbuf-to-str
+      (sb-> (strbuf-new (fx+ (len text) 160))
+          (sb-raw "{\"type\":\"message_end\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\"")
+          (sb-field-str t "text" text)
+          (sb-raw "}]")
+          (sb-field-i64 t "timestamp" ts-ms)
+          (sb-raw "}}"))))
+
+  ;; Zero-cost usage stub for local deterministic supervisor replies.
+  (def- zero-usage-json () -> str
+    "{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":0,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}}")
+
+  ;; Encode assistant `message_start` event.
+  (def encode-assistant-start ((provider str) (model-id str) (ts-ms i64)) -> str
+    (strbuf-to-str
+      (sb-> (strbuf-new 320)
+          (sb-raw "{\"type\":\"message_start\",\"message\":{\"role\":\"assistant\",\"content\":[]")
+          (sb-field-str t "provider" provider)
+          (sb-field-str t "model" model-id)
+          (sb-raw ",\"usage\":")
+          (sb-raw (zero-usage-json))
+          (sb-field-str t "stopReason" "pending")
+          (sb-field-i64 t "timestamp" ts-ms)
+          (sb-raw "}}"))))
+
+  ;; Encode assistant `text_start` message_update event.
+  (def encode-text-start () -> str
+    (cat "{\"type\":\"message_update\",\"usage\":" (zero-usage-json)
+         ",\"assistantMessageEvent\":{\"type\":\"text_start\",\"contentIndex\":0}}"))
+
+  ;; Encode assistant `text_delta` message_update event.
+  (def encode-text-delta ((delta str)) -> str
+    (strbuf-to-str
+      (sb-> (strbuf-new (fx+ (len delta) 192))
+          (sb-raw "{\"type\":\"message_update\",\"usage\":")
+          (sb-raw (zero-usage-json))
+          (sb-raw ",\"assistantMessageEvent\":{\"type\":\"text_delta\",\"contentIndex\":0")
+          (sb-field-str t "delta" delta)
+          (sb-raw "}}"))))
+
+  ;; Encode assistant `text_end` message_update event.
+  (def encode-text-end ((content str)) -> str
+    (strbuf-to-str
+      (sb-> (strbuf-new (fx+ (len content) 192))
+          (sb-raw "{\"type\":\"message_update\",\"usage\":")
+          (sb-raw (zero-usage-json))
+          (sb-raw ",\"assistantMessageEvent\":{\"type\":\"text_end\",\"contentIndex\":0")
+          (sb-field-str t "content" content)
+          (sb-raw "}}"))))
+
+  ;; Encode assistant `message_end` event.
+  (def encode-assistant-end ((provider str) (model-id str) (text str) (ts-ms i64)) -> str
+    (strbuf-to-str
+      (sb-> (strbuf-new (fx+ (len text) 320))
+          (sb-raw "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\"")
+          (sb-field-str t "text" text)
+          (sb-raw "}]")
+          (sb-field-str t "provider" provider)
+          (sb-field-str t "model" model-id)
+          (sb-raw ",\"usage\":")
+          (sb-raw (zero-usage-json))
+          (sb-field-str t "stopReason" "stop")
+          (sb-field-i64 t "timestamp" ts-ms)
+          (sb-raw "}}"))))
+
+  ;; Encode `turn_end` event.
+  (def encode-turn-end ((provider str) (model-id str) (text str) (ts-ms i64)) -> str
+    (strbuf-to-str
+      (sb-> (strbuf-new (fx+ (len text) 320))
+          (sb-raw "{\"type\":\"turn_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\"")
+          (sb-field-str t "text" text)
+          (sb-raw "}]")
+          (sb-field-str t "provider" provider)
+          (sb-field-str t "model" model-id)
+          (sb-raw ",\"usage\":")
+          (sb-raw (zero-usage-json))
+          (sb-field-str t "stopReason" "stop")
+          (sb-field-i64 t "timestamp" ts-ms)
+          (sb-raw "},\"toolResults\":[]}"))))
+
+  ;; Encode `agent_end` event carrying the completed assistant message.
+  (def encode-agent-end ((provider str) (model-id str) (text str) (ts-ms i64)) -> str
+    (strbuf-to-str
+      (sb-> (strbuf-new (fx+ (len text) 320))
+          (sb-raw "{\"type\":\"agent_end\",\"messages\":[{\"role\":\"assistant\",\"content\":[{\"type\":\"text\"")
+          (sb-field-str t "text" text)
+          (sb-raw "}]")
+          (sb-field-str t "provider" provider)
+          (sb-field-str t "model" model-id)
+          (sb-raw ",\"usage\":")
+          (sb-raw (zero-usage-json))
+          (sb-field-str t "stopReason" "stop")
+          (sb-field-i64 t "timestamp" ts-ms)
+          (sb-raw "}],\"willRetry\":false}"))))
+
+  ;; Encode `agent_settled` record closing one RPC turn.
+  (def encode-agent-settled ((aborted bool)) -> str
+    (if aborted "{\"type\":\"agent_settled\",\"aborted\":true}"
+                "{\"type\":\"agent_settled\",\"aborted\":false}"))
+
+  ;; Append one lane child object with sanitized printable ASCII fields.
+  (def- push-lane-child ((out !strbuf) (comma bool) (ln LaneInfo)) -> !strbuf
+    (sb-> (if comma (sb-raw out ",") out)
+        (sb-raw "{")
+        (sb-field-str nil "id" (sanitize-lane-text (laneinfo-id ln) 512 "lane"))
+        (sb-field-str t "agent" (sanitize-lane-text (laneinfo-agent ln) 128 "worker"))
+        (sb-field-str t "model" (sanitize-lane-text (laneinfo-model ln) 256 "alien-actor"))
+        (sb-field-str t "thinking" (sanitize-lane-text (laneinfo-thinking ln) 32 "medium"))
+        (sb-field-str t "state" (sanitize-lane-text (laneinfo-state ln) 16 "running"))
+        (sb-field-bool t "background" (laneinfo-background ln))
+        (sb-raw "}")))
+
+  ;; Append a list of LaneInfo rows into a JSON array.
+  (def- push-lane-list ((out !strbuf) (lanes (list LaneInfo)) (first bool)) -> !strbuf
+    (if (null lanes)
+      out
+      (push-lane-list (push-lane-child out (not first) (car lanes)) (cdr lanes) nil)))
+
+  ;; Wrap a serialized widget packet inside a setWidget extension_ui_request envelope.
+  (def- wrap-widget ((req-id str) (widget-key str) (pkt str)) -> str
+    (strbuf-to-str
+      (sb-> (strbuf-new (fx+ (len pkt) 192))
+          (sb-raw "{\"type\":\"extension_ui_request\"")
+          (sb-field-str t "id" req-id)
+          (sb-field-str t "method" "setWidget")
+          (sb-field-str t "widgetKey" widget-key)
+          (sb-raw ",\"widgetLines\":[")
+          (js/strbuf-push-json-str! pkt)
+          (sb-raw "]}"))))
+
+  ;; Encode a lane snapshot setWidget frame using the configured lanes widget key.
+  (def encode-lane-widget ((wcfg WireConfig) (req-id str) (session-id str)
+                           (lanes (list LaneInfo)) (live i64)) -> str
+    (let ((pkt (strbuf-to-str
+                 (sb-> (strbuf-new 512)
+                     (sb-raw "{\"version\":1")
+                     (sb-field-str t "sessionId" (sanitize-lane-text session-id 128 "alien-session"))
+                     (sb-field-str t "source" (sanitize-lane-text (wireconfig-source-name wcfg) 64 "alien-harness"))
+                     (sb-raw ",\"children\":[")
+                     (push-lane-list lanes t)
+                     (sb-raw "]")
+                     (sb-field-i64 t "live" live)
+                     (sb-raw "}")))))
+      (wrap-widget req-id (wireconfig-lanes-widget-key wcfg) pkt)))
+
+  ;; Encode a live activity step setWidget frame using the configured activity widget key.
+  (def encode-activity-widget ((wcfg WireConfig) (req-id str) (session-id str) (act ActivityInfo)) -> str
+    (let ((pkt (strbuf-to-str
+                 (sb-> (strbuf-new 384)
+                     (sb-raw "{\"version\":1")
+                     (sb-field-str t "sessionId" (sanitize-lane-text session-id 128 "alien-session"))
+                     (sb-field-str t "source" (sanitize-lane-text (wireconfig-source-name wcfg) 64 "alien-harness"))
+                     (sb-raw ",\"children\":[{")
+                     (sb-field-str nil "id" (sanitize-lane-text (activityinfo-id act) 512 "lane"))
+                     (sb-field-i64 t "seq" (activityinfo-seq act))
+                     (sb-field-str t "label" (sanitize-lane-text (activityinfo-label act) 512 "step"))
+                     (sb-raw ",\"activity\":{")
+                     (sb-field-str nil "currentTool" (sanitize-lane-text (activityinfo-tool act) 128 "actor"))
+                     (sb-field-i64 t "turnCount" (activityinfo-turns act))
+                     (sb-field-i64 t "toolCount" (activityinfo-tools act))
+                     (sb-field-i64 t "lastActivityAt" (activityinfo-ts-ms act))
+                     (sb-raw "}}]}")))))
+      (wrap-widget req-id (wireconfig-activity-widget-key wcfg) pkt)))
+
+  ;; Wrap a host-capability call inside an input dialog request using the configured protocol title.
+  (def- encode-contract-input ((wcfg WireConfig) (req-id str) (placeholder-json str)) -> str
+    (strbuf-to-str
+      (sb-> (strbuf-new (fx+ (len placeholder-json) 160))
+          (sb-raw "{\"type\":\"extension_ui_request\"")
+          (sb-field-str t "id" req-id)
+          (sb-field-str t "method" "input")
+          (sb-field-str t "title" (wireconfig-call-protocol wcfg))
+          (sb-field-str t "placeholder" placeholder-json)
+          (sb-raw "}"))))
+
+  ;; Encode a `report_status` host call (omitting attention when empty).
+  (def encode-call-report-status ((wcfg WireConfig) (req-id str) (state str)
+                                  (headline str) (attention str)) -> str
+    (let* (((base !strbuf) (sb-> (strbuf-new 256)
+                               (sb-raw "{\"version\":1,\"capability\":\"report_status\",\"arguments\":{")
+                               (sb-field-str nil "state" state)
+                               (sb-field-str t "headline" headline)))
+           (pkt (strbuf-to-str
+                  (sb-raw (if (fx> (len attention) 0) (sb-field-str base t "attention" attention) base) "}}"))))
+      (encode-contract-input wcfg req-id pkt)))
+
+  ;; Encode a `send_message` cross-host bridge call.
+  (def encode-call-send-message ((wcfg WireConfig) (req-id str) (to-peer str) (body str)) -> str
+    (let ((pkt (strbuf-to-str
+                 (sb-> (strbuf-new (fx+ (len body) 192))
+                     (sb-raw "{\"version\":1,\"capability\":\"send_message\",\"arguments\":{")
+                     (sb-field-str nil "to" to-peer)
+                     (sb-field-str t "body" body)
+                     (sb-raw "}}")))))
+      (encode-contract-input wcfg req-id pkt)))
+
+  ;; Encode an `ask_user` escalation call when a restart budget trips.
+  (def encode-call-ask-user ((wcfg WireConfig) (req-id str) (header str) (question str)
+                             (opt1-lbl str) (opt1-desc str)
+                             (opt2-lbl str) (opt2-desc str)) -> str
+    (let ((pkt (strbuf-to-str
+                 (sb-> (strbuf-new 512)
+                     (sb-raw "{\"version\":1,\"capability\":\"ask_user\",\"arguments\":{\"questions\":[{")
+                     (sb-field-str nil "header" header)
+                     (sb-field-str t "question" question)
+                     (sb-raw ",\"options\":[{")
+                     (sb-field-str nil "label" opt1-lbl)
+                     (sb-field-str t "description" opt1-desc)
+                     (sb-raw "},{")
+                     (sb-field-str nil "label" opt2-lbl)
+                     (sb-field-str t "description" opt2-desc)
+                     (sb-raw "}]}]}}")))))
+      (encode-contract-input wcfg req-id pkt)))
+)

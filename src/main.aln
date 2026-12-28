@@ -1,0 +1,1185 @@
+;;; alien-harness -- Pure-Alien supervised multi-agent harness backed by embedded AlienDB
+;;; (Tier-2 WAL + live BM25 FTS) speaking the open Pi-compatible JSONL RPC protocol.
+;;;
+;;; Build:
+;;;   make ALIEN_DIR=/path/to/alien build
+;;; Usage:
+;;;   alien-harness --mode rpc [--no-session] [--db <dir>] [--provider <p>] [--model <m>]
+;;;                 [--lanes-widget-key <k>] [--activity-widget-key <k>]
+;;;                 [--call-protocol <p>] [--failover-ladder p1/m1,p2/m2,...]
+;;;   alien-harness --self-test
+;;;   alien-harness --bench
+
+(import result :as res)
+(import json :as js)
+(import sh :as sh)
+(import alien_harness.schema :as sch)
+(import alien_harness.rpc_wire :as wire)
+(import alien_harness.store :as store)
+(import alien_harness.fleet :as fl)
+
+;; Yield briefly to let green actors process exits and restarts deterministically.
+(def- wait-ms ((ms i64)) -> bool !actors
+  (recv-match ((:after ms) t)))
+
+;; Parse a positive integer string, returning 0 on empty or invalid input.
+(def- parse-i64-or-zero-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((b (byte s i)))
+      (if (and (fx>= b 48) (fx<= b 57))
+        (parse-i64-or-zero-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)))
+        0))))
+
+;; Parse positive integer argument from CLI slash command tokens.
+(def- parse-i64-or-zero ((s str)) -> i64
+  (if (fx= (len s) 0) 0 (parse-i64-or-zero-loop s 0 (len s) 0)))
+
+;; Split string s on ASCII whitespace into non-empty tokens.
+(def- split-words-loop ((s str) (i i64) (n i64) (start i64) (acc (list str))) -> (list str)
+  (cond
+    ((fx>= i n)
+     (let ((acc2 (if (fx< start n) (cons (sub s start n) acc) acc)))
+       (reverse acc2)))
+    ((or (fx= (byte s i) 32) (fx= (byte s i) 9))
+     (let ((acc2 (if (fx< start i) (cons (sub s start i) acc) acc)))
+       (split-words-loop s (fx+ i 1) n (fx+ i 1) acc2)))
+    (t (split-words-loop s (fx+ i 1) n start acc))))
+
+;; Tokenize a slash-command line by ASCII whitespace.
+(def- split-words ((s str)) -> (list str)
+  (split-words-loop s 0 (len s) 0 nil))
+
+;; Join a list of strings with a single space separator using !strbuf in O(N).
+(def- join-words-loop ((xs (list str)) (first bool) (out !strbuf)) -> str
+  (if (null xs)
+    (strbuf-to-str out)
+    (let* (((o1 !strbuf) (if first out (strbuf-push-byte! out 32)))
+           ((o2 !strbuf) (strbuf-push-str! o1 (car xs))))
+      (join-words-loop (cdr xs) nil o2))))
+
+;; Join string tokens with single spaces.
+(def- join-words ((xs (list str))) -> str
+  (join-words-loop xs t (strbuf-new 128)))
+
+;; Return the element at idx in xs, or fallback when out of range.
+(def- list-at-or ((xs (list str)) (idx i64) (fallback str)) -> str
+  (cond
+    ((null xs) fallback)
+    ((fx<= idx 0) (car xs))
+    (t (list-at-or (cdr xs) (fx- idx 1) fallback))))
+
+;; Drop the first k elements of a string list.
+(def- list-drop ((xs (list str)) (k i64)) -> (list str)
+  (if (or (null xs) (fx<= k 0)) xs (list-drop (cdr xs) (fx- k 1))))
+
+;; True when haystack contains needle.
+(def- str-has-p ((haystack str) (needle str)) -> bool
+  (fx>= (string-find haystack needle 0) 0))
+
+;; ================================================================
+;; CLI Options Parsing
+;; ================================================================
+
+;; Parsed CLI configuration for alien-harness.
+(struct CliOpts
+  (mode str)
+  (db-dir str)
+  (provider str)
+  (model str)
+  (thinking str)
+  (lanes-key str)
+  (activity-key str)
+  (call-proto str)
+  (source-name str)
+  (ladder-spec str))
+
+;; Parse argv flags cleanly, ignoring host-specific flags like --extension or --tools.
+(def- parse-cli-loop ((args (list str)) (o CliOpts)) -> CliOpts
+  (if (null args)
+    o
+    (let ((a (car args)) (rest (cdr args)))
+      (cond
+        ((equal a "--self-test")
+         (parse-cli-loop rest (make-cliopts "self-test" (cliopts-db-dir o) (cliopts-provider o)
+                                (cliopts-model o) (cliopts-thinking o) (cliopts-lanes-key o)
+                                (cliopts-activity-key o) (cliopts-call-proto o)
+                                (cliopts-source-name o) (cliopts-ladder-spec o))))
+        ((equal a "--bench")
+         (parse-cli-loop rest (make-cliopts "bench" (cliopts-db-dir o) (cliopts-provider o)
+                                (cliopts-model o) (cliopts-thinking o) (cliopts-lanes-key o)
+                                (cliopts-activity-key o) (cliopts-call-proto o)
+                                (cliopts-source-name o) (cliopts-ladder-spec o))))
+        ((and (equal a "--mode") (not (null rest)))
+         (parse-cli-loop (cdr rest) (make-cliopts (car rest) (cliopts-db-dir o) (cliopts-provider o)
+                                      (cliopts-model o) (cliopts-thinking o) (cliopts-lanes-key o)
+                                      (cliopts-activity-key o) (cliopts-call-proto o)
+                                      (cliopts-source-name o) (cliopts-ladder-spec o))))
+        ((and (equal a "--db") (not (null rest)))
+         (parse-cli-loop (cdr rest) (make-cliopts (cliopts-mode o) (car rest) (cliopts-provider o)
+                                      (cliopts-model o) (cliopts-thinking o) (cliopts-lanes-key o)
+                                      (cliopts-activity-key o) (cliopts-call-proto o)
+                                      (cliopts-source-name o) (cliopts-ladder-spec o))))
+        ((and (equal a "--provider") (not (null rest)))
+         (parse-cli-loop (cdr rest) (make-cliopts (cliopts-mode o) (cliopts-db-dir o) (car rest)
+                                      (cliopts-model o) (cliopts-thinking o) (cliopts-lanes-key o)
+                                      (cliopts-activity-key o) (cliopts-call-proto o)
+                                      (cliopts-source-name o) (cliopts-ladder-spec o))))
+        ((and (equal a "--model") (not (null rest)))
+         (parse-cli-loop (cdr rest) (make-cliopts (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o)
+                                      (car rest) (cliopts-thinking o) (cliopts-lanes-key o)
+                                      (cliopts-activity-key o) (cliopts-call-proto o)
+                                      (cliopts-source-name o) (cliopts-ladder-spec o))))
+        ((and (equal a "--thinking") (not (null rest)))
+         (parse-cli-loop (cdr rest) (make-cliopts (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o)
+                                      (cliopts-model o) (car rest) (cliopts-lanes-key o)
+                                      (cliopts-activity-key o) (cliopts-call-proto o)
+                                      (cliopts-source-name o) (cliopts-ladder-spec o))))
+        ((and (equal a "--lanes-widget-key") (not (null rest)))
+         (parse-cli-loop (cdr rest) (make-cliopts (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o)
+                                      (cliopts-model o) (cliopts-thinking o) (car rest)
+                                      (cliopts-activity-key o) (cliopts-call-proto o)
+                                      (cliopts-source-name o) (cliopts-ladder-spec o))))
+        ((and (equal a "--activity-widget-key") (not (null rest)))
+         (parse-cli-loop (cdr rest) (make-cliopts (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o)
+                                      (cliopts-model o) (cliopts-thinking o) (cliopts-lanes-key o)
+                                      (car rest) (cliopts-call-proto o)
+                                      (cliopts-source-name o) (cliopts-ladder-spec o))))
+        ((and (equal a "--call-protocol") (not (null rest)))
+         (parse-cli-loop (cdr rest) (make-cliopts (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o)
+                                      (cliopts-model o) (cliopts-thinking o) (cliopts-lanes-key o)
+                                      (cliopts-activity-key o) (car rest)
+                                      (cliopts-source-name o) (cliopts-ladder-spec o))))
+        ((and (equal a "--source") (not (null rest)))
+         (parse-cli-loop (cdr rest) (make-cliopts (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o)
+                                      (cliopts-model o) (cliopts-thinking o) (cliopts-lanes-key o)
+                                      (cliopts-activity-key o) (cliopts-call-proto o)
+                                      (car rest) (cliopts-ladder-spec o))))
+        ((and (equal a "--failover-ladder") (not (null rest)))
+         (parse-cli-loop (cdr rest) (make-cliopts (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o)
+                                      (cliopts-model o) (cliopts-thinking o) (cliopts-lanes-key o)
+                                      (cliopts-activity-key o) (cliopts-call-proto o)
+                                      (cliopts-source-name o) (car rest))))
+        ((and (or (equal a "--extension") (equal a "--tools") (equal a "--session")
+                  (equal a "--session-dir"))
+              (not (null rest)))
+         (parse-cli-loop (cdr rest) o))
+        (t (parse-cli-loop rest o))))))
+
+;; ================================================================
+;; Interactive Formatting & RPC Turn Execution
+;; ================================================================
+
+;; Runtime session state held by the RPC stdin loop, including steering/follow-up queues and journal.
+(struct RpcCtx
+  (session-id str)
+  (db-dir str)
+  (cleanup-db bool)
+  (clock-off i64)
+  (store store/StorePid)
+  (emitter fl/EmitterPid)
+  (fleet fl/FleetPid)
+  (provider str)
+  (model str)
+  (thinking str)
+  (msg-count i64)
+  (leaf-id str)
+  (entries-rev (list (pair str str)))
+  (steering-q (list str))
+  (followup-q (list str)))
+
+;; Rebuild RpcCtx updating dynamic session fields while keeping fixed handles intact.
+(def- ctx-with ((ctx RpcCtx) (prov str) (mod str) (think str) (cnt i64)
+                (leaf str) (ents (list (pair str str))) (sq (list str)) (fq (list str))) -> RpcCtx
+  (make-rpcctx (rpcctx-session-id ctx) (rpcctx-db-dir ctx) (rpcctx-cleanup-db ctx)
+    (rpcctx-clock-off ctx) (rpcctx-store ctx) (rpcctx-emitter ctx) (rpcctx-fleet ctx)
+    prov mod think cnt leaf ents sq fq))
+
+;; Look up a LiveView by worker name.
+(def- view-by-name ((vs (list fl/LiveView)) (name str)) -> (? fl/LiveView)
+  (cond
+    ((null vs) nil)
+    ((equal (fl/liveview-name (car vs)) name) (car vs))
+    (t (view-by-name (cdr vs) name))))
+
+;; Format live worker rows into bullet lines.
+(def- fmt-workers-loop ((vs (list fl/LiveView)) (out !strbuf)) -> str
+  (if (null vs)
+    (strbuf-to-str out)
+    (let* ((v (car vs))
+           (line (cat "- " (fl/liveview-name v) " [" (fl/liveview-state v) "] role=" (fl/liveview-role v)
+                      " strategy=" (fl/liveview-strategy v) " model=" (fl/liveview-provider v) "/"
+                      (fl/liveview-model v) " gen=" (str (fl/liveview-generation v))
+                      " restarts=" (str (fl/liveview-restarts v)) "\n")))
+      (fmt-workers-loop (cdr vs) (strbuf-push-str! out line)))))
+
+;; Format recent audit events into bullet lines.
+(def- fmt-events-loop ((evs (list sch/EventRec)) (out !strbuf)) -> str
+  (if (null evs)
+    (strbuf-to-str out)
+    (let* ((e (car evs))
+           (line (cat "- #" (str (sch/eventrec-pk e)) " [" (sch/eventrec-kind e) "] "
+                      (sch/eventrec-actor e) ": " (sch/eventrec-detail e) "\n")))
+      (fmt-events-loop (cdr evs) (strbuf-push-str! out line)))))
+
+;; Format BM25 recall hits into bullet lines.
+(def- fmt-hits-loop ((hits (list sch/RecallHit)) (out !strbuf)) -> str
+  (if (null hits)
+    (strbuf-to-str out)
+    (let* ((h (car hits))
+           (n (sch/recallhit-note h))
+           (line (cat "- [" (sch/noterec-ns n) "/" (sch/noterec-key-name n) "] by="
+                      (sch/noterec-author n) " score=" (str (sch/recallhit-score h))
+                      ": " (sch/noterec-content n) "\n")))
+      (fmt-hits-loop (cdr hits) (strbuf-push-str! out line)))))
+
+;; Render a full fleet and AlienDB status report.
+(def- build-fleet-report ((ctx RpcCtx)) -> str (!io !actors)
+  (let* ((ts (fl/wall-now-ms (rpcctx-clock-off ctx)))
+         (views (fl/fleet-list-live (rpcctx-fleet ctx)))
+         (st-resp (store/store-call (rpcctx-store ctx) (store/ReqStats ts) 3000))
+         (ev-resp (store/store-call (rpcctx-store ctx) (store/ReqTailEvents 6) 3000))
+         (stats-txt (match st-resp
+                      ((store/RespStats st)
+                       (cat "AlienDB Tier-2 WAL: epoch=" (str (sch/fleetstats-db-epoch st))
+                            " lsn=" (str (sch/fleetstats-db-lsn st))
+                            " wal_bytes=" (str (sch/fleetstats-db-wal-bytes st)) "\n"
+                            "Counters: workers=" (str (sch/fleetstats-workers-total st))
+                            " (running=" (str (sch/fleetstats-workers-running st))
+                            ", escalated=" (str (sch/fleetstats-workers-escalated st)) ")"
+                            " tasks(q/r/d)=" (str (sch/fleetstats-tasks-queued st)) "/"
+                            (str (sch/fleetstats-tasks-running st)) "/"
+                            (str (sch/fleetstats-tasks-done st))
+                            " pending_mail=" (str (sch/fleetstats-mail-pending st))
+                            " active_locks=" (str (sch/fleetstats-locks-active st))
+                            " blackboard_notes=" (str (sch/fleetstats-notes-total st)) "\n"))
+                      (_ "AlienDB stats unavailable\n")))
+         (w-txt (if (null views) "(no live workers yet; run /spawn <name> one-for-one)\n"
+                  (fmt-workers-loop views (strbuf-new 256))))
+         (e-txt (match ev-resp
+                  ((store/RespEvents evs) (if (null evs) "(no events)\n" (fmt-events-loop evs (strbuf-new 256))))
+                  (_ ""))))
+    (cat "alien-harness Fleet (" (rpcctx-session-id ctx) ")\n"
+         stats-txt "Live Supervised Workers:\n" w-txt "Recent Events:\n" e-txt)))
+
+;; Enqueue the durable task first so prompts are never lost during backoff; dispatch immediately
+;; when green-actor builder-1 is running or startable, or leave queued for automatic recovery drain.
+(def- dispatch-default-prompt ((ctx RpcCtx) (msg str) (ts i64)) -> str (!io !actors)
+  (match (store/store-call (rpcctx-store ctx) (store/ReqEnqueueTask "user-prompt" msg 3 ts) 3000)
+    ((store/RespErr e) (cat "failed to enqueue task: " e))
+    ((store/RespTask tk)
+     (let* ((live (fl/fleet-list-live (rpcctx-fleet ctx)))
+            (b1 (view-by-name live "builder-1"))
+            (b1-st (if (null b1) "" (fl/liveview-state b1)))
+            (b1-sub (and (not (null b1)) (equal (fl/liveview-kind-tag b1) "subproc"))))
+       (cond
+         ((equal b1-st "restarting")
+          (cat "Queued durable task #" (str (sch/taskrec-pk tk))
+               " for builder-1 (in restart backoff; will drain automatically on recovery)."))
+         (b1-sub
+          (cat "Queued durable task #" (str (sch/taskrec-pk tk))
+               " (builder-1 is running a user subprocess)."))
+         (t
+          (let ((ens (if (equal b1-st "running")
+                       (fl/SupOk "ok")
+                       (fl/fleet-start-worker (rpcctx-fleet ctx)
+                         (fl/make-workerspec "builder-1" "builder" "one-for-one" "permanent"
+                           (rpcctx-provider ctx) (rpcctx-model ctx) 3 60000 t (fl/KindActor))))))
+            (match ens
+              ((fl/SupErr e)
+               (cat "Queued durable task #" (str (sch/taskrec-pk tk)) "; builder-1 unavailable: " e))
+              (_
+               (match (store/store-call (rpcctx-store ctx)
+                        (store/ReqClaimSpecificTask (sch/taskrec-pk tk) "builder-1" 30000 ts) 3000)
+                 ((store/RespTaskOpt claimed)
+                  (if (null claimed)
+                    (progn
+                      (wait-ms 30)
+                      (cat "Dispatched durable task #" (str (sch/taskrec-pk tk))
+                           " to supervised worker builder-1 (claimed on worker startup; spilled to AlienDB blackboard + BM25 index)."))
+                    (match (fl/fleet-dispatch-task (rpcctx-fleet ctx) "builder-1" (sch/taskrec-pk claimed)
+                             (sch/taskrec-attempt claimed) (sch/taskrec-title claimed) (sch/taskrec-payload claimed))
+                      ((fl/SupErr e)
+                       (store/store-call (rpcctx-store ctx)
+                         (store/ReqFinishTask (sch/taskrec-pk claimed) "builder-1" (sch/taskrec-attempt claimed)
+                           nil (cat "dispatch_error:" e) ts) 3000)
+                       (cat "Dispatch error for task #" (str (sch/taskrec-pk claimed)) ": " e))
+                      (_
+                       (wait-ms 30)
+                       (cat "Dispatched durable task #" (str (sch/taskrec-pk claimed))
+                            " to supervised worker builder-1 (spilled to AlienDB blackboard + BM25 index).\n"
+                            "Use /fleet to inspect live lanes or /recall <terms> to query blackboard.")))))
+                 (_ "task enqueued")))))))))
+    (_ "failed to enqueue task")))
+
+;; Execute one prompt (slash command or supervised task dispatch) and return reply text.
+(def- handle-prompt-body ((ctx RpcCtx) (msg str)) -> str (!io !actors)
+  (let* ((toks (split-words msg))
+         (cmd (list-at-or toks 0 ""))
+         (ts (fl/wall-now-ms (rpcctx-clock-off ctx))))
+    (cond
+      ((equal cmd "/fleet") (build-fleet-report ctx))
+      ((equal cmd "/spawn")
+       (let* ((wname (list-at-or toks 1 "worker-1"))
+              (strat (list-at-or toks 2 "one-for-one"))
+              (sub-argv (list-drop toks 3))
+              (is-sub (not (null sub-argv)))
+              (kind (if is-sub (fl/KindSubproc sub-argv) (fl/KindActor)))
+              (policy (if is-sub "transient" "permanent"))
+              (sp (fl/make-workerspec wname "worker" strat policy
+                    (rpcctx-provider ctx) (rpcctx-model ctx) 3 60000 t kind)))
+         (match (fl/fleet-start-worker (rpcctx-fleet ctx) sp)
+           ((fl/SupOk ok-msg) (cat "Supervisor: " ok-msg " (strategy=" strat ", policy=" policy ")"))
+           ((fl/SupErr e) (cat "Supervisor error: " e))
+           (_ "Supervisor: spawned"))))
+      ((equal cmd "/stop")
+       (match (fl/fleet-stop-worker (rpcctx-fleet ctx) (list-at-or toks 1 ""))
+         ((fl/SupOk ok-msg) (cat "Supervisor: " ok-msg))
+         ((fl/SupErr e) (cat "Supervisor error: " e))
+         (_ "stopped")))
+      ((equal cmd "/reset")
+       (match (fl/fleet-reset-worker (rpcctx-fleet ctx) (list-at-or toks 1 ""))
+         ((fl/SupOk ok-msg) (cat "Supervisor: " ok-msg))
+         ((fl/SupErr e) (cat "Supervisor error: " e))
+         (_ "reset")))
+      ((equal cmd "/crash")
+       (match (fl/fleet-crash-worker (rpcctx-fleet ctx) (list-at-or toks 1 "") (list-at-or toks 2 "provider_429"))
+         ((fl/SupOk ok-msg)
+          (wait-ms 60)
+          (cat "Supervisor: " ok-msg "\n" (build-fleet-report ctx)))
+         ((fl/SupErr e) (cat "Supervisor error: " e))
+         (_ "fault injected")))
+      ((equal cmd "/msg")
+       (match (fl/fleet-send-msg (rpcctx-fleet ctx) "user" (list-at-or toks 1 "")
+                (list-at-or toks 2 "note") (join-words (list-drop toks 3)))
+         ((fl/SupOk ok-msg) ok-msg)
+         ((fl/SupErr e) (cat "msg error: " e))
+         (_ "sent")))
+      ((equal cmd "/note")
+       (let ((ns (list-at-or toks 1 "general"))
+             (kname (list-at-or toks 2 "entry"))
+             (body (join-words (list-drop toks 3))))
+         (match (store/store-call (rpcctx-store ctx)
+                  (store/ReqPutNote ns "user" "blackboard" kname body ts) 3000)
+           ((store/RespNote n) (cat "Saved AlienDB blackboard note #" (str (sch/noterec-pk n)) " [" ns "/" kname "]"))
+           ((store/RespErr e) (cat "note error: " e))
+           (_ "saved"))))
+      ((equal cmd "/recall")
+       (let ((q (join-words (list-drop toks 1))))
+         (match (store/store-call (rpcctx-store ctx) (store/ReqSearchNotes q 5) 3000)
+           ((store/RespHits hits)
+            (if (null hits)
+              (cat "No AlienDB BM25 matches for: " q)
+              (cat "AlienDB BM25 recall for \"" q "\":\n" (fmt-hits-loop hits (strbuf-new 256)))))
+           ((store/RespErr e) (cat "recall error: " e))
+           (_ "no hits"))))
+      ((equal cmd "/lock")
+       (let ((op (list-at-or toks 1 "acquire"))
+             (lname (list-at-or toks 2 "git:push-lock"))
+             (holder (list-at-or toks 3 "supervisor"))
+             (ep (parse-i64-or-zero (list-at-or toks 4 ""))))
+         (if (equal op "release")
+           (if (fx<= ep 0)
+             "Lock error: /lock release requires explicit positive epoch: /lock release <name> <holder> <epoch>"
+             (match (store/store-call (rpcctx-store ctx) (store/ReqReleaseLock lname holder ep ts) 3000)
+               ((store/RespOk ok) (if ok (cat "Released lock " lname) (cat "Lock not held by " holder " at epoch " (str ep))))
+               ((store/RespErr e) (cat "Lock error: " e))
+               (_ "release failed")))
+           (match (store/store-call (rpcctx-store ctx) (store/ReqAcquireLock lname holder 60000 "cli" ts) 3000)
+             ((store/RespLock granted lk)
+              (if granted
+                (cat "Granted lock " lname " to " holder " (epoch=" (str (sch/lockrec-epoch lk)) ")")
+                (cat "Lock busy: " lname " held by " (sch/lockrec-holder lk) " (epoch=" (str (sch/lockrec-epoch lk)) ")")))
+             ((store/RespErr e) (cat "Lock error: " e))
+             (_ "acquire failed")))))
+      ((equal cmd "/checkpoint")
+       (match (store/store-call (rpcctx-store ctx) (store/ReqCheckpoint) 5000)
+         ((store/RespOk _) (cat "AlienDB checkpoint complete.\n" (build-fleet-report ctx)))
+         ((store/RespErr e) (cat "checkpoint error: " e))
+         (_ "checkpoint failed")))
+      (t (dispatch-default-prompt ctx msg ts)))))
+
+;; Join serialized JSON entries after an optional cursor `since` (returns (found-p . json)).
+(def- collect-entries-after ((ents (list (pair str str))) (since str) (seen bool)
+                              (first bool) (out !strbuf)) -> (pair bool str)
+  (if (null ents)
+    (cons seen (strbuf-to-str out))
+    (let ((id (car (car ents))) (js-obj (cdr (car ents))))
+      (if seen
+        (let* (((o1 !strbuf) (if first out (strbuf-push-byte! out 44)))
+               ((o2 !strbuf) (strbuf-push-str! o1 js-obj)))
+          (collect-entries-after (cdr ents) since t nil o2))
+        (collect-entries-after (cdr ents) since (equal id since) t out)))))
+
+;; Execute one agent turn lifecycle (`agent_start` .. `agent_settled`) and record journal entries.
+(def- run-turn-core ((ctx RpcCtx) (user-text str)) -> RpcCtx (!io !actors)
+  (let* ((em (rpcctx-emitter ctx))
+         (ts-start (fl/wall-now-ms (rpcctx-clock-off ctx)))
+         (prov (rpcctx-provider ctx))
+         (mod (rpcctx-model ctx)))
+    (fl/emitter-emit em (wire/encode-agent-start))
+    (fl/emitter-emit em (wire/encode-turn-start))
+    (fl/emitter-emit em (wire/encode-user-msg-start user-text ts-start))
+    (fl/emitter-emit em (wire/encode-user-msg-end user-text ts-start))
+    (fl/emitter-flush em)
+    (let* ((reply-text (handle-prompt-body ctx user-text))
+           (ts-end (fl/wall-now-ms (rpcctx-clock-off ctx)))
+           (uid (cat "e-" (str (fx+ (rpcctx-msg-count ctx) 1))))
+           (aid (cat "e-" (str (fx+ (rpcctx-msg-count ctx) 2))))
+           (u-ent (wire/encode-journal-entry uid (rpcctx-leaf-id ctx) "user" user-text ts-start))
+           (a-ent (wire/encode-journal-entry aid uid "assistant" reply-text ts-end)))
+      (fl/emitter-emit em (wire/encode-assistant-start prov mod ts-end))
+      (fl/emitter-emit em (wire/encode-text-start))
+      (fl/emitter-emit em (wire/encode-text-delta reply-text))
+      (fl/emitter-emit em (wire/encode-text-end reply-text))
+      (fl/emitter-emit em (wire/encode-assistant-end prov mod reply-text ts-end))
+      (fl/emitter-emit em (wire/encode-turn-end prov mod reply-text ts-end))
+      (fl/emitter-emit em (wire/encode-agent-end prov mod reply-text ts-end))
+      (fl/emitter-flush em)
+      (ctx-with ctx prov mod (rpcctx-thinking ctx) (fx+ (rpcctx-msg-count ctx) 2)
+        aid (cons (cons aid a-ent) (cons (cons uid u-ent) (rpcctx-entries-rev ctx)))
+        (rpcctx-steering-q ctx) (rpcctx-followup-q ctx)))))
+
+;; Execute a FIFO list of queued messages sequentially as full turns.
+(def- drain-msg-queue ((ctx RpcCtx) (qs (list str))) -> RpcCtx (!io !actors)
+  (if (null qs)
+    ctx
+    (drain-msg-queue (run-turn-core ctx (car qs)) (cdr qs))))
+
+;; Execute a prompt turn draining steering before and follow-ups after, emitting agent_settled ONCE.
+(def- run-full-turn ((ctx RpcCtx) (req-id str) (user-text str)) -> RpcCtx (!io !actors)
+  (let* ((em (rpcctx-emitter ctx))
+         (sq (rpcctx-steering-q ctx))
+         (fq (rpcctx-followup-q ctx))
+         (ctx0 (ctx-with ctx (rpcctx-provider ctx) (rpcctx-model ctx) (rpcctx-thinking ctx)
+                 (rpcctx-msg-count ctx) (rpcctx-leaf-id ctx) (rpcctx-entries-rev ctx) nil nil)))
+    (fl/emitter-emit em (wire/encode-prompt-resp req-id "started"))
+    (fl/emitter-flush em)
+    (let* ((ctx1 (drain-msg-queue ctx0 sq))
+           (ctx2 (run-turn-core ctx1 user-text))
+           (ctx3 (drain-msg-queue ctx2 fq)))
+      (fl/emitter-emit em (wire/encode-agent-settled nil))
+      (fl/emitter-flush em)
+      ctx3)))
+
+;; Handle RpcCompact failing closed whenever spill write or AlienDB checkpoint reports an error.
+(def- handle-rpc-compact ((ctx RpcCtx) (id str) (instr str)) -> bool (!io !actors)
+  (let* ((em (rpcctx-emitter ctx))
+         (ts (fl/wall-now-ms (rpcctx-clock-off ctx)))
+         (sp-res (store/store-call (rpcctx-store ctx)
+                   (store/ReqPutNote "compaction" "supervisor" "compaction_spill"
+                     (cat "compact-" (str (rpcctx-msg-count ctx)))
+                     (cat "customInstructions=" instr) ts) 3000)))
+    (match sp-res
+      ((store/RespErr e)
+       (fl/emitter-emit em (wire/encode-simple-resp id "compact" nil e))
+       (fl/emitter-flush em))
+      (_
+       (match (store/store-call (rpcctx-store ctx) (store/ReqCheckpoint) 5000)
+         ((store/RespOk ok)
+          (if ok
+            (fl/emitter-emit em (wire/encode-compact-resp id
+                                  (cat "Compacted and checkpointed AlienDB WAL (" instr ")") 0))
+            (fl/emitter-emit em (wire/encode-simple-resp id "compact" nil "checkpoint returned false")))
+          (fl/emitter-flush em))
+         ((store/RespErr e)
+          (fl/emitter-emit em (wire/encode-simple-resp id "compact" nil e))
+          (fl/emitter-flush em))
+         (_
+          (fl/emitter-emit em (wire/encode-simple-resp id "compact" nil "checkpoint failed"))
+          (fl/emitter-flush em)))))))
+
+;; Rebind active green-actor builder-1 preserving its exact WorkerSpec (strategy/role/budget).
+(def- rebind-builder-model ((ctx RpcCtx) (prov str) (mid str)) -> (pair bool str) (!io !actors)
+  (match (fl/fleet-rebind-model (rpcctx-fleet ctx) "builder-1" prov mid)
+    ((fl/SupErr e) (cons nil e))
+    (_ (cons t ""))))
+
+;; Main stdin JSONL loop for `--mode rpc` (exits non-zero if orderly fleet shutdown fails).
+(def- rpc-loop ((ctx RpcCtx)) -> i64 (!io !fs !exec !actors !try)
+  (let ((line (read-line)))
+    (cond
+      ((null line)
+       (let ((sd (fl/fleet-shutdown (rpcctx-fleet ctx))))
+         (store/store-stop (rpcctx-store ctx))
+         (fl/emitter-stop (rpcctx-emitter ctx))
+         (if (rpcctx-cleanup-db ctx) (sh/rm-rf (rpcctx-db-dir ctx)) nil)
+         (match sd
+           ((fl/SupErr e) (print-err (cat "alien-harness shutdown error: " e)) 1)
+           (_ 0))))
+      ((fx= (len line) 0) (rpc-loop ctx))
+      (t
+       (let ((em (rpcctx-emitter ctx)))
+         (match (wire/parse-rpc-cmd line)
+           ((wire/RpcGetState id)
+            (let ((pend (fx+ (len (rpcctx-steering-q ctx)) (len (rpcctx-followup-q ctx)))))
+              (fl/emitter-emit em (wire/encode-get-state-resp id (rpcctx-session-id ctx)
+                                    (rpcctx-provider ctx) (rpcctx-model ctx)
+                                    (rpcctx-thinking ctx) nil (rpcctx-msg-count ctx) pend))
+              (fl/emitter-flush em)
+              (rpc-loop ctx)))
+           ((wire/RpcGetCommands id)
+            (fl/emitter-emit em (wire/encode-get-commands-resp id))
+            (fl/emitter-flush em)
+            (rpc-loop ctx))
+           ((wire/RpcPrompt id message _)
+            (rpc-loop (run-full-turn ctx id message)))
+           ((wire/RpcSteer id message)
+            (fl/emitter-emit em (wire/encode-queued-resp id "steer"))
+            (fl/emitter-flush em)
+            (rpc-loop (ctx-with ctx (rpcctx-provider ctx) (rpcctx-model ctx) (rpcctx-thinking ctx)
+                        (rpcctx-msg-count ctx) (rpcctx-leaf-id ctx) (rpcctx-entries-rev ctx)
+                        (append (rpcctx-steering-q ctx) (list message)) (rpcctx-followup-q ctx))))
+           ((wire/RpcFollowUp id message)
+            (fl/emitter-emit em (wire/encode-queued-resp id "follow_up"))
+            (fl/emitter-flush em)
+            (rpc-loop (ctx-with ctx (rpcctx-provider ctx) (rpcctx-model ctx) (rpcctx-thinking ctx)
+                        (rpcctx-msg-count ctx) (rpcctx-leaf-id ctx) (rpcctx-entries-rev ctx)
+                        (rpcctx-steering-q ctx) (append (rpcctx-followup-q ctx) (list message)))))
+           ((wire/RpcSetModel id prov mid)
+            (if (or (fx= (len prov) 0) (fx= (len mid) 0))
+              (progn
+                (fl/emitter-emit em (wire/encode-simple-resp id "set_model" nil "provider and modelId are required"))
+                (fl/emitter-flush em)
+                (rpc-loop ctx))
+              (let ((rb (rebind-builder-model ctx prov mid)))
+                (if (not (car rb))
+                  (progn
+                    (fl/emitter-emit em (wire/encode-simple-resp id "set_model" nil (cdr rb)))
+                    (fl/emitter-flush em)
+                    (rpc-loop ctx))
+                  (progn
+                    (fl/emitter-emit em (wire/encode-set-model-resp id prov mid))
+                    (fl/emitter-flush em)
+                    (rpc-loop (ctx-with ctx prov mid (rpcctx-thinking ctx) (rpcctx-msg-count ctx)
+                                (rpcctx-leaf-id ctx) (rpcctx-entries-rev ctx)
+                                (rpcctx-steering-q ctx) (rpcctx-followup-q ctx))))))))
+           ((wire/RpcSetThinking id lvl)
+            (fl/emitter-emit em (wire/encode-simple-resp id "set_thinking_level" t ""))
+            (fl/emitter-flush em)
+            (rpc-loop (ctx-with ctx (rpcctx-provider ctx) (rpcctx-model ctx) lvl
+                        (rpcctx-msg-count ctx) (rpcctx-leaf-id ctx) (rpcctx-entries-rev ctx)
+                        (rpcctx-steering-q ctx) (rpcctx-followup-q ctx))))
+           ((wire/RpcCompact id instr)
+            (handle-rpc-compact ctx id instr)
+            (rpc-loop ctx))
+           ((wire/RpcAbort id)
+            (fl/emitter-emit em (wire/encode-simple-resp id "abort" t ""))
+            (fl/emitter-flush em)
+            (rpc-loop ctx))
+           ((wire/RpcClearQueue id)
+            (fl/emitter-emit em (wire/encode-clear-queue-resp id
+                                  (rpcctx-steering-q ctx) (rpcctx-followup-q ctx)))
+            (fl/emitter-flush em)
+            (rpc-loop (ctx-with ctx (rpcctx-provider ctx) (rpcctx-model ctx) (rpcctx-thinking ctx)
+                        (rpcctx-msg-count ctx) (rpcctx-leaf-id ctx) (rpcctx-entries-rev ctx)
+                        nil nil)))
+           ((wire/RpcGetEntries id since)
+            (let* ((ordered (reverse (rpcctx-entries-rev ctx)))
+                   (pr (collect-entries-after ordered since (fx= (len since) 0) t (strbuf-new 256))))
+              (if (car pr)
+                (fl/emitter-emit em (wire/encode-get-entries-resp id (rpcctx-leaf-id ctx) (cdr pr)))
+                (fl/emitter-emit em (wire/encode-simple-resp id "get_entries" nil
+                                      (cat "unknown since entry id: " since))))
+              (fl/emitter-flush em)
+              (rpc-loop ctx)))
+           ((wire/RpcExtUiResp id val canc)
+            (fl/fleet-handle-ui-resp (rpcctx-fleet ctx) id val canc)
+            (fl/emitter-flush em)
+            (rpc-loop ctx))
+           ((wire/RpcUnknown id kind _)
+            (fl/emitter-emit em (wire/encode-simple-resp id kind nil (cat "unsupported command: " kind)))
+            (fl/emitter-flush em)
+            (rpc-loop ctx))))))))
+
+;; Relaunch persisted green-actor workers recovered from an unclean supervisor shutdown.
+(def- relaunch-recovered-workers ((fp fl/FleetPid) (ws (list sch/WorkerRec))) -> bool (!io !actors)
+  (if (null ws)
+    t
+    (let ((w (car ws)))
+      (if (equal (sch/workerrec-kind-tag w) "actor")
+        (fl/fleet-start-worker fp
+          (fl/make-workerspec (sch/workerrec-name w) (sch/workerrec-role w) (sch/workerrec-strategy w)
+            (sch/workerrec-restart-policy w) (sch/workerrec-provider w) (sch/workerrec-model w)
+            (sch/workerrec-max-restarts w) (sch/workerrec-win-ms w) t (fl/KindActor)))
+        nil)
+      (relaunch-recovered-workers fp (cdr ws)))))
+
+;; Boot the AlienDB Store, reconcile & relaunch persisted green actors, replay remote outbox, and run RPC.
+(def- run-rpc-mode ((opts CliOpts)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((sid (cat "alien-harness-" (sh/rand-hex 8)))
+         (has-db (fx> (len (cliopts-db-dir opts)) 0))
+         (db-dir (if has-db (cliopts-db-dir opts) (cat "/tmp/alien-harness-db-" (sh/rand-hex 6))))
+         (clk (fl/init-clock-offset-ms))
+         (wcfg (wire/make-wireconfig (cliopts-lanes-key opts) (cliopts-activity-key opts)
+                 (cliopts-call-proto opts) (cliopts-source-name opts)))
+         (ladder (sch/parse-provider-ladder (cliopts-ladder-spec opts))))
+    (match (store/store-start db-dir ladder)
+      ((res/Err msg) (print-err (cat "alien-harness: " msg)) 1)
+      ((res/Ok st-pid)
+       (match (store/store-call st-pid (store/ReqReconcileBoot (fl/wall-now-ms clk)) 5000)
+         ((store/RespReconcile rw _)
+          (let* ((em (fl/emitter-start t))
+                 (fp (fl/fleet-start st-pid em wcfg ladder clk sid))
+                 (_rl (relaunch-recovered-workers fp rw))
+                 (_rm (fl/fleet-replay-remote fp))
+                 (ctx (make-rpcctx sid db-dir (not has-db) clk st-pid em fp
+                        (cliopts-provider opts) (cliopts-model opts) (cliopts-thinking opts) 0 "" nil nil nil)))
+            (rpc-loop ctx)))
+         ((store/RespErr e)
+          (store/store-stop st-pid)
+          (if (not has-db) (sh/rm-rf db-dir) nil)
+          (print-err (cat "alien-harness: boot reconciliation failed: " e))
+          1)
+         (_
+          (store/store-stop st-pid)
+          (if (not has-db) (sh/rm-rf db-dir) nil)
+          (print-err "alien-harness: boot reconciliation failed")
+          1))))))
+
+;; ================================================================
+;; Self-Test Suite (10 Live End-to-End & Regression Suites)
+;; ================================================================
+
+;; Poll FleetSup until pred holds on live views or retries exhaust.
+(def- poll-fleet ((fp fl/FleetPid) (retries i64) (pred (fn ((list fl/LiveView)) bool))) -> bool (!io !actors)
+  (cond
+    ((pred (fl/fleet-list-live fp)) t)
+    ((fx<= retries 0) nil)
+    (t (progn (wait-ms 15) (poll-fleet fp (fx- retries 1) pred)))))
+
+;; True when any string in xs contains needle.
+(def- any-line-has ((xs (list str)) (needle str)) -> bool
+  (cond
+    ((null xs) nil)
+    ((str-has-p (car xs) needle) t)
+    (t (any-line-has (cdr xs) needle))))
+
+;; Find the first frame in xs containing needle, or "" if absent.
+(def- find-line-with ((xs (list str)) (needle str)) -> str
+  (cond
+    ((null xs) "")
+    ((str-has-p (car xs) needle) (car xs))
+    (t (find-line-with (cdr xs) needle))))
+
+;; True when every string in xs parses as valid RFC 8259 JSON.
+(def- all-valid-json-p ((xs (list str))) -> bool
+  (cond
+    ((null xs) t)
+    ((not (car (js/parse (car xs)))) nil)
+    (t (all-valid-json-p (cdr xs)))))
+
+;; Print pass/fail line for one self-test and increment failure count.
+(def- check-case ((label str) (ok bool) (fails i64)) -> i64 !io
+  (print (cat (if ok "[PASS] " "[FAIL] ") label))
+  (if ok fails (fx+ fails 1)))
+
+;; T1: one-for-one crash recovery with non-blocking exponential backoff, Unix epoch ms,
+;; and automatic requeued-task execution upon restart.
+(def- t1-one-for-one ((fp fl/FleetPid) (st-pid store/StorePid) (clk i64)) -> bool (!io !actors)
+  (fl/fleet-start-worker fp (fl/make-workerspec "w-1f1" "builder" "one-for-one" "permanent"
+                              "google" "gemini-2.5-pro" 3 60000 t (fl/KindActor)))
+  (let* ((ts (fl/wall-now-ms clk))
+         (_enq (store/store-call st-pid (store/ReqEnqueueTask "requeue-me" "recover-payload-ok" 3 ts) 3000))
+         (t0 (sys-time-ns)))
+    (fl/fleet-crash-worker fp "w-1f1" "worker_crash")
+    ;; Supervisor MUST remain responsive immediately while w-1f1 waits in non-blocking backoff.
+    (let* ((responsive (not (null (fl/fleet-list-live fp))))
+           (ok (poll-fleet fp 60 (lambda ((vs (list fl/LiveView)))
+                                   (let ((v (view-by-name vs "w-1f1")))
+                                     (and (not (null v)) (fx= (fl/liveview-generation v) 2)
+                                          (fx= (fl/liveview-restarts v) 1)
+                                          (equal (fl/liveview-state v) "running"))))))
+           (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+           (_w (wait-ms 40))
+           (ran-requeued (match (store/store-call st-pid (store/ReqSearchNotes "recover-payload-ok" 3) 3000)
+                           ((store/RespHits hs) (fx> (len hs) 0))
+                           (_ nil))))
+      (and responsive ok ran-requeued (fx>= dt-ms 15) (fx> ts 1700000000000)))))
+
+;; T2: Rolling budget trip -> escalated + ask_user -> host Reset and Failover revives worker.
+(def- t2-budget-escalate ((fp fl/FleetPid) (em fl/EmitterPid)) -> bool (!io !actors)
+  (fl/fleet-start-worker fp (fl/make-workerspec "w-budget" "flaky" "one-for-one" "permanent"
+                              "google" "gemini-2.5-pro" 2 60000 nil (fl/KindActor)))
+  (fl/fleet-crash-worker fp "w-budget" "oom")
+  (poll-fleet fp 40 (lambda ((vs (list fl/LiveView)))
+                      (let ((v (view-by-name vs "w-budget")))
+                        (and (not (null v)) (fx= (fl/liveview-generation v) 2)))))
+  (fl/fleet-crash-worker fp "w-budget" "oom")
+  (poll-fleet fp 40 (lambda ((vs (list fl/LiveView)))
+                      (let ((v (view-by-name vs "w-budget")))
+                        (and (not (null v)) (fx= (fl/liveview-generation v) 3)))))
+  (fl/fleet-crash-worker fp "w-budget" "oom")
+  (let* ((esc-ok (poll-fleet fp 40 (lambda ((vs (list fl/LiveView)))
+                                     (let ((v (view-by-name vs "w-budget")))
+                                       (and (not (null v)) (equal (fl/liveview-state v) "escalated"))))))
+         (frames (fl/emitter-drain em))
+         (ask-frame (find-line-with frames "ask_user"))
+         (ask-id (let ((p (js/parse ask-frame)))
+                   (if (and (car p) (mapp (cdr p))) (get-or (cdr p) "id" "") "")))
+         (_rst (fl/fleet-handle-ui-resp fp ask-id "Reset and Failover" nil))
+         (revived (poll-fleet fp 40 (lambda ((vs (list fl/LiveView)))
+                                      (let ((v (view-by-name vs "w-budget")))
+                                        (and (not (null v)) (equal (fl/liveview-state v) "running")
+                                             (equal (fl/liveview-provider v) "anthropic")))))))
+    (and esc-ok revived (all-valid-json-p frames)
+         (any-line-has frames "alien.harness.lanes.v1")
+         (any-line-has frames "report_status")
+         (fx> (len ask-id) 0))))
+
+;; T3: rest-for-one cascades to active downstream children while leaving upstream and stopped siblings untouched.
+(def- t3-rest-for-one ((fp fl/FleetPid)) -> bool (!io !actors)
+  (fl/fleet-start-worker fp (fl/make-workerspec "dep-a" "mirror" "rest-for-one" "permanent"
+                              "google" "gemini-2.5-pro" 4 60000 nil (fl/KindActor)))
+  (fl/fleet-start-worker fp (fl/make-workerspec "dep-b" "worktree" "rest-for-one" "permanent"
+                              "google" "gemini-2.5-pro" 4 60000 nil (fl/KindActor)))
+  (fl/fleet-start-worker fp (fl/make-workerspec "dep-c" "builder" "rest-for-one" "permanent"
+                              "google" "gemini-2.5-pro" 4 60000 nil (fl/KindActor)))
+  (fl/fleet-start-worker fp (fl/make-workerspec "dep-stopped" "idle" "rest-for-one" "permanent"
+                              "google" "gemini-2.5-pro" 4 60000 nil (fl/KindActor)))
+  (fl/fleet-stop-worker fp "dep-stopped")
+  (fl/fleet-crash-worker fp "dep-b" "worktree_corrupt")
+  (poll-fleet fp 40 (lambda ((vs (list fl/LiveView)))
+                      (let ((va (view-by-name vs "dep-a"))
+                            (vb (view-by-name vs "dep-b"))
+                            (vc (view-by-name vs "dep-c"))
+                            (vs0 (view-by-name vs "dep-stopped")))
+                        (and (not (null va)) (not (null vb)) (not (null vc)) (not (null vs0))
+                             (fx= (fl/liveview-generation va) 1)
+                             (fx= (fl/liveview-generation vb) 2)
+                             (fx= (fl/liveview-generation vc) 2)
+                             (equal (fl/liveview-state vs0) "stopped")
+                             (fx= (fl/liveview-generation vs0) 1))))))
+
+;; T4: one-for-all restarts active siblings, never revives stopped siblings, and preserves budgets.
+(def- t4-one-for-all ((st-pid store/StorePid) (em fl/EmitterPid) (wcfg wire/WireConfig)
+                      (ladder (list sch/ProviderEntry)) (clk i64) (sid str)) -> bool (!io !exec !actors !try)
+  (let ((fp-all (fl/fleet-start st-pid em wcfg ladder clk sid)))
+    (fl/fleet-start-worker fp-all (fl/make-workerspec "pair-a" "build" "one-for-all" "permanent"
+                                    "anthropic" "claude-sonnet-4" 2 60000 nil (fl/KindActor)))
+    (fl/fleet-start-worker fp-all (fl/make-workerspec "pair-b" "verify" "one-for-all" "permanent"
+                                    "anthropic" "claude-sonnet-4" 2 60000 nil (fl/KindActor)))
+    (fl/fleet-start-worker fp-all (fl/make-workerspec "pair-off" "off" "one-for-all" "permanent"
+                                    "anthropic" "claude-sonnet-4" 2 60000 nil (fl/KindActor)))
+    (fl/fleet-stop-worker fp-all "pair-off")
+    (fl/fleet-crash-worker fp-all "pair-a" "oom")
+    (poll-fleet fp-all 40 (lambda ((vs (list fl/LiveView)))
+                            (let ((va (view-by-name vs "pair-a")) (vb (view-by-name vs "pair-b")))
+                              (and (not (null va)) (not (null vb))
+                                   (fx= (fl/liveview-generation va) 2) (fx= (fl/liveview-generation vb) 2)))))
+    (fl/fleet-crash-worker fp-all "pair-b" "oom")
+    (poll-fleet fp-all 40 (lambda ((vs (list fl/LiveView)))
+                            (let ((va (view-by-name vs "pair-a")))
+                              (and (not (null va)) (fx= (fl/liveview-generation va) 3)))))
+    (fl/fleet-crash-worker fp-all "pair-a" "oom")
+    (poll-fleet fp-all 40 (lambda ((vs (list fl/LiveView)))
+                            (let ((va (view-by-name vs "pair-a")))
+                              (and (not (null va)) (fx= (fl/liveview-generation va) 4)))))
+    (fl/fleet-crash-worker fp-all "pair-a" "oom")
+    (let ((ok (poll-fleet fp-all 40 (lambda ((vs (list fl/LiveView)))
+                                      (let ((va (view-by-name vs "pair-a"))
+                                            (voff (view-by-name vs "pair-off")))
+                                        (and (not (null va)) (not (null voff))
+                                             (equal (fl/liveview-state va) "escalated")
+                                             (equal (fl/liveview-state voff) "stopped")
+                                             (fx= (fl/liveview-generation voff) 1)))))))
+      (fl/fleet-shutdown fp-all)
+      ok)))
+
+;; T5: AIMD 429 failover preserves off-ladder user models AND deduplicates duplicate ladder pairs.
+(def- t5-aimd-failover ((db-root str) (wcfg wire/WireConfig) (clk i64)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let ((lad (sch/parse-provider-ladder "google/m-a,google/m-a,google/m-b,anthropic/m-c")))
+    (match (store/store-start (cat db-root "/aimd-db") lad)
+      ((res/Err _) nil)
+      ((res/Ok st-a)
+       (let* ((em (fl/emitter-start nil))
+              (fp (fl/fleet-start st-a em wcfg lad clk "aimd-sid")))
+         ;; Off-ladder user model MUST NOT be silently overwritten when healthy.
+         (fl/fleet-start-worker fp (fl/make-workerspec "w-custom" "custom" "one-for-one" "permanent"
+                                     "local" "custom-llama" 4 60000 nil (fl/KindActor)))
+         (let ((ok-custom (let ((vc (view-by-name (fl/fleet-list-live fp) "w-custom")))
+                            (and (not (null vc)) (equal (fl/liveview-provider vc) "local")
+                                 (equal (fl/liveview-model vc) "custom-llama")))))
+           (fl/fleet-start-worker fp (fl/make-workerspec "w-aimd" "coder" "one-for-one" "permanent"
+                                       "google" "m-a" 4 60000 nil (fl/KindActor)))
+           (fl/fleet-crash-worker fp "w-aimd" "provider_429")
+           (let* ((ok1 (poll-fleet fp 40 (lambda ((vs (list fl/LiveView)))
+                                           (let ((v (view-by-name vs "w-aimd")))
+                                             (and (not (null v)) (equal (fl/liveview-provider v) "google")
+                                                  (equal (fl/liveview-model v) "m-b"))))))
+                  (_c2 (fl/fleet-crash-worker fp "w-aimd" "provider_429"))
+                  (ok2 (poll-fleet fp 40 (lambda ((vs (list fl/LiveView)))
+                                           (let ((v (view-by-name vs "w-aimd")))
+                                             (and (not (null v)) (equal (fl/liveview-provider v) "anthropic")
+                                                  (equal (fl/liveview-model v) "m-c")))))))
+             (fl/fleet-shutdown fp)
+             (store/store-stop st-a)
+             (fl/emitter-stop em)
+             (and ok-custom ok1 ok2))))))))
+
+;; T6: Real OS subprocess failover ($ALIEN_PROVIDER/$ALIEN_MODEL), /stop terminates long-running
+;; OS child process (pgrep == 0), and same worker name re-spawns cleanly afterwards.
+(def- t6-os-subprocess ((fp fl/FleetPid) (st-pid store/StorePid) (em fl/EmitterPid) (marker str))
+    -> bool (!io !exec !actors !try)
+  (let* ((sh-script (cat "if [ ! -f " marker " ]; then touch " marker
+                         "; echo throttled-$ALIEN_PROVIDER; exit 42; fi; echo subproc-healed-$ALIEN_PROVIDER-$ALIEN_MODEL; exit 0"))
+         (argv (list "/bin/sh" "-c" sh-script)))
+    (fl/fleet-start-worker fp (fl/make-workerspec "w-subproc" "shell" "one-for-one" "transient"
+                                "openai" "gpt-4.1" 3 60000 nil (fl/KindSubproc argv)))
+    (let* ((done-ok (poll-fleet fp 80 (lambda ((vs (list fl/LiveView)))
+                                        (let ((v (view-by-name vs "w-subproc")))
+                                          (and (not (null v))
+                                               (equal (fl/liveview-state v) "completed")
+                                               (fx= (fl/liveview-generation v) 2)
+                                               (equal (fl/liveview-provider v) "meta"))))))
+           (bad-crash (match (fl/fleet-crash-worker fp "w-subproc" "oom")
+                        ((fl/SupErr _) t)
+                        (_ nil)))
+           (sub-hits (match (store/store-call st-pid (store/ReqSearchNotes "subproc-healed-meta-llama" 3) 3000)
+                       ((store/RespHits hs) (fx> (len hs) 0))
+                       (_ nil)))
+           ;; Verify /stop terminates & reaps a live OS /bin/sleep subprocess (1 -> 0) and allows re-spawn.
+           (_sp-sl (fl/fleet-start-worker fp (fl/make-workerspec "w-sleep" "shell" "one-for-one" "transient"
+                                               "google" "gemini-2.5-pro" 2 60000 nil
+                                               (fl/KindSubproc (list "/bin/sleep" "29.713")))))
+           (_w1 (wait-ms 120))
+           (pg-before (at (sh/exec-cmd (list "/bin/sh" "-c" "pgrep -fx '/bin/sleep 29.713' | wc -l") "") 1))
+           (os-live (or (equal pg-before "1\n") (equal pg-before "1")))
+           (stop-ok (match (fl/fleet-stop-worker fp "w-sleep")
+                      ((fl/SupOk _) t)
+                      (_ nil)))
+           (_w2 (wait-ms 80))
+           (pg-after (at (sh/exec-cmd (list "/bin/sh" "-c" "pgrep -fx '/bin/sleep 29.713' | wc -l") "") 1))
+           (os-gone (or (equal pg-after "0\n") (equal pg-after "0")))
+           (respawn-ok (match (fl/fleet-start-worker fp (fl/make-workerspec "w-sleep" "shell" "one-for-one" "transient"
+                                                          "google" "gemini-2.5-pro" 2 60000 nil
+                                                          (fl/KindSubproc (list "/bin/true"))))
+                         ((fl/SupOk _) t)
+                         (_ nil)))
+           (frames (fl/emitter-drain em)))
+      (and done-ok bad-crash sub-hits os-live stop-ok os-gone respawn-ok
+           (any-line-has frames "alien.harness.activity.v1")))))
+
+;; T7: Atomic durable mailbox (recipient check + remote:* name guard) + remote outbox UI ack safety.
+(def- t7-durable-mailbox ((fp fl/FleetPid) (st-pid store/StorePid) (em fl/EmitterPid)) -> bool (!io !actors)
+  (let ((bad-name (match (fl/fleet-start-worker fp (fl/make-workerspec "remote:hijack" "bad" "one-for-one"
+                                                     "permanent" "meta" "llama-4-maverick" 1 60000 nil (fl/KindActor)))
+                    ((fl/SupErr _) t)
+                    (_ nil))))
+    (fl/fleet-start-worker fp (fl/make-workerspec "w-mail" "reviewer" "one-for-one" "permanent"
+                                "meta" "llama-4-maverick" 3 60000 nil (fl/KindActor)))
+    (fl/fleet-stop-worker fp "w-mail")
+    (fl/fleet-send-msg fp "builder-1" "w-mail" "review_delta" "check-wal-fencing-fix")
+    (fl/fleet-send-msg fp "supervisor" "remote:peer-session-alpha" "status" "fleet-healthy")
+    (fl/fleet-start-worker fp (fl/make-workerspec "w-mail" "reviewer" "one-for-one" "permanent"
+                                "meta" "llama-4-maverick" 3 60000 nil (fl/KindActor)))
+    (wait-ms 50)
+    (let* ((rem-mail (match (store/store-call st-pid (store/ReqPollMail "w-mail") 3000)
+                       ((store/RespMails ms) (len ms))
+                       (_ 99)))
+           (mail-fts (match (store/store-call st-pid (store/ReqSearchNotes "fencing" 3) 3000)
+                       ((store/RespHits hs) (fx> (len hs) 0))
+                       (_ nil)))
+           (frames (fl/emitter-drain em))
+           (sm-frame (find-line-with frames "send_message"))
+           (sm-id (let ((p (js/parse sm-frame)))
+                    (if (and (car p) (mapp (cdr p))) (get-or (cdr p) "id" "") "")))
+           ;; Non-positive delivery reply ("delivery failed") MUST keep remote outbox row pending.
+           (_err-ack (fl/fleet-handle-ui-resp fp sm-id "delivery failed" nil))
+           (still-pend (match (store/store-call st-pid (store/ReqPollRemoteOutbox) 3000)
+                         ((store/RespMails ms) (fx= (len ms) 1))
+                         (_ nil)))
+           (_rep (fl/fleet-replay-remote fp))
+           (frames2 (fl/emitter-drain em))
+           (sm2 (find-line-with frames2 "send_message"))
+           (sm2-id (let ((p (js/parse sm2)))
+                     (if (and (car p) (mapp (cdr p))) (get-or (cdr p) "id" "") "")))
+           (_ok-ack (fl/fleet-handle-ui-resp fp sm2-id "delivered" nil))
+           (rem-out (match (store/store-call st-pid (store/ReqPollRemoteOutbox) 3000)
+                      ((store/RespMails ms) (len ms))
+                      (_ 99))))
+      (and bad-name (fx= rem-mail 0) mail-fts (fx> (len sm-id) 0) still-pend
+           (fx> (len sm2-id) 0) (fx= rem-out 0)
+           (any-line-has frames "peer-session-alpha")))))
+
+;; T8: Atomic SI task claim, fenced ReqFinishTask, strict epoch ReqReleaseLock (epoch<=0 rejected),
+;; and Store-level reserved lock namespace enforcement.
+(def- t8-si-task-and-locks ((st-pid store/StorePid) (clk i64)) -> bool (!io !actors)
+  (let* ((ts (fl/wall-now-ms clk))
+         (tk-pk (match (store/store-call st-pid (store/ReqEnqueueTask "compile-leaf" "build-elf" 1 ts) 3000)
+                  ((store/RespTask tk) (sch/taskrec-pk tk))
+                  (_ 0)))
+         (c1 (match (store/store-call st-pid (store/ReqClaimTask "w-1f1" 30000 ts) 3000)
+               ((store/RespTaskOpt tk) (and (not (null tk)) (fx= (sch/taskrec-attempt tk) 1)))
+               (_ nil)))
+         (c2 (match (store/store-call st-pid (store/ReqClaimTask "dep-c" 30000 ts) 3000)
+               ((store/RespTaskOpt tk) (null tk))
+               (_ nil)))
+         (stale-fin (match (store/store-call st-pid (store/ReqFinishTask tk-pk "wrong-w" 1 t "bad" ts) 3000)
+                      ((store/RespErr _) t)
+                      (_ nil)))
+         (res-blk (match (store/store-call st-pid (store/ReqAcquireLock "aimd:provider:google/m" "u" 1000 "" ts) 3000)
+                    ((store/RespErr _) t)
+                    (_ nil)))
+         (lk1 (match (store/store-call st-pid (store/ReqAcquireLock "git:push-lock" "lane-1" 30000 "src/" ts) 3000)
+                ((store/RespLock g l) (and g (fx= (sch/lockrec-epoch l) 1)))
+                (_ nil)))
+         (lk2 (match (store/store-call st-pid (store/ReqAcquireLock "git:push-lock" "lane-2" 30000 "src/" ts) 3000)
+                ((store/RespLock g _) (not g))
+                (_ nil)))
+         (zero-rel (match (store/store-call st-pid (store/ReqReleaseLock "git:push-lock" "lane-1" 0 ts) 3000)
+                     ((store/RespErr _) t)
+                     (_ nil)))
+         (bad-rel (match (store/store-call st-pid (store/ReqReleaseLock "git:push-lock" "lane-1" 99 ts) 3000)
+                    ((store/RespOk ok) (not ok))
+                    (_ nil)))
+         (ok-rel (match (store/store-call st-pid (store/ReqReleaseLock "git:push-lock" "lane-1" 1 ts) 3000)
+                   ((store/RespOk ok) ok)
+                   (_ nil)))
+         (lk3 (match (store/store-call st-pid (store/ReqAcquireLock "git:push-lock" "lane-2" 30000 "src/" ts) 3000)
+                ((store/RespLock g l) (and g (fx= (sch/lockrec-epoch l) 2)))
+                (_ nil))))
+    (and c1 c2 stale-fin res-blk lk1 lk2 zero-rel bad-rel ok-rel lk3)))
+
+;; T9: Reopen WAL, verify exhausted orphaned task becomes failed, clean-shutdown workers stay stopped,
+;; subprocess kind-tag persisted, checkpoint E=1->2, O(N) fts-build recall, and O(limit) event tail.
+(def- t9-wal-reopen-and-fts ((db-dir str) (ladder (list sch/ProviderEntry)) (clk i64))
+    -> bool (!io !fs !fs-ro !exec !actors !try)
+  (match (store/store-start db-dir ladder)
+    ((res/Err _) nil)
+    ((res/Ok st2)
+     (let* ((ts (fl/wall-now-ms clk))
+            (rec-ok (match (store/store-call st2 (store/ReqReconcileBoot ts) 5000)
+                      ((store/RespReconcile rw rt) (and (fx= (len rw) 0) (fx= rt 0)))
+                      (_ nil)))
+            (sub-tag-ok (match (store/store-call st2 (store/ReqGetWorkerByName "w-subproc") 3000)
+                          ((store/RespWorkerOpt w)
+                           (and (not (null w)) (equal (sch/workerrec-kind-tag w) "subproc")))
+                          (_ nil)))
+            (ck-ok (match (store/store-call st2 (store/ReqCheckpoint) 5000)
+                     ((store/RespOk ok) ok)
+                     (_ nil)))
+            (ep-ok (match (store/store-call st2 (store/ReqStats ts) 3000)
+                     ((store/RespStats s) (and (fx= (sch/fleetstats-db-epoch s) 2)
+                                               (fx= (sch/fleetstats-tasks-queued s) 0)
+                                               (fx= (sch/fleetstats-tasks-running s) 0)
+                                               (fx>= (sch/fleetstats-notes-total s) 3)))
+                     (_ nil)))
+            (ev-ok (match (store/store-call st2 (store/ReqTailEvents 4) 3000)
+                     ((store/RespEvents evs) (and (fx> (len evs) 0) (fx<= (len evs) 4)))
+                     (_ nil)))
+            (fts-ok (match (store/store-call st2 (store/ReqSearchNotes "actor supervision wal recall" 3) 3000)
+                      ((store/RespHits hs)
+                       (and (fx> (len hs) 0)
+                            (equal (sch/noterec-key-name (sch/recallhit-note (car hs))) "harness-store")))
+                      (_ nil))))
+       (store/store-stop st2)
+       (and rec-ok sub-tag-ok ck-ok ep-ok ev-ok fts-ok)))))
+
+;; Verify that an encoded host-call JSONL frame decodes outer + inner JSON with expected capability.
+(def- valid-host-call-frame-p ((frame str) (want-cap str)) -> bool
+  (let ((outer (js/parse frame)))
+    (if (or (not (car outer)) (not (mapp (cdr outer))))
+      nil
+      (let ((ph (get (cdr outer) "placeholder")))
+        (if (not (stringp ph))
+          nil
+          (let ((inner (js/parse ph)))
+            (and (car inner) (mapp (cdr inner))
+                 (equal (get-or (cdr inner) "capability" "") want-cap))))))))
+
+;; Verify that an encoded lane widget frame decodes widgetLines[0] with expected sessionId.
+(def- valid-lane-widget-p ((frame str) (want-key str) (want-sid str)) -> bool
+  (let ((outer (js/parse frame)))
+    (if (or (not (car outer)) (not (mapp (cdr outer))))
+      nil
+      (let ((wk (get-or (cdr outer) "widgetKey" ""))
+            (lines (get (cdr outer) "widgetLines")))
+        (if (or (not (equal wk want-key)) (not (vecp lines)) (fx= (len lines) 0))
+          nil
+          (let ((inner (js/parse (at lines 0))))
+            (and (car inner) (mapp (cdr inner))
+                 (equal (get-or (cdr inner) "sessionId" "") want-sid))))))))
+
+;; T10: RPC JSONL codec, ISO 8601 UTC timestamps, pendingMessageCount, nested widgetLines[0] & placeholder.
+(def- t10-rpc-wire () -> bool
+  (let* ((wcfg (wire/make-wireconfig "custom.lanes.v1" "custom.act.v1" "custom:call:v1" "harness-test"))
+         (san (wire/sanitize-lane-text "hello\n\t\rworld" 32 "fb"))
+         (iso0 (wire/format-iso8601-ms 0))
+         (iso1 (wire/format-iso8601-ms 1798440009123))
+         (gs (wire/encode-get-state-resp "id-1" "sid-1" "google" "gemini-2.5-pro" "high" nil 0 2))
+         (gc (wire/encode-get-commands-resp "id-2"))
+         (lw (wire/encode-lane-widget wcfg "id-3" "sid-1"
+               (list (wire/make-laneinfo "w1" "a\nb" "m" "high" "running" t)) 1))
+         (ask (wire/encode-call-ask-user wcfg "id-4" "Sup" "Retry?" "Yes" "Retry now" "No" "Stop"))
+         (rs (wire/encode-call-report-status wcfg "id-5" "blocked" "Escalated" "concerned"))
+         (sm (wire/encode-call-send-message wcfg "id-6" "peer-1" "hello"))
+         (cq (wire/encode-clear-queue-resp "id-7" (list "s1") (list "f1")))
+         (cm (wire/encode-compact-resp "id-8" "ok" 0))
+         (qr (wire/encode-queued-resp "id-9" "steer"))
+         (p1 (match (wire/parse-rpc-cmd "{\"id\":\"h1\",\"type\":\"get_state\"}")
+               ((wire/RpcGetState pid) (equal pid "h1"))
+               (_ nil)))
+         (p2 (match (wire/parse-rpc-cmd "{\"id\":\"p1\",\"type\":\"steer\",\"message\":\"/fleet\"}")
+               ((wire/RpcSteer pid m) (and (equal pid "p1") (equal m "/fleet")))
+               (_ nil)))
+         (w-roll (sch/make-workerrec 1 "rw" "r" "actor" "one-for-one" "permanent" "google" "m" "running"
+                   2 50000 2 20000 20 "oom" "50000,59000" 59000))
+         (roll-esc (match (sch/eval-restart-budget w-roll "oom" 65000)
+                     ((sch/RestartEscalate cnt _ _ _) (fx= cnt 3))
+                     (_ nil))))
+    (and (equal san "helloworld")
+         (equal iso0 "1970-01-01T00:00:00.000Z")
+         (equal iso1 "2026-12-28T06:40:09.123Z")
+         p1 p2 roll-esc
+         (all-valid-json-p (list gs gc lw cq cm qr))
+         (str-has-p gs "\"pendingMessageCount\":2")
+         (str-has-p qr "\"command\":\"steer\"")
+         (str-has-p cq "\"steering\":[\"s1\"]")
+         (valid-lane-widget-p lw "custom.lanes.v1" "sid-1")
+         (valid-host-call-frame-p ask "ask_user")
+         (valid-host-call-frame-p rs "report_status")
+         (valid-host-call-frame-p sm "send_message"))))
+
+;; Execute all 10 live supervision, AlienDB, subprocess, and RPC codec verification suites.
+(def- run-self-test () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((root (cat "/tmp/alien-harness-selftest-" (sh/rand-hex 6)))
+         (db-dir (cat root "/db"))
+         (marker (cat root "/subproc-attempt-1"))
+         (sid "alien-harness-selftest")
+         (clk (fl/init-clock-offset-ms))
+         (wcfg (wire/default-wire-config))
+         (ladder (sch/default-provider-ladder)))
+    (sh/mkdir-p root)
+    (match (store/store-start db-dir ladder)
+      ((res/Err msg) (print (cat "[FAIL] store-start: " msg)) 1)
+      ((res/Ok st-pid)
+       (let* ((em (fl/emitter-start nil))
+              (fp (fl/fleet-start st-pid em wcfg ladder clk sid))
+              (f0 0)
+              (f1 (check-case "T1: one-for-one non-blocking backoff + Unix epoch ms + auto requeued-task drain"
+                    (t1-one-for-one fp st-pid clk) f0))
+              (f2 (check-case "T2: Rolling budget trip -> escalated + ask_user -> Reset and Failover revives"
+                    (t2-budget-escalate fp em) f1))
+              (f3 (check-case "T3: rest-for-one cascade (active downstream restarted, upstream/stopped untouched)"
+                    (t3-rest-for-one fp) f2))
+              (f4 (check-case "T4: one-for-all preserves sibling budgets & never revives stopped siblings"
+                    (t4-one-for-all st-pid em wcfg ladder clk sid) f3))
+              (f5 (check-case "T5: AIMD 429 failover preserves off-ladder models & deduplicates ladder pairs"
+                    (t5-aimd-failover root wcfg clk) f4))
+              (f6 (check-case "T6: Real OS subprocess failover ($ALIEN_PROVIDER/$ALIEN_MODEL) + transient exit 0"
+                    (t6-os-subprocess fp st-pid em marker) f5))
+              (f7 (check-case "T7: Atomic durable mailbox + remote:* guard + strict remote outbox UI ack"
+                    (t7-durable-mailbox fp st-pid em) f6))
+              (f8 (check-case "T8: Atomic SI claim + fenced ReqFinishTask + strict epoch ReqReleaseLock + Store guard"
+                    (t8-si-task-and-locks st-pid clk) f7)))
+         (store/store-call st-pid
+           (store/ReqPutNote "arch" "supervisor" "blackboard" "harness-store"
+             "actor supervision tree backed by aliendb tier2 wal and bm25 recall" (fl/wall-now-ms clk)) 3000)
+         (fl/fleet-shutdown fp)
+         (store/store-stop st-pid)
+         (fl/emitter-stop em)
+         (let* ((f9 (check-case "T9: WAL reopen + reconcile (kind_tag preserved, exhausted->failed) + O(N) fts-build"
+                      (t9-wal-reopen-and-fts db-dir ladder clk) f8))
+                (f10 (check-case "T10: RPC JSONL codec, nested widgetLines[0] & placeholder, steer/clear_queue, rolling window"
+                       (t10-rpc-wire) f9)))
+           (sh/rm-rf root)
+           (print (cat "Self-test summary: " (str (fx- 10 f10)) "/10 passed"))
+           (if (fx= f10 0) 0 1)))))))
+
+;; ================================================================
+;; Microbenchmark Mode (--bench)
+;; ================================================================
+
+;; Execute n durable blackboard puts against AlienDB Store actor.
+(def- bench-wal-loop ((st-pid store/StorePid) (clk i64) (i i64) (n i64)) -> i64 (!io !actors)
+  (if (fx>= i n)
+    n
+    (progn
+      (store/store-call st-pid
+        (store/ReqPutNote "bench" "w1" "spill" (cat "k" (str i))
+          (cat "worker bench record actor supervisor aliendb wal item " (str i))
+          (fl/wall-now-ms clk)) 5000)
+      (bench-wal-loop st-pid clk (fx+ i 1) n))))
+
+;; Execute n BM25 FTS recall queries against AlienDB Store actor.
+(def- bench-fts-loop ((st-pid store/StorePid) (i i64) (n i64) (acc i64)) -> i64 (!io !actors)
+  (if (fx>= i n)
+    acc
+    (let ((got (match (store/store-call st-pid (store/ReqSearchNotes "actor supervisor wal" 5) 5000)
+                 ((store/RespHits hs) (len hs))
+                 (_ 0))))
+      (bench-fts-loop st-pid (fx+ i 1) n (fx+ acc got)))))
+
+;; Poll FleetSup rapidly (1 ms interval) for accurate crash-recovery benchmarking.
+(def- poll-fleet-fast ((fp fl/FleetPid) (retries i64) (pred (fn ((list fl/LiveView)) bool)))
+    -> bool (!io !actors)
+  (cond
+    ((pred (fl/fleet-list-live fp)) t)
+    ((fx<= retries 0) nil)
+    (t (progn (wait-ms 1) (poll-fleet-fast fp (fx- retries 1) pred)))))
+
+;; Execute n real ACR crash -> trap-exit -> WAL persist -> spawn-link restart cycles (0 backoff).
+(def- bench-recover-loop ((fp fl/FleetPid) (i i64) (n i64) (want-gen i64)) -> i64 (!io !actors)
+  (if (fx>= i n)
+    n
+    (progn
+      (fl/fleet-crash-worker fp "bench-w" "worker_crash")
+      (poll-fleet-fast fp 500 (lambda ((vs (list fl/LiveView)))
+                                (let ((v (view-by-name vs "bench-w")))
+                                  (and (not (null v)) (fx>= (fl/liveview-generation v) want-gen)))))
+      (bench-recover-loop fp (fx+ i 1) n (fx+ want-gen 1)))))
+
+;; Run measured microbenchmarks for AlienDB Tier-2 WAL commits, BM25 recall, and live crash recovery.
+(def- run-bench () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((root (cat "/tmp/alien-harness-bench-" (sh/rand-hex 6)))
+         (db-dir (cat root "/db"))
+         (clk (fl/init-clock-offset-ms))
+         (wcfg (wire/default-wire-config))
+         (ladder (sch/default-provider-ladder)))
+    (sh/mkdir-p root)
+    (match (store/store-start db-dir ladder)
+      ((res/Err msg) (print-err msg) 1)
+      ((res/Ok st-pid)
+       (let* ((em (fl/emitter-start nil))
+              (fp (fl/fleet-start st-pid em wcfg ladder clk "bench-sid"))
+              (t0 (sys-time-ns))
+              (_w (bench-wal-loop st-pid clk 0 200))
+              (t1 (sys-time-ns))
+              (hits (bench-fts-loop st-pid 0 500 0))
+              (t2 (sys-time-ns))
+              (_sw (fl/fleet-start-worker fp (fl/make-workerspec "bench-w" "bench" "one-for-one" "permanent"
+                                               "google" "gemini-2.5-pro" 100 60000 nil (fl/KindActor))))
+              (t3 (sys-time-ns))
+              (_o (bench-recover-loop fp 0 20 2))
+              (t4 (sys-time-ns))
+              (wal-us (fx/ (fx- t1 t0) 200000))
+              (fts-us (fx/ (fx- t2 t1) 500000))
+              (rec-us (fx/ (fx- t4 t3) 20000)))
+         (fl/fleet-shutdown fp)
+         (store/store-stop st-pid)
+         (fl/emitter-stop em)
+         (sh/rm-rf root)
+         (print "Benchmark results (native ACR ELF64 + AlienDB DurableTier2Sync fdatasync):")
+         (print (cat "- AlienDB Tier-2 WAL + live FTS index commit: " (str wal-us) " us/op (200 commits)"))
+         (print (cat "- AlienDB BM25 FTS recall via Store actor: " (str fts-us) " us/query (500 queries, hits=" (str hits) ")"))
+         (print (cat "- Live actor crash -> trap-exit -> WAL persist -> respawn + lane emit: " (str rec-us) " us/cycle (20 cycles)"))
+         0)))))
+
+;; Standalone executable entry point (accepts both direct argv and `--` separated cli-args).
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((ca (cli-args))
+         (sa (sys-argv))
+         (args (cond ((not (null ca)) ca) ((null sa) nil) (t (cdr sa))))
+         (dw (wire/default-wire-config))
+         (def-opts (make-cliopts "rpc" "" "google" "gemini-2.5-pro" "high"
+                     (wire/wireconfig-lanes-widget-key dw)
+                     (wire/wireconfig-activity-widget-key dw)
+                     (wire/wireconfig-call-protocol dw)
+                     (wire/wireconfig-source-name dw) ""))
+         (opts (parse-cli-loop args def-opts)))
+    (cond
+      ((equal (cliopts-mode opts) "self-test") (run-self-test))
+      ((equal (cliopts-mode opts) "bench") (run-bench))
+      ((equal (cliopts-mode opts) "rpc") (run-rpc-mode opts))
+      (t (print-err "Usage: alien-harness [--mode rpc [--db DIR]] | [--self-test] | [--bench]") 2))))

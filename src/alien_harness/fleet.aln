@@ -1,0 +1,1380 @@
+;;; alien_harness/fleet.aln -- Native Alien actor supervision tree, cross-agent router,
+;;; bounded streaming OS subprocess supervisor, non-blocking exponential backoff,
+;;; automatic requeued-task recovery, and live RPC lane projection.
+
+(module alien_harness.fleet
+  (export
+    init-clock-offset-ms wall-now-ms
+    EmitMsg EmitLine EmitFlush EmitDrain EmitStop EmitterPid
+    emitter-start emitter-emit emitter-flush emitter-drain emitter-stop
+    WorkerKind KindActor KindSubproc
+    WorkerSpec make-workerspec workerspec-name workerspec-role workerspec-strategy
+    workerspec-restart-policy workerspec-provider workerspec-model
+    workerspec-max-restarts workerspec-win-ms workerspec-backoff-enabled workerspec-kind
+    LiveView make-liveview liveview-name liveview-role liveview-kind-tag liveview-strategy
+    liveview-provider liveview-model liveview-state liveview-generation liveview-restarts
+    FleetPid SupReply SupOk SupErr SupViews
+    fleet-start fleet-start-worker fleet-stop-worker fleet-crash-worker
+    fleet-reset-worker fleet-rebind-model fleet-dispatch-task fleet-send-msg
+    fleet-replay-remote fleet-handle-ui-resp fleet-list-live fleet-emit-lanes fleet-shutdown)
+
+  (import acr_supervisor :as sup)
+  (import acr_ref :as aref)
+  (import alien_harness.schema :as sch)
+  (import alien_harness.rpc_wire :as wire)
+  (import alien_harness.store :as store)
+
+  ;; Maximum bytes retained in memory from a streaming OS subprocess stdout pipe.
+  (def- MAX-SUBPROC-BYTES () -> i64 65536)
+
+  ;; Maximum lines emitted as live activity frames per subprocess run before summarizing.
+  (def- MAX-SUBPROC-ACT-LINES () -> i64 20)
+
+  ;; Maximum queued tasks drained per single wake-up pass by a worker actor.
+  (def- MAX-TASKS-PER-DRAIN () -> i64 32)
+
+  ;; Compute Unix-epoch wall-clock offset (ms) relative to monotonic sys-time-ns once at startup.
+  (def init-clock-offset-ms () -> i64 !io
+    (let ((wall-s (sys-wall-seconds))
+          (mono-ms (fx/ (sys-time-ns) 1000000)))
+      (if (fx<= wall-s 0) 0 (fx- (fx* wall-s 1000) mono-ms))))
+
+  ;; Return monotonic Unix-epoch wall-clock milliseconds using a startup clock offset.
+  (def wall-now-ms ((offset-ms i64)) -> i64 !io
+    (fx+ offset-ms (fx/ (sys-time-ns) 1000000)))
+
+  ;; Process-wide unique monotonic reference (for correlated RPC replies and activity sequences).
+  (def- fresh-ref () -> i64 (!io !actors)
+    (let ((r (aref/acr-make-ref)))
+      (if (null r) (sys-time-ns) r)))
+
+  ;; Yield for ms milliseconds inside the ACR actor scheduler.
+  (def- sleep-ms ((ms i64)) -> bool !actors
+    (if (fx<= ms 0) t (recv-match ((:after ms) t))))
+
+  ;; ================================================================
+  ;; 1. Serialized JSONL Emitter Actor (correlated replies)
+  ;; ================================================================
+
+  ;; Control messages accepted by the stdout/capture JSONL emitter actor.
+  (data EmitMsg
+    (EmitLine (line str))
+    (EmitFlush (ref i64) (reply (pid (pair i64 sym))))
+    (EmitDrain (ref i64) (reply (pid (pair i64 (list str)))))
+    (EmitStop (ref i64) (reply (pid (pair i64 sym)))))
+
+  ;; Typed PID for the JSONL frame emitter.
+  (type EmitterPid (pid EmitMsg))
+
+  ;; Tail-recursive emitter loop serializing all JSONL lines onto stdout or into capture-rev.
+  (def- emitter-loop ((to-stdout bool) (capture-rev (list str))) -> sym (!io !actors)
+    (recv-match
+      ((EmitLine line)
+       (if to-stdout
+         (progn
+           (write-stdout (cat line "\n"))
+           (emitter-loop to-stdout capture-rev))
+         (emitter-loop to-stdout (cons line capture-rev))))
+      ((EmitFlush r reply)
+       (send reply (cons r 'ok))
+       (emitter-loop to-stdout capture-rev))
+      ((EmitDrain r reply)
+       (send reply (cons r (reverse capture-rev)))
+       (emitter-loop to-stdout nil))
+      ((EmitStop r reply)
+       (send reply (cons r 'stopped))
+       'stopped)))
+
+  ;; Spawn an Emitter actor (to-stdout=t for live RPC, to-stdout=nil for self-test capture).
+  (def emitter-start ((to-stdout bool)) -> EmitterPid (!io !actors)
+    (spawn (lambda () (emitter-loop to-stdout nil)) nil))
+
+  ;; Enqueue one JSONL frame on the emitter.
+  (def emitter-emit ((em EmitterPid) (line str)) -> bool !actors
+    (send em (EmitLine line))
+    t)
+
+  ;; Block until all prior EmitLine messages have been processed (correlated by ref).
+  (def emitter-flush ((em EmitterPid)) -> bool (!io !actors)
+    (let (((me (pid (pair i64 sym))) (self))
+          (ref (fresh-ref)))
+      (send em (EmitFlush ref me))
+      (recv-match
+        ((cons r 'ok) :when (fx= r ref) t)
+        ((:after 2000) nil))))
+
+  ;; Drain all captured JSONL lines in emission order (correlated by ref).
+  (def emitter-drain ((em EmitterPid)) -> (list str) (!io !actors)
+    (let (((me (pid (pair i64 (list str)))) (self))
+          (ref (fresh-ref)))
+      (send em (EmitDrain ref me))
+      (recv-match
+        ((cons r xs) :when (fx= r ref) xs)
+        ((:after 2000) nil))))
+
+  ;; Cleanly stop the Emitter actor (correlated by ref).
+  (def emitter-stop ((em EmitterPid)) -> bool (!io !actors)
+    (let (((me (pid (pair i64 sym))) (self))
+          (ref (fresh-ref)))
+      (send em (EmitStop ref me))
+      (recv-match
+        ((cons r 'stopped) :when (fx= r ref) t)
+        ((:after 2000) nil))))
+
+  ;; ================================================================
+  ;; 2. Supervised Worker Actors (Green Actor + Bounded OS Subprocess)
+  ;; ================================================================
+
+  ;; Execution mode for a supervised worker: pure-Alien green actor or streaming OS subprocess.
+  (data WorkerKind
+    (KindActor)
+    (KindSubproc (argv (list str))))
+
+  ;; Declarative worker specification.
+  (struct WorkerSpec
+    (name str)
+    (role str)
+    (strategy str)
+    (restart-policy str)
+    (provider str)
+    (model str)
+    (max-restarts i64)
+    (win-ms i64)
+    (backoff-enabled bool)
+    (kind WorkerKind))
+
+  ;; Snapshot view of one live supervised worker returned to callers.
+  (struct LiveView
+    (name str)
+    (role str)
+    (kind-tag str)
+    (strategy str)
+    (provider str)
+    (model str)
+    (state str)
+    (generation i64)
+    (restarts i64))
+
+  ;; Mailbox protocol for green-actor workers.
+  (data WorkerMsg
+    (WkrRunTask (task-pk i64) (attempt i64) (title str) (payload str))
+    (WkrMailNotice (mail sch/MailRec))
+    (WkrWakeDrain)
+    (WkrCrash (reason str))
+    (WkrStop))
+
+  ;; Typed PID for a supervised worker actor.
+  (type WorkerPid (pid WorkerMsg))
+
+  ;; Check whether needle appears inside haystack.
+  (def- contains-str-p ((haystack str) (needle str)) -> bool
+    (fx>= (string-find haystack needle 0) 0))
+
+  ;; Map WorkerKind to its persisted AlienDB kind_tag string ("actor" | "subproc").
+  (def- worker-kind-tag ((k WorkerKind)) -> str
+    (match k
+      ((KindSubproc _) "subproc")
+      (_ "actor")))
+
+  ;; True when worker kind is an OS subprocess rather than an interactive green actor.
+  (def- subproc-kind-p ((k WorkerKind)) -> bool
+    (match k
+      ((KindSubproc _) t)
+      (_ nil)))
+
+  ;; Map a raw actor exit reason into a canonical lowercase exit tag.
+  (def- classify-exit-reason ((raw str)) -> str
+    (cond
+      ((or (equal raw "normal") (equal raw "shutdown")) "normal")
+      ((contains-str-p raw "provider_429") "provider_429")
+      ((contains-str-p raw "provider_500") "provider_500")
+      ((contains-str-p raw "safety_block") "safety_block")
+      ((contains-str-p raw "oom") "oom")
+      ((contains-str-p raw "timeout") "timeout")
+      ((fx= (len raw) 0) "crash")
+      (t raw)))
+
+  ;; True when an exit reason indicates a provider throttle, 500, or safety block needing AIMD failover.
+  (def- provider-fault-p ((reason str)) -> bool
+    (or (equal reason "provider_429")
+        (equal reason "provider_500")
+        (equal reason "safety_block")))
+
+  ;; Emit a live activity frame with a strictly monotonic process-wide sequence number.
+  (def- emit-activity ((wcfg wire/WireConfig) (clk i64) (em EmitterPid) (sid str) (wname str)
+                       (label str) (tool str) (turns i64) (tools i64)) -> bool (!io !actors)
+    (let* ((seq (fresh-ref))
+           (act (wire/make-activityinfo wname seq label tool turns tools (wall-now-ms clk))))
+      (emitter-emit em (wire/encode-activity-widget wcfg (cat "act-" wname "-" (str seq)) sid act))))
+
+  ;; Atomically consume pending durable AlienDB mailbox rows (note write + delete in one SI txn).
+  (def- drain-durable-mail ((wcfg wire/WireConfig) (clk i64) (st-pid store/StorePid) (em EmitterPid)
+                            (sid str) (wname str) (gen i64) (mails (list sch/MailRec))) -> bool (!io !actors)
+    (if (null mails)
+      t
+      (let* ((m (car mails))
+             (ts (wall-now-ms clk))
+             (consumed (store/store-call st-pid (store/ReqConsumeMail (sch/mailrec-pk m) wname gen ts) 3000)))
+        (match consumed
+          ((store/RespNote _)
+           (emit-activity wcfg clk em sid wname (cat "mail:" (sch/mailrec-topic m)) "mailbox" gen 1)
+           (drain-durable-mail wcfg clk st-pid em sid wname gen (cdr mails)))
+          (_ (drain-durable-mail wcfg clk st-pid em sid wname gen (cdr mails)))))))
+
+  ;; Poll AlienDB durable mailbox on boot or wakeup so messages survive worker crashes.
+  (def- poll-and-drain-mail ((wcfg wire/WireConfig) (clk i64) (st-pid store/StorePid) (em EmitterPid)
+                             (sid str) (wname str) (gen i64)) -> bool (!io !actors)
+    (match (store/store-call st-pid (store/ReqPollMail wname) 3000)
+      ((store/RespMails ms) (drain-durable-mail wcfg clk st-pid em sid wname gen ms))
+      (_ t)))
+
+  ;; Report a typed fault tag to FleetSup immediately before exiting with a runtime error.
+  (def- report-and-fail ((sup-pid FleetPid) (reason str)) -> sym !actors
+    (let (((me WorkerPid) (self)))
+      (send sup-pid (SupChildFault me reason))
+      (error reason)))
+
+  ;; Execute one fenced task: commits ReqFinishTask FIRST and only writes searchable spill on fence success.
+  (def- exec-actor-task ((wcfg wire/WireConfig) (clk i64) (sup-pid FleetPid) (st-pid store/StorePid)
+                         (em EmitterPid) (sid str) (wname str) (model str) (gen i64)
+                         (task-pk i64) (attempt i64) (title str) (payload str)) -> bool (!io !actors)
+    (emit-activity wcfg clk em sid wname (cat "task:" title) "alien_worker" gen 1)
+    (cond
+      ((contains-str-p payload "FAULT:provider_429") (report-and-fail sup-pid "provider_429") nil)
+      ((contains-str-p payload "FAULT:provider_500") (report-and-fail sup-pid "provider_500") nil)
+      ((contains-str-p payload "FAULT:safety_block") (report-and-fail sup-pid "safety_block") nil)
+      ((contains-str-p payload "FAULT:oom") (report-and-fail sup-pid "oom") nil)
+      ((contains-str-p payload "FAULT:crash") (report-and-fail sup-pid "worker_crash") nil)
+      (t
+       (let* ((ts (wall-now-ms clk))
+              (out (cat "worker=" wname " model=" model " gen=" (str gen) " result=" payload))
+              (fin (store/store-call st-pid
+                     (store/ReqFinishTask task-pk wname attempt t out ts) 3000)))
+         (match fin
+           ((store/RespTaskOpt tk)
+            (if (null tk)
+              nil
+              (progn
+                (store/store-call st-pid
+                  (store/ReqPutNote "tasks" wname "compaction_spill"
+                    (cat "task-" (str task-pk) "-" title) out ts) 3000)
+                (emit-activity wcfg clk em sid wname (cat "done:" title) "alien_worker" gen 2)
+                t)))
+           (_ nil))))))
+
+  ;; Claim and execute queued/requeued tasks, yielding via WkrWakeDrain after MAX-TASKS-PER-DRAIN
+  ;; so large backlogs drain completely without starving stop, mail, or fault signals.
+  (def- drain-queued-tasks ((wcfg wire/WireConfig) (clk i64) (sup-pid FleetPid) (st-pid store/StorePid)
+                            (em EmitterPid) (sid str) (wname str) (model str) (gen i64) (left i64))
+      -> bool (!io !actors)
+    (if (fx<= left 0)
+      (let (((me WorkerPid) (self)))
+        (send me (WkrWakeDrain))
+        t)
+      (match (store/store-call st-pid (store/ReqClaimTask wname 30000 (wall-now-ms clk)) 3000)
+        ((store/RespTaskOpt tk)
+         (if (null tk)
+           t
+           (progn
+             (exec-actor-task wcfg clk sup-pid st-pid em sid wname model gen
+               (sch/taskrec-pk tk) (sch/taskrec-attempt tk) (sch/taskrec-title tk) (sch/taskrec-payload tk))
+             (drain-queued-tasks wcfg clk sup-pid st-pid em sid wname model gen (fx- left 1)))))
+        (_ t))))
+
+  ;; Main green-actor worker loop: drains durable mail and requeued tasks, then serves messages.
+  (def- actor-worker-loop ((wcfg wire/WireConfig) (clk i64) (sup-pid FleetPid) (st-pid store/StorePid)
+                           (em EmitterPid) (sid str) (wname str) (model str) (gen i64))
+      -> sym (!io !actors)
+    (recv-match
+      ((WkrRunTask tpk att title payload)
+       (exec-actor-task wcfg clk sup-pid st-pid em sid wname model gen tpk att title payload)
+       (drain-queued-tasks wcfg clk sup-pid st-pid em sid wname model gen (MAX-TASKS-PER-DRAIN))
+       (actor-worker-loop wcfg clk sup-pid st-pid em sid wname model gen))
+      ((WkrMailNotice _)
+       (poll-and-drain-mail wcfg clk st-pid em sid wname gen)
+       (actor-worker-loop wcfg clk sup-pid st-pid em sid wname model gen))
+      ((WkrWakeDrain)
+       (drain-queued-tasks wcfg clk sup-pid st-pid em sid wname model gen (MAX-TASKS-PER-DRAIN))
+       (actor-worker-loop wcfg clk sup-pid st-pid em sid wname model gen))
+      ((WkrCrash reason) (report-and-fail sup-pid reason))
+      ((WkrStop) 'normal)
+      (_ (actor-worker-loop wcfg clk sup-pid st-pid em sid wname model gen))))
+
+  ;; Entry point for a supervised green-actor worker (recovers durable mail AND requeued tasks).
+  (def- run-actor-worker ((wcfg wire/WireConfig) (clk i64) (sup-pid FleetPid) (st-pid store/StorePid)
+                          (em EmitterPid) (sid str) (wname str) (model str) (gen i64))
+      -> sym (!io !actors)
+    (poll-and-drain-mail wcfg clk st-pid em sid wname gen)
+    (drain-queued-tasks wcfg clk sup-pid st-pid em sid wname model gen (MAX-TASKS-PER-DRAIN))
+    (actor-worker-loop wcfg clk sup-pid st-pid em sid wname model gen))
+
+  ;; Stream lines from a subprocess pipe with bounded retention and throttled activity emission.
+  (def- subproc-read-loop ((wcfg wire/WireConfig) (clk i64) (handle i64) (em EmitterPid) (sid str)
+                           (wname str) (gen i64) (lines i64) (kept-bytes i64)
+                           (truncated bool) (acc !strbuf))
+      -> (tuple str i64 bool) (!io !exec !actors)
+    (let ((line (proc-read-line handle)))
+      (if (null line)
+        (vec (strbuf-to-str acc) lines truncated)
+        (let* ((lines2 (fx+ lines 1))
+               (_a (if (fx<= lines2 (MAX-SUBPROC-ACT-LINES))
+                     (emit-activity wcfg clk em sid wname line "subproc" gen lines2)
+                     t))
+               (need (fx+ (len line) (if (fx> kept-bytes 0) 1 0))))
+          (if (and (not truncated) (fx<= (fx+ kept-bytes need) (MAX-SUBPROC-BYTES)))
+            (subproc-read-loop wcfg clk handle em sid wname gen lines2 (fx+ kept-bytes need) nil
+              (strbuf-push-str! (if (fx> kept-bytes 0) (strbuf-push-byte! acc 10) acc) line))
+            (subproc-read-loop wcfg clk handle em sid wname gen lines2 kept-bytes t acc))))))
+
+  ;; Prefix subprocess argv with /usr/bin/env passing the active provider and model on failover.
+  (def- wrap-subproc-argv ((prov str) (model str) (argv (list str))) -> (list str)
+    (cons "/usr/bin/env" (cons (cat "ALIEN_PROVIDER=" prov) (cons (cat "ALIEN_MODEL=" model) argv))))
+
+  ;; Entry point for a supervised OS subprocess worker (bounded output + guaranteed proc-wait reap).
+  (def- run-subproc-worker ((wcfg wire/WireConfig) (clk i64) (sup-pid FleetPid) (st-pid store/StorePid)
+                            (em EmitterPid) (sid str) (wname str) (prov str) (model str)
+                            (gen i64) (argv (list str))) -> sym (!io !exec !actors !try)
+    (if (null argv)
+      (report-and-fail sup-pid "spawn_failed")
+      (let* ((_m (poll-and-drain-mail wcfg clk st-pid em sid wname gen))
+             (_a (emit-activity wcfg clk em sid wname (cat "spawn:" (car argv)) "subproc" gen 0))
+             (sp-res (xa-try (lambda () (proc-spawn (wrap-subproc-argv prov model argv))))))
+        (if (not (eq (at sp-res 0) 'ok))
+          (report-and-fail sup-pid "spawn_failed")
+          (let* ((h (at sp-res 1))
+                 (rd-try (xa-try (lambda ()
+                                   (subproc-read-loop wcfg clk h em sid wname gen 0 0 nil (strbuf-new 256)))))
+                 (rc-try (xa-try (lambda () (proc-wait h))))
+                 (rc (if (eq (at rc-try 0) 'ok) (at rc-try 1) -1))
+                 (out (if (eq (at rd-try 0) 'ok)
+                        (let ((r (at rd-try 1)))
+                          (if (at r 2) (cat (at r 0) "\n[output truncated]") (at r 0)))
+                        "[read error]"))
+                 (ts (wall-now-ms clk)))
+            (store/store-call st-pid
+              (store/ReqPutNote "subproc" wname "compaction_spill"
+                (cat wname "-gen-" (str gen))
+                (cat "provider=" prov " model=" model " rc=" (str rc) " output=" out) ts) 3000)
+            (cond
+              ((fx= rc 0) 'normal)
+              ((fx= rc 137) (report-and-fail sup-pid "oom"))
+              ((fx= rc 42) (report-and-fail sup-pid "provider_429"))
+              (t (report-and-fail sup-pid (cat "exit_code_" (str rc))))))))))
+
+  ;; ================================================================
+  ;; 3. Native Alien Fleet Supervisor Actor (non-blocking backoff)
+  ;; ================================================================
+
+  ;; Live supervised child entry held inside FleetSup.
+  (struct LiveChild
+    (spec WorkerSpec)
+    (pid WorkerPid)
+    (generation i64)
+    (provider str)
+    (model str)
+    (state str)
+    (restarts i64))
+
+  ;; Synchronous replies returned by FleetSup control calls.
+  (data SupReply
+    (SupOk (msg str))
+    (SupErr (msg str))
+    (SupViews (views (list LiveView))))
+
+  ;; Control commands accepted by FleetSup alongside runtime ACR (list 'exit pid reason) signals.
+  (data SupCmd
+    (SupStartWorker (ref i64) (spec WorkerSpec) (reply (pid (pair i64 SupReply))))
+    (SupStopWorker (ref i64) (name str) (reply (pid (pair i64 SupReply))))
+    (SupCrashWorker (ref i64) (name str) (reason str) (reply (pid (pair i64 SupReply))))
+    (SupResetWorker (ref i64) (name str) (reply (pid (pair i64 SupReply))))
+    (SupRebindModel (ref i64) (name str) (provider str) (model str) (reply (pid (pair i64 SupReply))))
+    (SupChildFault (child-pid WorkerPid) (reason str))
+    (SupDelayedRestart (token i64) (wname str) (reason str) (restarts i64) (win-start i64)
+                       (backoff i64) (fail-win str))
+    (SupDispatchTask (ref i64) (worker-name str) (task-pk i64) (attempt i64) (title str)
+                     (payload str) (reply (pid (pair i64 SupReply))))
+    (SupSendMsg (ref i64) (from-actor str) (to-actor str) (topic str) (payload str)
+                (reply (pid (pair i64 SupReply))))
+    (SupReplayRemote (ref i64) (reply (pid (pair i64 SupReply))))
+    (SupHandleUiResp (ref i64) (req-id str) (value str) (cancelled bool)
+                     (reply (pid (pair i64 SupReply))))
+    (SupListLive (ref i64) (reply (pid (pair i64 SupReply))))
+    (SupEmitLanes (ref i64) (reply (pid (pair i64 SupReply))))
+    (SupShutdown (ref i64) (reply (pid (pair i64 SupReply)))))
+
+  ;; Typed PID for the FleetSup root supervisor.
+  (type FleetPid (pid SupCmd))
+
+  ;; Supervisor state tracking Store, Emitter, WireConfig, ladder, active PIDs, faults, and restart tokens.
+  (struct SupState
+    (store store/StorePid)
+    (emitter EmitterPid)
+    (wcfg wire/WireConfig)
+    (ladder (list sch/ProviderEntry))
+    (clock-off i64)
+    (session-id str)
+    (children (list LiveChild))
+    (active-pids (map WorkerPid str))
+    (pending-faults (map WorkerPid str))
+    (pending-restarts (map str i64))
+    (ask-map (map str str))
+    (remote-req-map (map str i64))
+    (seq i64))
+
+  ;; Rebuild SupState updating dynamic supervision fields while keeping fixed config fields.
+  (def- sup-with ((st SupState) (cs (list LiveChild)) (ap (map WorkerPid str)) (pf (map WorkerPid str))
+                   (pr (map str i64)) (am (map str str)) (rm (map str i64)) (seq i64)) -> SupState
+    (make-supstate (supstate-store st) (supstate-emitter st) (supstate-wcfg st)
+      (supstate-ladder st) (supstate-clock-off st) (supstate-session-id st)
+      cs ap pf pr am rm seq))
+
+  ;; True when a child's state represents an active running or restarting actor.
+  (def- child-active-p ((c LiveChild)) -> bool
+    (let ((stt (livechild-state c)))
+      (or (equal stt "running") (equal stt "restarting"))))
+
+  ;; True when a child still requires termination confirmation (active or previously unconfirmed).
+  (def- child-stoppable-p ((c LiveChild)) -> bool
+    (or (child-active-p c) (equal (livechild-state c) "stopping_unconfirmed")))
+
+  ;; Drain a killed child's monitor DOWN (capturing any last-instant SupChildFault sent before exit),
+  ;; returning (confirmed . fault-reason).
+  (def- await-child-down-fault ((p WorkerPid) (fault str)) -> (pair bool str) !actors
+    (recv-match
+      ((SupChildFault from r) :when (equal from p) (await-child-down-fault p r))
+      ((list 'down from _) :when (equal from p) (cons t fault))
+      ((:after 1000) (cons nil fault))))
+
+  ;; Safely terminate one running or stopping_unconfirmed child using ACR exit-actor 'kill
+  ;; (which also terminates and reaps proc-spawn OS children), recording any cached or racing provider fault.
+  (def- kill-child-cleanly ((st-pid store/StorePid) (clk i64) (pf (map WorkerPid str)) (c LiveChild))
+      -> bool (!io !actors)
+    (let ((stt (livechild-state c)))
+      (if (and (not (equal stt "running")) (not (equal stt "stopping_unconfirmed")))
+        t
+        (let ((p (livechild-pid c))
+              (cached (get-or pf (livechild-pid c) "")))
+          (monitor p)
+          (sup/unlink p)
+          (sup/exit-actor p 'kill)
+          (let* ((pr (await-child-down-fault p cached))
+                 (why (if (fx> (len (cdr pr)) 0) (classify-exit-reason (cdr pr)) "")))
+            (if (and (fx> (len why) 0) (provider-fault-p why))
+              (store/store-call st-pid
+                (store/ReqRecordProviderFault (livechild-provider c) (livechild-model c)
+                  why 5000 (wall-now-ms clk)) 3000)
+              nil)
+            (car pr))))))
+
+  ;; Persist a worker's terminal or unconfirmed state while preserving its rolling restart window;
+  ;; fails closed if the prior row lookup fails so existing metadata is never overwritten.
+  (def- persist-child-state ((st-pid store/StorePid) (clk i64) (c LiveChild) (new-state str) (err-tag str))
+      -> bool (!io !actors)
+    (let* ((sp (livechild-spec c))
+           (wname (workerspec-name sp)))
+      (match (store/store-call st-pid (store/ReqGetWorkerByName wname) 3000)
+        ((store/RespWorkerOpt prev)
+         (match (store/store-call st-pid
+                  (store/ReqUpsertWorker (sch/make-workerrec 0 wname (workerspec-role sp)
+                    (worker-kind-tag (workerspec-kind sp)) (workerspec-strategy sp)
+                    (workerspec-restart-policy sp) (livechild-provider c) (livechild-model c) new-state
+                    (if (null prev) (livechild-restarts c) (sch/workerrec-restarts prev))
+                    (if (null prev) 0 (sch/workerrec-win-start-ms prev))
+                    (workerspec-max-restarts sp) (workerspec-win-ms sp)
+                    (if (null prev) 0 (sch/workerrec-backoff-ms prev)) err-tag
+                    (if (null prev) "" (sch/workerrec-fail-window prev)) (wall-now-ms clk))) 3000)
+           ((store/RespWorker _) t)
+           (_ nil)))
+        (_ nil))))
+
+  ;; Terminate stoppable children in rev-order, releasing leased tasks, propagating persistence failures
+  ;; when persist-all is true, and updating each child accurately to "stopped" vs "stopping_unconfirmed".
+  (def- kill-group-rev-loop ((st-pid store/StorePid) (clk i64) (pf (map WorkerPid str))
+                             (cs-rev (list LiveChild)) (acc (list LiveChild))
+                             (all-ok bool) (persist-all bool))
+      -> (pair (list LiveChild) bool) (!io !actors)
+    (if (null cs-rev)
+      (cons acc all-ok)
+      (let ((c (car cs-rev)))
+        (if (not (child-stoppable-p c))
+          (kill-group-rev-loop st-pid clk pf (cdr cs-rev) (cons c acc) all-ok persist-all)
+          (let* ((sp (livechild-spec c))
+                 (ok (kill-child-cleanly st-pid clk pf c))
+                 (ts (wall-now-ms clk))
+                 (rel-ok (match (store/store-call st-pid (store/ReqReleaseWorkerTasks (workerspec-name sp) ts) 3000)
+                           ((store/RespOk b) b)
+                           (_ nil)))
+                 (end-st (if ok "stopped" "stopping_unconfirmed"))
+                 (pers-ok (if (or persist-all (not ok))
+                            (persist-child-state st-pid clk c end-st (if ok "shutdown" "stop_unconfirmed"))
+                            t))
+                 (step-ok (if persist-all (and ok rel-ok pers-ok) ok))
+                 (c2 (make-livechild sp (livechild-pid c) (livechild-generation c)
+                       (livechild-provider c) (livechild-model c) end-st (livechild-restarts c))))
+            (kill-group-rev-loop st-pid clk pf (cdr cs-rev) (cons c2 acc) (and all-ok step-ok) persist-all))))))
+
+  ;; Persist every stopped child in cs to Store when a group restart aborts on another unconfirmed sibling.
+  (def- persist-stopped-siblings ((st-pid store/StorePid) (clk i64) (cs (list LiveChild))) -> bool (!io !actors)
+    (if (null cs)
+      t
+      (let ((c (car cs)))
+        (if (equal (livechild-state c) "stopped")
+          (persist-child-state st-pid clk c "stopped" "sibling_stop_aborted")
+          nil)
+        (persist-stopped-siblings st-pid clk (cdr cs)))))
+
+  ;; Remove a list of children's PIDs from a (map WorkerPid str).
+  (def- prune-pid-map ((m (map WorkerPid str)) (cs (list LiveChild))) -> (map WorkerPid str)
+    (if (null cs)
+      m
+      (let ((p (livechild-pid (car cs))))
+        (prune-pid-map (if (null (get m p)) m (del m p)) (cdr cs)))))
+
+  ;; Remove any outstanding ask_user dialog mappings targeting wname.
+  (def- prune-ask-loop ((ks (list str)) (am (map str str)) (wname str)) -> (map str str)
+    (if (null ks)
+      am
+      (let ((k (car ks)))
+        (if (equal (get-or am k "") wname)
+          (prune-ask-loop (cdr ks) (del am k) wname)
+          (prune-ask-loop (cdr ks) am wname)))))
+
+  ;; Invalidate stale escalation prompts for wname on stop, restart, or manual start.
+  (def- prune-ask-for-worker ((am (map str str)) (wname str)) -> (map str str)
+    (prune-ask-loop (map-keys am) am wname))
+
+  ;; Reverse-append rev-prefix onto tail in O(|rev-prefix|).
+  (def- rev-append-children ((rev (list LiveChild)) (tail (list LiveChild))) -> (list LiveChild)
+    (if (null rev) tail (rev-append-children (cdr rev) (cons (car rev) tail))))
+
+  ;; Find a live child by name.
+  (def- find-child-by-name ((cs (list LiveChild)) (name str)) -> (? LiveChild)
+    (cond
+      ((null cs) nil)
+      ((equal (workerspec-name (livechild-spec (car cs))) name) (car cs))
+      (t (find-child-by-name (cdr cs) name))))
+
+  ;; Split children around target-pid into #(prefix-rev target suffix), or nil if absent.
+  (def- split-by-pid ((cs (list LiveChild)) (target WorkerPid) (pref-rev (list LiveChild)))
+      -> (? (tuple (list LiveChild) LiveChild (list LiveChild)))
+    (cond
+      ((null cs) nil)
+      ((equal (livechild-pid (car cs)) target) (vec pref-rev (car cs) (cdr cs)))
+      (t (split-by-pid (cdr cs) target (cons (car cs) pref-rev)))))
+
+  ;; Split children around target-name into #(prefix-rev target suffix), or nil if absent.
+  (def- split-by-name ((cs (list LiveChild)) (wname str) (pref-rev (list LiveChild)))
+      -> (? (tuple (list LiveChild) LiveChild (list LiveChild)))
+    (cond
+      ((null cs) nil)
+      ((equal (workerspec-name (livechild-spec (car cs))) wname) (vec pref-rev (car cs) (cdr cs)))
+      (t (split-by-name (cdr cs) wname (cons (car cs) pref-rev)))))
+
+  ;; Remove a child by name from the ordered child list.
+  (def- remove-child-by-name ((cs (list LiveChild)) (name str) (acc (list LiveChild))) -> (list LiveChild)
+    (cond
+      ((null cs) (reverse acc))
+      ((equal (workerspec-name (livechild-spec (car cs))) name)
+       (remove-child-by-name (cdr cs) name acc))
+      (t (remove-child-by-name (cdr cs) name (cons (car cs) acc)))))
+
+  ;; Convert live children into LaneInfo rows and count active running lanes.
+  (def- children->lanes ((cs (list LiveChild)) (acc (list wire/LaneInfo)) (live i64))
+      -> (pair (list wire/LaneInfo) i64)
+    (if (null cs)
+      (cons (reverse acc) live)
+      (let* ((c (car cs))
+             (sp (livechild-spec c))
+             (stt (livechild-state c))
+             (lane-state (cond
+                           ((equal stt "running") "running")
+                           ((equal stt "restarting") "running")
+                           ((equal stt "completed") "completed")
+                           ((equal stt "stopped") "stopped")
+                           ((equal stt "stopping_unconfirmed") "stopping")
+                           (t "failed")))
+             (ln (wire/make-laneinfo (workerspec-name sp)
+                   (cat (workerspec-name sp) " (" (workerspec-role sp) " g" (str (livechild-generation c)) ")")
+                   (cat (livechild-provider c) "/" (livechild-model c))
+                   "medium" lane-state t))
+             (live2 (if (equal lane-state "running") (fx+ live 1) live)))
+        (children->lanes (cdr cs) (cons ln acc) live2))))
+
+  ;; Publish an up-to-date lane snapshot frame using configured widget keys.
+  (def- publish-lanes ((st SupState)) -> SupState (!io !actors)
+    (let* ((pr (children->lanes (supstate-children st) nil 0))
+           (seq2 (fx+ (supstate-seq st) 1)))
+      (if (not (null (car pr)))
+        (emitter-emit (supstate-emitter st)
+          (wire/encode-lane-widget (supstate-wcfg st) (cat "lanes-" (str seq2))
+            (supstate-session-id st) (car pr) (cdr pr)))
+        nil)
+      (sup-with st (supstate-children st) (supstate-active-pids st) (supstate-pending-faults st)
+        (supstate-pending-restarts st) (supstate-ask-map st) (supstate-remote-req-map st) seq2)))
+
+  ;; Spawn and atomically link one child actor, checking Store upsert result before returning.
+  (def- spawn-linked-child ((wcfg wire/WireConfig) (clk i64) (sup-pid FleetPid) (st-pid store/StorePid)
+                            (em EmitterPid) (sid str) (sp WorkerSpec) (gen i64)
+                            (prov str) (model str) (restarts i64) (win-start i64) (backoff i64)
+                            (fail-win str) (last-exit str)) -> (? LiveChild) (!io !exec !actors !try)
+    (let* ((wname (workerspec-name sp))
+           (ts (wall-now-ms clk))
+           (wrec (sch/make-workerrec 0 wname (workerspec-role sp) (worker-kind-tag (workerspec-kind sp))
+                   (workerspec-strategy sp) (workerspec-restart-policy sp) prov model "running"
+                   restarts win-start (workerspec-max-restarts sp) (workerspec-win-ms sp)
+                   backoff last-exit fail-win ts)))
+      (match (store/store-call st-pid (store/ReqUpsertWorker wrec) 3000)
+        ((store/RespWorker _)
+         (let ((p (match (workerspec-kind sp)
+                    ((KindActor)
+                     (sup/spawn-link (lambda ()
+                                       (run-actor-worker wcfg clk sup-pid st-pid em sid wname model gen))))
+                    ((KindSubproc argv)
+                     (sup/spawn-link (lambda ()
+                                       (run-subproc-worker wcfg clk sup-pid st-pid em sid wname
+                                         prov model gen argv)))))))
+           (make-livechild sp p gen prov model "running" restarts)))
+        (_ nil))))
+
+  ;; Respawn ONLY active siblings (leaving stopped/completed/failed/escalated rows untouched)
+  ;; while preserving each sibling's persisted rolling restart window and backoff from Store.
+  (def- respawn-active-group ((wcfg wire/WireConfig) (clk i64) (sup-pid FleetPid) (st-pid store/StorePid)
+                              (em EmitterPid) (sid str) (cs (list LiveChild)) (reason str)
+                              (ap (map WorkerPid str)) (acc (list LiveChild)))
+      -> (pair (list LiveChild) (map WorkerPid str)) (!io !exec !actors !try)
+    (if (null cs)
+      (cons (reverse acc) ap)
+      (let ((c (car cs)))
+        (if (not (child-active-p c))
+          (respawn-active-group wcfg clk sup-pid st-pid em sid (cdr cs) reason ap (cons c acc))
+          (let* ((sp (livechild-spec c))
+                 (wname (workerspec-name sp)))
+            (match (store/store-call st-pid (store/ReqGetWorkerByName wname) 3000)
+              ((store/RespWorkerOpt prev)
+               (let* ((r-cnt (if (null prev) (livechild-restarts c) (sch/workerrec-restarts prev)))
+                      (w-st (if (null prev) 0 (sch/workerrec-win-start-ms prev)))
+                      (bo (if (null prev) 0 (sch/workerrec-backoff-ms prev)))
+                      (fw (if (null prev) "" (sch/workerrec-fail-window prev)))
+                      (picked (match (store/store-call st-pid
+                                       (store/ReqPickProvider (livechild-provider c) (livechild-model c)
+                                         (wall-now-ms clk)) 3000)
+                                ((store/RespProvider p m) (cons p m))
+                                (_ (cons (livechild-provider c) (livechild-model c)))))
+                      (c2 (spawn-linked-child wcfg clk sup-pid st-pid em sid sp
+                            (fx+ (livechild-generation c) 1) (car picked) (cdr picked)
+                            r-cnt w-st bo fw reason)))
+                 (if (null c2)
+                   (let ((failed (make-livechild sp (livechild-pid c) (livechild-generation c)
+                                   (car picked) (cdr picked) "failed" r-cnt)))
+                     (respawn-active-group wcfg clk sup-pid st-pid em sid (cdr cs) reason ap (cons failed acc)))
+                   (respawn-active-group wcfg clk sup-pid st-pid em sid (cdr cs) reason
+                     (put ap (livechild-pid c2) wname) (cons c2 acc)))))
+              (_
+               (let ((failed (make-livechild sp (livechild-pid c) (livechild-generation c)
+                               (livechild-provider c) (livechild-model c) "failed" (livechild-restarts c))))
+                 (respawn-active-group wcfg clk sup-pid st-pid em sid (cdr cs) reason ap (cons failed acc))))))))))
+
+  ;; Select next healthy (provider, model) after a fault (AIMD cooldown was already recorded on crash).
+  (def- select-next-provider ((st SupState) (dead LiveChild) (reason str) (ts i64))
+      -> (pair str str) (!io !actors)
+    (let* ((st-pid (supstate-store st))
+           (old-p (livechild-provider dead))
+           (old-m (livechild-model dead)))
+      (if (not (provider-fault-p reason))
+        (match (store/store-call st-pid (store/ReqPickProvider old-p old-m ts) 3000)
+          ((store/RespProvider p2 m2) (cons p2 m2))
+          (_ (cons old-p old-m)))
+        (let ((next-ent (sch/ladder-next-entry (supstate-ladder st) old-p old-m)))
+          (match (store/store-call st-pid
+                   (store/ReqPickProvider (sch/providerentry-provider next-ent)
+                     (sch/providerentry-model next-ent) ts) 3000)
+            ((store/RespProvider p2 m2)
+             (store/store-call st-pid
+               (store/ReqLogEvent (workerspec-name (livechild-spec dead)) "FAILOVER"
+                 (cat old-p "/" old-m "->" p2 "/" m2 " reason=" reason) ts) 3000)
+             (cons p2 m2))
+            (_ (cons old-p old-m)))))))
+
+  ;; Execute an immediate or timer-fired restart in strict shutdown-before-startup order,
+  ;; updating every confirmed-dead sibling to "stopped" and any unconfirmed sibling to "stopping_unconfirmed".
+  (def- execute-restart ((st SupState) (pref-rev (list LiveChild)) (dead LiveChild)
+                         (suffix (list LiveChild)) (reason str) (new-restarts i64)
+                         (win-start i64) (backoff i64) (fail-win str)) -> SupState (!io !exec !actors !try)
+    (let* (((sup-pid FleetPid) (self))
+           (st-pid (supstate-store st))
+           (em (supstate-emitter st))
+           (wcfg (supstate-wcfg st))
+           (clk (supstate-clock-off st))
+           (sid (supstate-session-id st))
+           (sp (livechild-spec dead))
+           (strat (workerspec-strategy sp))
+           (victims (cond
+                      ((equal strat "one-for-all") (rev-append-children suffix pref-rev))
+                      ((equal strat "rest-for-one") (reverse suffix))
+                      (t nil)))
+           (pf0 (supstate-pending-faults st))
+           (ap1 (prune-pid-map (supstate-active-pids st) victims))
+           (pf1 (prune-pid-map pf0 victims))
+           (suf-kill (if (or (equal strat "one-for-all") (equal strat "rest-for-one"))
+                       (kill-group-rev-loop st-pid clk pf0 (reverse suffix) nil t nil)
+                       (cons suffix t)))
+           (pre-kill (if (equal strat "one-for-all")
+                       (kill-group-rev-loop st-pid clk pf0 pref-rev nil t nil)
+                       (cons (reverse pref-rev) t)))
+           (killed-ok (and (cdr suf-kill) (cdr pre-kill)))
+           (pm (select-next-provider st dead reason (wall-now-ms clk))))
+      (cond
+        ((not killed-ok)
+         ;; Abort respawn when any sibling failed to confirm shutdown; keep per-sibling states exact.
+         (persist-stopped-siblings st-pid clk (car pre-kill))
+         (persist-stopped-siblings st-pid clk (car suf-kill))
+         (persist-child-state st-pid clk dead "failed" "sibling_stop_unconfirmed")
+         (let* ((failed (make-livechild sp (livechild-pid dead) (livechild-generation dead)
+                          (car pm) (cdr pm) "failed" new-restarts))
+                (cs2 (append (car pre-kill) (cons failed (car suf-kill)))))
+           (publish-lanes (sup-with st cs2 ap1 pf1 (supstate-pending-restarts st)
+                            (supstate-ask-map st) (supstate-remote-req-map st) (supstate-seq st)))))
+        ((equal strat "one-for-all")
+         (let* ((pre-r (respawn-active-group wcfg clk sup-pid st-pid em sid (reverse pref-rev)
+                         "sibling_one_for_all" ap1 nil))
+                (dead-new (spawn-linked-child wcfg clk sup-pid st-pid em sid sp
+                            (fx+ (livechild-generation dead) 1) (car pm) (cdr pm)
+                            new-restarts win-start backoff fail-win reason))
+                (dead-row (if (null dead-new)
+                            (make-livechild sp (livechild-pid dead) (livechild-generation dead)
+                              (car pm) (cdr pm) "failed" new-restarts)
+                            dead-new))
+                (ap2 (if (null dead-new) (cdr pre-r) (put (cdr pre-r) (livechild-pid dead-new) (workerspec-name sp))))
+                (suf-r (respawn-active-group wcfg clk sup-pid st-pid em sid suffix
+                         "sibling_one_for_all" ap2 nil)))
+           (publish-lanes (sup-with st (append (car pre-r) (cons dead-row (car suf-r)))
+                            (cdr suf-r) pf1 (supstate-pending-restarts st)
+                            (supstate-ask-map st) (supstate-remote-req-map st) (supstate-seq st)))))
+        ((equal strat "rest-for-one")
+         (let* ((dead-new (spawn-linked-child wcfg clk sup-pid st-pid em sid sp
+                            (fx+ (livechild-generation dead) 1) (car pm) (cdr pm)
+                            new-restarts win-start backoff fail-win reason))
+                (dead-row (if (null dead-new)
+                            (make-livechild sp (livechild-pid dead) (livechild-generation dead)
+                              (car pm) (cdr pm) "failed" new-restarts)
+                            dead-new))
+                (ap2 (if (null dead-new) ap1 (put ap1 (livechild-pid dead-new) (workerspec-name sp))))
+                (suf-r (respawn-active-group wcfg clk sup-pid st-pid em sid suffix
+                         "sibling_rest_for_one" ap2 nil)))
+           (publish-lanes (sup-with st (rev-append-children pref-rev (cons dead-row (car suf-r)))
+                            (cdr suf-r) pf1 (supstate-pending-restarts st)
+                            (supstate-ask-map st) (supstate-remote-req-map st) (supstate-seq st)))))
+        (t
+         (let* ((dead-new (spawn-linked-child wcfg clk sup-pid st-pid em sid sp
+                            (fx+ (livechild-generation dead) 1) (car pm) (cdr pm)
+                            new-restarts win-start backoff fail-win reason))
+                (dead-row (if (null dead-new)
+                            (make-livechild sp (livechild-pid dead) (livechild-generation dead)
+                              (car pm) (cdr pm) "failed" new-restarts)
+                            dead-new))
+                (ap2 (if (null dead-new) ap1 (put ap1 (livechild-pid dead-new) (workerspec-name sp)))))
+           (publish-lanes (sup-with st (rev-append-children pref-rev (cons dead-row suffix))
+                            ap2 pf1 (supstate-pending-restarts st)
+                            (supstate-ask-map st) (supstate-remote-req-map st) (supstate-seq st))))))))
+
+  ;; Schedule a non-blocking backoff timer actor or execute restart immediately when backoff=0.
+  (def- schedule-or-run-restart ((st SupState) (pref-rev (list LiveChild)) (dead LiveChild)
+                                 (suffix (list LiveChild)) (reason str) (new-restarts i64)
+                                 (win-start i64) (backoff i64) (fail-win str))
+      -> SupState (!io !exec !actors !try)
+    (let ((sp (livechild-spec dead)))
+      (if (and (workerspec-backoff-enabled sp) (fx> backoff 0))
+        (let* (((sup-pid FleetPid) (self))
+               (wname (workerspec-name sp))
+               (tok (fresh-ref))
+               (restarting (make-livechild sp (livechild-pid dead) (livechild-generation dead)
+                             (livechild-provider dead) (livechild-model dead) "restarting" new-restarts))
+               (cs2 (rev-append-children pref-rev (cons restarting suffix)))
+               (pr2 (put (supstate-pending-restarts st) wname tok)))
+          (spawn (lambda ()
+                   (sleep-ms backoff)
+                   (send sup-pid (SupDelayedRestart tok wname reason new-restarts win-start backoff fail-win)))
+                 nil)
+          (publish-lanes (sup-with st cs2 (supstate-active-pids st) (supstate-pending-faults st)
+                           pr2 (supstate-ask-map st) (supstate-remote-req-map st) (supstate-seq st))))
+        (execute-restart st pref-rev dead suffix reason new-restarts win-start backoff fail-win))))
+
+  ;; Handle a genuine ACR (list 'exit dead-pid reason) signal ONLY for currently active PIDs.
+  (def- handle-child-exit ((st SupState) (dead-pid WorkerPid) (raw-reason str))
+      -> SupState (!io !exec !actors !try)
+    (if (not (has (supstate-active-pids st) dead-pid))
+      st
+      (let* ((ap1 (del (supstate-active-pids st) dead-pid))
+             (pf0 (supstate-pending-faults st))
+             (reported (get pf0 dead-pid))
+             (pf1 (if (null reported) pf0 (del pf0 dead-pid)))
+             (st0 (sup-with st (supstate-children st) ap1 pf1 (supstate-pending-restarts st)
+                    (supstate-ask-map st) (supstate-remote-req-map st) (supstate-seq st)))
+             (sp-res (split-by-pid (supstate-children st0) dead-pid nil)))
+        (if (null sp-res)
+          st0
+          (let* ((pref-rev (at sp-res 0))
+                 (dead (at sp-res 1))
+                 (suffix (at sp-res 2))
+                 (wname (workerspec-name (livechild-spec dead)))
+                 (reason (classify-exit-reason (if (null reported) raw-reason reported)))
+                 (ts (wall-now-ms (supstate-clock-off st0))))
+            ;; Record provider AIMD cooldown immediately so escalations, /stop, and sibling races never lose 429s.
+            (if (provider-fault-p reason)
+              (store/store-call (supstate-store st0)
+                (store/ReqRecordProviderFault (livechild-provider dead) (livechild-model dead) reason 5000 ts) 3000)
+              nil)
+            (match (store/store-call (supstate-store st0)
+                     (store/ReqRecordWorkerDown wname reason ts) 3000)
+              ((store/RespDownResult _ dec)
+               (match dec
+                 ((sch/RestartAllow cnt ws bo fw)
+                  (schedule-or-run-restart st0 pref-rev dead suffix reason cnt ws bo fw))
+                 ((sch/RestartEscalate cnt _ _ esc-msg)
+                  (let* ((dead2 (make-livechild (livechild-spec dead) dead-pid (livechild-generation dead)
+                                  (livechild-provider dead) (livechild-model dead) "escalated" cnt))
+                         (cs2 (rev-append-children pref-rev (cons dead2 suffix)))
+                         (st1 (publish-lanes (sup-with st0 cs2 ap1 pf1 (supstate-pending-restarts st0)
+                                               (supstate-ask-map st0) (supstate-remote-req-map st0)
+                                               (supstate-seq st0))))
+                         (seq2 (fx+ (supstate-seq st1) 1))
+                         (ask-id (cat "ask-esc-" (str seq2)))
+                         (wcfg (supstate-wcfg st1)))
+                    (emitter-emit (supstate-emitter st1)
+                      (wire/encode-call-report-status wcfg (cat "status-esc-" (str seq2)) "blocked"
+                        (cat "Supervisor escalated " wname ": " esc-msg) "concerned"))
+                    (emitter-emit (supstate-emitter st1)
+                      (wire/encode-call-ask-user wcfg ask-id "Supervisor"
+                        (cat "Worker " wname " tripped restart budget (" esc-msg "). How should alien-harness proceed?")
+                        "Reset and Failover" "Reset restart budget and relaunch on next healthy provider"
+                        "Keep Stopped" "Leave this worker halted and keep other lanes running"))
+                    (sup-with st1 (supstate-children st1) ap1 pf1 (supstate-pending-restarts st1)
+                      (put (supstate-ask-map st1) ask-id wname)
+                      (supstate-remote-req-map st1) seq2)))
+                 ((sch/RestartNoop final-state)
+                  (let* ((dead2 (make-livechild (livechild-spec dead) dead-pid (livechild-generation dead)
+                                  (livechild-provider dead) (livechild-model dead) final-state
+                                  (livechild-restarts dead)))
+                         (cs2 (rev-append-children pref-rev (cons dead2 suffix))))
+                    (publish-lanes (sup-with st0 cs2 ap1 pf1 (supstate-pending-restarts st0)
+                                     (supstate-ask-map st0) (supstate-remote-req-map st0)
+                                     (supstate-seq st0)))))))
+              (_
+               (let* ((failed (make-livechild (livechild-spec dead) dead-pid (livechild-generation dead)
+                                (livechild-provider dead) (livechild-model dead) "failed"
+                                (livechild-restarts dead)))
+                      (cs2 (rev-append-children pref-rev (cons failed suffix))))
+                 (publish-lanes (sup-with st0 cs2 ap1 pf1 (supstate-pending-restarts st0)
+                                  (supstate-ask-map st0) (supstate-remote-req-map st0)
+                                  (supstate-seq st0)))))))))))
+
+  ;; Handle a timer-fired SupDelayedRestart ONLY if its token still matches pending-restarts.
+  (def- handle-delayed-restart ((st SupState) (tok i64) (wname str) (reason str)
+                                (restarts i64) (win-start i64) (backoff i64) (fail-win str))
+      -> SupState (!io !exec !actors !try)
+    (let ((cur-tok (get (supstate-pending-restarts st) wname)))
+      (if (or (null cur-tok) (not (fx= cur-tok tok)))
+        st
+        (let* ((pr1 (del (supstate-pending-restarts st) wname))
+               (st0 (sup-with st (supstate-children st) (supstate-active-pids st)
+                      (supstate-pending-faults st) pr1 (supstate-ask-map st)
+                      (supstate-remote-req-map st) (supstate-seq st)))
+               (sp-res (split-by-name (supstate-children st0) wname nil)))
+          (if (or (null sp-res) (not (equal (livechild-state (at sp-res 1)) "restarting")))
+            st0
+            (execute-restart st0 (at sp-res 0) (at sp-res 1) (at sp-res 2)
+              reason restarts win-start backoff fail-win))))))
+
+  ;; Convert live children into external LiveView summaries.
+  (def- children->views ((cs (list LiveChild)) (acc (list LiveView))) -> (list LiveView)
+    (if (null cs)
+      (reverse acc)
+      (let* ((c (car cs)) (sp (livechild-spec c)))
+        (children->views (cdr cs)
+          (cons (make-liveview (workerspec-name sp) (workerspec-role sp)
+                  (worker-kind-tag (workerspec-kind sp)) (workerspec-strategy sp)
+                  (livechild-provider c) (livechild-model c) (livechild-state c)
+                  (livechild-generation c) (livechild-restarts c))
+                acc)))))
+
+  ;; Check whether an actor address targets a remote peer (`remote:<peer-id>`).
+  (def- remote-peer-target ((to-actor str)) -> (? str)
+    (if (and (fx> (len to-actor) 7) (equal (sub to-actor 0 7) "remote:"))
+      (sub to-actor 7 (len to-actor))
+      nil))
+
+  ;; Handle SupStartWorker inside FleetSup (rejects reserved remote:* names, guards persisted
+  ;; stopping_unconfirmed subprocesses across reboots, and preserves rolling restart budgets).
+  (def- handle-start-worker ((st SupState) (ref i64) (sp WorkerSpec) (reply (pid (pair i64 SupReply))))
+      -> SupState (!io !exec !actors !try)
+    (let* ((wname (workerspec-name sp))
+           (existing (find-child-by-name (supstate-children st) wname)))
+      (cond
+        ((not (null (remote-peer-target wname)))
+         (send reply (cons ref (SupErr "worker name cannot start with reserved prefix remote:")))
+         st)
+        ((and (not (null existing)) (child-active-p existing))
+         (send reply (cons ref (SupErr (cat "worker already running: " wname))))
+         st)
+        ((and (not (null existing)) (equal (livechild-state existing) "stopping_unconfirmed"))
+         (send reply (cons ref (SupErr (cat "worker has unconfirmed OS subprocess shutdown: " wname))))
+         st)
+        (t
+         (match (store/store-call (supstate-store st) (store/ReqGetWorkerByName wname) 3000)
+           ((store/RespWorkerOpt prev)
+            (if (and (not (null prev))
+                     (or (equal (sch/workerrec-state prev) "stopping_unconfirmed")
+                         (and (equal (sch/workerrec-kind-tag prev) "subproc")
+                              (or (equal (sch/workerrec-state prev) "running")
+                                  (equal (sch/workerrec-state prev) "restarting")))))
+              (progn
+                (send reply (cons ref (SupErr (cat "worker has persisted unconfirmed OS subprocess shutdown: " wname))))
+                st)
+              (let* (((sup-pid FleetPid) (self))
+                     (ts (wall-now-ms (supstate-clock-off st)))
+                     (picked (match (store/store-call (supstate-store st)
+                                      (store/ReqPickProvider (workerspec-provider sp) (workerspec-model sp) ts) 3000)
+                               ((store/RespProvider p m) (cons p m))
+                               (_ (cons (workerspec-provider sp) (workerspec-model sp)))))
+                     (prov (car picked))
+                     (model (cdr picked))
+                     (r-cnt (if (null prev) 0 (sch/workerrec-restarts prev)))
+                     (w-st (if (null prev) 0 (sch/workerrec-win-start-ms prev)))
+                     (bo (if (null prev) 0 (sch/workerrec-backoff-ms prev)))
+                     (fw (if (null prev) "" (sch/workerrec-fail-window prev)))
+                     (child (spawn-linked-child (supstate-wcfg st) (supstate-clock-off st) sup-pid
+                              (supstate-store st) (supstate-emitter st) (supstate-session-id st)
+                              sp 1 prov model r-cnt w-st bo fw "")))
+                (if (null child)
+                  (progn (send reply (cons ref (SupErr (cat "store failed starting worker: " wname)))) st)
+                  (let* ((base-cs (remove-child-by-name (supstate-children st) wname nil))
+                         (ap1 (put (supstate-active-pids st) (livechild-pid child) wname))
+                         (pr1 (if (has (supstate-pending-restarts st) wname)
+                                (del (supstate-pending-restarts st) wname)
+                                (supstate-pending-restarts st)))
+                         (am1 (prune-ask-for-worker (supstate-ask-map st) wname))
+                         (st1 (publish-lanes (sup-with st (append base-cs (list child)) ap1
+                                               (supstate-pending-faults st) pr1 am1
+                                               (supstate-remote-req-map st) (supstate-seq st)))))
+                    (send reply (cons ref (SupOk (cat "started " wname " on " prov "/" model))))
+                    st1)))))
+           (_
+            (send reply (cons ref (SupErr (cat "failed to verify persisted worker state: " wname))))
+            st))))))
+
+  ;; Handle SupStopWorker inside FleetSup (releases leased tasks, invalidates dialogs/timers, verifies DOWN).
+  (def- handle-stop-worker ((st SupState) (ref i64) (wname str) (reply (pid (pair i64 SupReply))))
+      -> SupState (!io !actors)
+    (let ((found (find-child-by-name (supstate-children st) wname)))
+      (if (null found)
+        (progn (send reply (cons ref (SupErr (cat "unknown worker: " wname)))) st)
+        (let* ((ap1 (prune-pid-map (supstate-active-pids st) (list found)))
+               (pf1 (prune-pid-map (supstate-pending-faults st) (list found)))
+               (pr1 (if (has (supstate-pending-restarts st) wname)
+                      (del (supstate-pending-restarts st) wname)
+                      (supstate-pending-restarts st)))
+               (am1 (prune-ask-for-worker (supstate-ask-map st) wname))
+               (confirmed (kill-child-cleanly (supstate-store st) (supstate-clock-off st)
+                            (supstate-pending-faults st) found))
+               (ts (wall-now-ms (supstate-clock-off st)))
+               (_rel (store/store-call (supstate-store st) (store/ReqReleaseWorkerTasks wname ts) 3000))
+               (sp (livechild-spec found))
+               (end-state (if confirmed "stopped" "stopping_unconfirmed"))
+               (stopped (make-livechild sp (livechild-pid found) (livechild-generation found)
+                          (livechild-provider found) (livechild-model found) end-state
+                          (livechild-restarts found)))
+               (cs2 (append (remove-child-by-name (supstate-children st) wname nil) (list stopped)))
+               (pers-ok (persist-child-state (supstate-store st) (supstate-clock-off st) found end-state end-state))
+               (st1 (publish-lanes (sup-with st cs2 ap1 pf1 pr1 am1
+                                     (supstate-remote-req-map st) (supstate-seq st)))))
+          (cond
+            ((not confirmed)
+             (send reply (cons ref (SupErr (cat "stop unconfirmed for " wname " (OS subprocess still running)")))))
+            (pers-ok
+             (send reply (cons ref (SupOk (cat "stopped " wname)))))
+            (t
+             (send reply (cons ref (SupErr (cat "stopped " wname " locally but store update failed"))))))
+          st1))))
+
+  ;; Handle SupResetWorker: resets an in-memory escalated worker (updating state on spawn failure)
+  ;; OR clears a persisted post-reboot stopping_unconfirmed row upon explicit operator /reset.
+  (def- handle-reset-worker ((st SupState) (ref i64) (wname str) (reply (pid (pair i64 SupReply))))
+      -> SupState (!io !exec !actors !try)
+    (let ((found (find-child-by-name (supstate-children st) wname)))
+      (cond
+        ((null found)
+         (let ((prev (match (store/store-call (supstate-store st) (store/ReqGetWorkerByName wname) 3000)
+                       ((store/RespWorkerOpt w) w)
+                       (_ nil))))
+           (if (and (not (null prev)) (equal (sch/workerrec-state prev) "stopping_unconfirmed"))
+             (let ((upd (sch/make-workerrec 0 wname (sch/workerrec-role prev)
+                          (sch/workerrec-kind-tag prev) (sch/workerrec-strategy prev)
+                          (sch/workerrec-restart-policy prev) (sch/workerrec-provider prev)
+                          (sch/workerrec-model prev) "stopped" (sch/workerrec-restarts prev)
+                          (sch/workerrec-win-start-ms prev) (sch/workerrec-max-restarts prev)
+                          (sch/workerrec-win-ms prev) (sch/workerrec-backoff-ms prev)
+                          "operator_reset" (sch/workerrec-fail-window prev)
+                          (wall-now-ms (supstate-clock-off st)))))
+               (match (store/store-call (supstate-store st) (store/ReqUpsertWorker upd) 3000)
+                 ((store/RespWorker _) (send reply (cons ref (SupOk (cat "cleared persisted unconfirmed worker " wname)))))
+                 (_ (send reply (cons ref (SupErr (cat "failed to clear persisted worker: " wname))))))
+               st)
+             (progn (send reply (cons ref (SupErr (cat "unknown worker: " wname)))) st))))
+        ((not (equal (livechild-state found) "escalated"))
+         (send reply (cons ref (SupErr (cat "worker is not escalated: " wname " (" (livechild-state found) ")"))))
+         st)
+        (t
+         (let* (((sup-pid FleetPid) (self))
+                (ts (wall-now-ms (supstate-clock-off st)))
+                (ap0 (prune-pid-map (supstate-active-pids st) (list found)))
+                (pf0 (prune-pid-map (supstate-pending-faults st) (list found)))
+                (am0 (prune-ask-for-worker (supstate-ask-map st) wname))
+                (next-ent (sch/ladder-next-entry (supstate-ladder st)
+                            (livechild-provider found) (livechild-model found)))
+                (picked (match (store/store-call (supstate-store st)
+                                 (store/ReqPickProvider (sch/providerentry-provider next-ent)
+                                   (sch/providerentry-model next-ent) ts) 3000)
+                          ((store/RespProvider p m) (cons p m))
+                          (_ (cons (sch/providerentry-provider next-ent) (sch/providerentry-model next-ent)))))
+                (_rst (store/store-call (supstate-store st)
+                        (store/ReqResetWorkerBudget wname (car picked) (cdr picked) ts) 3000))
+                (child (spawn-linked-child (supstate-wcfg st) (supstate-clock-off st) sup-pid
+                         (supstate-store st) (supstate-emitter st) (supstate-session-id st)
+                         (livechild-spec found) (fx+ (livechild-generation found) 1)
+                         (car picked) (cdr picked) 0 0 0 "" "reset_and_failover")))
+           (if (null child)
+             (let* ((failed (make-livechild (livechild-spec found) (livechild-pid found)
+                              (livechild-generation found) (car picked) (cdr picked) "failed" 0))
+                    (cs2 (append (remove-child-by-name (supstate-children st) wname nil) (list failed)))
+                    (st1 (publish-lanes (sup-with st cs2 ap0 pf0 (supstate-pending-restarts st)
+                                          am0 (supstate-remote-req-map st) (supstate-seq st)))))
+               (send reply (cons ref (SupErr (cat "failed to reset worker: " wname))))
+               st1)
+             (let* ((cs2 (append (remove-child-by-name (supstate-children st) wname nil) (list child)))
+                    (ap1 (put ap0 (livechild-pid child) wname))
+                    (st1 (publish-lanes (sup-with st cs2 ap1 pf0 (supstate-pending-restarts st)
+                                          am0 (supstate-remote-req-map st) (supstate-seq st)))))
+               (send reply (cons ref (SupOk (cat "reset " wname " onto " (car picked) "/" (cdr picked)))))
+               st1)))))))
+
+  ;; Rebind an active green-actor worker onto a new (provider, model) preserving its exact
+  ;; original WorkerSpec AND supervision order position; leaves subprocess workers untouched.
+  (def- handle-rebind-model ((st SupState) (ref i64) (wname str) (prov str) (model str)
+                             (reply (pid (pair i64 SupReply)))) -> SupState (!io !exec !actors !try)
+    (let ((sp-res (split-by-name (supstate-children st) wname nil)))
+      (cond
+        ((or (null sp-res)
+             (not (child-active-p (at sp-res 1)))
+             (subproc-kind-p (workerspec-kind (livechild-spec (at sp-res 1)))))
+         (send reply (cons ref (SupOk "no active green actor to rebind")))
+         st)
+        (t
+         (let ((st-pid (supstate-store st)))
+           (match (store/store-call st-pid (store/ReqGetWorkerByName wname) 3000)
+             ((store/RespWorkerOpt prev)
+              (let* (((sup-pid FleetPid) (self))
+                     (pref-rev (at sp-res 0))
+                     (found (at sp-res 1))
+                     (suffix (at sp-res 2))
+                     (clk (supstate-clock-off st))
+                     (sp0 (livechild-spec found))
+                     (sp1 (make-workerspec wname (workerspec-role sp0) (workerspec-strategy sp0)
+                            (workerspec-restart-policy sp0) prov model (workerspec-max-restarts sp0)
+                            (workerspec-win-ms sp0) (workerspec-backoff-enabled sp0) (workerspec-kind sp0)))
+                     (ap0 (prune-pid-map (supstate-active-pids st) (list found)))
+                     (pf-orig (supstate-pending-faults st))
+                     (pf0 (prune-pid-map pf-orig (list found)))
+                     (pr0 (if (has (supstate-pending-restarts st) wname)
+                            (del (supstate-pending-restarts st) wname)
+                            (supstate-pending-restarts st)))
+                     (confirmed (kill-child-cleanly st-pid clk pf-orig found)))
+                (store/store-call st-pid (store/ReqReleaseWorkerTasks wname (wall-now-ms clk)) 3000)
+                (if (not confirmed)
+                  (let* ((unconf (make-livechild sp0 (livechild-pid found) (livechild-generation found)
+                                   (livechild-provider found) (livechild-model found) "stopping_unconfirmed"
+                                   (livechild-restarts found)))
+                         (cs2 (rev-append-children pref-rev (cons unconf suffix)))
+                         (_p (persist-child-state st-pid clk found "stopping_unconfirmed" "stop_unconfirmed"))
+                         (st1 (publish-lanes (sup-with st cs2 ap0 pf0 pr0 (supstate-ask-map st)
+                                               (supstate-remote-req-map st) (supstate-seq st)))))
+                    (send reply (cons ref (SupErr (cat "stop unconfirmed while rebinding " wname))))
+                    st1)
+                  (let* ((ts (wall-now-ms clk))
+                         (picked (match (store/store-call st-pid (store/ReqPickProvider prov model ts) 3000)
+                                   ((store/RespProvider p m) (cons p m))
+                                   (_ (cons prov model))))
+                         (r-cnt (if (null prev) (livechild-restarts found) (sch/workerrec-restarts prev)))
+                         (w-st (if (null prev) 0 (sch/workerrec-win-start-ms prev)))
+                         (bo (if (null prev) 0 (sch/workerrec-backoff-ms prev)))
+                         (fw (if (null prev) "" (sch/workerrec-fail-window prev)))
+                         (child (spawn-linked-child (supstate-wcfg st) clk sup-pid st-pid (supstate-emitter st)
+                                  (supstate-session-id st) sp1 (fx+ (livechild-generation found) 1)
+                                  (car picked) (cdr picked) r-cnt w-st bo fw "set_model")))
+                    (if (null child)
+                      (let* ((failed (make-livechild sp1 (livechild-pid found) (livechild-generation found)
+                                       (car picked) (cdr picked) "failed" r-cnt))
+                             (cs2 (rev-append-children pref-rev (cons failed suffix)))
+                             (st1 (publish-lanes (sup-with st cs2 ap0 pf0 pr0 (supstate-ask-map st)
+                                                   (supstate-remote-req-map st) (supstate-seq st)))))
+                        (send reply (cons ref (SupErr (cat "failed to restart " wname " on new model"))))
+                        st1)
+                      (let* ((cs2 (rev-append-children pref-rev (cons child suffix)))
+                             (ap1 (put ap0 (livechild-pid child) wname))
+                             (st1 (publish-lanes (sup-with st cs2 ap1 pf0 pr0 (supstate-ask-map st)
+                                                   (supstate-remote-req-map st) (supstate-seq st)))))
+                        (send reply (cons ref (SupOk (cat "rebound " wname " to " (car picked) "/" (cdr picked)))))
+                        st1))))))
+             (_
+              (send reply (cons ref (SupErr (cat "failed to verify persisted worker state while rebinding " wname))))
+              st)))))))
+
+  ;; Clear a previously stopping_unconfirmed child to "stopped" when its late monitor DOWN arrives.
+  (def- handle-late-down ((st SupState) (dead-pid WorkerPid)) -> SupState (!io !actors)
+    (let ((sp-res (split-by-pid (supstate-children st) dead-pid nil)))
+      (if (or (null sp-res) (not (equal (livechild-state (at sp-res 1)) "stopping_unconfirmed")))
+        st
+        (let* ((c (at sp-res 1))
+               (sp (livechild-spec c))
+               (c2 (make-livechild sp dead-pid (livechild-generation c)
+                     (livechild-provider c) (livechild-model c) "stopped" (livechild-restarts c)))
+               (cs2 (rev-append-children (at sp-res 0) (cons c2 (at sp-res 2)))))
+          (persist-child-state (supstate-store st) (supstate-clock-off st) c "stopped" "late_down")
+          (publish-lanes (sup-with st cs2 (supstate-active-pids st) (supstate-pending-faults st)
+                           (supstate-pending-restarts st) (supstate-ask-map st)
+                           (supstate-remote-req-map st) (supstate-seq st)))))))
+
+  ;; Handle SupSendMsg inside FleetSup (local durable mailbox or remote:<peer-id> tracked outbox).
+  (def- handle-send-msg ((st SupState) (ref i64) (from-a str) (to-a str) (topic str)
+                         (payload str) (reply (pid (pair i64 SupReply)))) -> SupState (!io !actors)
+    (match (store/store-call (supstate-store st)
+             (store/ReqPostMail from-a to-a topic payload (wall-now-ms (supstate-clock-off st))) 3000)
+      ((store/RespMail m)
+       (let ((remote-id (remote-peer-target to-a)))
+         (if (not (null remote-id))
+           (let* ((seq2 (fx+ (supstate-seq st) 1))
+                  (req-id (cat "sendmsg-" (str seq2))))
+             (emitter-emit (supstate-emitter st)
+               (wire/encode-call-send-message (supstate-wcfg st) req-id remote-id
+                 (cat "[" (wire/wireconfig-source-name (supstate-wcfg st)) ":" from-a " topic=" topic "] " payload)))
+             (send reply (cons ref (SupOk (cat "queued remote message #" (str (sch/mailrec-pk m)) " -> " remote-id))))
+             (sup-with st (supstate-children st) (supstate-active-pids st) (supstate-pending-faults st)
+               (supstate-pending-restarts st) (supstate-ask-map st)
+               (put (supstate-remote-req-map st) req-id (sch/mailrec-pk m)) seq2))
+           (let ((target (find-child-by-name (supstate-children st) to-a)))
+             (if (and (not (null target)) (equal (livechild-state target) "running")
+                      (not (subproc-kind-p (workerspec-kind (livechild-spec target)))))
+               (send (livechild-pid target) (WkrMailNotice m))
+               nil)
+             (send reply (cons ref (SupOk (cat "posted durable mail #" (str (sch/mailrec-pk m)) " -> " to-a))))
+             st))))
+      ((store/RespErr err) (send reply (cons ref (SupErr err))) st)
+      (_ (send reply (cons ref (SupErr "unexpected store response"))) st)))
+
+  ;; Replay any unacked remote:* outbox rows on boot so crashes before frame flush never drop sends.
+  (def- replay-remote-list ((st SupState) (ms (list sch/MailRec)) (cnt i64)) -> (pair SupState i64) (!io !actors)
+    (if (null ms)
+      (cons st cnt)
+      (let* ((m (car ms))
+             (remote-id (remote-peer-target (sch/mailrec-to-actor m))))
+        (if (null remote-id)
+          (replay-remote-list st (cdr ms) cnt)
+          (let* ((seq2 (fx+ (supstate-seq st) 1))
+                 (req-id (cat "sendmsg-" (str seq2))))
+            (emitter-emit (supstate-emitter st)
+              (wire/encode-call-send-message (supstate-wcfg st) req-id remote-id
+                (cat "[" (wire/wireconfig-source-name (supstate-wcfg st)) ":" (sch/mailrec-from-actor m)
+                     " topic=" (sch/mailrec-topic m) "] " (sch/mailrec-payload m))))
+            (replay-remote-list
+              (sup-with st (supstate-children st) (supstate-active-pids st) (supstate-pending-faults st)
+                (supstate-pending-restarts st) (supstate-ask-map st)
+                (put (supstate-remote-req-map st) req-id (sch/mailrec-pk m)) seq2)
+              (cdr ms) (fx+ cnt 1)))))))
+
+  ;; True ONLY for explicit positive remote delivery acknowledgments (never treats free-text failures as delivered).
+  (def- positive-delivery-ack-p ((val str)) -> bool
+    (or (equal val "ok") (equal val "sent") (equal val "delivered") (equal val "accepted") (equal val "true")
+        (equal val "OK") (equal val "SENT") (equal val "DELIVERED") (equal val "ACCEPTED") (equal val "TRUE")))
+
+  ;; Handle incoming host extension_ui_response (requires explicit positive ack before deleting outbox rows).
+  (def- handle-ui-resp ((st SupState) (ref i64) (req-id str) (val str) (cancelled bool)
+                        (reply (pid (pair i64 SupReply)))) -> SupState (!io !exec !actors !try)
+    (let ((rm-pk (get (supstate-remote-req-map st) req-id))
+          (ask-w (get (supstate-ask-map st) req-id)))
+      (cond
+        ((not (null rm-pk))
+         (let ((ok-delivery (and (not cancelled) (positive-delivery-ack-p val)))
+               (st-clean (sup-with st (supstate-children st) (supstate-active-pids st)
+                           (supstate-pending-faults st) (supstate-pending-restarts st)
+                           (supstate-ask-map st) (del (supstate-remote-req-map st) req-id)
+                           (supstate-seq st))))
+           (if (not ok-delivery)
+             (progn (send reply (cons ref (SupOk "remote send kept pending for retry"))) st-clean)
+             (match (store/store-call (supstate-store st)
+                      (store/ReqAckMail rm-pk (wall-now-ms (supstate-clock-off st))) 3000)
+               ((store/RespOk ok)
+                (if ok
+                  (progn (send reply (cons ref (SupOk "remote send acked"))) st-clean)
+                  (progn (send reply (cons ref (SupErr "remote send ack failed"))) st)))
+               ((store/RespErr e) (send reply (cons ref (SupErr e))) st)
+               (_ (send reply (cons ref (SupErr "remote send ack failed"))) st)))))
+        ((not (null ask-w))
+         (let ((st1 (sup-with st (supstate-children st) (supstate-active-pids st)
+                      (supstate-pending-faults st) (supstate-pending-restarts st)
+                      (del (supstate-ask-map st) req-id) (supstate-remote-req-map st)
+                      (supstate-seq st))))
+           (if (and (not cancelled) (contains-str-p val "Reset"))
+             (handle-reset-worker st1 ref ask-w reply)
+             (progn (send reply (cons ref (SupOk (cat "kept " ask-w " stopped")))) st1))))
+        (t
+         (send reply (cons ref (SupOk "ignored unknown ui response")))
+         st))))
+
+  ;; Main FleetSup event loop: handles correlated control calls, timer restarts, and exit signals.
+  (def- fleet-sup-loop ((st SupState)) -> sym (!io !exec !actors !try)
+    (recv-match
+      ((list 'exit dead-pid reason)
+       (if (pidp dead-pid)
+         (fleet-sup-loop (handle-child-exit st dead-pid (str reason)))
+         (fleet-sup-loop st)))
+      ((list 'down dead-pid _)
+       (if (pidp dead-pid)
+         (fleet-sup-loop (handle-late-down st dead-pid))
+         (fleet-sup-loop st)))
+      ((SupChildFault cpid reason)
+       (if (has (supstate-active-pids st) cpid)
+         (fleet-sup-loop (sup-with st (supstate-children st) (supstate-active-pids st)
+                           (put (supstate-pending-faults st) cpid reason)
+                           (supstate-pending-restarts st) (supstate-ask-map st)
+                           (supstate-remote-req-map st) (supstate-seq st)))
+         (fleet-sup-loop st)))
+      ((SupDelayedRestart tok wname reason restarts win-start bo fw)
+       (fleet-sup-loop (handle-delayed-restart st tok wname reason restarts win-start bo fw)))
+      ((SupStartWorker r sp reply) (fleet-sup-loop (handle-start-worker st r sp reply)))
+      ((SupStopWorker r wname reply) (fleet-sup-loop (handle-stop-worker st r wname reply)))
+      ((SupResetWorker r wname reply) (fleet-sup-loop (handle-reset-worker st r wname reply)))
+      ((SupRebindModel r wname prov mod reply)
+       (fleet-sup-loop (handle-rebind-model st r wname prov mod reply)))
+      ((SupCrashWorker r wname reason reply)
+       (let ((found (find-child-by-name (supstate-children st) wname)))
+         (cond
+           ((null found) (send reply (cons r (SupErr (cat "unknown worker: " wname)))))
+           ((not (equal (livechild-state found) "running"))
+            (send reply (cons r (SupErr (cat "worker is not running: " wname " (" (livechild-state found) ")")))))
+           ((subproc-kind-p (workerspec-kind (livechild-spec found)))
+            (send reply (cons r (SupErr (cat "cannot inject actor crash into subprocess worker: " wname)))))
+           (t
+            (send (livechild-pid found) (WkrCrash reason))
+            (send reply (cons r (SupOk (cat "injected fault " reason " into " wname))))))
+         (fleet-sup-loop st)))
+      ((SupDispatchTask r wname tpk att title payload reply)
+       (let ((found (find-child-by-name (supstate-children st) wname)))
+         (cond
+           ((null found) (send reply (cons r (SupErr (cat "unknown worker: " wname)))))
+           ((not (equal (livechild-state found) "running"))
+            (send reply (cons r (SupErr (cat "worker is not running: " wname)))))
+           ((subproc-kind-p (workerspec-kind (livechild-spec found)))
+            (send reply (cons r (SupErr (cat "cannot dispatch actor task to subprocess worker: " wname)))))
+           (t
+            (send (livechild-pid found) (WkrRunTask tpk att title payload))
+            (send reply (cons r (SupOk (cat "dispatched task " (str tpk) " to " wname))))))
+         (fleet-sup-loop st)))
+      ((SupSendMsg r fa ta topic payload reply)
+       (fleet-sup-loop (handle-send-msg st r fa ta topic payload reply)))
+      ((SupReplayRemote r reply)
+       (match (store/store-call (supstate-store st) (store/ReqPollRemoteOutbox) 3000)
+         ((store/RespMails ms)
+          (let ((pr (replay-remote-list st ms 0)))
+            (send reply (cons r (SupOk (cat "replayed " (str (cdr pr)) " remote outbox messages"))))
+            (fleet-sup-loop (car pr))))
+         (_ (send reply (cons r (SupOk "replayed 0 remote outbox messages"))) (fleet-sup-loop st))))
+      ((SupHandleUiResp r req-id val canc reply)
+       (fleet-sup-loop (handle-ui-resp st r req-id val canc reply)))
+      ((SupListLive r reply)
+       (send reply (cons r (SupViews (children->views (supstate-children st) nil))))
+       (fleet-sup-loop st))
+      ((SupEmitLanes r reply)
+       (let ((st1 (publish-lanes st)))
+         (send reply (cons r (SupOk "lanes emitted")))
+         (fleet-sup-loop st1)))
+      ((SupShutdown r reply)
+       (let ((res (kill-group-rev-loop (supstate-store st) (supstate-clock-off st)
+                    (supstate-pending-faults st) (reverse (supstate-children st)) nil t t)))
+         (if (cdr res)
+           (send reply (cons r (SupOk "fleet shutdown")))
+           (send reply (cons r (SupErr "fleet shutdown completed with unconfirmed stop or persistence error")))))
+       'stopped)
+      (_ (fleet-sup-loop st))))
+
+  ;; Boot the FleetSup root supervisor actor with exit trapping and Unix-epoch clock offset.
+  (def fleet-start ((st-pid store/StorePid) (em EmitterPid) (wcfg wire/WireConfig)
+                    (ladder (list sch/ProviderEntry)) (clock-off i64) (session-id str))
+      -> FleetPid (!io !exec !actors !try)
+    (let ((eff-lad (if (null ladder) (sch/default-provider-ladder) ladder)))
+      (spawn (lambda ()
+               (sup/trap-exit t)
+               (fleet-sup-loop (make-supstate st-pid em wcfg eff-lad clock-off session-id
+                                 nil (map) (map) (map) (map) (map) 0)))
+             nil)))
+
+  ;; Synchronous helper calling FleetSup with a unique correlation ref so late replies never cross-wire.
+  (def- call-fleet ((fp FleetPid) (build-cmd (fn (i64 (pid (pair i64 SupReply))) SupCmd)))
+      -> SupReply (!io !actors)
+    (let (((me (pid (pair i64 SupReply))) (self))
+          (ref (fresh-ref)))
+      (send fp (funcall build-cmd ref me))
+      (recv-match
+        ((cons r ans) :when (fx= r ref) ans)
+        ((:after 10000) (SupErr "fleet supervisor timeout")))))
+
+  ;; Start and atomically link a supervised worker under FleetSup.
+  (def fleet-start-worker ((fp FleetPid) (sp WorkerSpec)) -> SupReply (!io !actors)
+    (call-fleet fp (lambda ((r i64) (rep (pid (pair i64 SupReply)))) (SupStartWorker r sp rep))))
+
+  ;; Cleanly stop a supervised worker by name.
+  (def fleet-stop-worker ((fp FleetPid) (name str)) -> SupReply (!io !actors)
+    (call-fleet fp (lambda ((r i64) (rep (pid (pair i64 SupReply)))) (SupStopWorker r name rep))))
+
+  ;; Inject a real crash into a running green-actor worker (rejected for stopped or subprocess workers).
+  (def fleet-crash-worker ((fp FleetPid) (name str) (reason str)) -> SupReply (!io !actors)
+    (call-fleet fp (lambda ((r i64) (rep (pid (pair i64 SupReply)))) (SupCrashWorker r name reason rep))))
+
+  ;; Reset an escalated worker's rolling restart window OR clear a post-reboot unconfirmed worker.
+  (def fleet-reset-worker ((fp FleetPid) (name str)) -> SupReply (!io !actors)
+    (call-fleet fp (lambda ((r i64) (rep (pid (pair i64 SupReply)))) (SupResetWorker r name rep))))
+
+  ;; Rebind an active green-actor worker to a new (provider, model) preserving its exact WorkerSpec.
+  (def fleet-rebind-model ((fp FleetPid) (name str) (prov str) (model str)) -> SupReply (!io !actors)
+    (call-fleet fp (lambda ((r i64) (rep (pid (pair i64 SupReply)))) (SupRebindModel r name prov model rep))))
+
+  ;; Dispatch a fenced task (pk + attempt) to a named running green-actor worker.
+  (def fleet-dispatch-task ((fp FleetPid) (wname str) (tpk i64) (att i64) (title str) (payload str))
+      -> SupReply (!io !actors)
+    (call-fleet fp (lambda ((r i64) (rep (pid (pair i64 SupReply))))
+                     (SupDispatchTask r wname tpk att title payload rep))))
+
+  ;; Send a durable cross-agent message (or tracked remote outbox message for remote:<peer-id>).
+  (def fleet-send-msg ((fp FleetPid) (from-a str) (to-a str) (topic str) (payload str)) -> SupReply (!io !actors)
+    (call-fleet fp (lambda ((r i64) (rep (pid (pair i64 SupReply)))) (SupSendMsg r from-a to-a topic payload rep))))
+
+  ;; Replay any unacked remote:* outbox messages persisted before a crash.
+  (def fleet-replay-remote ((fp FleetPid)) -> SupReply (!io !actors)
+    (call-fleet fp (lambda ((r i64) (rep (pid (pair i64 SupReply)))) (SupReplayRemote r rep))))
+
+  ;; Handle an incoming host extension_ui_response (escalation choices and remote send acks).
+  (def fleet-handle-ui-resp ((fp FleetPid) (req-id str) (val str) (cancelled bool)) -> SupReply (!io !actors)
+    (call-fleet fp (lambda ((r i64) (rep (pid (pair i64 SupReply))))
+                     (SupHandleUiResp r req-id val cancelled rep))))
+
+  ;; Snapshot all currently registered supervised workers.
+  (def fleet-list-live ((fp FleetPid)) -> (list LiveView) (!io !actors)
+    (match (call-fleet fp (lambda ((r i64) (rep (pid (pair i64 SupReply)))) (SupListLive r rep)))
+      ((SupViews vs) vs)
+      (_ nil)))
+
+  ;; Force an immediate lane snapshot refresh.
+  (def fleet-emit-lanes ((fp FleetPid)) -> SupReply (!io !actors)
+    (call-fleet fp (lambda ((r i64) (rep (pid (pair i64 SupReply)))) (SupEmitLanes r rep))))
+
+  ;; Cleanly stop all supervised children, release tasks, persist stopped state, and shut down FleetSup.
+  (def fleet-shutdown ((fp FleetPid)) -> SupReply (!io !actors)
+    (call-fleet fp (lambda ((r i64) (rep (pid (pair i64 SupReply)))) (SupShutdown r rep)))))
