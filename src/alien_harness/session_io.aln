@@ -1,0 +1,1235 @@
+;;; src/alien_harness/session_io.aln -- Strict Pi JSONL session tree loader, compaction & index helpers
+;;; Validates Pi JSONL headers (must be first entry), IDs, all-node parentId ancestry/acyclicity,
+;;; duplicate toolCall IDs, and mid-session tool groups (synthesizing aborted toolResults for
+;;; trailing interrupted tool turns), honors explicit null roots, compaction, custom_message, and
+;;; Pi context_edit (targetId omission and content replacement) while preserving the raw journal
+;;; tree separately from the LLM context projection, and performs exact ChatMsg.entry-id compaction.
+
+(module alien_harness.session_io
+  (export
+    load-session-jsonl-file
+    compact-history-and-entries
+    estimate-history-tokens
+    index-chunk-prefix index-meta-key meta-key->rel-path legacy-meta-key-p
+    split-index-meta-notes scanned-path-set store-del-ok-p store-dense-has-prefix-p
+    migrate-legacy-index-notes prune-deleted-index-files
+    store-has-branch-p confirm-store-barrier
+    provider-effective-key-vars ladder-key-vars str-member-p)
+
+  (import result :as res)
+  (import json :as js)
+  (import alien_harness.schema :as sch)
+  (import alien_harness.memory_ext :as mext)
+  (import alien_harness.store :as store)
+  (import alien_harness.tools :as tools)
+  (import alien_harness.llm :as llm)
+
+  ;; Maximum accepted Pi JSONL session file size (2 MiB, fail-closed above this).
+  (def- MAX-SESSION-BYTES () -> i64 2097152)
+
+  ;; Maximum retained newest messages on the active session branch.
+  (def- MAX-SESSION-MSGS () -> i64 512)
+
+  ;; One Pi context_edit operation applied to a target entry in the LLM context projection.
+  (data ContextEditOp
+    (EditOmit)
+    (EditReplace (content str)))
+
+  ;; One parsed Pi JSONL tree node storing parentId, raw line, optional ChatMsg, compaction, and context_edits.
+  (struct SessionNode
+    (id str)
+    (parent-id str)
+    (raw-line str)
+    (msg (? llm/ChatMsg))
+    (comp-summary str)
+    (comp-first-kept str)
+    (edits (list (pair str ContextEditOp))))
+
+  ;; Parse decimal digits of eid[i..n) into a positive integer (0 on any non-digit).
+  (def- parse-e-id-digits ((eid str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((c (byte eid i)))
+        (if (and (fx>= c 48) (fx<= c 57) (fx< acc 1000000000))
+          (parse-e-id-digits eid (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
+          0))))
+
+  ;; Parse positive integer suffix of an "e-<N>" entry ID, returning 0 for other formats.
+  (def- parse-e-id-num ((eid str)) -> i64
+    (if (and (fx> (len eid) 2) (string-eq-at eid 0 "e-"))
+      (parse-e-id-digits eid 2 (len eid) 0)
+      0))
+
+  ;; Read up to rem bytes from open fd via fd-pread without loading unbounded files into RAM.
+  (def- read-jsonl-loop ((fd i64) (off i64) (rem i64) (sb !strbuf))
+      -> (res/Result str str) (!fs-ro !try)
+    (if (fx<= rem 0)
+      (res/Ok (strbuf-to-str sb))
+      (let* ((want (if (fx< rem 32768) rem 32768))
+             (r (xa-try (lambda () -> str (fd-pread fd want off)))))
+        (if (not (eq (at r 0) 'ok))
+          (res/Err "session file read failed")
+          (let ((ch (at r 1)))
+            (if (fx= (len ch) 0)
+              (res/Ok (strbuf-to-str sb))
+              (read-jsonl-loop fd (fx+ off (len ch)) (fx- rem (len ch))
+                (strbuf-push-str! sb ch))))))))
+
+  ;; Extract plain text and ToolCalls from a Pi message content array, rejecting malformed toolCall blocks.
+  (def- (extract-content-blocks v) ((arr (vec v)) (i i64) (n i64) (sb !strbuf)
+                                    (tcs-rev (list tools/ToolCall)))
+      -> (res/Result (pair str (list tools/ToolCall)) str)
+    (if (fx>= i n)
+      (res/Ok (cons (strbuf-to-str sb) (reverse tcs-rev)))
+      (let ((el (at arr i)))
+        (if (not (mapp el))
+          (extract-content-blocks arr (fx+ i 1) n sb tcs-rev)
+          (let ((bt (js/json-get-str el "type" "")))
+            (cond
+              ((equal bt "text")
+               (extract-content-blocks arr (fx+ i 1) n
+                 (strbuf-push-str! sb (js/json-get-str el "text" "")) tcs-rev))
+              ((or (equal bt "toolCall") (equal bt "tool_use"))
+               (let* ((cid (js/json-get-str el "id" ""))
+                      (nm (js/json-get-str el "name" ""))
+                      (ag-v (get el "arguments"))
+                      (ag-s (cond
+                              ((stringp ag-v) ag-v)
+                              ((mapp ag-v) (js/json-stringify ag-v))
+                              (t "{}"))))
+                 (if (or (fx= (len cid) 0) (fx= (len nm) 0))
+                   (res/Err "session toolCall block missing non-empty id or name")
+                   (extract-content-blocks arr (fx+ i 1) n sb
+                     (cons (tools/make-toolcall cid nm ag-s) tcs-rev)))))
+              (t (extract-content-blocks arr (fx+ i 1) n sb tcs-rev))))))))
+
+  ;; Extract ONLY plain text blocks from a Pi content array (for metadata records like custom_message
+  ;; and context_edit replacement, where non-text blocks must not erase sibling text).
+  (def- (extract-text-blocks-only v) ((arr (vec v)) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((el (at arr i)))
+        (if (and (mapp el) (equal (js/json-get-str el "type" "") "text"))
+          (extract-text-blocks-only arr (fx+ i 1) n
+            (strbuf-push-str! sb (js/json-get-str el "text" "")))
+          (extract-text-blocks-only arr (fx+ i 1) n sb)))))
+
+  ;; Extract plain text from a string or Pi content-block array value (preserves valid text beside non-text blocks).
+  (def- (extract-any-text v) ((cval v)) -> str
+    (cond
+      ((stringp cval) cval)
+      ((vecp cval) (extract-text-blocks-only cval 0 (len cval) (strbuf-new 64)))
+      (t "")))
+
+  ;; Extract list of (id . EditOmit) from a JSON string array.
+  (def- (extract-omit-array v) ((arr (vec v)) (i i64) (n i64) (acc (list (pair str ContextEditOp))))
+      -> (list (pair str ContextEditOp))
+    (if (fx>= i n)
+      (reverse acc)
+      (let ((el (at arr i)))
+        (extract-omit-array arr (fx+ i 1) n
+          (if (and (stringp el) (fx> (len el) 0)) (cons (cons el (EditOmit)) acc) acc)))))
+
+  ;; Convert one Pi `message` object into a typed llm/ChatMsg, failing closed on malformed tool records.
+  (def- (parse-pi-message v) ((m (map str v)) (eid str)) -> (res/Result (? llm/ChatMsg) str)
+    (let* ((role (js/json-get-str m "role" ""))
+           (cval (get m "content"))
+           (pr-r (cond
+                   ((stringp cval) (res/Ok (cons cval nil)))
+                   ((vecp cval) (extract-content-blocks cval 0 (len cval) (strbuf-new 64) nil))
+                   (t (res/Ok (cons "" nil))))))
+      (match pr-r
+        ((res/Err e) (res/Err e))
+        ((res/Ok pr)
+         (let ((txt (car pr))
+               (tcs (cdr pr)))
+           (cond
+             ((equal role "user")
+              (res/Ok (if (fx> (len txt) 0) (llm/make-chatmsg-ex "user" txt "" "" nil eid nil) nil)))
+             ((equal role "assistant")
+              (res/Ok (if (or (fx> (len txt) 0) (not (null tcs)))
+                        (llm/make-chatmsg-ex "assistant" txt "" "" tcs eid nil)
+                        nil)))
+             ((or (equal role "toolResult") (equal role "tool"))
+              (let ((cid (js/json-get-str m "toolCallId" (js/json-get-str m "tool_call_id" "")))
+                    (tnm (js/json-get-str m "toolName" (js/json-get-str m "name" ""))))
+                (if (fx> (len cid) 0)
+                  (res/Ok (llm/make-chatmsg-ex "tool" txt cid tnm nil eid nil))
+                  (res/Err "session toolResult message missing non-empty toolCallId"))))
+             (t (res/Ok nil))))))))
+
+  ;; Convert one Pi `custom_message` object into an optional tagged ChatMsg (honoring content and role).
+  (def- (parse-custom-message v) ((obj (map str v)) (eid str)) -> (? llm/ChatMsg)
+    (let* ((txt (extract-any-text (get obj "content")))
+           (r0 (js/json-get-str obj "role" "user"))
+           (role (if (equal r0 "assistant") "assistant" "user")))
+      (if (fx> (len txt) 0) (llm/make-chatmsg-ex role txt "" "" nil eid nil) nil)))
+
+  ;; Parse a Pi `context_edit` entry: supports Pi's `targetId` + `replacement` (null => omit,
+  ;; string/blocks => replace content) as well as array removal forms.
+  (def- (parse-context-edits v) ((obj (map str v))) -> (list (pair str ContextEditOp))
+    (let ((tid (js/json-get-str obj "targetId" (js/json-get-str obj "entryId" "")))
+          (a1 (get obj "removedEntryIds"))
+          (a2 (get obj "removeIds")))
+      (cond
+        ((fx> (len tid) 0)
+         (cond
+           ((has obj "replacement")
+            (let ((rv (get obj "replacement")))
+              (cond
+                ((or (null rv) (js/json-null-p rv)) (list (cons tid (EditOmit))))
+                ((or (stringp rv) (vecp rv)) (list (cons tid (EditReplace (extract-any-text rv)))))
+                ((and (mapp rv) (has rv "content"))
+                 (list (cons tid (EditReplace (extract-any-text (get rv "content"))))))
+                (t (list (cons tid (EditOmit)))))))
+           ((equal (js/json-get-str obj "action" "remove") "remove")
+            (list (cons tid (EditOmit))))
+           (t nil)))
+        ((vecp a1) (extract-omit-array a1 0 (len a1) nil))
+        ((vecp a2) (extract-omit-array a2 0 (len a2) nil))
+        (t nil))))
+
+  ;; Resolve explicit parentId field: null -> explicit root "", string -> string, absent -> last-id, other -> Err.
+  (def- (resolve-parent-id v) ((obj (map str v)) (last-id str)) -> (res/Result str str)
+    (if (has obj "parentId")
+      (let ((pv (get obj "parentId")))
+        (cond
+          ((or (null pv) (js/json-null-p pv)) (res/Ok ""))
+          ((stringp pv) (res/Ok pv))
+          (t (res/Err "session entry has invalid non-string parentId"))))
+      (res/Ok last-id)))
+
+  ;; True when tp is a recognized non-message Pi session tree entry type.
+  (def- pi-meta-entry-type-p ((tp str)) -> bool
+    (or (equal tp "compaction") (equal tp "branch_summary")
+        (equal tp "model_change") (equal tp "thinking_level_change")
+        (equal tp "label") (equal tp "custom") (equal tp "custom_message")
+        (equal tp "usage") (equal tp "context_edit") (equal tp "session_info")))
+
+  ;; Validate Pi session header object: requires non-empty string "id" and integer "version" in 1..10.
+  (def- (valid-session-header-p v) ((obj (map str v))) -> bool
+    (let ((sid (js/json-get-str obj "id" ""))
+          (ver (js/json-get-int obj "version" -1)))
+      (and (fx> (len sid) 0) (fx>= ver 1) (fx<= ver 10))))
+
+  ;; Parse every non-empty JSONL line into a validated Pi session node map AND file-order node list.
+  ;; Requires a single valid "session" header as the VERY FIRST non-empty entry and a non-empty string
+  ;; "id" on every non-header entry so raw journal JSON matches internal node IDs verbatim.
+  (def- parse-jsonl-nodes ((raw str) (pos i64) (n i64) (nodes (map str SessionNode))
+                           (ordered-rev (list SessionNode))
+                           (last-id str) (saw-header bool) (max-e i64) (seq i64))
+      -> (res/Result (tuple (map str SessionNode) (list SessionNode) str bool i64) str)
+    (if (fx>= pos n)
+      (res/Ok (vec nodes (reverse ordered-rev) last-id saw-header max-e))
+      (let* ((nl (string-find raw "\n" pos))
+             (end0 (if (fx< nl 0) n nl))
+             (end1 (if (and (fx> end0 pos) (fx= (byte raw (fx- end0 1)) 13)) (fx- end0 1) end0))
+             (nxt (if (fx< nl 0) n (fx+ nl 1)))
+             (line (sub raw pos end1)))
+        (if (fx= (len line) 0)
+          (parse-jsonl-nodes raw nxt n nodes ordered-rev last-id saw-header max-e seq)
+          (let ((pr (js/json-parse line)))
+            (if (not (and (car pr) (mapp (cdr pr))))
+              (res/Err "malformed JSONL entry in session file")
+              (let* ((obj (cdr pr))
+                     (tp (js/json-get-str obj "type" "")))
+                (cond
+                  ((equal tp "session")
+                   (cond
+                     ((or saw-header (fx> seq 0))
+                      (res/Err "Pi session header must appear once as the first entry"))
+                     ((not (valid-session-header-p obj))
+                      (res/Err "invalid Pi session header (requires non-empty id and version 1..10)"))
+                     (t (parse-jsonl-nodes raw nxt n nodes ordered-rev last-id t max-e (fx+ seq 1)))))
+                  ((not saw-header)
+                   (res/Err "file is not a valid Pi session (first entry must be a session header)"))
+                  ((equal tp "message")
+                   (let ((m (get obj "message"))
+                         (eid (js/json-get-str obj "id" "")))
+                     (cond
+                       ((not (mapp m))
+                        (res/Err "session message entry missing message object"))
+                       ((fx= (len eid) 0)
+                        (res/Err "session message entry missing non-empty string id"))
+                       ((has nodes eid)
+                        (res/Err (cat "duplicate session entry id: " eid)))
+                       (t
+                        (match (resolve-parent-id obj last-id)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok pid)
+                           (match (parse-pi-message m eid)
+                             ((res/Err e) (res/Err e))
+                             ((res/Ok cm)
+                              (let* ((en (parse-e-id-num eid))
+                                     (me2 (if (fx> en max-e) en max-e))
+                                     (nd (make-sessionnode eid pid line cm "" "" nil)))
+                                (parse-jsonl-nodes raw nxt n (put nodes eid nd) (cons nd ordered-rev)
+                                  eid t me2 (fx+ seq 1)))))))))))
+                  ((pi-meta-entry-type-p tp)
+                   (let ((eid (js/json-get-str obj "id" "")))
+                     (cond
+                       ((fx= (len eid) 0)
+                        (res/Err (cat "session " tp " entry missing non-empty string id")))
+                       ((has nodes eid)
+                        (res/Err (cat "duplicate session entry id: " eid)))
+                       (t
+                        (match (resolve-parent-id obj last-id)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok pid)
+                           (let* ((cs (if (equal tp "compaction") (js/json-get-str obj "summary" "") ""))
+                                  (cfk (if (equal tp "compaction") (js/json-get-str obj "firstKeptEntryId" "") ""))
+                                  (cm (if (equal tp "custom_message") (parse-custom-message obj eid) nil))
+                                  (eds (if (equal tp "context_edit") (parse-context-edits obj) nil))
+                                  (en (parse-e-id-num eid))
+                                  (me2 (if (fx> en max-e) en max-e))
+                                  (nd (make-sessionnode eid pid line cm cs cfk eds)))
+                             (parse-jsonl-nodes raw nxt n (put nodes eid nd) (cons nd ordered-rev)
+                               eid t me2 (fx+ seq 1)))))))))
+                  (t
+                   (res/Err (cat "unsupported or non-Pi JSONL entry type: " tp)))))))))))
+
+  ;; Walk parentId ancestry chain from cur-id back to root, failing closed on cycles OR dangling parentIds.
+  (def- walk-ancestry ((cur-id str) (nodes (map str SessionNode)) (seen (map str bool))
+                       (acc (list SessionNode))) -> (res/Result (list SessionNode) str)
+    (cond
+      ((fx= (len cur-id) 0) (res/Ok acc))
+      ((has seen cur-id) (res/Err (cat "cycle detected in session parentId chain at: " cur-id)))
+      (t
+       (let ((nd (get nodes cur-id)))
+         (if (null nd)
+           (res/Err (cat "dangling parentId in session tree: " cur-id))
+           (walk-ancestry (sessionnode-parent-id nd) nodes (put seen cur-id t) (cons nd acc)))))))
+
+  ;; Mark every entry ID in path as resolved in O(|path|) tail-recursively.
+  (def- mark-resolved-path ((path (list str)) (resolved (map str bool))) -> (map str bool)
+    (if (null path)
+      resolved
+      (mark-resolved-path (cdr path) (put resolved (car path) t))))
+
+  ;; Iteratively walk cur-id to root or an already-resolved ancestor in O(1) stack / O(1) amortized time.
+  (def- walk-ancestry-memo ((cur-id str) (nodes (map str SessionNode)) (path (list str))
+                            (active (map str bool)) (resolved (map str bool)))
+      -> (res/Result (map str bool) str)
+    (cond
+      ((or (fx= (len cur-id) 0) (has resolved cur-id))
+       (res/Ok (mark-resolved-path path resolved)))
+      ((has active cur-id)
+       (res/Err (cat "cycle detected in session parentId chain at: " cur-id)))
+      (t
+       (let ((nd (get nodes cur-id)))
+         (if (null nd)
+           (res/Err (cat "dangling parentId in session tree: " cur-id))
+           (walk-ancestry-memo (sessionnode-parent-id nd) nodes
+             (cons cur-id path) (put active cur-id t) resolved))))))
+
+  ;; Validate in O(N) total time that EVERY parsed node (including off-leaf branches) has acyclic ancestry.
+  (def- validate-all-nodes ((ks (list str)) (nodes (map str SessionNode))
+                            (resolved (map str bool))) -> (res/Result bool str)
+    (if (null ks)
+      (res/Ok t)
+      (let ((k (car ks)))
+        (if (has resolved k)
+          (validate-all-nodes (cdr ks) nodes resolved)
+          (match (walk-ancestry-memo k nodes nil (map) resolved)
+            ((res/Err e) (res/Err e))
+            ((res/Ok res2) (validate-all-nodes (cdr ks) nodes res2)))))))
+
+  ;; Rewrite parentId field on a JSON entry string (nil/"" -> JSON null, non-empty str -> string).
+  (def- rewrite-raw-parent-id ((raw str) (new-pid (? str))) -> str
+    (let ((pr (js/json-parse raw)))
+      (if (and (car pr) (mapp (cdr pr)))
+        (js/json-stringify (put (cdr pr) "parentId"
+                             (if (or (null new-pid) (fx= (len new-pid) 0))
+                               (js/json-null)
+                               new-pid)))
+        raw)))
+
+  ;; Return suffix of ordered nodes starting at first node with id == target-id (or nil if absent).
+  (def- suffix-from-id ((xs (list SessionNode)) (target str)) -> (list SessionNode)
+    (cond
+      ((or (null xs) (fx= (len target) 0)) nil)
+      ((equal (sessionnode-id (car xs)) target) xs)
+      (t (suffix-from-id (cdr xs) target))))
+
+  ;; Apply Pi compaction nodes along active root->leaf ancestry, keeping the compaction node as root
+  ;; and rewriting the first kept node's parentId to the compaction node ID (zero dangling parentIds).
+  (def- apply-compaction-nodes ((xs (list SessionNode)) (kept-rev (list SessionNode))) -> (list SessionNode)
+    (if (null xs)
+      (reverse kept-rev)
+      (let* ((nd (car xs))
+             (cs (sessionnode-comp-summary nd)))
+        (if (fx> (len cs) 0)
+          (let* ((prior (reverse kept-rev))
+                 (fk-tail0 (suffix-from-id prior (sessionnode-comp-first-kept nd)))
+                 (cid (sessionnode-id nd))
+                 (smsg (llm/make-chatmsg-ex "user" (cat "[Compacted context summary]\n" cs) "" "" nil "" nil))
+                 (sraw (rewrite-raw-parent-id (sessionnode-raw-line nd) nil))
+                 (snode (make-sessionnode cid "" sraw smsg "" "" nil))
+                 (fk-tail (if (null fk-tail0)
+                            nil
+                            (let ((f0 (car fk-tail0)))
+                              (cons (make-sessionnode (sessionnode-id f0) cid
+                                      (rewrite-raw-parent-id (sessionnode-raw-line f0) cid)
+                                      (sessionnode-msg f0) "" "" (sessionnode-edits f0))
+                                (cdr fk-tail0)))))
+                 (new-kept (cons snode fk-tail)))
+            (apply-compaction-nodes (cdr xs) (reverse new-kept)))
+          (apply-compaction-nodes (cdr xs) (cons nd kept-rev))))))
+
+  ;; Fold one node's edits into edit-map (latest context_edit per targetId wins).
+  (def- put-edits ((eds (list (pair str ContextEditOp))) (acc (map str ContextEditOp)))
+      -> (map str ContextEditOp)
+    (if (null eds)
+      acc
+      (put-edits (cdr eds) (put acc (car (car eds)) (cdr (car eds))))))
+
+  ;; Collect effective latest context_edit operation per targetId across active ancestry.
+  (def- collect-context-edits ((xs (list SessionNode)) (acc (map str ContextEditOp)))
+      -> (map str ContextEditOp)
+    (if (null xs)
+      acc
+      (collect-context-edits (cdr xs) (put-edits (sessionnode-edits (car xs)) acc))))
+
+  ;; Extract unedited ChatMsgs from ordered SessionNodes before context_edit projection.
+  (def- extract-raw-msgs ((xs (list SessionNode)) (acc (list llm/ChatMsg))) -> (list llm/ChatMsg)
+    (if (null xs)
+      (reverse acc)
+      (let ((m (sessionnode-msg (car xs))))
+        (if (null m)
+          (extract-raw-msgs (cdr xs) acc)
+          (extract-raw-msgs (cdr xs) (cons m acc))))))
+
+  ;; Drop consecutive leading "tool" messages belonging to an omitted assistant turn.
+  (def- skip-tool-msgs ((xs (list llm/ChatMsg))) -> (list llm/ChatMsg)
+    (if (and (not (null xs)) (equal (llm/chatmsg-role (car xs)) "tool"))
+      (skip-tool-msgs (cdr xs))
+      xs))
+
+  ;; Keep only ToolCalls whose IDs are NOT in dropped-ids.
+  (def- filter-tool-calls ((tcs (list tools/ToolCall)) (dropped (map str bool))
+                           (acc (list tools/ToolCall))) -> (list tools/ToolCall)
+    (if (null tcs)
+      (reverse acc)
+      (let ((tc (car tcs)))
+        (if (has dropped (tools/toolcall-id tc))
+          (filter-tool-calls (cdr tcs) dropped acc)
+          (filter-tool-calls (cdr tcs) dropped (cons tc acc))))))
+
+  ;; Apply context_edit ops to one assistant turn's consecutive "tool" results, returning
+  ;; #(kept-tool-msgs omitted-call-ids remaining-msgs).
+  (def- project-tool-results ((xs (list llm/ChatMsg)) (eds (map str ContextEditOp))
+                              (kept-rev (list llm/ChatMsg)) (dropped (map str bool)))
+      -> (tuple (list llm/ChatMsg) (map str bool) (list llm/ChatMsg))
+    (if (or (null xs) (not (equal (llm/chatmsg-role (car xs)) "tool")))
+      (vec (reverse kept-rev) dropped xs)
+      (let* ((m (car xs))
+             (eid (llm/chatmsg-entry-id m))
+             (op (if (fx> (len eid) 0) (get eds eid) nil)))
+        (if (null op)
+          (project-tool-results (cdr xs) eds (cons m kept-rev) dropped)
+          (match op
+            ((EditOmit)
+             (project-tool-results (cdr xs) eds kept-rev (put dropped (llm/chatmsg-tool-call-id m) t)))
+            ((EditReplace txt)
+             (project-tool-results (cdr xs) eds (cons (llm/chatmsg-with-content m txt) kept-rev) dropped)))))))
+
+  ;; Project context_edit omissions and replacements onto an ALREADY-VALIDATED ChatMsg stream
+  ;; while keeping every assistant(toolCalls) <-> toolResult group strictly balanced:
+  ;; - Omitting an assistant with toolCalls drops its dependent toolResults too (zero orphans).
+  ;; - Omitting a toolResult drops its matching toolCall from the parent assistant (and drops
+  ;;   the assistant if no text or toolCalls remain).
+  (def- project-edited-msgs ((xs (list llm/ChatMsg)) (eds (map str ContextEditOp))
+                             (acc (list llm/ChatMsg))) -> (list llm/ChatMsg)
+    (if (null xs)
+      (reverse acc)
+      (let* ((m (car xs))
+             (eid (llm/chatmsg-entry-id m))
+             (op (if (fx> (len eid) 0) (get eds eid) nil))
+             (has-tcs (and (equal (llm/chatmsg-role m) "assistant")
+                           (not (null (llm/chatmsg-tool-calls m))))))
+        (cond
+          (has-tcs
+           (if (and (not (null op)) (match op ((EditOmit) t) (_ nil)))
+             (project-edited-msgs (skip-tool-msgs (cdr xs)) eds acc)
+             (let* ((m1 (if (null op)
+                          m
+                          (match op ((EditReplace txt) (llm/chatmsg-with-content m txt)) (_ m))))
+                    (trp (project-tool-results (cdr xs) eds nil (map)))
+                    (kept-tr (at trp 0))
+                    (dropped-cids (at trp 1))
+                    (rest (at trp 2))
+                    (kept-tcs (if (fx= (len dropped-cids) 0)
+                                (llm/chatmsg-tool-calls m1)
+                                (filter-tool-calls (llm/chatmsg-tool-calls m1) dropped-cids nil)))
+                    (m2 (llm/chatmsg-with-tool-calls m1 kept-tcs)))
+               (if (and (null kept-tcs) (fx= (len (llm/chatmsg-content m2)) 0))
+                 (project-edited-msgs rest eds acc)
+                 (project-edited-msgs rest eds (append (reverse kept-tr) (cons m2 acc)))))))
+          ((null op) (project-edited-msgs (cdr xs) eds (cons m acc)))
+          (t
+           (match op
+             ((EditOmit) (project-edited-msgs (cdr xs) eds acc))
+             ((EditReplace txt)
+              (project-edited-msgs (cdr xs) eds (cons (llm/chatmsg-with-content m txt) acc)))))))))
+
+  ;; Build a strict set of ToolCall IDs from an assistant message, failing closed on duplicate IDs.
+  (def- collect-toolcall-map ((tcs (list tools/ToolCall)) (acc (map str tools/ToolCall)))
+      -> (res/Result (map str tools/ToolCall) str)
+    (if (null tcs)
+      (res/Ok acc)
+      (let* ((tc (car tcs))
+             (cid (tools/toolcall-id tc)))
+        (if (has acc cid)
+          (res/Err (cat "duplicate toolCall id in assistant turn: " cid))
+          (collect-toolcall-map (cdr tcs) (put acc cid tc))))))
+
+  ;; Synthesize aborted toolResult ChatMsgs in original toolCall order for interrupted tool calls.
+  (def- synth-aborted-tool-results ((tcs (list tools/ToolCall)) (missing (map str tools/ToolCall))
+                                    (acc (list llm/ChatMsg))) -> (list llm/ChatMsg)
+    (if (null tcs)
+      acc
+      (let* ((tc (car tcs))
+             (cid (tools/toolcall-id tc)))
+        (if (has missing cid)
+          (synth-aborted-tool-results (cdr tcs) missing
+            (cons (llm/make-chatmsg "tool" "Tool execution was interrupted before completion."
+                    cid (tools/toolcall-name tc) nil)
+              acc))
+          (synth-aborted-tool-results (cdr tcs) missing acc)))))
+
+  ;; Consume consecutive "tool" results matching expected toolCall IDs:
+  ;; - Rejects unknown/duplicate toolResult IDs.
+  ;; - Synthesizes aborted toolResult entries when either EOF or a subsequent non-tool turn follows
+  ;;   an interrupted tool call (Pi changelog #812 mid-session or EOF tool interruption).
+  (def- consume-tool-results ((xs (list llm/ChatMsg)) (tcs (list tools/ToolCall))
+                              (need (map str tools/ToolCall)) (acc (list llm/ChatMsg)))
+      -> (res/Result (pair (list llm/ChatMsg) (list llm/ChatMsg)) str)
+    (cond
+      ((fx= (len need) 0) (res/Ok (cons acc xs)))
+      ((null xs)
+       (res/Ok (cons (synth-aborted-tool-results tcs need acc) nil)))
+      (t
+       (let ((m (car xs)))
+         (if (not (equal (llm/chatmsg-role m) "tool"))
+           (res/Ok (cons (synth-aborted-tool-results tcs need acc) xs))
+           (let ((cid (llm/chatmsg-tool-call-id m)))
+             (if (not (has need cid))
+               (res/Err (cat "unexpected or duplicate toolResult id in session: " cid))
+               (consume-tool-results (cdr xs) tcs (del need cid) (cons m acc)))))))))
+
+  ;; Validate all raw tool groups BEFORE context_edit projection (rejecting duplicate call IDs,
+  ;; orphans, and duplicate toolResults while cleanly closing mid-session or EOF interrupted turns).
+  (def- validate-and-close-tools ((xs (list llm/ChatMsg)) (acc (list llm/ChatMsg)))
+      -> (res/Result (list llm/ChatMsg) str)
+    (if (null xs)
+      (res/Ok (reverse acc))
+      (let ((m (car xs)))
+        (cond
+          ((equal (llm/chatmsg-role m) "tool")
+           (res/Err (cat "orphan toolResult without preceding assistant toolCall: "
+                      (llm/chatmsg-tool-call-id m))))
+          ((and (equal (llm/chatmsg-role m) "assistant") (not (null (llm/chatmsg-tool-calls m))))
+           (let ((tcs (llm/chatmsg-tool-calls m)))
+             (match (collect-toolcall-map tcs (map))
+               ((res/Err e) (res/Err e))
+               ((res/Ok need)
+                (match (consume-tool-results (cdr xs) tcs need (cons m acc))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok pr) (validate-and-close-tools (cdr pr) (car pr))))))))
+          (t (validate-and-close-tools (cdr xs) (cons m acc)))))))
+
+  ;; Drop first k elements from a ChatMsg list.
+  (def- drop-chat-msgs ((xs (list llm/ChatMsg)) (k i64)) -> (list llm/ChatMsg)
+    (if (or (null xs) (fx<= k 0)) xs (drop-chat-msgs (cdr xs) (fx- k 1))))
+
+  ;; Advance past any leading "tool" messages so trimming never orphans a tool_result.
+  (def- align-chat-boundary ((xs (list llm/ChatMsg))) -> (list llm/ChatMsg)
+    (cond
+      ((null xs) nil)
+      ((equal (llm/chatmsg-role (car xs)) "tool") (align-chat-boundary (cdr xs)))
+      (t xs)))
+
+  ;; Find first non-empty entry-id among ordered ChatMsgs.
+  (def- first-msg-entry-id ((ms (list llm/ChatMsg))) -> str
+    (cond
+      ((null ms) "")
+      ((fx> (len (llm/chatmsg-entry-id (car ms))) 0) (llm/chatmsg-entry-id (car ms)))
+      (t (first-msg-entry-id (cdr ms)))))
+
+  ;; Convert ordered SessionNodes into reversed journal (id . raw-line) pairs (preserving full parentId tree).
+  (def- nodes->entries-rev ((xs (list SessionNode)) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null xs)
+      acc
+      (let ((nd (car xs)))
+        (nodes->entries-rev (cdr xs) (cons (cons (sessionnode-id nd) (sessionnode-raw-line nd)) acc)))))
+
+  ;; Load and validate a Pi JSONL session file via O_NOFOLLOW (<= 2 MiB): requires valid session header
+  ;; as the first entry, validates all-node parentId ancestry/acyclicity, validates toolCall/toolResult
+  ;; groups (synthesizing aborted toolResults only for trailing interrupted turns), preserves the full
+  ;; raw journal tree (zero dangling parentIds), and projects LLM context honoring compaction & context_edit.
+  ;; Returns #(history entries-rev leaf-id msg-count max-e-id).
+  (def load-session-jsonl-file ((spath str))
+      -> (res/Result (tuple (list llm/ChatMsg) (list (pair str str)) str i64 i64) str)
+      (!fs !fs-ro !try)
+    (let ((dr (xa-try (lambda () -> i64 (fd-open spath 448 0)))))
+      (if (or (not (eq (at dr 0) 'ok)) (fx< (at dr 1) 0))
+        (res/Err (cat "session file not found or unreadable: " spath))
+        (let* ((fd (at dr 1))
+               (sr (xa-try (lambda () -> (or i64 (vec i64)) (fd-fstat fd))))
+               (is-reg (if (eq (at sr 0) 'ok)
+                         (let ((st (at sr 1)))
+                           (and (vecp st) (fx= (fxand (at st 3) 61440) 32768)))
+                         nil)))
+          (if (not is-reg)
+            (progn (xa-try (lambda () -> i64 (fd-close fd)))
+                   (res/Err (cat "session path is not a regular file: " spath)))
+            (let* ((rr (read-jsonl-loop fd 0 (fx+ (MAX-SESSION-BYTES) 2) (strbuf-new 4096)))
+                   (_cl (xa-try (lambda () -> i64 (fd-close fd)))))
+              (match rr
+                ((res/Err e) (res/Err e))
+                ((res/Ok raw)
+                 (let* ((rlen (len raw))
+                        ;; Measure content bytes excluding a single optional trailing LF so a valid
+                        ;; 2 MiB file without a final LF and its LF-terminated round-trip export
+                        ;; have identical effective size.
+                        (eff-len (if (and (fx> rlen 0) (fx= (byte raw (fx- rlen 1)) 10))
+                                   (fx- rlen 1)
+                                   rlen)))
+                   (cond
+                     ((fx> eff-len (MAX-SESSION-BYTES))
+                      (res/Err (cat "session file exceeds 2 MiB limit: " spath)))
+                     ((fx= rlen 0)
+                      (res/Err (cat "empty session file: " spath)))
+                     (t
+                      (match (parse-jsonl-nodes raw 0 rlen (map) nil "" nil 0 0)
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok p)
+                         (let ((nodes (at p 0))
+                               (ordered-nodes (at p 1))
+                               (leaf0 (at p 2))
+                               (saw-hdr (at p 3))
+                               (max-e (at p 4)))
+                           (if (not saw-hdr)
+                             (res/Err "file is not a valid Pi session (missing session header)")
+                             (match (validate-all-nodes (map-keys nodes) nodes (map))
+                               ((res/Err e) (res/Err e))
+                               ((res/Ok _)
+                                (match (walk-ancestry leaf0 nodes (map) nil)
+                                  ((res/Err e) (res/Err e))
+                                  ((res/Ok chain0)
+                                   (let* ((chain1 (apply-compaction-nodes chain0 nil))
+                                          (edit-map (collect-context-edits chain0 (map)))
+                                          (raw-msgs (extract-raw-msgs chain1 nil)))
+                                     (match (validate-and-close-tools raw-msgs nil)
+                                       ((res/Err e) (res/Err e))
+                                       ((res/Ok val-msgs)
+                                        (let* ((proj1 (project-edited-msgs val-msgs edit-map nil))
+                                               (plen (len proj1))
+                                               (hist (if (fx> plen (MAX-SESSION-MSGS))
+                                                       (align-chat-boundary
+                                                         (drop-chat-msgs proj1 (fx- plen (MAX-SESSION-MSGS))))
+                                                       proj1))
+                                               ;; Build raw journal independently of compacted projection
+                                               ;; directly from validated ordered-nodes (zero dangling parentIds!).
+                                               (ents-rev (nodes->entries-rev ordered-nodes nil))
+                                               (leaf (if (null ents-rev) "" (car (car ents-rev)))))
+                                          (res/Ok (vec hist ents-rev leaf (len hist) max-e)))))))))))))))))))))))))
+
+  ;; ================================================================
+  ;; Extractive Conversation Compaction (Exact ChatMsg.entry-id Aligned!)
+  ;; ================================================================
+
+  ;; Estimate approximate token count across conversation history (chars / 4).
+  (def estimate-history-tokens ((ms (list llm/ChatMsg)) (chars i64)) -> i64
+    (if (null ms)
+      (if (fx> chars 0) (fx+ (fx/ chars 4) 1) 0)
+      (estimate-history-tokens (cdr ms) (fx+ chars (len (llm/chatmsg-content (car ms)))))))
+
+  ;; Replace newlines with spaces and clip snippet to <= max-c bytes for compact summary bullets.
+  (def- clip-summary-snippet ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((c (byte s i)))
+        (clip-summary-snippet s (fx+ i 1) n
+          (strbuf-push-byte! sb (if (or (fx= c 10) (fx= c 13) (fx= c 9)) 32 c))))))
+
+  ;; Extract concise per-turn summary bullets from dropped messages up to rem-chars budget.
+  (def- summarize-dropped-loop ((ms (list llm/ChatMsg)) (rem i64) (sb !strbuf)) -> str
+    (if (or (null ms) (fx<= rem 0))
+      (strbuf-to-str sb)
+      (let* ((m (car ms))
+             (role (llm/chatmsg-role m))
+             (raw (llm/chatmsg-content m))
+             (lim (if (fx< (len raw) 140) (len raw) 140))
+             (snip (clip-summary-snippet raw 0 lim (strbuf-new lim))))
+        (if (or (equal role "tool") (fx= (len snip) 0))
+          (summarize-dropped-loop (cdr ms) rem sb)
+          (let ((line (cat "- [" role "] " snip (if (fx< lim (len raw)) "..." "") "\n")))
+            (summarize-dropped-loop (cdr ms) (fx- rem (len line)) (strbuf-push-str! sb line)))))))
+
+  ;; Split ChatMsg list at exact index k into (dropped . kept).
+  (def- split-msgs-at ((ms (list llm/ChatMsg)) (k i64) (acc (list llm/ChatMsg)))
+      -> (pair (list llm/ChatMsg) (list llm/ChatMsg))
+    (if (or (null ms) (fx<= k 0))
+      (cons (reverse acc) ms)
+      (split-msgs-at (cdr ms) (fx- k 1) (cons (car ms) acc))))
+
+  ;; Rewind past trailing "tool" messages AND their owning assistant turn so an active tool group
+  ;; at the end of history is kept intact instead of dropped to an empty kept tail.
+  (def- rewind-tool-group ((dropped-rev (list llm/ChatMsg)) (kept (list llm/ChatMsg)))
+      -> (pair (list llm/ChatMsg) (list llm/ChatMsg))
+    (cond
+      ((null dropped-rev) (cons nil kept))
+      ((equal (llm/chatmsg-role (car dropped-rev)) "tool")
+       (rewind-tool-group (cdr dropped-rev) (cons (car dropped-rev) kept)))
+      (t (cons (reverse (cdr dropped-rev)) (cons (car dropped-rev) kept)))))
+
+  ;; Advance past leading "tool" messages in kept; if advancing hits end-of-history, rewind to keep
+  ;; the trailing tool group intact (or yield 0 dropped -> genuine no-op if no earlier turn exists).
+  (def- align-kept-msgs-fwd ((dropped-rev (list llm/ChatMsg)) (kept (list llm/ChatMsg))
+                             (orig-drop (list llm/ChatMsg)) (orig-kept (list llm/ChatMsg)))
+      -> (pair (list llm/ChatMsg) (list llm/ChatMsg))
+    (cond
+      ((null kept) (rewind-tool-group orig-drop orig-kept))
+      ((equal (llm/chatmsg-role (car kept)) "tool")
+       (align-kept-msgs-fwd (cons (car kept) dropped-rev) (cdr kept) orig-drop orig-kept))
+      (t (cons (reverse dropped-rev) kept))))
+
+  ;; Align compaction cut to never split a toolCall/toolResult group.
+  (def- align-kept-msgs ((dropped-rev (list llm/ChatMsg)) (kept (list llm/ChatMsg)))
+      -> (pair (list llm/ChatMsg) (list llm/ChatMsg))
+    (align-kept-msgs-fwd dropped-rev kept dropped-rev kept))
+
+  ;; Split chronological active-branch entries at entry whose ID == target-id into (prefix . suffix).
+  (def- split-entries-at-id ((es (list (pair str str))) (target str)
+                              (pre-rev (list (pair str str))))
+      -> (pair (list (pair str str)) (list (pair str str)))
+    (cond
+      ((or (null es) (fx= (len target) 0)) (cons (reverse pre-rev) nil))
+      ((equal (car (car es)) target) (cons (reverse pre-rev) es))
+      (t (split-entries-at-id (cdr es) target (cons (car es) pre-rev)))))
+
+  ;; Retain ONLY effective context_edit entries from prefix (preserving chronological order) so
+  ;; forward-targeting edits before firstKeptEntryId that affect retained suffix entries stay
+  ;; effective after compaction while no-op prefix edits (e.g. removedEntryIds: []) are dropped.
+  (def- collect-prefix-context-edits ((es (list (pair str str))) (acc (list (pair str str))))
+      -> (list (pair str str))
+    (if (null es)
+      (reverse acc)
+      (let* ((ent (car es))
+             (pr (js/json-parse (cdr ent)))
+             (is-ed (and (car pr) (mapp (cdr pr))
+                         (equal (js/json-get-str (cdr pr) "type" "") "context_edit")
+                         (not (null (parse-context-edits (cdr pr)))))))
+        (collect-prefix-context-edits (cdr es) (if is-ed (cons ent acc) acc)))))
+
+  ;; Tail-recursively prepend reversed xs onto ys in O(len xs) time and O(1) stack.
+  (def- rev-prepend-entries ((rxs (list (pair str str))) (ys (list (pair str str))))
+      -> (list (pair str str))
+    (if (null rxs) ys (rev-prepend-entries (cdr rxs) (cons (car rxs) ys))))
+
+  ;; Append two entry lists in chronological order with O(1) stack.
+  (def- append-entries ((xs (list (pair str str))) (ys (list (pair str str))))
+      -> (list (pair str str))
+    (rev-prepend-entries (reverse xs) ys))
+
+  ;; Single-pass builder for both id->(id . raw) AND id->effective-parentId (preserving omitted
+  ;; parentId semantics without mutating raw JSON bytes or bloating near-2 MiB journals).
+  (def- build-entry-and-parent-maps ((es (list (pair str str))) (prev-id str)
+                                     (emap (map str (pair str str))) (pmap (map str str)))
+      -> (pair (map str (pair str str)) (map str str))
+    (if (null es)
+      (cons emap pmap)
+      (let* ((ent (car es))
+             (eid (car ent))
+             (pr (js/json-parse (cdr ent)))
+             (pid (if (and (car pr) (mapp (cdr pr)))
+                    (let ((obj (cdr pr)))
+                      (if (has obj "parentId")
+                        (let ((pv (get obj "parentId")))
+                          (if (and (stringp pv) (fx> (len pv) 0)) pv ""))
+                        prev-id))
+                    prev-id)))
+        (build-entry-and-parent-maps (cdr es) eid (put emap eid ent) (put pmap eid pid)))))
+
+  ;; Helper returning true iff id is live in alive map (handles (? bool) cleanly under --strict-types).
+  (def- alive-id-p ((alive (map str bool)) (id str)) -> bool
+    (let ((v (get alive id)))
+      (if (null v) nil v)))
+
+  ;; Helper returning reverse edge list for id from map (nil when absent).
+  (def- get-rev-list ((rev (map str (list str))) (id str)) -> (list str)
+    (let ((v (get rev id)))
+      (if (null v) nil v)))
+
+  ;; Walk parentId ancestry backward from leaf-id to root using precomputed pmap (O(N), zero reparsing),
+  ;; returning ONLY the active branch chain in chronological root->leaf order.
+  (def- walk-active-entries ((cur-id str) (emap (map str (pair str str))) (pmap (map str str))
+                             (seen (map str bool)) (acc (list (pair str str))))
+      -> (list (pair str str))
+    (if (or (fx= (len cur-id) 0) (has seen cur-id))
+      acc
+      (let ((ent (get emap cur-id)))
+        (if (null ent)
+          acc
+          (let ((pid (get pmap cur-id)))
+            (walk-active-entries (if (null pid) "" pid) emap pmap
+              (put seen cur-id t) (cons ent acc)))))))
+
+  ;; Single-parse metadata node for O(N) compaction reference pruning, compaction retargeting,
+  ;; and explicit Pi parentId normalization.
+  (struct MetaNode
+    (id str)
+    (raw str)
+    (scalar-deps (list str))
+    (arr-deps (list str))
+    (has-parent bool)
+    (parent-null bool)
+    (parent-val str)
+    (orig-cfk str))
+
+  ;; Build entry-ID -> true liveness map for a list of (id . raw-json) journal entries.
+  (def- entries-id-set ((es (list (pair str str))) (acc (map str bool))) -> (map str bool)
+    (if (null es) acc (entries-id-set (cdr es) (put acc (car (car es)) t))))
+
+  ;; Collect distinct non-empty string IDs from a JSON array into (acc . seen).
+  (def- (collect-arr-ids v) ((arr (vec v)) (i i64) (n i64)
+                             (acc (list str)) (seen (map str bool)))
+      -> (pair (list str) (map str bool))
+    (if (fx>= i n)
+      (cons acc seen)
+      (let ((el (at arr i)))
+        (if (and (stringp el) (fx> (len el) 0) (not (has seen el)))
+          (collect-arr-ids arr (fx+ i 1) n (cons el acc) (put seen el t))
+          (collect-arr-ids arr (fx+ i 1) n acc seen)))))
+
+  ;; Parse one surviving entry ONCE into a MetaNode capturing parentId state and metadata deps.
+  ;; Any surviving compaction whose firstKeptEntryId came from the trimmed active prefix depends on
+  ;; immortal fk0 during pruning (never on a prefix edit that might cascade-die), and
+  ;; emit-survivor-bounded retargets it to fk0 iff orig-cfk is absent from the FINAL alive set.
+  (def- parse-meta-node ((eid str) (raw str) (alive0 (map str bool))
+                         (pre-ids (map str bool)) (fk0 str)) -> MetaNode
+    (let ((pr (js/json-parse raw)))
+      (if (not (and (car pr) (mapp (cdr pr))))
+        (make-metanode eid raw nil nil nil nil "" "")
+        (let* ((obj (cdr pr))
+               (hp (has obj "parentId"))
+               (pv (if hp (get obj "parentId") nil))
+               (pnull (and hp (or (null pv) (js/json-null-p pv))))
+               (pval (if (and hp (stringp pv)) pv ""))
+               (tp (js/json-get-str obj "type" "")))
+          (cond
+            ((equal tp "compaction")
+             (let* ((cfk (js/json-get-str obj "firstKeptEntryId" ""))
+                    (from-pre (and (fx> (len cfk) 0) (has pre-ids cfk)
+                                   (fx> (len fk0) 0) (alive-id-p alive0 fk0)))
+                    (dep (if from-pre fk0 cfk)))
+               (make-metanode eid raw (if (fx> (len dep) 0) (list dep) nil) nil hp pnull pval
+                 (if from-pre cfk ""))))
+            ((equal tp "context_edit")
+             (let* ((tid (js/json-get-str obj "targetId" (js/json-get-str obj "entryId" "")))
+                    (sdeps (if (fx> (len tid) 0) (list tid) nil))
+                    (a1 (get obj "removedEntryIds"))
+                    (a2 (get obj "removeIds"))
+                    (r1 (if (vecp a1) (collect-arr-ids a1 0 (len a1) nil (map)) (cons nil (map))))
+                    (r2 (if (vecp a2) (collect-arr-ids a2 0 (len a2) (car r1) (cdr r1)) r1)))
+               (make-metanode eid raw sdeps (reverse (car r2)) hp pnull pval "")))
+            (t (make-metanode eid raw nil nil hp pnull pval "")))))))
+
+  ;; True when any ID in xs is not live in alive.
+  (def- any-dead-dep-p ((xs (list str)) (alive (map str bool))) -> bool
+    (cond
+      ((null xs) nil)
+      ((not (alive-id-p alive (car xs))) t)
+      (t (any-dead-dep-p (cdr xs) alive))))
+
+  ;; Count how many distinct IDs in xs are currently live in alive.
+  (def- count-alive-deps ((xs (list str)) (alive (map str bool)) (acc i64)) -> i64
+    (if (null xs)
+      acc
+      (count-alive-deps (cdr xs) alive (if (alive-id-p alive (car xs)) (fx+ acc 1) acc))))
+
+  ;; Register reverse edges target -> eid for every live target in deps.
+  (def- add-rev-edges ((deps (list str)) (eid str) (alive (map str bool))
+                       (rev (map str (list str)))) -> (map str (list str))
+    (if (null deps)
+      rev
+      (let ((d (car deps)))
+        (add-rev-edges (cdr deps) eid alive
+          (if (alive-id-p alive d) (put rev d (cons eid (get-rev-list rev d))) rev)))))
+
+  ;; Single linear pass: parse every entry once, build reverse-dependency maps, and seed dead queue.
+  (def- build-meta-graph ((es (list (pair str str))) (alive0 (map str bool)) (alive (map str bool))
+                          (pre-ids (map str bool)) (fk0 str)
+                          (rev-sc (map str (list str))) (rev-ar (map str (list str)))
+                          (arr-rem (map str i64)) (dead-q (list str))
+                          (nodes-rev (list MetaNode)))
+      -> (tuple (list MetaNode) (map str bool) (map str (list str))
+                (map str (list str)) (map str i64) (list str))
+    (if (null es)
+      (vec (reverse nodes-rev) alive rev-sc rev-ar arr-rem dead-q)
+      (let* ((ent (car es))
+             (eid (car ent))
+             (nd (parse-meta-node eid (cdr ent) alive0 pre-ids fk0))
+             (sdeps (metanode-scalar-deps nd))
+             (adeps (metanode-arr-deps nd))
+             (sc-dead (any-dead-dep-p sdeps alive))
+             (ar-cnt (if (and (null sdeps) (not (null adeps))) (count-alive-deps adeps alive 0) 0))
+             (ar-dead (and (null sdeps) (not (null adeps)) (fx= ar-cnt 0))))
+        (if (or sc-dead ar-dead)
+          (build-meta-graph (cdr es) alive0 (put alive eid nil) pre-ids fk0 rev-sc rev-ar arr-rem
+            (cons eid dead-q) (cons nd nodes-rev))
+          (let* ((rev-sc2 (if (null sdeps) rev-sc (add-rev-edges sdeps eid alive rev-sc)))
+                 (use-ar (and (null sdeps) (not (null adeps))))
+                 (rev-ar2 (if use-ar (add-rev-edges adeps eid alive rev-ar) rev-ar))
+                 (arr-rem2 (if use-ar (put arr-rem eid ar-cnt) arr-rem)))
+            (build-meta-graph (cdr es) alive0 alive pre-ids fk0 rev-sc2 rev-ar2 arr-rem2 dead-q
+              (cons nd nodes-rev)))))))
+
+  ;; Kill every live scalar dependent of a newly dead entry in O(deg).
+  (def- kill-scalar-deps ((deps (list str)) (alive (map str bool)) (q (list str)))
+      -> (pair (map str bool) (list str))
+    (if (null deps)
+      (cons alive q)
+      (let ((d (car deps)))
+        (if (alive-id-p alive d)
+          (kill-scalar-deps (cdr deps) (put alive d nil) (cons d q))
+          (kill-scalar-deps (cdr deps) alive q)))))
+
+  ;; Decrement live-target counts for array-removal dependents; kill only when count hits 0.
+  (def- kill-arr-deps ((deps (list str)) (alive (map str bool))
+                       (arr-rem (map str i64)) (q (list str)))
+      -> (tuple (map str bool) (map str i64) (list str))
+    (if (null deps)
+      (vec alive arr-rem q)
+      (let ((d (car deps)))
+        (if (not (alive-id-p alive d))
+          (kill-arr-deps (cdr deps) alive arr-rem q)
+          (let* ((cv (get arr-rem d))
+                 (c (fx- (if (null cv) 0 cv) 1)))
+            (if (fx<= c 0)
+              (kill-arr-deps (cdr deps) (put alive d nil) (put arr-rem d 0) (cons d q))
+              (kill-arr-deps (cdr deps) alive (put arr-rem d c) q)))))))
+
+  ;; O(N + E) worklist draining cascading metadata removals without any JSON reparsing.
+  (def- drain-dead-queue ((q (list str)) (alive (map str bool))
+                          (rev-sc (map str (list str))) (rev-ar (map str (list str)))
+                          (arr-rem (map str i64))) -> (map str bool)
+    (if (null q)
+      alive
+      (let* ((cur (car q))
+             (r1 (kill-scalar-deps (get-rev-list rev-sc cur) alive (cdr q)))
+             (r2 (kill-arr-deps (get-rev-list rev-ar cur) (car r1) arr-rem (cdr r1))))
+        (drain-dead-queue (at r2 2) (at r2 0) rev-sc rev-ar (at r2 1)))))
+
+  ;; Fill a linear (!vec str) in O(N) without quadratic copy-on-write per element.
+  (def- fill-str-vec ((xs (list str)) (i i64) (v (!vec str))) -> (vec str)
+    (if (null xs) v (fill-str-vec (cdr xs) (fx+ i 1) (put v i (car xs)))))
+
+  ;; Collect surviving string IDs from JSON array arr against alive in chronological order.
+  (def- (filter-json-id-arr v) ((arr (vec v)) (i i64) (n i64)
+                                (alive (map str bool)) (acc (list str))) -> (vec str)
+    (if (fx>= i n)
+      (let ((kept (reverse acc)))
+        (fill-str-vec kept 0 (vec-make (len kept) "")))
+      (let ((el (at arr i)))
+        (if (and (stringp el) (fx> (len el) 0) (alive-id-p alive el))
+          (filter-json-id-arr arr (fx+ i 1) n alive (cons el acc))
+          (filter-json-id-arr arr (fx+ i 1) n alive acc)))))
+
+  ;; Rewrite a surviving entry whenever its removal arrays, compaction firstKeptEntryId (based on
+  ;; FINAL post-pruning anchor liveness!), or Pi parentId must be normalized. Checks an exact
+  ;; unconditional lower bound against remaining byte budget BEFORE allocating/stringifying so
+  ;; large replacement IDs copied across many compactions abort immediately with bounded memory!
+  (def- emit-survivor-bounded ((nd MetaNode) (prev-id (? str)) (alive (map str bool))
+                               (fk0 str) (rem-b i64)) -> (res/Result str str)
+    (let* ((hp (metanode-has-parent nd))
+           (pn (metanode-parent-null nd))
+           (pv (metanode-parent-val nd))
+           (need-relink (or (not hp)
+                            (if (null prev-id)
+                              (not pn)
+                              (or pn (not (equal pv prev-id))))))
+           (need-arr (any-dead-dep-p (metanode-arr-deps nd) alive))
+           (ocfk (metanode-orig-cfk nd))
+           (need-fk (and (fx> (len ocfk) 0) (not (alive-id-p alive ocfk)))))
+      (if (and (not need-relink) (not need-arr) (not need-fk))
+        (let ((raw (metanode-raw nd)))
+          (if (fx> (fx+ (len raw) 1) rem-b) (res/Err "over-budget") (res/Ok raw)))
+        (let ((min-b (fx+ (if need-fk (len fk0) 0)
+                          (if (and need-relink (not (null prev-id))) (len prev-id) 0))))
+          (if (fx> (fx+ min-b 1) rem-b)
+            (res/Err "over-budget")
+            (let ((pr (js/json-parse (metanode-raw nd))))
+              (if (not (and (car pr) (mapp (cdr pr))))
+                (let ((raw (metanode-raw nd)))
+                  (if (fx> (fx+ (len raw) 1) rem-b) (res/Err "over-budget") (res/Ok raw)))
+                (let* ((o0 (cdr pr))
+                       (a1 (if need-arr (get o0 "removedEntryIds") nil))
+                       (o1 (if (and need-arr (vecp a1))
+                             (put o0 "removedEntryIds" (filter-json-id-arr a1 0 (len a1) alive nil))
+                             o0))
+                       (a2 (if need-arr (get o1 "removeIds") nil))
+                       (o2 (if (and need-arr (vecp a2))
+                             (put o1 "removeIds" (filter-json-id-arr a2 0 (len a2) alive nil))
+                             o1))
+                       (o3 (if need-fk (put o2 "firstKeptEntryId" fk0) o2))
+                       (o4 (if need-relink
+                             (put o3 "parentId"
+                               (if (or (null prev-id) (fx= (len prev-id) 0)) (js/json-null) prev-id))
+                             o3))
+                       (out (js/json-stringify o4)))
+                  (if (fx> (fx+ (len out) 1) rem-b) (res/Err "over-budget") (res/Ok out))))))))))
+
+  ;; Emit surviving MetaNodes in chronological order while streaming the byte budget so oversized
+  ;; candidates fail fast before exhausting memory.
+  (def- emit-surviving-nodes ((nds (list MetaNode)) (alive (map str bool))
+                              (prev-id (? str)) (fk0 str) (rem-b i64)
+                              (acc (list (pair str str))))
+      -> (res/Result (list (pair str str)) str)
+    (if (null nds)
+      (res/Ok (reverse acc))
+      (let* ((nd (car nds))
+             (eid (metanode-id nd)))
+        (if (not (alive-id-p alive eid))
+          (emit-surviving-nodes (cdr nds) alive prev-id fk0 rem-b acc)
+          (match (emit-survivor-bounded nd prev-id alive fk0 rem-b)
+            ((res/Err e) (res/Err e))
+            ((res/Ok raw2)
+             (emit-surviving-nodes (cdr nds) alive eid fk0
+               (fx- rem-b (fx+ (len raw2) 1)) (cons (cons eid raw2) acc))))))))
+
+  ;; O(N) linear metadata reference pruning, final-liveness compaction retargeting, partial
+  ;; removal-array filtering, explicit Pi parentId normalization, and streaming byte-budget enforcement.
+  (def- prune-and-relink-linear ((es (list (pair str str))) (pre-ids (map str bool))
+                                 (fk0 str) (max-bytes i64))
+      -> (res/Result (list (pair str str)) str)
+    (let* ((alive0 (entries-id-set es (map)))
+           (g (build-meta-graph es alive0 alive0 pre-ids fk0 (map) (map) (map) nil nil))
+           (alive1 (drain-dead-queue (at g 5) (at g 1) (at g 2) (at g 3) (at g 4))))
+      (emit-surviving-nodes (at g 0) alive1 nil fk0 max-bytes nil)))
+
+  ;; Sum serialized JSONL byte size of journal entries (each line + newline).
+  (def- journal-serialized-bytes ((es (list (pair str str))) (acc i64)) -> i64
+    (if (null es) acc (journal-serialized-bytes (cdr es) (fx+ acc (fx+ (len (cdr (car es))) 1)))))
+
+  ;; Compact chat history AND journal entries using exact entry-id carried directly on each ChatMsg
+  ;; (immune to automatic 40-message compaction or slash-command journal divergence!).
+  ;; Slices strictly along the active root->leaf branch lineage, retains effective pre-cut context_edits,
+  ;; prunes dangling metadata in O(N), preserves surviving IDs inside mixed removal arrays, maintains
+  ;; explicit Pi parentId links (null on root, prev ID on subsequent rows), keeps trailing tool groups
+  ;; intact, and returns a genuine no-op if nothing can be dropped or if relinking/serialization would
+  ;; expand a near-2 MiB journal past the re-import ceiling.
+  (def compact-history-and-entries ((ms (list llm/ChatMsg))
+                                    (ents-rev (list (pair str str))) (instr str))
+      -> (tuple (list llm/ChatMsg) (list (pair str str)) str str i64)
+    (let* ((ordered-ents (reverse ents-rev))
+           (n (len ms)))
+      (if (fx<= n 4)
+        (let ((fk (if (null ordered-ents) "" (car (car ordered-ents))))
+              (sm (cat "Compacted 0 earlier messages"
+                       (if (fx> (len instr) 0) (cat " (focus: " instr ")") "")
+                       "; WAL checkpointed.")))
+          (vec ms ents-rev sm fk 0))
+        (let* ((first-m (llm/chatmsg-with-entry-id (car ms) ""))
+               (raw-drop (fx- n 4))
+               (sp (split-msgs-at (cdr ms) raw-drop nil))
+               (al (align-kept-msgs (reverse (car sp)) (cdr sp)))
+               (dropped (car al))
+               (kept-tail (cdr al))
+               (drop-n (len dropped)))
+          (if (fx= drop-n 0)
+            (let ((fk (if (null ordered-ents) "" (car (car ordered-ents))))
+                  (sm (cat "Compacted 0 earlier messages"
+                           (if (fx> (len instr) 0) (cat " (focus: " instr ")") "")
+                           "; WAL checkpointed.")))
+              (vec ms ents-rev sm fk 0))
+            (let* ((bullets (summarize-dropped-loop dropped 1400 (strbuf-new 512)))
+                   (summ (cat "Compacted " (str drop-n) " earlier messages"
+                              (if (fx> (len instr) 0) (cat " (instructions: " instr ")") "")
+                              ":\n"
+                              (if (fx> (len bullets) 0) bullets "- (tool-only exchanges)\n")))
+                   (snote (llm/make-chatmsg "user" (cat "[Compacted context summary]\n" summ) "" "" nil))
+                   (new-hist (cons first-m (cons snote kept-tail)))
+                   (fk0 (first-msg-entry-id kept-tail))
+                   (leaf0 (if (null ents-rev) "" (car (car ents-rev))))
+                   (maps (if (fx> (len leaf0) 0)
+                           (build-entry-and-parent-maps ordered-ents "" (map) (map))
+                           (cons (map) (map))))
+                   (active-chain (if (fx> (len leaf0) 0)
+                                   (walk-active-entries leaf0 (car maps) (cdr maps) (map) nil)
+                                   nil))
+                   (sp-ac (if (fx> (len fk0) 0)
+                            (split-entries-at-id active-chain fk0 nil)
+                            (cons nil nil)))
+                   (pre-ids (if (null (cdr sp-ac))
+                              (map)
+                              (entries-id-set (car sp-ac) (map))))
+                   (pre-eds (if (null (cdr sp-ac))
+                              nil
+                              (collect-prefix-context-edits (car sp-ac) nil)))
+                   (kept-ents0 (if (null (cdr sp-ac))
+                                 nil
+                                 (append-entries pre-eds (cdr sp-ac))))
+                   (in-b (journal-serialized-bytes ordered-ents 0))
+                   ;; Enforce strict non-growth (out-b <= in-b) while streaming emission so neither
+                   ;; a compacted result nor the no-op fallback can ever exceed the 2 MiB eff-len cap
+                   ;; (and oversized retargeting fails fast before allocating excess memory).
+                   (pr-res (if (null kept-ents0)
+                             (res/Ok nil)
+                             (prune-and-relink-linear kept-ents0 pre-ids fk0 in-b))))
+              (match pr-res
+                ((res/Err _)
+                 (let ((fk (if (null ordered-ents) "" (car (car ordered-ents))))
+                       (sm (cat "Compacted 0 earlier messages"
+                                (if (fx> (len instr) 0) (cat " (focus: " instr ")") "")
+                                "; WAL checkpointed.")))
+                   (vec ms ents-rev sm fk 0)))
+                ((res/Ok kept-ents1)
+                 (let* ((kept-ents (cond
+                                     ((not (null kept-ents1)) kept-ents1)
+                                     ((not (null ordered-ents)) ordered-ents)
+                                     (t nil)))
+                        (fk (if (null kept-ents) "" (car (car kept-ents)))))
+                   (vec new-hist (reverse kept-ents) summ fk drop-n))))))))))
+
+  ;; ================================================================
+  ;; Workspace Code Index Store & Legacy Migration Helpers
+  ;; ================================================================
+
+  ;; Unambiguous 64-bit hashed chunk key prefix for rel-path (prevents a.txt colliding with a.txt#backup).
+  (def index-chunk-prefix ((rp str)) -> str
+    (cat "f:" (mext/fnv1a-64-hex rp) ":"))
+
+  ;; Unambiguous metadata key for rel-path in code_index_meta.
+  (def index-meta-key ((rp str)) -> str
+    (cat "h:" (mext/fnv1a-64-hex rp) ":" rp))
+
+  ;; Recover rel-path from a code_index_meta key ("h:<16hex>:<rel-path>" or legacy "<path>#hash").
+  (def meta-key->rel-path ((kn str)) -> str
+    (let ((n (len kn)))
+      (cond
+        ((and (fx> n 19) (string-eq-at kn 0 "h:") (fx= (byte kn 18) 58))
+         (sub kn 19 n))
+        ((and (fx> n 5) (string-eq-at kn (fx- n 5) "#hash"))
+         (sub kn 0 (fx- n 5)))
+        (t kn))))
+
+  ;; True when a code_index_meta key uses the pre-v0.6 legacy "<rel-path>#hash" format.
+  (def legacy-meta-key-p ((kn str)) -> bool
+    (and (fx> (len kn) 5) (string-eq-at kn (fx- (len kn) 5) "#hash")))
+
+  ;; Partition code_index_meta notes into (modern-hash-map . legacy-meta-notes) keeping all legacy rows.
+  (def split-index-meta-notes ((ns (list sch/NoteRec)) (modern (map str (pair str str)))
+                               (legacy (list sch/NoteRec)))
+      -> (pair (map str (pair str str)) (list sch/NoteRec))
+    (if (null ns)
+      (cons modern legacy)
+      (let* ((nt (car ns))
+             (kn (sch/noterec-key-name nt))
+             (rp (meta-key->rel-path kn))
+             (ct (sch/noterec-content nt)))
+        (if (legacy-meta-key-p kn)
+          (split-index-meta-notes (cdr ns) modern (cons nt legacy))
+          (split-index-meta-notes (cdr ns) (put modern rp (cons kn ct)) legacy)))))
+
+  ;; Build a set of scanned relative file paths for O(1) deletion detection.
+  (def scanned-path-set ((es (list tools/CodeFileEntry)) (acc (map str bool))) -> (map str bool)
+    (if (null es) acc (scanned-path-set (cdr es) (put acc (tools/codefileentry-rel-path (car es)) t))))
+
+  ;; True when Store delete-by-prefix returned a confirmed RespCount (fail-closed on RespErr/timeout).
+  (def store-del-ok-p ((r store/StoreResp)) -> bool
+    (match r ((store/RespCount _) t) (_ nil)))
+
+  ;; True when Store dense-mem already holds exact expected-chunks live dense embeddings for pref in code_index.
+  (def store-dense-has-prefix-p ((st-pid store/StorePid) (pref str) (expected i64))
+      -> bool (!io !actors)
+    (match (store/store-call st-pid (store/ReqDenseHasPrefix "code_index" pref expected) 3000)
+      ((store/RespOk b) b)
+      (_ nil)))
+
+  ;; Clean up every legacy "<path>#hash" metadata row by deleting legacy chunks BEFORE legacy metadata (abort-aware).
+  (def (migrate-legacy-index-notes !e) ((st-pid store/StorePid) (leg (list sch/NoteRec))
+                                        (check-abort (fn () bool !e)) (errs i64))
+      -> i64 (!io !actors !e)
+    (if (or (null leg) (check-abort))
+      errs
+      (let* ((nt (car leg))
+             (kn (sch/noterec-key-name nt))
+             (rp (meta-key->rel-path kn))
+             (d1 (store-del-ok-p (store/store-call st-pid
+                   (store/ReqDeleteNotesByPrefix "code_index" (cat rp "#")) 5000)))
+             (d2 (if d1
+                   (store-del-ok-p (store/store-call st-pid
+                     (store/ReqDeleteNotesByPrefix "code_index_meta" kn) 5000))
+                   nil)))
+        (migrate-legacy-index-notes st-pid (cdr leg) check-abort (if d2 errs (fx+ errs 1))))))
+
+  ;; Prune AlienDB chunks and metadata for previously indexed files no longer in present (abort-aware).
+  ;; Deletes chunks BEFORE metadata so partial failures remain retryable on the next /index run.
+  (def (prune-deleted-index-files !e) ((st-pid store/StorePid) (prev-keys (list str))
+                                       (prev-map (map str (pair str str))) (present (map str bool))
+                                       (check-abort (fn () bool !e)) (pruned i64) (errs i64))
+      -> (pair i64 i64) (!io !actors !e)
+    (cond
+      ((or (null prev-keys) (check-abort)) (cons pruned errs))
+      ((has present (car prev-keys))
+       (prune-deleted-index-files st-pid (cdr prev-keys) prev-map present check-abort pruned errs))
+      (t
+       (let* ((rp (car prev-keys))
+              (rec (get prev-map rp))
+              (mk (if (null rec) (index-meta-key rp) (car rec)))
+              (d1 (store-del-ok-p (store/store-call st-pid
+                    (store/ReqDeleteNotesByPrefix "code_index" (index-chunk-prefix rp)) 5000)))
+              (d2 (if d1
+                    (store-del-ok-p (store/store-call st-pid
+                      (store/ReqDeleteNotesByPrefix "code_index_meta" mk) 5000))
+                    nil)))
+         (if d2
+           (prune-deleted-index-files st-pid (cdr prev-keys) prev-map present check-abort (fx+ pruned 1) errs)
+           (prune-deleted-index-files st-pid (cdr prev-keys) prev-map present check-abort pruned (fx+ errs 1)))))))
+
+  ;; Linear scan of BranchSummary list for exact name match.
+  (def- find-branch-by-name ((bs (list mext/BranchSummary)) (name str)) -> bool
+    (cond
+      ((null bs) nil)
+      ((equal (mext/branchsummary-name (car bs)) name) t)
+      (t (find-branch-by-name (cdr bs) name))))
+
+  ;; True when branch name exists in Store branch list.
+  (def store-has-branch-p ((st-pid store/StorePid) (name str)) -> bool (!io !actors)
+    (match (store/store-call st-pid (store/ReqBranchList) 3000)
+      ((store/RespBranches bs) (find-branch-by-name bs name))
+      (_ nil)))
+
+  ;; Wait for a confirmed FIFO ReqBranchActive barrier on Store (up to rem attempts * 5s).
+  (def confirm-store-barrier ((st-pid store/StorePid) (rem i64)) -> bool (!io !actors !try)
+    (if (fx<= rem 0)
+      nil
+      (let ((br (xa-try (lambda () -> store/StoreResp
+                          (store/store-call st-pid (store/ReqBranchActive) 5000)))))
+        (if (and (eq (at br 0) 'ok)
+                 (match (at br 1) ((store/RespBranchActive _) t) (_ nil)))
+          t
+          (confirm-store-barrier st-pid (fx- rem 1))))))
+
+  ;; Collect every effective credential env var for provider p (canonical + Google fallback GOOGLE_API_KEY).
+  (def provider-effective-key-vars ((p str) (acc (list str))) -> (list str)
+    (let* ((pl (string-downcase p))
+           (a1 (cons (llm/resolve-provider-env-key pl) acc)))
+      (if (or (equal pl "google") (equal pl "gemini"))
+        (cons "GOOGLE_API_KEY" a1)
+        a1)))
+
+  ;; Collect effective credential env vars across all providers in a failover ladder.
+  (def ladder-key-vars ((lad (list sch/ProviderEntry)) (acc (list str))) -> (list str)
+    (if (null lad)
+      acc
+      (ladder-key-vars (cdr lad) (provider-effective-key-vars (sch/providerentry-provider (car lad)) acc))))
+
+  ;; True when string target equals any element of xs.
+  (def str-member-p ((target str) (xs (list str))) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal target (car xs)) t)
+      (t (str-member-p target (cdr xs))))))

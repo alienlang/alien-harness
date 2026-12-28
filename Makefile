@@ -174,16 +174,25 @@ check:
 	  xargs -0 sh -c 'fmt="$$1"; shift; if [ "$$#" -gt 0 ]; then "$$fmt" --check -- "$$@"; fi' _ "$(ALIEN_FMT)"
 
 # Compile pure-Alien native binaries (strict-types + ACR actor runtime at -O2).
+# Set ALIEN_TARGET (e.g. aarch64-apple-darwin) to target a specific platform; Darwin uses --link-exe.
+ALIEN_TARGET ?=
 build:
 	@set -eu; \
 	mkdir -p build; \
+	TARGET_ARGS=""; \
+	OUT_FLAG="--out-elf"; \
+	if [ -n "$(ALIEN_TARGET)" ]; then TARGET_ARGS="--target $(ALIEN_TARGET)"; fi; \
+	if [ "$$(uname -s)" = "Darwin" ] || printf '%s' "$(ALIEN_TARGET)" | grep -q "darwin"; then \
+	  OUT_FLAG="--link-exe"; \
+	fi; \
 	"$(ALIEN)" --check-only --strict-types --caps none --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/alien_harness/schema.aln; \
 	"$(ALIEN)" --check-only --strict-types --caps none --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/alien_harness/rpc_wire.aln; \
 	"$(ALIEN)" --check-only --strict-types --caps none --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/alien_harness/memory_ext.aln; \
-	"$(ALIEN)" --acr --strict-types -O2 --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/main.aln --out-elf build/alien-harness; \
-	"$(ALIEN)" --acr --strict-types -O2 --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file tests/rpc_e2e_test.aln --out-elf build/rpc-e2e-test
+	"$(ALIEN)" --check-only --strict-types --caps none --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/alien_harness/llm_cost.aln; \
+	"$(ALIEN)" --acr $$TARGET_ARGS --strict-types -O2 --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/main.aln $$OUT_FLAG build/alien-harness; \
+	"$(ALIEN)" --acr $$TARGET_ARGS --strict-types -O2 --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file tests/rpc_e2e_test.aln $$OUT_FLAG build/rpc-e2e-test
 
-# Full test suite: template gate + strict pure checks + 16-suite self-test + GC 64 KiB stress + live RPC E2E.
+# Full test suite: template gate + strict pure checks + 20-suite self-test + GC 64 KiB stress + live RPC E2E.
 test: check build
 	@set -eu; \
 	./build/alien-harness --self-test; \

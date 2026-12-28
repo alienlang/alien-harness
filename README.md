@@ -3,51 +3,70 @@
 A 100% Pure-Alien (`.aln`) supervised multi-agent coding harness backed by
 embedded AlienDB (Tier-2 `fdatasync` WAL, live BM25 full-text search, SIMD
 cosine vector recall, and copy-on-write snapshot branching), speaking the open
-Pi-compatible JSONL RPC protocol with native multi-provider HTTPS/TLS 1.3 SSE
-streaming, workspace-confined coding tools, MCP client support, and an
-authenticated read-only live web inspector.
+Pi-compatible JSONL RPC protocol alongside a native ANSI interactive TUI
+(`--ui tui`), native multi-provider HTTPS/TLS 1.3 SSE streaming (including
+Anthropic prompt caching and OpenAI Responses `/v1/responses`), parallel
+read-only workspace coding tools, in-process copy-on-write branch subagents,
+MCP client support, and a live SSE web inspector (`--ui web`).
 
 ## At a Glance
 
-- **~98x lower resident memory than Node.js Pi CLI:** `4.3 MB` VmRSS (`4,308 kB`)
-  vs. `424 MB` for Node.js, in a single `4.2 MB` static native x86-64 ELF64
-  binary with zero external runtime dependencies.
-- **~33x faster startup:** `25.0 ms` fresh DB startup (`25.5 ms` WAL reopen) to
-  first `get_state` JSONL response vs. `842 ms` for Node.js.
-- **Native multi-provider streaming LLM loop:** Built-in HTTPS/TLS 1.3 + SSE
-  streaming adapters for Anthropic Messages, OpenAI Chat Completions (and
-  OpenAI-compatible Ollama/vLLM servers), and Google Gemini, with real-time
-  `text_delta`/`thinking_delta`/`tool_execution_*` RPC events, `steer`
-  injection between tool rounds, automatic history compaction, and live AIMD
-  429 failover.
-- **11 built-in tools + native MCP client:** Workspace-confined `read`
-  (bounded `fd-pread`), `write` (atomic, mode-preserving, `0600` new), `edit`
-  (overlap-safe exact unique atomic replace preserving permissions), `grep`,
-  and `find` (`*` and `**` globs), plus `bash` (runs in workspace with
-  scrubbed provider API keys, native `proc-spawn-pgrp` process-group timeout/grandchild
-  reaping, and streaming byte budget; not an OS container/chroot), 5
-  first-class subagent/memory tools (`spawn_subagent` with bash-policy gating
-  on commands, `send_message`, `list_subagents`, `stop_subagent`,
-  `recall_memory`), and stateful JSON-RPC 2.0 MCP client support over both
-  bounded-deadline stdio pipes and stateful Streamable HTTP/SSE.
-- **Crash-safe supervision & time-travel AlienDB:** `one-for-one`,
-  `rest-for-one`, and `one-for-all` strategies, non-blocking timer-actor
-  exponential backoff, rolling restart budget escalation, durable isolated
-  `db.branch` session forks/switches/diffs/3-way-merges/rewinds persisted
-  across restarts in AlienDB WAL, and Hybrid BM25 + 64-dim SIMD cosine vector
-  RRF recall (`24 us/query` BM25, `414 us/op` Tier-2 WAL + FTS + vector
-  commit, `1.26 ms/cycle` live crash recovery).
-- **Zero-dependency live inspector (`--ui web` / `--web-port`):** Built-in
-  read-only HTTP server (`web.server` + XSS-safe `web.html` SSR + JSON API)
-  enforcing strict loopback `Host` validation, CSPRNG bearer token
-  authentication (`--web-token` or auto-generated `X-Inspector-Token`), and
-  RFC 3986 percent-decoding for inspecting workers, events, branches, and
-  hybrid recall.
+- **~41x higher multi-session fleet memory density than Node.js Pi CLI:**
+  16 simultaneous live RPC sessions consume `85.3 MiB` total VmRSS (`5.3 MiB`
+  median per session) vs. `3.44 GiB` (`220 MiB` median per session) for
+  Node.js, compiled into a single `~5.9 MB` standalone native binary with zero
+  external runtime dependencies.
+- **~14x faster cold start (~7.6x faster 16-session P99 fleet boot):**
+  `34 ms` median single-session startup (`79 ms` P99 across 16 concurrent
+  sessions) vs. `486 ms` (`595 ms` P99) for Node.js.
+- **Native multi-provider streaming LLM loop + prompt caching + cost ledger:**
+  Built-in HTTPS/TLS 1.3 + SSE streaming adapters for Anthropic Messages (with
+  ephemeral `cache_control` breakpoints and cache-read/cache-write token
+  accounting), OpenAI Chat Completions, OpenAI Responses API (`/v1/responses`
+  with reasoning effort and tool loops), Ollama/vLLM, and Google Gemini, plus
+  exact integer micro-USD session cost accounting (`/cost`), cooperative
+  mid-stream TLS cancellation (`acr-tls-abort!`), `steer`/`follow_up`
+  injection, history compaction, and live AIMD 429 failover.
+- **Interactive ANSI TUI (`--ui tui`) + project context & skills:**
+  Native streaming terminal UI with ANSI Markdown formatting, interactive
+  `[y]es / [n]o / [a]lways` tool approval prompts (`--write-policy ask`,
+  `--bash-policy ask`) displaying colored inline unified diffs, automatic
+  discovery of `AGENTS.md`/`CLAUDE.md` and `.alien-harness.sexp` workspace
+  defaults, and progressive-disclosure `SKILL.md` skills (`/skills`,
+  `/skill:<name>`).
+- **Parallel read-only tools + incremental workspace code index + MCP:**
+  Workspace-confined `read`, `write`, `edit`, `grep`, `find`, and `bash`
+  (native `proc-spawn-pgrp` process-group reaping and `fd-fchmod` mode
+  preservation), bounded-wave parallel execution across consecutive read-only
+  tool calls (`read`, `grep`, `find`, `recall_memory`, `list_subagents`),
+  incremental FNV-1a workspace code indexing (`/index`) with optional dynamic
+  dense HTTP embeddings (`--embed-url`, `--embed-model`), and stateful
+  JSON-RPC 2.0 MCP client support over stdio and Streamable HTTP/SSE.
+- **In-process copy-on-write branch subagents & time-travel AlienDB:**
+  `one-for-one`, `rest-for-one`, and `one-for-all` supervision strategies,
+  `/spawn-branch` (and `spawn_subagent` `mode:"branch"`) forking detached
+  copy-on-write AlienDB branches per green-actor subagent with automatic 3-way
+  merge on clean completion or atomic rollback/drop on fault/abort, plus
+  Hybrid BM25 + SIMD cosine vector RRF recall.
+- **Live SSE web inspector (`--ui web` / `--web-port`):**
+  Built-in HTTP server (`web.server` + XSS-proof `web.html` SafeHtml SSR +
+  `web.sse` live `GET /api/stream`) with branch DAG (`/api/dag`), row diff
+  (`/api/diff`), turn latency/token/cost flamegraph (`/api/metrics`), strict
+  loopback `Host` validation, CSPRNG bearer authentication, and opt-in
+  token-gated write controls (`--web-allow-write`, disabled by default).
 
 ## Quick Start
 
-Requires an upstream [alienlang/alien](https://github.com/alienlang/alien)
-checkout built at the commit pinned in `ALIEN_REV`.
+Install prebuilt static release binaries (Linux x86-64/ARM64, macOS Apple
+Silicon) via Homebrew or GitHub Releases:
+
+```sh
+brew install alienlang/tap/alien-harness
+alien-harness --version
+```
+
+Or build from source with an upstream
+[alienlang/alien](https://github.com/alienlang/alien) checkout at `ALIEN_REV`:
 
 ```sh
 # 1. Install immutable trusted git hooks
@@ -56,7 +75,7 @@ make ALIEN_DIR=/path/to/alien install-hooks
 # 2. Build native binaries (strict-types pure checks + -O2 ACR ELF64)
 make ALIEN_DIR=/path/to/alien build
 
-# 3. Run full test suite (16/16 live self-tests on -O2 & 64 KiB GC + live RPC E2E)
+# 3. Run full test suite (20/20 live self-tests on -O2 & 64 KiB GC + live RPC/TUI E2E)
 make ALIEN_DIR=/path/to/alien test
 
 # 4. Run microbenchmarks
@@ -64,6 +83,39 @@ make ALIEN_DIR=/path/to/alien bench
 ```
 
 ## Usage
+
+### Interactive Terminal UI (`--ui tui`)
+
+```sh
+ANTHROPIC_API_KEY=... ./build/alien-harness --ui tui \
+  --live-llm \
+  --provider anthropic \
+  --model claude-sonnet-4-6 \
+  --workspace /path/to/project \
+  --write-policy ask \
+  --bash-policy ask
+```
+
+OpenAI Responses API (`/v1/responses`) + dense embeddings (HTTPS-only for remote
+endpoints, isolated via `--embed-api-key-env` / `ALIEN_EMBED_API_KEY`) + live
+SSE web inspector with opt-in CSRF-protected Bearer write controls:
+
+```sh
+OPENAI_API_KEY=... ./build/alien-harness --ui tui \
+  --live-llm \
+  --provider openai \
+  --model gpt-4.1 \
+  --api-dialect openai-responses \
+  --embed-url https://api.openai.com/v1/embeddings \
+  --embed-model text-embedding-3-small \
+  --web-port 8080 --web-allow-write
+```
+
+Note on `.alien-harness.sexp` trust boundaries: untrusted workspace config can
+set non-security defaults (`model`, `prompt-cache`, `embed-model`, and
+workspace-confined relative `skills-dirs`) and may tighten tool policies
+(`allow` -> `ask` -> `deny`), but can never escalate `write-policy` or
+`bash-policy`, override `provider`/`api-dialect`, or redirect `embed-url`.
 
 ### Offline Supervised RPC Mode (Default -- Zero Outbound Network Calls)
 
@@ -169,7 +221,11 @@ patching the binary:
   session branch (defaults `parent` to the active branch and auto-saves any
   dirty active notes in one atomic WAL transaction).
 - `/switch <branch>`: Checkpoint the current branch and restore `<branch>`
-  into the live blackboard and FTS/vector indexes.
+  into the live blackboard and FTS/vector indexes. AlienDB branches isolate
+  blackboard notes (including the workspace code index) while keeping tasks,
+  locks, mailbox, and your active conversation transcript session-wide; pass a
+  `.jsonl` session file to `switch_session` to load a saved Pi conversation
+  transcript instead.
 - `/branches`: List all persisted copy-on-write session branches and their head LSNs.
 - `/diff <branch-a> <branch-b>`: Show row-level inserted/updated/deleted counts.
 - `/merge <base> <ours> <theirs> [target]`: Perform a 3-way row-level merge of
@@ -177,24 +233,38 @@ patching the binary:
   apply atomically to the live database.
 - `/rewind <branch> <lsn>`: Restore `<branch>`'s historical blackboard snapshot
   as of `lsn` directly into the live database and indexes.
+- `/spawn-branch <name> <task...>`: Fork a detached copy-on-write AlienDB
+  branch, run an in-process supervised green-actor subagent on it, 3-way merge
+  findings back on clean completion, or roll back cleanly on fault/abort.
+- `/index`: Incrementally scan workspace source files (skipping unchanged
+  FNV-1a hashes) and index line-bounded chunks into AlienDB hybrid BM25 +
+  vector memory (using `--embed-url` dense embeddings when configured).
+- `/cost`: Show cumulative session turns, input/output/cache tokens, and exact
+  micro-USD spend.
+- `/skills` / `/skill:<name> [args]`: List discovered `SKILL.md` skills or
+  load and apply a skill on demand.
 - `/mcp`: List connected MCP servers and discovered tool counts.
 
-## Subprocess Lifecycle Semantics
+## Workspace Configuration (`.alien-harness.sexp`)
 
-- Killing a subprocess wrapper actor via `/stop` or orderly shutdown
-  terminates and reaps its direct `proc-spawn` child process cleanly.
-  Grandchildren spawned by wrapper shell scripts can survive unless those
-  scripts use `exec` (full process-group kill requires upstream Alien runtime
-  support). After an unclean parent `SIGKILL`, boot reconciliation marks
-  previously running subprocesses `stopping_unconfirmed` (blocking duplicate
-  starts until the operator explicitly clears the row with `/reset <name>`).
-  `/crash` and actor task dispatch explicitly reject subprocess workers.
+Place an optional `.alien-harness.sexp` file at the workspace root to set
+non-security project defaults (explicit CLI flags always take precedence, and
+workspace config can only tighten -- never relax -- `write-policy`,
+`bash-policy`, or `max-turns`):
+
+```lisp
+((model "claude-sonnet-4-6")
+ (prompt-cache t)
+ (max-turns 10)
+ (embed-model "text-embedding-3-small")
+ (skills-dirs (".alien-harness/skills" ".agents/skills")))
+```
 
 ## Architecture
 
 See [docs/architecture.md](docs/architecture.md) for module boundaries,
 durability invariants, streaming wire codecs, and test coverage (`T1` through
-`T16`).
+`T20`).
 
 ## License
 

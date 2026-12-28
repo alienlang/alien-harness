@@ -14,10 +14,16 @@
     LiveView make-liveview liveview-name liveview-role liveview-kind-tag liveview-strategy
     liveview-provider liveview-model liveview-state liveview-generation liveview-restarts
     FleetPid SupReply SupOk SupErr SupViews
+    BranchSubagentOutcome make-branchsubagentoutcome
+    branchsubagentoutcome-name branchsubagentoutcome-branch branchsubagentoutcome-ok
+    branchsubagentoutcome-merged branchsubagentoutcome-rolled-back
+    branchsubagentoutcome-output branchsubagentoutcome-merge-lsn
     fleet-start fleet-start-ex fleet-start-worker fleet-stop-worker fleet-crash-worker
     fleet-reset-worker fleet-rebind-model fleet-dispatch-task fleet-send-msg
-    fleet-replay-remote fleet-handle-ui-resp fleet-list-live fleet-emit-lanes fleet-shutdown)
+    fleet-replay-remote fleet-handle-ui-resp fleet-list-live fleet-emit-lanes
+    fleet-run-branch-subagent fleet-shutdown)
 
+  (import result :as res)
   (import acr_supervisor :as sup)
   (import acr_ref :as aref)
   (import alien_harness.schema :as sch)
@@ -1429,6 +1435,165 @@
   ;; Force an immediate lane snapshot refresh.
   (def fleet-emit-lanes ((fp FleetPid)) -> SupReply (!io !actors)
     (call-fleet fp (lambda ((r i64) (rep (pid (pair i64 SupReply)))) (SupEmitLanes r rep))))
+
+  ;; Result of running an in-process green-actor subagent on an isolated copy-on-write AlienDB branch.
+  (struct BranchSubagentOutcome
+    (name str)
+    (branch str)
+    (ok bool)
+    (merged bool)
+    (rolled-back bool)
+    (output str)
+    (merge-lsn i64))
+
+  ;; Drain any late 'branch-sub-done reply for ref once the worker actor has exited.
+  (def- drain-sub-done ((ref i64)) -> bool !actors
+    (recv-match
+      ((list 'branch-sub-done r _ _) :when (and (numberp r) (fx= r ref))
+       (drain-sub-done ref))
+      ((:after 0) t)))
+
+  ;; Wait for worker 'down notice up to dl-ns, returning true iff exit was confirmed before deadline.
+  (def- drain-sub-down ((wpid (pid sym)) (ref i64) (dl-ns i64)) -> bool (!io !actors)
+    (if (fx>= (sys-time-ns) dl-ns)
+      (progn (drain-sub-done ref) nil)
+      (recv-match
+        ((list 'branch-sub-done r _ _) :when (and (numberp r) (fx= r ref))
+         (drain-sub-down wpid ref dl-ns))
+        ((list 'down from _) :when (equal from wpid)
+         (drain-sub-done ref)
+         t)
+        ((:after 15) (drain-sub-down wpid ref dl-ns)))))
+
+  ;; Give an aborted worker up to grace-dl-ns to exit cooperatively (closing TLS sockets), then kill + join.
+  (def- abort-and-join-subagent ((wpid (pid sym)) (ref i64) (grace-dl-ns i64))
+      -> (tuple bool bool str) (!io !actors)
+    (if (fx>= (sys-time-ns) grace-dl-ns)
+      (progn
+        (sup/exit-actor wpid 'kill)
+        (let ((joined (drain-sub-down wpid ref (fx+ (sys-time-ns) 2000000000))))
+          (vec nil t (if joined "aborted" "aborted (join deadline expired)"))))
+      (recv-match
+        ((list 'branch-sub-done r _ _) :when (and (numberp r) (fx= r ref))
+         (let ((joined (drain-sub-down wpid ref (fx+ (sys-time-ns) 1000000000))))
+           (vec nil t (if joined "aborted" "aborted (join deadline expired)"))))
+        ((list 'down from _) :when (equal from wpid)
+         (drain-sub-done ref)
+         (vec nil t "aborted"))
+        ((:after 25) (abort-and-join-subagent wpid ref grace-dl-ns)))))
+
+  ;; Wait for an in-process branch subagent worker reply, actor 'down, or cooperative check-abort.
+  (def- (wait-branch-subagent !e) ((wpid (pid sym)) (ref i64) (check-abort (fn () bool !e)))
+      -> (tuple bool bool str) (!io !actors !e)
+    (if (funcall check-abort)
+      (abort-and-join-subagent wpid ref (fx+ (sys-time-ns) 800000000))
+      (recv-match
+        ((list 'branch-sub-done r ok out) :when (and (numberp r) (fx= r ref))
+         (let ((joined (drain-sub-down wpid ref (fx+ (sys-time-ns) 1000000000))))
+           (if joined
+             (vec ok nil out)
+             (vec nil nil (cat out "\n[error: subagent worker join timed out]")))))
+        ((list 'down from why) :when (equal from wpid)
+         (drain-sub-done ref)
+         (vec nil nil (cat "subagent actor exited unexpectedly: " (str why))))
+        ((:after 40) (wait-branch-subagent wpid ref check-abort)))))
+
+  ;; Drop temporary branch bname and return true iff store confirmed the drop succeeded.
+  (def- drop-branch-checked ((st-pid store/StorePid) (bname str)) -> bool (!io !actors)
+    (match (store/store-call st-pid (store/ReqBranchDrop bname) 5000)
+      ((store/RespOk ok-d) ok-d)
+      (_ nil)))
+
+  ;; Fork an isolated copy-on-write AlienDB branch in microseconds, run work-fn inside a supervised
+  ;; green actor, 3-way merge findings back on clean completion (auto-dropping temp branch), or roll back cleanly.
+  (def (fleet-run-branch-subagent !e1 !e2) ((st-pid store/StorePid) (em EmitterPid) (wcfg wire/WireConfig)
+                                            (clock-off i64) (name str) (parent-branch str) (auto-merge bool)
+                                            (work-fn (fn (str) (pair bool str) !e1))
+                                            (check-abort (fn () bool !e2)))
+      -> BranchSubagentOutcome (!io !actors !try !e1 !e2)
+    (let* ((ref (fresh-ref))
+           (cname (wire/sanitize-lane-text name 40 "sub"))
+           (bname (cat "sub-" cname "-" (str (sys-time-ns)) "-" (str ref)))
+           (now0 (wall-now-ms clock-off))
+           (resolved-parent
+             (if (fx> (len parent-branch) 0)
+               parent-branch
+               (match (store/store-call st-pid (store/ReqBranchActive) 5000)
+                 ((store/RespBranchActive an) an)
+                 (_ "")))))
+      (if (fx= (len resolved-parent) 0)
+        (make-branchsubagentoutcome cname bname nil nil nil "failed to resolve active parent branch" 0)
+        (match (store/store-call st-pid (store/ReqBranchForkDetached resolved-parent bname) 5000)
+          ((store/RespErr e)
+           (make-branchsubagentoutcome cname bname nil nil nil (cat "branch fork failed: " e) 0))
+          ((store/RespBranchLsn _)
+           (emitter-emit em
+             (wire/encode-activity-widget wcfg (cat "act-" cname "-" (str ref)) bname
+               (wire/make-activityinfo cname ref (cat "branch:" bname " started") "branch_subagent" 0 1 now0)))
+           (let* ((caller (self))
+                  (wpid (spawn (lambda ()
+                                 ;; Wait for parent monitor handshake so 'down is guaranteed never to race!
+                                 (recv-match ((list 'go r) :when (and (numberp r) (fx= r ref)) t))
+                                 (let ((tr (xa-try (lambda () (funcall work-fn bname)))))
+                                   (match tr
+                                     ((vec 'ok pr)
+                                      (send caller (list 'branch-sub-done ref (car pr) (cdr pr))))
+                                     ((vec 'err ex)
+                                      (send caller (list 'branch-sub-done ref nil (cat "subagent fault: " ex))))))
+                                 'done)
+                               nil)))
+             (monitor wpid)
+             (send wpid (list 'go ref))
+             (let* ((wres (wait-branch-subagent wpid ref check-abort))
+                    (ok (at wres 0))
+                    (aborted (or (at wres 1) (funcall check-abort)))
+                    (out (if (and (at wres 1) (fx= (len (at wres 2)) 0)) "aborted" (at wres 2)))
+                    (now1 (wall-now-ms clock-off)))
+               (if (and ok (not aborted))
+                 (let ((clipped (if (fx> (len out) 8192) (slice out 0 8192) out)))
+                   (match (store/store-call st-pid
+                            (store/ReqBranchWriteNote bname "subagent" cname "finding" bname clipped now1) 5000)
+                     ((store/RespErr we)
+                      (let ((rb (drop-branch-checked st-pid bname)))
+                        (make-branchsubagentoutcome cname bname nil nil rb
+                          (cat "branch write failed" (if rb " (rolled back): " " (drop failed): ") we) 0)))
+                     (_
+                      (if (funcall check-abort)
+                        (let ((rb (drop-branch-checked st-pid bname)))
+                          (make-branchsubagentoutcome cname bname nil nil rb
+                            (if rb "aborted before merge" "aborted before merge (drop failed)") 0))
+                        (progn
+                          (emitter-emit em
+                            (wire/encode-activity-widget wcfg (cat "act-" cname "-" (str (fx+ ref 1))) bname
+                              (wire/make-activityinfo cname (fx+ ref 1) (cat "branch:" bname " done")
+                                "branch_subagent" 1 1 now1)))
+                          (if (not auto-merge)
+                            (make-branchsubagentoutcome cname bname t nil nil out 0)
+                            (match (store/store-call st-pid
+                                     (store/ReqBranchMergeFork bname resolved-parent now1) 5000)
+                              ((store/RespMerge clean confs mlsn)
+                               (if clean
+                                 (let ((dr-ok (drop-branch-checked st-pid bname)))
+                                   (make-branchsubagentoutcome cname bname t t nil
+                                     (if dr-ok out (cat out "\n[warning: temp branch " bname " cleanup failed]"))
+                                     mlsn))
+                                 (make-branchsubagentoutcome cname bname t nil nil
+                                   (cat out "\n[branch merge had " (str confs) " conflict(s); preserved on " bname "]") 0)))
+                              ((store/RespErr me)
+                               (make-branchsubagentoutcome cname bname t nil nil
+                                 (cat out "\n[branch merge failed: " me "; preserved on " bname "]") 0))
+                              (_ (make-branchsubagentoutcome cname bname t nil nil out 0)))))))))
+                 (let ((dropped (drop-branch-checked st-pid bname)))
+                   (emitter-emit em
+                     (wire/encode-activity-widget wcfg (cat "act-" cname "-" (str (fx+ ref 1))) bname
+                       (wire/make-activityinfo cname (fx+ ref 1)
+                         (cat "branch:" bname (if dropped " rolled back" " rollback failed"))
+                         "branch_subagent" 0 1 now1)))
+                   (make-branchsubagentoutcome cname bname nil nil dropped
+                     (if dropped
+                       out
+                       (cat out "\n[warning: temp branch " bname " rollback drop failed]")) 0))))))
+          (_ (make-branchsubagentoutcome cname bname nil nil nil "unexpected store response on branch fork" 0))))))
 
   ;; Cleanly stop all supervised children, release tasks, persist stopped state, and shut down FleetSup.
   (def fleet-shutdown ((fp FleetPid)) -> SupReply (!io !actors)

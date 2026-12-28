@@ -12,13 +12,17 @@
     ReqPostMail ReqPollMail ReqPollRemoteOutbox ReqAckMail ReqConsumeMail
     ReqAcquireLock ReqReleaseLock ReqListLocks
     ReqRecordProviderFault ReqPickProvider
-    ReqPutNote ReqSearchNotes ReqSearchHybrid
-    ReqBranchCheckpoint ReqBranchFork ReqBranchSwitch ReqBranchList ReqBranchDiff ReqBranchMerge ReqBranchRewind
+    ReqPutNote ReqPutNoteWithVec ReqDeleteNotesByPrefix ReqDenseCount ReqDenseHasPrefix
+    ReqSearchNotes ReqSearchHybrid ReqSearchHybridWithVec ReqListNotesByNs
+    ReqBranchCheckpoint ReqBranchFork ReqBranchForkDetached ReqBranchWriteNote
+    ReqBranchSwitch ReqBranchList ReqBranchActive ReqBranchDiff ReqBranchMerge ReqBranchMergeFork
+    ReqBranchRewind ReqBranchDrop ReqBranchAncestry
     ReqReconcileBoot ReqCheckpoint ReqStats ReqTailEvents ReqLogEvent ReqClose
-    RespOk RespErr RespWorker RespWorkerOpt RespWorkers RespDownResult
+    RespOk RespErr RespTimeout RespWorker RespWorkerOpt RespWorkers RespDownResult
     RespTask RespTaskOpt RespTasks RespMail RespMails RespLock RespLocks
-    RespProvider RespNote RespHits RespBranches RespBranchLsn RespDiff RespMerge RespRewind
-    RespReconcile RespStats RespEvents
+    RespProvider RespNote RespNoteDense RespNotes RespHits RespBranches RespBranchActive RespCount
+    RespBranchLsn RespDiff RespMerge RespRewind
+    RespAncestry RespReconcile RespStats RespEvents
     MAX-NOTE-BYTES truncate-note-content-to-fit
     store-start store-call store-stop)
 
@@ -58,15 +62,28 @@
     (ReqRecordProviderFault (provider str) (model str) (reason str) (base-cooldown-ms i64) (now-ms i64))
     (ReqPickProvider (preferred-prov str) (preferred-model str) (now-ms i64))
     (ReqPutNote (ns str) (author str) (kind str) (key-name str) (content str) (now-ms i64))
+    (ReqPutNoteWithVec (ns str) (author str) (kind str) (key-name str) (content str)
+                       (emb (? f32-vec)) (now-ms i64))
+    (ReqDeleteNotesByPrefix (ns str) (key-prefix str))
+    (ReqDenseCount)
+    (ReqDenseHasPrefix (ns str) (key-prefix str) (expected-chunks i64))
     (ReqSearchNotes (query str) (k i64))
     (ReqSearchHybrid (query str) (k i64))
+    (ReqSearchHybridWithVec (query str) (qvec (? f32-vec)) (k i64))
+    (ReqListNotesByNs (ns str))
     (ReqBranchCheckpoint (name str) (now-ms i64))
     (ReqBranchFork (parent str) (new-name str))
+    (ReqBranchForkDetached (parent str) (new-name str))
+    (ReqBranchWriteNote (branch str) (ns str) (author str) (kind str) (key-name str) (content str) (now-ms i64))
     (ReqBranchSwitch (name str) (now-ms i64))
     (ReqBranchList)
+    (ReqBranchActive)
     (ReqBranchDiff (name-a str) (name-b str))
     (ReqBranchMerge (base-name str) (ours-name str) (theirs-name str) (target-branch str) (now-ms i64))
+    (ReqBranchMergeFork (sub-branch str) (target-branch str) (now-ms i64))
     (ReqBranchRewind (name str) (target-lsn i64))
+    (ReqBranchDrop (name str))
+    (ReqBranchAncestry)
     (ReqReconcileBoot (now-ms i64))
     (ReqCheckpoint)
     (ReqStats (now-ms i64))
@@ -78,6 +95,7 @@
   (data StoreResp
     (RespOk (ok bool))
     (RespErr (msg str))
+    (RespTimeout (msg str))
     (RespWorker (w sch/WorkerRec))
     (RespWorkerOpt (w (? sch/WorkerRec)))
     (RespWorkers (ws (list sch/WorkerRec)))
@@ -91,12 +109,17 @@
     (RespLocks (ls (list sch/LockRec)))
     (RespProvider (provider str) (model str))
     (RespNote (note sch/NoteRec))
+    (RespNoteDense (note sch/NoteRec) (dense-stored bool))
+    (RespNotes (notes (list sch/NoteRec)))
     (RespHits (hits (list sch/RecallHit)))
     (RespBranches (bs (list mext/BranchSummary)))
+    (RespBranchActive (name str))
+    (RespCount (count i64))
     (RespBranchLsn (lsn i64))
     (RespDiff (diff mext/DiffSummary))
     (RespMerge (merged bool) (conflicts i64) (lsn i64))
     (RespRewind (note-count i64) (lsn i64))
+    (RespAncestry (ancestry-json str))
     (RespReconcile (workers (list sch/WorkerRec)) (requeued-tasks i64))
     (RespStats (stats sch/FleetStats))
     (RespEvents (evs (list sch/EventRec))))
@@ -131,6 +154,7 @@
     (lock-prune-ticks i64)
     (lock-sweep-wait i64)
     (hybrid-mem mext/HybridMem)
+    (dense-mem (? mext/HybridMem))
     (branches mext/BranchSet)
     (branch-ancestry (map str (pair str i64)))
     (board-bytes i64)
@@ -311,7 +335,7 @@
   (def- note-search-text ((n sch/NoteRec)) -> str
     (cat (sch/noterec-ns n) " " (sch/noterec-kind n) " " (sch/noterec-key-name n) " " (sch/noterec-content n)))
 
-  ;; Collect blackboard note texts into an affine vector and build doc<->pk maps in O(N).
+  ;; Collect blackboard note texts into an affine vector for O(N) fts-build.
   (def- collect-fts-docs ((rows (list dbt/DbRow)) (i i64) (docs (!vec str))
                           (d2p (map i64 i64)) (p2d (map i64 i64)))
       -> (tuple (vec str) (map i64 i64) (map i64 i64))
@@ -333,7 +357,7 @@
                (idx (fts/fts-build (fts/fts-config-default) (at tr 0))))
           (vec idx (at tr 1) (at tr 2))))))
 
-  ;; Populate HybridMem SIMD vector index linearly from blackboard rows on boot or compaction.
+  ;; Populate HybridMem SIMD vector index linearly from blackboard rows.
   (def- rebuild-hybrid-linear ((rows (list dbt/DbRow)) (hm mext/HybridMem)) -> mext/HybridMem
     (if (null rows)
       hm
@@ -341,15 +365,9 @@
         (rebuild-hybrid-linear (cdr rows)
           (mext/hybrid-insert hm (sch/noterec-pk note) (note-search-text note))))))
 
-  ;; Mark evicted note PKs deleted in HybridMem, rebuilding before tombstones can crowd candidates.
-  (def- apply-hybrid-evictions ((snap st/DbSnap) (hm mext/HybridMem) (evicted (list i64))) -> mext/HybridMem
-    (if (null evicted)
-      (let ((dc (mext/hybridmem-deleted-cnt hm))
-            (lc (len (mext/hybridmem-live-pks hm))))
-        (if (and (fx> dc 0) (or (fx>= dc 32) (fx>= (fx* dc 2) lc)))
-          (rebuild-hybrid-linear (st/db-snap-all-rows snap (sch/TBL-BLACKBOARD)) (mext/hybrid-new))
-          hm))
-      (apply-hybrid-evictions snap (mext/hybrid-mark-deleted hm (car evicted)) (cdr evicted))))
+  ;; Batch-delete evicted note PKs in HybridMem (at most one bulk FlatVecIndex rebuild per batch).
+  (def- apply-hybrid-evictions ((_snap st/DbSnap) (hm mext/HybridMem) (evicted (list i64))) -> mext/HybridMem
+    (if (null evicted) hm (mext/hybrid-mark-deleted-batch hm evicted)))
 
   ;; Compute sweep wait budget max(256, n / 2) so every subsequent scan visits O(W) rows.
   (def- sweep-wait-for ((n i64)) -> i64
@@ -404,7 +422,7 @@
     (if (fx>= lo hi)
       lo
       (let* ((mid (fx+ lo (fx/ (fx+ (fx- hi lo) 1) 2)))
-             (cut (utf8-safe-cut raw 0 mid 3))
+             (cut (mext/utf8-safe-cut raw 0 mid 3))
              (cand (note-with-content nt (cat (sub raw 0 cut) sfx))))
         (if (fx<= (note-byte-size cand) cap)
           (bsearch-note-cut nt raw sfx cap mid hi)
@@ -421,7 +439,7 @@
               (sfx0 "\n[output truncated]")
               (sfx (if (fx<= (note-byte-size (note-with-content nt sfx0)) cap) sfx0 ""))
               (best (bsearch-note-cut nt raw sfx cap 0 (len raw)))
-              (cut (utf8-safe-cut raw 0 best 3)))
+              (cut (mext/utf8-safe-cut raw 0 best 3)))
          (cat (sub raw 0 cut) sfx)))))
 
   ;; Sum encoded JSON byte sizes across all rows currently in TBL-BLACKBOARD.
@@ -437,32 +455,10 @@
           (fx+ acc (fx+ (fx+ (len (sch/branchrevrec-notes-json r))
                              (len (sch/branchrevrec-branch-name r))) 128))))))
 
-  ;; Step end backward at most 3 bytes while pointing at a UTF-8 continuation byte (0x80..0xBF)
-  ;; so multi-byte code points are NEVER split across two DbText chunk rows.
-  (def- utf8-safe-cut ((s str) (pos i64) (end i64) (steps i64)) -> i64
-    (if (or (fx<= end pos) (fx<= steps 0) (fx>= end (len s)))
-      end
-      (let ((b (byte s end)))
-        (if (and (fx>= b 128) (fx< b 192))
-          (utf8-safe-cut s pos (fx- end 1) (fx- steps 1))
-          end))))
-
-  ;; Encode blackboard rows into bounded <= 256 KiB UTF-8-safe chunk strings (including 3-byte prefix).
-  (def- slice-chunks-loop ((s str) (pos i64) (n i64) (acc (list str))) -> (list str)
-    (let* ((step (BRANCH-CHUNK-PAYLOAD))
-           (raw-end (if (fx< (fx+ pos step) n) (fx+ pos step) n))
-           (end (if (fx>= raw-end n) n (utf8-safe-cut s pos raw-end 3)))
-           (end2 (if (fx<= end pos) raw-end end))
-           (last-p (fx>= end2 n))
-           (part (cat (if last-p "#E:" "#C:") (sub s pos end2))))
-      (if last-p (reverse (cons part acc)) (slice-chunks-loop s end2 n (cons part acc)))))
-
-  ;; Encode blackboard rows as one plain JSON array or bounded "#C:"/"#E:" chunk rows.
+  ;; Encode blackboard rows as one plain JSON array or bounded UTF-8-safe "#C:"/"#E:" chunk rows.
   (def- encode-notes-chunks ((rows (list dbt/DbRow))) -> (list str)
     (let ((raw (encode-notes-json-loop rows t (strbuf-push-byte! (strbuf-new 256) 91))))
-      (if (fx<= (len raw) (BRANCH-CHUNK-BYTES))
-        (list raw)
-        (slice-chunks-loop raw 0 (len raw) nil))))
+      (mext/slice-utf8-chunks raw (BRANCH-CHUNK-BYTES) (BRANCH-CHUNK-PAYLOAD))))
 
   ;; Decode a parsed JSON array of persisted note objects strictly back into DbRows + max PK seen.
   (def- (decode-notes-arr-strict v) ((arr (vec v)) (i i64) (n i64) (acc (list dbt/DbRow)) (max-pk i64))
@@ -488,52 +484,6 @@
       (if (and (car pr) (vecp (cdr pr)))
         (decode-notes-arr-strict (cdr pr) 0 (len (cdr pr)) nil 0)
         (res/Err "corrupt branch snapshot JSON in TBL-BRANCH-REVS"))))
-
-  ;; Encode branch fork ancestry map (child -> (parent . fork-lsn)) as compact JSON array.
-  (def- encode-ancestry-loop ((ks (list str)) (anc (map str (pair str i64))) (first bool) (sb !strbuf)) -> str
-    (if (null ks)
-      (strbuf-to-str (strbuf-push-byte! sb 93))
-      (let* ((ch (car ks))
-             (pr (get anc ch))
-             (pfx (if first "" ","))
-             (item (if (null pr)
-                     ""
-                     (cat pfx "{\"c\":" (js/json-quote-str ch)
-                       ",\"p\":" (js/json-quote-str (car pr))
-                       ",\"l\":" (str (cdr pr)) "}"))))
-        (encode-ancestry-loop (cdr ks) anc (if (fx= (len item) 0) first nil)
-          (if (fx= (len item) 0) sb (strbuf-push-str! sb item))))))
-
-  ;; Serialize ancestry map to JSON string.
-  (def- encode-ancestry-json ((anc (map str (pair str i64)))) -> str
-    (encode-ancestry-loop (map-keys anc) anc t (strbuf-push-byte! (strbuf-new 128) 91)))
-
-  ;; Strictly parse ancestry JSON array into (map child -> (parent . fork-lsn)); fails closed on corruption.
-  (def- (decode-ancestry-arr-strict v) ((arr (vec v)) (i i64) (n i64) (acc (map str (pair str i64))))
-      -> (res/Result (map str (pair str i64)) str)
-    (if (fx>= i n)
-      (res/Ok acc)
-      (let ((el (at arr i)))
-        (if (not (mapp el))
-          (res/Err "corrupt branch ancestry: expected JSON object entry")
-          (let ((ch (js/json-get-str el "c" ""))
-                (par (js/json-get-str el "p" ""))
-                (lsn (js/json-get-int el "l" -1)))
-            (cond
-              ((or (fx= (len ch) 0) (fx= (len par) 0) (fx< lsn 0) (equal ch par))
-               (res/Err "corrupt branch ancestry: malformed child/parent/lsn"))
-              ((has acc ch)
-               (res/Err (cat "corrupt branch ancestry: duplicate entry for " ch)))
-              (t (decode-ancestry-arr-strict arr (fx+ i 1) n (put acc ch (cons par lsn))))))))))
-
-  ;; Strictly decode persisted ancestry JSON string (fails closed on corrupt JSON).
-  (def- decode-ancestry-json-strict ((raw str)) -> (res/Result (map str (pair str i64)) str)
-    (if (fx= (len raw) 0)
-      (res/Ok (map))
-      (let ((pr (js/json-parse raw)))
-        (if (and (car pr) (vecp (cdr pr)))
-          (decode-ancestry-arr-strict (cdr pr) 0 (len (cdr pr)) (map))
-          (res/Err "corrupt branch ancestry JSON in TBL-BRANCH-META")))))
 
   ;; Reassemble consecutive "#C:"/"#E:" chunk rows from TBL-BRANCH-REVS with strict branch+LSN matching.
   (def- reassemble-revs-loop ((rows (list dbt/DbRow)) (cur-b str) (cur-lsn i64) (cur-ts i64) (cur-buf str)
@@ -574,34 +524,6 @@
                 (reassemble-revs-loop (cdr rows) "" -1 0 ""
                   (cons (vec bn lsn ts (car pr)) acc) mp2)))))))))
 
-  ;; Split list xs into two contiguous halves [0..n) and [n..len) for STABLE O(N log N) merge sort.
-  (def- (split-at-n a) ((xs (list a)) (n i64) (acc (list a))) -> (pair (list a) (list a))
-    (if (or (null xs) (fx<= n 0))
-      (cons (reverse acc) xs)
-      (split-at-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
-
-  ;; Memoized topological fork depth ("main" = 0, child = parent + 1) with cycle protection:
-  ;; computes every branch depth across arbitrary linear chains in O(B) total time.
-  (def- branch-depth-memo ((anc (map str (pair str i64))) (bn str)
-                           (seen (map str bool)) (memo (map str i64))) -> (pair i64 (map str i64))
-    (cond
-      ((has memo bn) (cons (get-or memo bn 0) memo))
-      ((get-or seen bn nil) (cons 0 memo))
-      (t
-       (let ((pr (get anc bn)))
-         (if (null pr)
-           (cons 0 (put memo bn 0))
-           (let* ((res (branch-depth-memo anc (car pr) (put seen bn t) memo))
-                  (d (fx+ 1 (car res))))
-             (cons d (put (cdr res) bn d))))))))
-
-  ;; Build a map of branch-name -> topological fork depth in O(B) total time via memoization.
-  (def- build-branch-depths ((ks (list str)) (anc (map str (pair str i64))) (acc (map str i64))) -> (map str i64)
-    (if (null ks)
-      acc
-      (let ((res (branch-depth-memo anc (car ks) (map) acc)))
-        (build-branch-depths (cdr ks) anc (cdr res)))))
-
   ;; Compare two revision tuples: ascending LSN first, then ascending topological branch depth (parent before child).
   (def- rev-le-p ((a (tuple str i64 i64 (list dbt/DbRow)))
                   (b (tuple str i64 i64 (list dbt/DbRow)))
@@ -632,7 +554,7 @@
     (let ((n (len revs)))
       (if (fx<= n 1)
         revs
-        (let ((hp (split-at-n revs (fx/ n 2) nil)))
+        (let ((hp (mext/split-at-n revs (fx/ n 2) nil)))
           (merge-sorted-revs (sort-revs-by-lsn (car hp) depths)
             (sort-revs-by-lsn (cdr hp) depths) depths nil)))))
 
@@ -768,11 +690,11 @@
                     (saved-lsn (if (null meta-opt) 1 (sch/branchmetarec-next-lsn meta-opt)))
                     (anc-res (if (null meta-opt)
                                (res/Ok (map))
-                               (decode-ancestry-json-strict (sch/branchmetarec-ancestry-json meta-opt)))))
+                               (mext/decode-ancestry-json-strict (sch/branchmetarec-ancestry-json meta-opt)))))
                (match anc-res
                  ((res/Err e) (res/Err e))
                  ((res/Ok anc)
-                  (let* ((depths (build-branch-depths (map-keys anc) anc (map)))
+                  (let* ((depths (mext/build-branch-depths (map-keys anc) anc (map)))
                          (revs0 (sort-revs-by-lsn raw-revs depths))
                          (mpr (migrate-legacy-fork-seeds (map-keys anc) anc depths revs0 nil))
                          (revs (car mpr))
@@ -877,7 +799,7 @@
                                (car nt-mm) (len brows) 0 pks wpks (at ls-tr 0) pmail
                                (car tp) (cdr tp) (car ev-mm) (cdr ev-mm) (at ls-tr 1)
                                (at ls-tr 2) (at ls-tr 3) 0 (sweep-wait-for (len (at ls-tr 0)))
-                               hm (at bres 0) (at bres 1) bb-bytes ladder nil)))))))))))))
+                               hm nil (at bres 0) (at bres 1) bb-bytes ladder nil)))))))))))))
 
   ;; Open an existing DB and fsync its parent directory so no starter acknowledges writes before the
   ;; published DB directory entry is durable on disk.
@@ -1076,15 +998,16 @@
     (let ((s2 (make-storestate db2 idx d2p p2d nt-lo nt-cnt tombs pks wpks lpks pmail act-t done-t
                 ev-lo ev-hi streaks (storestate-lock-epoch-floor s) (storestate-released-locks s)
                 (storestate-lock-prune-ticks s) (storestate-lock-sweep-wait s)
-                (storestate-hybrid-mem s) (storestate-branches s) (storestate-branch-ancestry s)
+                (storestate-hybrid-mem s) (storestate-dense-mem s) (storestate-branches s) (storestate-branch-ancestry s)
                 (storestate-board-bytes s) (storestate-ladder s) (storestate-closed s))))
       (if (stor/diskdb-fenced-p db2)
         (cons s2 (RespErr "database writer fenced; reopen required"))
         (cons s2 resp))))
 
-  ;; Rebuild StoreState updating hybrid-mem, branch-set, branch-ancestry, and running board-bytes cleanly.
-  (def- with-mem-ext-full ((pr (pair StoreState StoreResp)) (hm mext/HybridMem)
-                           (bs mext/BranchSet) (anc (map str (pair str i64))) (bbytes i64))
+  ;; Rebuild StoreState updating hybrid-mem, dense-mem, branch-set, branch-ancestry, and board-bytes.
+  (def- with-mem-ext-dense ((pr (pair StoreState StoreResp)) (hm mext/HybridMem)
+                            (dm (? mext/HybridMem)) (bs mext/BranchSet)
+                            (anc (map str (pair str i64))) (bbytes i64))
       -> (pair StoreState StoreResp)
     (let ((s (car pr)))
       (cons (make-storestate (storestate-db s) (storestate-fts-idx s) (storestate-doc-to-pk s)
@@ -1093,9 +1016,15 @@
               (storestate-lock-pks s) (storestate-pending-mail s) (storestate-active-tasks s)
               (storestate-done-tasks s) (storestate-oldest-ev-pk s) (storestate-newest-ev-pk s)
               (storestate-aimd-streaks s) (storestate-lock-epoch-floor s) (storestate-released-locks s)
-              (storestate-lock-prune-ticks s) (storestate-lock-sweep-wait s) hm bs anc bbytes
+              (storestate-lock-prune-ticks s) (storestate-lock-sweep-wait s) hm dm bs anc bbytes
               (storestate-ladder s) (storestate-closed s))
             (cdr pr))))
+
+  ;; Rebuild StoreState updating hybrid-mem, branch-set, branch-ancestry, and running board-bytes cleanly.
+  (def- with-mem-ext-full ((pr (pair StoreState StoreResp)) (hm mext/HybridMem)
+                           (bs mext/BranchSet) (anc (map str (pair str i64))) (bbytes i64))
+      -> (pair StoreState StoreResp)
+    (with-mem-ext-dense pr hm (storestate-dense-mem (car pr)) bs anc bbytes))
 
   ;; Rebuild StoreState updating hybrid-mem, branch-set, and running board-bytes cleanly.
   (def- with-mem-ext ((pr (pair StoreState StoreResp)) (hm mext/HybridMem)
@@ -1112,7 +1041,7 @@
               (storestate-lock-pks s) (storestate-pending-mail s) (storestate-active-tasks s)
               (storestate-done-tasks s) (storestate-oldest-ev-pk s) (storestate-newest-ev-pk s)
               (storestate-aimd-streaks s) ef rel ticks sw-wait
-              (storestate-hybrid-mem s) (storestate-branches s) (storestate-branch-ancestry s)
+              (storestate-hybrid-mem s) (storestate-dense-mem s) (storestate-branches s) (storestate-branch-ancestry s)
               (storestate-board-bytes s) (storestate-ladder s) (storestate-closed s))
             (cdr pr))))
 
@@ -1527,7 +1456,7 @@
                       (meta-rec (sch/make-branchmetarec 1 (mext/branchset-active (storestate-branches s))
                                   (get-or pks2 (sch/TBL-BLACKBOARD) (fx+ npk 1))
                                   (mext/branchset-next-lsn (storestate-branches s))
-                                  (encode-ancestry-json (storestate-branch-ancestry s)))))
+                                  (mext/encode-ancestry-json (storestate-branch-ancestry s)))))
                  (match (stor/disk-db-exec-txn-checked (storestate-db s)
                           (lambda ((tx st/DbTxn))
                             (match (st/db-txn-put tx (sch/TBL-BLACKBOARD) (sch/note->row note))
@@ -1793,30 +1722,60 @@
                (picked (pick-best-entry-loop s lad start (len lad) now-ms start -1)))
           (RespProvider (sch/providerentry-provider picked) (sch/providerentry-model picked))))))
 
+  ;; Batch-delete evicted note PKs in an optional dynamic-dimension dense vector index (at most one bulk rebuild).
+  (def- mark-dense-evictions ((dm mext/HybridMem) (evicted (list i64))) -> mext/HybridMem
+    (if (null evicted) dm (mext/hybrid-mark-deleted-batch dm evicted)))
+
+  ;; Insert optional external dense vector into dense-mem, returning (new-dense-mem . inserted-p).
+  (def- update-dense-mem-ex ((cur (? mext/HybridMem)) (npk i64) (evicted (list i64))
+                             (emb (? f32-vec))) -> (pair (? mext/HybridMem) bool)
+    (let* ((dm0 (if (null cur)
+                  (if (or (null emb) (fx<= (f32-vec-len emb) 0))
+                    nil
+                    (mext/hybrid-new-dim (f32-vec-len emb)))
+                  cur)))
+      (if (null dm0)
+        (cons nil nil)
+        (let ((ins (if (null emb)
+                     (cons dm0 nil)
+                     (match (mext/hybrid-insert-checked dm0 npk emb)
+                       ((res/Ok dm1) (cons dm1 t))
+                       ((res/Err _) (cons dm0 nil))))))
+          (cons (mark-dense-evictions (car ins) evicted) (cdr ins))))))
+
+  ;; Shared post-commit index updater keeping BM25 FTS, HybridMem, optional dense-mem, and board-bytes synced.
+  (def- finish-note-commit-vec ((s StoreState) (db2 stor/DiskDb) (note sch/NoteRec) (npk i64)
+                                (pr (tuple i64 i64 i64 (list i64))) (pks2 (map i64 i64))
+                                (pmail2 (map str (list i64))) (emb (? f32-vec)) (ack-dense bool))
+      -> (pair StoreState StoreResp)
+    (let* ((ntxt (note-search-text note))
+           (added (fts/fts-add-doc (storestate-fts-idx s) ntxt))
+           (doc-id (cdr added))
+           (d2p1 (put (storestate-doc-to-pk s) doc-id npk))
+           (p2d1 (put (storestate-pk-to-doc s) npk doc-id))
+           (ev (apply-fts-evictions (stor/diskdb-snap db2) (car added) d2p1 p2d1
+                 (at pr 3) (storestate-fts-tombstones s)))
+           (hm1 (mext/hybrid-insert (storestate-hybrid-mem s) npk ntxt))
+           (hm2 (apply-hybrid-evictions (stor/diskdb-snap db2) hm1 (at pr 3)))
+           (dm-pr (update-dense-mem-ex (storestate-dense-mem s) npk (at pr 3) emb))
+           (resp (if ack-dense (RespNoteDense note (cdr dm-pr)) (RespNote note))))
+      (with-mem-ext-dense
+        (finish-db-update s db2 (at ev 0) (at ev 1) (at ev 2) (at pr 0) (at pr 1) (at ev 3)
+          pks2 (storestate-worker-pks s) (storestate-lock-pks s) pmail2
+          (storestate-active-tasks s) (storestate-done-tasks s) (storestate-oldest-ev-pk s)
+          (storestate-newest-ev-pk s) (storestate-aimd-streaks s) resp)
+        hm2 (car dm-pr) (storestate-branches s) (storestate-branch-ancestry s) (at pr 2))))
+
   ;; Shared post-commit index updater keeping BM25 FTS, HybridMem SIMD vectors, and O(1) board-bytes synced.
   (def- finish-note-commit ((s StoreState) (db2 stor/DiskDb) (note sch/NoteRec) (npk i64)
                             (pr (tuple i64 i64 i64 (list i64))) (pks2 (map i64 i64))
                             (pmail2 (map str (list i64)))) -> (pair StoreState StoreResp)
-    (let* ((ntxt (note-search-text note))
-           (added (fts/fts-add-doc (storestate-fts-idx s) ntxt))
-           (doc-id (cdr added))
-           (d2p1 (if (fx>= doc-id 0) (put (storestate-doc-to-pk s) doc-id npk) (storestate-doc-to-pk s)))
-           (p2d1 (if (fx>= doc-id 0) (put (storestate-pk-to-doc s) npk doc-id) (storestate-pk-to-doc s)))
-           (ev (apply-fts-evictions (stor/diskdb-snap db2) (car added) d2p1 p2d1
-                 (at pr 3) (storestate-fts-tombstones s)))
-           (hm1 (mext/hybrid-insert (storestate-hybrid-mem s) npk ntxt))
-           (hm2 (apply-hybrid-evictions (stor/diskdb-snap db2) hm1 (at pr 3))))
-      (with-mem-ext
-        (finish-db-update s db2 (at ev 0) (at ev 1) (at ev 2) (at pr 0) (at pr 1) (at ev 3)
-          pks2 (storestate-worker-pks s) (storestate-lock-pks s) pmail2
-          (storestate-active-tasks s) (storestate-done-tasks s) (storestate-oldest-ev-pk s)
-          (storestate-newest-ev-pk s) (storestate-aimd-streaks s) (RespNote note))
-        hm2 (storestate-branches s) (at pr 2))))
+    (finish-note-commit-vec s db2 note npk pr pks2 pmail2 nil nil))
 
-  ;; Commit a bounded blackboard/compaction-spill note to WAL (O(1) running byte counter; auto-evicts
-  ;; oldest live notes on count or MAX-BOARD-BYTES limit so worker outputs never silently wedge).
-  (def- handle-put-note ((s StoreState) (ns str) (author str) (kind str) (kname str)
-                         (content str) (now-ms i64)) -> (pair StoreState StoreResp) (!fs !try)
+  ;; Commit a bounded blackboard/compaction-spill note to WAL with an optional dense embedding vector.
+  (def- handle-put-note-vec ((s StoreState) (ns str) (author str) (kind str) (kname str)
+                             (content str) (emb (? f32-vec)) (now-ms i64) (ack-dense bool))
+      -> (pair StoreState StoreResp) (!fs !try)
     (let* ((npk-pr (alloc-pk (storestate-next-pks s) (sch/TBL-BLACKBOARD)))
            (npk (car npk-pr))
            (pks2 (cdr npk-pr))
@@ -1831,7 +1790,7 @@
                (meta-rec (sch/make-branchmetarec 1 (mext/branchset-active (storestate-branches s))
                            (get-or pks2 (sch/TBL-BLACKBOARD) (fx+ npk 1))
                            (mext/branchset-next-lsn (storestate-branches s))
-                           (encode-ancestry-json (storestate-branch-ancestry s)))))
+                           (mext/encode-ancestry-json (storestate-branch-ancestry s)))))
           (match (stor/disk-db-exec-txn-checked (storestate-db s)
                    (lambda ((tx st/DbTxn))
                      (match (st/db-txn-put tx (sch/TBL-BLACKBOARD) (sch/note->row note))
@@ -1850,7 +1809,13 @@
                (storestate-done-tasks s) (storestate-oldest-ev-pk s) (storestate-newest-ev-pk s)
                (storestate-aimd-streaks s) (RespErr (dbt/db-err-msg e))))
             ((stor/DiskTxnOk db2 pr)
-             (finish-note-commit s db2 note npk pr pks2 (storestate-pending-mail s))))))))
+             (finish-note-commit-vec s db2 note npk pr pks2 (storestate-pending-mail s) emb ack-dense)))))))
+
+  ;; Commit a bounded blackboard/compaction-spill note to WAL (O(1) running byte counter; auto-evicts
+  ;; oldest live notes on count or MAX-BOARD-BYTES limit so worker outputs never silently wedge).
+  (def- handle-put-note ((s StoreState) (ns str) (author str) (kind str) (kname str)
+                         (content str) (now-ms i64)) -> (pair StoreState StoreResp) (!fs !try)
+    (handle-put-note-vec s ns author kind kname content nil now-ms nil))
 
   ;; Resolve hybrid (pk . rrf-score) pairs into RecallHit records from the current DbSnap.
   (def- resolve-pk-hits ((snap st/DbSnap) (pairs (list (pair i64 f64))) (acc (list sch/RecallHit)))
@@ -1872,17 +1837,103 @@
       (let ((pk (get d2p (car (car raw)))))
         (bm25-doc-pks d2p (cdr raw) (if (null pk) acc (cons pk acc))))))
 
-  ;; Execute hybrid BM25 + SIMD Cosine Vector RRF recall over blackboard notes (clamped to <= 100).
-  (def- handle-search-hybrid ((s StoreState) (query str) (k i64)) -> StoreResp
+  ;; Extract PK list from (pk . score) RRF pairs preserving rank order.
+  (def- rrf-pair-pks ((pairs (list (pair i64 f64))) (acc (list i64))) -> (list i64)
+    (if (null pairs)
+      (reverse acc)
+      (rrf-pair-pks (cdr pairs) (cons (car (car pairs)) acc))))
+
+  ;; Execute hybrid BM25 + SIMD Cosine Vector RRF recall blending external dense hits with complete local coverage.
+  (def- handle-search-hybrid-vec ((s StoreState) (query str) (qvec (? f32-vec)) (k i64)) -> StoreResp
     (if (fx= (len query) 0)
       (RespHits nil)
       (let* ((lim (cond ((fx<= k 0) 5) ((fx> k 100) 100) (t k)))
              (cand-k (let ((c (fx* lim 3))) (if (fx> c 200) 200 c)))
              (bm-raw (fts/fts-search-bm25 (storestate-fts-idx s) query cand-k))
              (bm-pks (bm25-doc-pks (storestate-doc-to-pk s) bm-raw nil))
-             (vec-hits (mext/hybrid-search-vec (storestate-hybrid-mem s) query cand-k))
+             (local-vec (mext/hybrid-search-vec (storestate-hybrid-mem s) query cand-k))
+             (dm (storestate-dense-mem s))
+             (dense-hits (if (and (not (null dm)) (not (null qvec))
+                                  (fx= (f32-vec-len qvec) (mext/hybrid-dim dm)))
+                           (mext/hybrid-search-vec-with dm qvec cand-k)
+                           nil))
+             (vec-hits (if (not (null dense-hits))
+                         (mext/hybrid-rrf-merge (rrf-pair-pks dense-hits nil) local-vec cand-k)
+                         local-vec))
              (fused (mext/hybrid-rrf-merge bm-pks vec-hits lim)))
         (RespHits (resolve-pk-hits (stor/diskdb-snap (storestate-db s)) fused nil)))))
+
+  ;; Collect PKs of blackboard rows whose namespace equals ns and key-name starts with key-prefix.
+  (def- collect-prefix-note-pks ((rows (list dbt/DbRow)) (ns str) (pref str) (acc (list i64)))
+      -> (list i64)
+    (if (null rows)
+      (reverse acc)
+      (let* ((nt (sch/row->note (car rows)))
+             (kn (sch/noterec-key-name nt))
+             (hit (and (equal (sch/noterec-ns nt) ns)
+                       (or (fx= (len pref) 0)
+                           (and (fx>= (len kn) (len pref))
+                                (string-eq-at kn 0 pref))))))
+        (collect-prefix-note-pks (cdr rows) ns pref
+          (if hit (cons (sch/noterec-pk nt) acc) acc)))))
+
+  ;; Atomically delete blackboard notes matching (ns, key-prefix) and synchronize FTS, local, and dense indices.
+  (def- handle-delete-notes-by-prefix ((s StoreState) (ns str) (pref str))
+      -> (pair StoreState StoreResp) (!fs !try)
+    (let* ((snap0 (stor/diskdb-snap (storestate-db s)))
+           (brows0 (st/db-snap-all-rows snap0 (sch/TBL-BLACKBOARD)))
+           (del-pks (collect-prefix-note-pks brows0 ns pref nil)))
+      (if (null del-pks)
+        (cons s (RespCount 0))
+        (match (stor/disk-db-exec-txn-checked (storestate-db s)
+                 (lambda ((tx st/DbTxn))
+                   (match (del-pks-txn tx (sch/TBL-BLACKBOARD) del-pks)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok tx1) (res/Ok (cons tx1 t))))))
+          ((stor/DiskTxnErr db2 e)
+           (finish-non-note s db2 (storestate-next-pks s) (storestate-worker-pks s)
+             (storestate-lock-pks s) (storestate-pending-mail s) (storestate-active-tasks s)
+             (storestate-done-tasks s) (storestate-oldest-ev-pk s) (storestate-newest-ev-pk s)
+             (storestate-aimd-streaks s) (RespErr (dbt/db-err-msg e))))
+          ((stor/DiskTxnOk db2 _)
+           (let* ((snap2 (stor/diskdb-snap db2))
+                  (brows2 (st/db-snap-all-rows snap2 (sch/TBL-BLACKBOARD)))
+                  (nt-mm (min-max-pk brows2 0 0))
+                  (bb-bytes (sum-board-bytes brows2 0))
+                  (ev (apply-fts-evictions snap2 (storestate-fts-idx s)
+                        (storestate-doc-to-pk s) (storestate-pk-to-doc s)
+                        del-pks (storestate-fts-tombstones s)))
+                  (hm2 (apply-hybrid-evictions snap2 (storestate-hybrid-mem s) del-pks))
+                  (dm0 (storestate-dense-mem s))
+                  (dm2 (if (null dm0) nil (mark-dense-evictions dm0 del-pks))))
+             (with-mem-ext-dense
+               (finish-db-update s db2 (at ev 0) (at ev 1) (at ev 2)
+                 (car nt-mm) (len brows2) (at ev 3) (storestate-next-pks s) (storestate-worker-pks s)
+                 (storestate-lock-pks s) (storestate-pending-mail s)
+                 (storestate-active-tasks s) (storestate-done-tasks s)
+                 (storestate-oldest-ev-pk s) (storestate-newest-ev-pk s)
+                 (storestate-aimd-streaks s) (RespCount (len del-pks)))
+               hm2 dm2 (storestate-branches s) (storestate-branch-ancestry s) bb-bytes)))))))
+
+  ;; True when every PK in pks is present in dense-mem live-pks.
+  (def- all-pks-in-dense-p ((pks (list i64)) (live (map i64 bool))) -> bool
+    (cond
+      ((null pks) t)
+      ((not (has live (car pks))) nil)
+      (t (all-pks-in-dense-p (cdr pks) live))))
+
+  ;; True iff dense-mem exists, exact expected-chunks (>0) notes match (ns, pref), and ALL have live dense vecs.
+  (def- handle-dense-has-prefix ((s StoreState) (ns str) (pref str) (expected-chunks i64)) -> bool
+    (let ((dm (storestate-dense-mem s)))
+      (if (or (null dm) (fx<= expected-chunks 0))
+        nil
+        (let* ((brows (st/db-snap-all-rows (stor/diskdb-snap (storestate-db s)) (sch/TBL-BLACKBOARD)))
+               (pks (collect-prefix-note-pks brows ns pref nil)))
+          (and (fx= (len pks) expected-chunks) (all-pks-in-dense-p pks (mext/hybridmem-live-pks dm)))))))
+
+  ;; Execute hybrid BM25 + SIMD Cosine Vector RRF recall over blackboard notes (clamped to <= 100).
+  (def- handle-search-hybrid ((s StoreState) (query str) (k i64)) -> StoreResp
+    (handle-search-hybrid-vec s query nil k))
 
   ;; Delete rows by PK from table tid inside tx.
   (def- del-pks-txn ((tx st/DbTxn) (tid i64) (pks (list i64))) -> (res/Result st/DbTxn dbt/DbErr)
@@ -1984,7 +2035,7 @@
     (let ((n (len xs)))
       (if (fx<= n 1)
         xs
-        (let ((hp (split-at-n xs (fx/ n 2) nil)))
+        (let ((hp (mext/split-at-n xs (fx/ n 2) nil)))
           (merge-lsns-uniq (sort-i64-asc (car hp)) (sort-i64-asc (cdr hp)) nil)))))
 
   ;; Collect ancestor retained LSNs strictly from post-own using a visited set (no arbitrary 64 cap).
@@ -2169,7 +2220,7 @@
                        (fx+ (cdr nt-mm) 1)
                        cur-npk))
            (pks2 (put pks1 (sch/TBL-BLACKBOARD) next-npk))
-           (anc-json (encode-ancestry-json anc2))
+           (anc-json (mext/encode-ancestry-json anc2))
            (meta-rec (sch/make-branchmetarec 1 (mext/branchset-active bs3) next-npk
                        (mext/branchset-next-lsn bs3) anc-json))
            (target-bytes (if replace-bb (sum-board-bytes target-rows 0) (storestate-board-bytes s)))
@@ -2208,21 +2259,51 @@
           ((stor/DiskTxnOk db2 _)
            (if replace-bb
              (let* ((rebuilt (rebuild-fts-linear target-rows))
-                    (hm2 (rebuild-hybrid-linear target-rows (mext/hybrid-new))))
-               (with-mem-ext-full
+                    (hm2 (rebuild-hybrid-linear target-rows (mext/hybrid-new)))
+                    (dm2 (sync-dense-after-swap (storestate-dense-mem s) cur-bb target-rows)))
+               (with-mem-ext-dense
                  (finish-db-update s db2 (at rebuilt 0) (at rebuilt 1) (at rebuilt 2)
                    (car nt-mm) (len target-rows) 0 pks2 (storestate-worker-pks s)
                    (storestate-lock-pks s) (storestate-pending-mail s)
                    (storestate-active-tasks s) (storestate-done-tasks s)
                    (storestate-oldest-ev-pk s) (storestate-newest-ev-pk s)
                    (storestate-aimd-streaks s) resp)
-                 hm2 bs3 anc2 target-bytes))
+                 hm2 dm2 bs3 anc2 target-bytes))
              (with-mem-ext-full
                (finish-non-note s db2 pks2 (storestate-worker-pks s) (storestate-lock-pks s)
                  (storestate-pending-mail s) (storestate-active-tasks s)
                  (storestate-done-tasks s) (storestate-oldest-ev-pk s)
                  (storestate-newest-ev-pk s) (storestate-aimd-streaks s) resp)
                (storestate-hybrid-mem s) bs3 anc2 (storestate-board-bytes s))))))))
+
+  ;; Build map pk -> note-search-text for rows so branch swaps preserve unchanged dense vectors.
+  (def- bb-row-text-map ((rows (list dbt/DbRow)) (acc (map i64 str))) -> (map i64 str)
+    (if (null rows)
+      acc
+      (let ((nt (sch/row->note (car rows))))
+        (bb-row-text-map (cdr rows) (put acc (sch/noterec-pk nt) (note-search-text nt))))))
+
+  ;; Collect dense-mem PKs whose row was deleted or modified during a blackboard replacement.
+  (def- collect-stale-dense-pks ((pks (list i64)) (old-m (map i64 str)) (new-m (map i64 str))
+                                 (acc (list i64))) -> (list i64)
+    (if (null pks)
+      acc
+      (let* ((pk (car pks))
+             (ot (get old-m pk))
+             (nt (get new-m pk))
+             (kept (and (not (null ot)) (not (null nt)) (equal ot nt))))
+        (collect-stale-dense-pks (cdr pks) old-m new-m (if kept acc (cons pk acc))))))
+
+  ;; Retain unchanged dense vectors across branch merges while evicting deleted/modified PKs.
+  (def- sync-dense-after-swap ((dm (? mext/HybridMem)) (old-rows (list dbt/DbRow))
+                               (new-rows (list dbt/DbRow))) -> (? mext/HybridMem)
+    (if (null dm)
+      nil
+      (let* ((old-m (bb-row-text-map old-rows (map)))
+             (new-m (bb-row-text-map new-rows (map)))
+             (stale (collect-stale-dense-pks (map-keys (mext/hybridmem-live-pks dm)) old-m new-m nil))
+             (dm2 (mark-dense-evictions dm stale)))
+        (if (fx= (mext/hybrid-live-count dm2) 0) nil dm2))))
 
   ;; Stage an in-memory auto-checkpoint of the active branch iff live blackboard differs from its head.
   ;; Returns (Ok (next-bs . pending-rev-list)) or (Err msg) without mutating disk yet.
@@ -2349,6 +2430,219 @@
                               (revs2 (append auto-revs (list (vec target-n mlsn now-ms mrows)))))
                          (commit-branch-txn s revs2 t mrows bs2
                            (storestate-branch-ancestry s) (RespMerge t 0 mlsn))))))))))))))))
+
+  ;; Fork new-name from parent WITHOUT switching active-branch (for concurrent branch-per-subagent actors).
+  (def- handle-branch-fork-detached ((s StoreState) (raw-parent str) (new-name str))
+      -> (pair StoreState StoreResp) (!fs !try)
+    (let* ((bs0 (storestate-branches s))
+           (act (mext/branchset-active bs0))
+           (parent (if (fx= (len raw-parent) 0) act raw-parent)))
+      (cond
+        ((fx= (len new-name) 0) (cons s (RespErr "branch name cannot be empty")))
+        ((not (null (mext/branchset-get-head bs0 new-name)))
+         (cons s (RespErr (cat "branch already exists: " new-name))))
+        ((null (mext/branchset-get-head bs0 parent))
+         (cons s (RespErr (cat "unknown parent branch: " parent))))
+        (t
+         (match (stage-active-auto-ckpt s 0)
+           ((res/Err e) (cons s (RespErr e)))
+           ((res/Ok ck-pr)
+            (let ((bs1 (car ck-pr))
+                  (auto-revs (cdr ck-pr)))
+              (match (mext/branchset-fork bs1 parent new-name)
+                ((res/Err e) (cons s (RespErr e)))
+                ((res/Ok bs2-raw)
+                 (let* ((bs2 (mext/branchset-set-active bs2-raw act))
+                        (head-snap (mext/branchset-get-head bs2 new-name))
+                        (rows (if (null head-snap) nil (st/db-snap-all-rows head-snap (sch/TBL-BLACKBOARD))))
+                        (head-lsn (if (null head-snap) 0 (st/dbsnap-lsn head-snap)))
+                        (anc2 (put (storestate-branch-ancestry s) new-name (cons parent head-lsn)))
+                        (existing-par (branch-rev-lsns
+                                        (st/db-snap-all-rows (stor/diskdb-snap (storestate-db s)) (sch/TBL-BRANCH-REVS))
+                                        parent (map) nil))
+                        (par-in-auto (and (not (null auto-revs)) (equal (at (car auto-revs) 0) parent)
+                                          (fx= (at (car auto-revs) 1) head-lsn)))
+                        (par-seed (if (and (null existing-par) (not par-in-auto))
+                                    (list (vec parent head-lsn 0 rows))
+                                    nil))
+                        (revs2 (append (append auto-revs par-seed) (list (vec new-name head-lsn 0 rows)))))
+                   (commit-branch-txn s revs2 nil nil bs2 anc2 (RespBranchLsn head-lsn))))))))))))
+
+  ;; Append one note directly onto an isolated copy-on-write branch snapshot without changing active-branch.
+  (def- handle-branch-write-note ((s StoreState) (branch str) (ns str) (author str) (kind str)
+                                  (kname str) (content str) (now-ms i64)) -> (pair StoreState StoreResp) (!fs !try)
+    (let* ((bs0 (storestate-branches s))
+           (act (mext/branchset-active bs0)))
+      (if (or (fx= (len branch) 0) (equal branch act))
+        (handle-put-note s ns author kind kname content now-ms)
+        (let ((head-snap (mext/branchset-get-head bs0 branch)))
+          (if (null head-snap)
+            (cons s (RespErr (cat "unknown branch: " branch)))
+            (let* ((npk-pr (alloc-pk (storestate-next-pks s) (sch/TBL-BLACKBOARD)))
+                   (npk (car npk-pr))
+                   (pks1 (cdr npk-pr))
+                   (note (sch/make-noterec npk ns author kind kname content now-ms))
+                   (nb (note-byte-size note)))
+              (if (fx> nb (MAX-NOTE-BYTES))
+                (cons s (RespErr (cat "note exceeds maximum encoded size (" (str (MAX-NOTE-BYTES)) " bytes)")))
+                (let* ((old-rows (st/db-snap-all-rows head-snap (sch/TBL-BLACKBOARD)))
+                       (rows2 (append old-rows (list (sch/note->row note)))))
+                  (cond
+                    ((fx> (len rows2) (MAX-NOTES))
+                     (cons s (RespErr (cat "branch blackboard exceeds MAX-NOTES (" (str (MAX-NOTES)) ")"))))
+                    ((fx> (sum-board-bytes rows2 0) (MAX-BOARD-BYTES))
+                     (cons s (RespErr (cat "branch blackboard exceeds byte budget (" (str (MAX-BOARD-BYTES)) ")"))))
+                    (t
+                     (let ((snap2 (make-blackboard-snap rows2)))
+                       (match (mext/branchset-checkpoint bs0 branch snap2 now-ms)
+                         ((res/Err e) (cons s (RespErr e)))
+                         ((res/Ok cpr)
+                          (let* ((bs1 (mext/branchset-set-active (car cpr) act))
+                                 (new-lsn (cdr cpr))
+                                 (s-pk (make-storestate (storestate-db s) (storestate-fts-idx s)
+                                         (storestate-doc-to-pk s) (storestate-pk-to-doc s)
+                                         (storestate-oldest-note-pk s) (storestate-note-count s)
+                                         (storestate-fts-tombstones s) pks1 (storestate-worker-pks s)
+                                         (storestate-lock-pks s) (storestate-pending-mail s)
+                                         (storestate-active-tasks s) (storestate-done-tasks s)
+                                         (storestate-oldest-ev-pk s) (storestate-newest-ev-pk s)
+                                         (storestate-aimd-streaks s) (storestate-lock-epoch-floor s)
+                                         (storestate-released-locks s) (storestate-lock-prune-ticks s)
+                                         (storestate-lock-sweep-wait s) (storestate-hybrid-mem s)
+                                         (storestate-dense-mem s)
+                                         (storestate-branches s) (storestate-branch-ancestry s)
+                                         (storestate-board-bytes s) (storestate-ladder s) (storestate-closed s))))
+                            (commit-branch-txn s-pk (list (vec branch new-lsn now-ms rows2)) nil nil
+                              bs1 (storestate-branch-ancestry s) (RespNote note))))))))))))))))
+
+  ;; Commit a clean 3-way merged DbSnap onto target-branch while keeping active-branch untouched.
+  (def- commit-merged-fork-snap ((s StoreState) (bs1 mext/BranchSet)
+                                 (auto-revs (list (tuple str i64 i64 (list dbt/DbRow))))
+                                 (act str) (target str) (snap st/DbSnap) (now-ms i64))
+      -> (pair StoreState StoreResp) (!fs !try)
+    (let ((mrows (st/db-snap-all-rows snap (sch/TBL-BLACKBOARD))))
+      (cond
+        ((fx> (len mrows) (MAX-NOTES))
+         (cons s (RespErr (cat "merged blackboard exceeds MAX-NOTES (" (str (MAX-NOTES)) ")"))))
+        ((fx> (sum-board-bytes mrows 0) (MAX-BOARD-BYTES))
+         (cons s (RespErr (cat "merged blackboard exceeds byte budget (" (str (MAX-BOARD-BYTES)) ")"))))
+        (t
+         (match (mext/branchset-checkpoint bs1 target snap now-ms)
+           ((res/Err e) (cons s (RespErr e)))
+           ((res/Ok cpr)
+            (let* ((bs2 (mext/branchset-set-active (car cpr) act))
+                   (mlsn (cdr cpr))
+                   (revs2 (append auto-revs (list (vec target mlsn now-ms mrows))))
+                   (swap-live (equal target act)))
+              (commit-branch-txn s revs2 swap-live mrows bs2
+                (storestate-branch-ancestry s) (RespMerge t 0 mlsn)))))))))
+
+  ;; True 3-way merge of a forked subagent branch back into its recorded parent branch using exact fork LSN.
+  ;; Fails closed on missing ancestry, parent mismatch, or missing exact fork revision (never switches active branch).
+  (def- handle-branch-merge-fork ((s StoreState) (sub-b str) (raw-target str) (now-ms i64))
+      -> (pair StoreState StoreResp) (!fs !try)
+    (let* ((bs0 (storestate-branches s))
+           (act (mext/branchset-active bs0))
+           (target (if (fx= (len raw-target) 0) act raw-target))
+           (anc-entry (get (storestate-branch-ancestry s) sub-b)))
+      (cond
+        ((null (mext/branchset-get-head bs0 sub-b))
+         (cons s (RespErr (cat "unknown subagent branch: " sub-b))))
+        ((null (mext/branchset-get-head bs0 target))
+         (cons s (RespErr (cat "unknown target branch: " target))))
+        ((null anc-entry)
+         (cons s (RespErr (cat "missing fork ancestry for branch: " sub-b))))
+        ((not (equal (car anc-entry) target))
+         (cons s (RespErr (cat "merge target '" target "' does not match recorded parent '" (car anc-entry) "'"))))
+        (t
+         (match (stage-active-auto-ckpt s now-ms)
+           ((res/Err e) (cons s (RespErr e)))
+           ((res/Ok ck-pr)
+            (let* ((bs1 (car ck-pr))
+                   (auto-revs (cdr ck-pr))
+                   (par-name (car anc-entry))
+                   (fork-lsn (cdr anc-entry))
+                   (sours (mext/branchset-get-head bs1 target))
+                   (stheirs (mext/branchset-get-head bs1 sub-b)))
+              (if (or (null sours) (null stheirs))
+                (cons s (RespErr "missing branch head during fork merge"))
+                (match (mext/branchset-exact-rev bs1 par-name fork-lsn)
+                  ((res/Err e) (cons s (RespErr e)))
+                  ((res/Ok sbase)
+                   (match (br/branch-merge sbase sours stheirs)
+                     ((res/Err e) (cons s (RespErr (dbt/db-err-msg e))))
+                     ((res/Ok out)
+                      (match out
+                        ((br/Conflicted cs) (cons s (RespMerge nil (len cs) 0)))
+                        ((br/Merged snap)
+                         (commit-merged-fork-snap s bs1 auto-revs act target snap now-ms)))))))))))))))
+
+  ;; Check whether any branch in anc-ks lists target as its parent.
+  (def- has-child-branch-p ((anc-ks (list str)) (anc (map str (pair str i64))) (target str)) -> bool
+    (if (null anc-ks)
+      nil
+      (let ((p (get anc (car anc-ks))))
+        (if (and (not (null p)) (equal (car p) target))
+          t
+          (has-child-branch-p (cdr anc-ks) anc target)))))
+
+  ;; Collect all TBL-BRANCH-REVS PKs belonging to branch target.
+  (def- branch-rev-pks ((rows (list dbt/DbRow)) (target str) (acc (list i64))) -> (list i64)
+    (if (null rows)
+      acc
+      (let ((rv (sch/row->branchrev (car rows))))
+        (branch-rev-pks (cdr rows) target
+          (if (equal (sch/branchrevrec-branch-name rv) target)
+            (cons (sch/branchrevrec-pk rv) acc)
+            acc)))))
+
+  ;; Drop an inactive leaf branch (e.g., rolling back an aborted/crashed subagent branch) atomically.
+  (def- handle-branch-drop ((s StoreState) (name str)) -> (pair StoreState StoreResp) (!fs !try)
+    (let* ((bs0 (storestate-branches s))
+           (act (mext/branchset-active bs0))
+           (anc0 (storestate-branch-ancestry s)))
+      (cond
+        ((or (equal name "main") (equal name act))
+         (cons s (RespErr (cat "cannot drop active or main branch: " name))))
+        ((null (mext/branchset-get-head bs0 name))
+         (cons s (RespErr (cat "unknown branch: " name))))
+        ((has-child-branch-p (map-keys anc0) anc0 name)
+         (cons s (RespErr (cat "cannot drop branch with forked children: " name))))
+        (t
+         (let* ((snap0 (stor/diskdb-snap (storestate-db s)))
+                (del-pks (branch-rev-pks (st/db-snap-all-rows snap0 (sch/TBL-BRANCH-REVS)) name nil))
+                (bs2 (mext/make-branchset act (del (mext/branchset-branches bs0) name) (mext/branchset-next-lsn bs0)))
+                (anc2 (del anc0 name))
+                (meta-rec (sch/make-branchmetarec 1 act (get-or (storestate-next-pks s) (sch/TBL-BLACKBOARD) 1)
+                            (mext/branchset-next-lsn bs2) (mext/encode-ancestry-json anc2))))
+           (match (stor/disk-db-exec-txn-checked (storestate-db s)
+                    (lambda ((tx st/DbTxn))
+                      (match (del-pks-txn tx (sch/TBL-BRANCH-REVS) del-pks)
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok tx1)
+                         (match (st/db-txn-put tx1 (sch/TBL-BRANCH-META) (sch/branchmeta->row meta-rec))
+                           ((res/Err e) (res/Err e))
+                           ((res/Ok tx2) (res/Ok (cons tx2 t))))))))
+             ((stor/DiskTxnErr db2 e)
+              (finish-non-note s db2 (storestate-next-pks s) (storestate-worker-pks s)
+                (storestate-lock-pks s) (storestate-pending-mail s) (storestate-active-tasks s)
+                (storestate-done-tasks s) (storestate-oldest-ev-pk s) (storestate-newest-ev-pk s)
+                (storestate-aimd-streaks s) (RespErr (dbt/db-err-msg e))))
+             ((stor/DiskTxnOk db2 _)
+              (with-mem-ext-full
+                (finish-non-note s db2 (storestate-next-pks s) (storestate-worker-pks s)
+                  (storestate-lock-pks s) (storestate-pending-mail s) (storestate-active-tasks s)
+                  (storestate-done-tasks s) (storestate-oldest-ev-pk s) (storestate-newest-ev-pk s)
+                  (storestate-aimd-streaks s) (RespOk t))
+                (storestate-hybrid-mem s) bs2 anc2 (storestate-board-bytes s)))))))))
+
+  ;; Filter live blackboard rows by namespace ns into NoteRec records.
+  (def- list-notes-by-ns-loop ((rows (list dbt/DbRow)) (ns str) (acc (list sch/NoteRec))) -> (list sch/NoteRec)
+    (if (null rows)
+      (reverse acc)
+      (let ((nt (sch/row->note (car rows))))
+        (list-notes-by-ns-loop (cdr rows) ns
+          (if (or (fx= (len ns) 0) (equal (sch/noterec-ns nt) ns)) (cons nt acc) acc)))))
 
   ;; Time-travel rewind: saves dirty active branch first (never destroying uncheckpointed notes),
   ;; restores historical snapshot at target-lsn, and persists meta.active in ONE atomic WAL txn.
@@ -2606,24 +2900,47 @@
         ((ReqPickProvider pref-p pref-m now-ms) (cons s (handle-pick-provider s pref-p pref-m now-ms)))
         ((ReqPutNote ns author kind kname content now-ms)
          (handle-put-note s ns author kind kname content now-ms))
+        ((ReqPutNoteWithVec ns author kind kname content emb now-ms)
+         (handle-put-note-vec s ns author kind kname content emb now-ms t))
+        ((ReqDeleteNotesByPrefix ns pref)
+         (handle-delete-notes-by-prefix s ns pref))
+        ((ReqDenseCount)
+         (let ((dm (storestate-dense-mem s)))
+           (cons s (RespCount (if (null dm) 0 (mext/hybrid-live-count dm))))))
+        ((ReqDenseHasPrefix ns pref exp-n)
+         (cons s (RespOk (handle-dense-has-prefix s ns pref exp-n))))
         ((ReqSearchNotes query k)
          (let* ((lim (cond ((fx<= k 0) 5) ((fx> k 100) 100) (t k)))
                 (raw (fts/fts-search-bm25 (storestate-fts-idx s) query lim))
                 (hits (resolve-hits (stor/diskdb-snap (storestate-db s)) (storestate-doc-to-pk s) raw nil)))
            (cons s (RespHits hits))))
         ((ReqSearchHybrid query k) (cons s (handle-search-hybrid s query k)))
+        ((ReqSearchHybridWithVec query qvec k) (cons s (handle-search-hybrid-vec s query qvec k)))
+        ((ReqListNotesByNs ns)
+         (cons s (RespNotes (list-notes-by-ns-loop
+                   (st/db-snap-all-rows (stor/diskdb-snap (storestate-db s)) (sch/TBL-BLACKBOARD))
+                   ns nil))))
         ((ReqBranchCheckpoint name now-ms) (handle-branch-checkpoint s name now-ms))
         ((ReqBranchFork parent new-name) (handle-branch-fork s parent new-name))
+        ((ReqBranchForkDetached parent new-name) (handle-branch-fork-detached s parent new-name))
+        ((ReqBranchWriteNote br ns author kind kname content now-ms)
+         (handle-branch-write-note s br ns author kind kname content now-ms))
         ((ReqBranchSwitch name now-ms) (handle-branch-switch s name now-ms))
         ((ReqBranchList)
          (cons s (RespBranches (mext/branchset-list (storestate-branches s)))))
+        ((ReqBranchActive)
+         (cons s (RespBranchActive (mext/branchset-active (storestate-branches s)))))
         ((ReqBranchDiff name-a name-b)
          (match (mext/branchset-diff (storestate-branches s) name-a name-b)
            ((res/Err e) (cons s (RespErr e)))
            ((res/Ok df) (cons s (RespDiff df)))))
         ((ReqBranchMerge base-n ours-n theirs-n target-n now-ms)
          (handle-branch-merge s base-n ours-n theirs-n target-n now-ms))
+        ((ReqBranchMergeFork sub-b target-n now-ms)
+         (handle-branch-merge-fork s sub-b target-n now-ms))
         ((ReqBranchRewind name target-lsn) (handle-branch-rewind s name target-lsn))
+        ((ReqBranchDrop name) (handle-branch-drop s name))
+        ((ReqBranchAncestry) (cons s (RespAncestry (mext/encode-ancestry-json (storestate-branch-ancestry s)))))
         ((ReqReconcileBoot now-ms) (handle-reconcile-boot s now-ms))
         ((ReqCheckpoint) (handle-checkpoint s))
         ((ReqStats now-ms) (cons s (RespStats (compute-stats s now-ms))))
@@ -2642,6 +2959,7 @@
                  (storestate-aimd-streaks s) (storestate-lock-epoch-floor s)
                  (storestate-released-locks s) (storestate-lock-prune-ticks s)
                  (storestate-lock-sweep-wait s) (storestate-hybrid-mem s)
+                 (storestate-dense-mem s)
                  (storestate-branches s) (storestate-branch-ancestry s)
                  (storestate-board-bytes s) (storestate-ladder s) t)
                (RespOk t))))))
@@ -2660,10 +2978,10 @@
       ((res/Err msg) (res/Err msg))
       ((res/Ok st0) (res/Ok (gen/gen-start st0 store-handle-call store-handle-cast)))))
 
-  ;; Execute a synchronous typed call against the Store actor with timeout-ms.
+  ;; Execute a synchronous typed call against the Store actor (distinct RespTimeout on timeout/exit).
   (def store-call ((srv StorePid) (req StoreReq) (timeout-ms i64)) -> StoreResp (!io !actors)
     (let ((ans (gen/gen-call srv req timeout-ms)))
-      (if (null ans) (RespErr "store call timeout or exited") ans)))
+      (if (null ans) (RespTimeout "store call timeout or exited") ans)))
 
   ;; Cleanly close the AlienDB handle and stop the Store actor.
   (def store-stop ((srv StorePid)) -> bool (!io !actors)

@@ -13,9 +13,18 @@
     default-tool-policy open-anchored-tool-policy close-tool-policy
     core-tool-specs subagent-tool-specs all-builtin-tool-specs
     build-clean-env-argv build-clean-env-argv-ex kill-pgrp!
-    resolve-safe-path
+    resolve-safe-path read-raw-file-bounded
     tool-read tool-write tool-edit tool-bash tool-bash-ex tool-grep tool-find
     execute-core-tool execute-core-tool-ex
+    tool-read-only-p
+    ToolBatchCall make-toolbatchcall toolbatchcall-p
+    toolbatchcall-call-id toolbatchcall-name toolbatchcall-args-json
+    ToolBatchResult make-toolbatchresult toolbatchresult-p
+    toolbatchresult-call-id toolbatchresult-name toolbatchresult-ok toolbatchresult-output
+    execute-tool-batch
+    format-inline-diff
+    CodeFileEntry make-codefileentry codefileentry-p codefileentry-rel-path codefileentry-content
+    scan-workspace-code-files scan-workspace-code-files-ex
     extract-json-str-arg extract-json-int-arg extract-json-bool-arg
     require-json-str-arg validate-json-object-str)
 
@@ -23,6 +32,7 @@
   (import sh :as sh)
   (import json :as json)
   (import acr_supervisor :as sup)
+  (import acr_ref :as aref)
 
   ;; ================================================================
   ;; Data Types & Policy
@@ -353,9 +363,9 @@
       t
       (let ((_ (xa-try (lambda () -> i64 (fd-close fd))))) t)))
 
-  ;; Open workspace root directory pinned ONCE as an O_DIRECTORY fd (flags 512) and verify S_ISDIR.
+  ;; Open workspace root directory pinned ONCE as an O_DIRECTORY|O_NOFOLLOW fd (flags 576) and verify S_ISDIR.
   (def- open-ws-root-fd ((path str)) -> (res/Result i64 str) (!fs !fs-ro !try)
-    (let ((r (xa-try (lambda () -> i64 (fd-open path 512 0)))))
+    (let ((r (xa-try (lambda () -> i64 (fd-open path 576 0)))))
       (if (or (not (eq (at r 0) 'ok)) (fx< (at r 1) 0))
         (res/Err (cat "failed to open workspace directory: " path))
         (let* ((fd (at r 1))
@@ -383,11 +393,20 @@
       ((res/Ok v) v)
       ((res/Err _) -22)))
 
-  ;; Safely read directory entries from pinned dirfd via fd-readdir, returning nil on failure.
-  (def- safe-fd-readdir ((dfd i64)) -> (list str) (!fs-ro !try)
-    (match (res/from-try (xa-try (lambda () -> (or i64 (list str)) (fd-readdir dfd))))
-      ((res/Ok v) (if (numberp v) nil v))
-      ((res/Err _) nil)))
+  ;; Safely read directory entries via a fresh openat("."), returning (entries . ok-p).
+  (def- safe-fd-readdir-ex ((dfd i64)) -> (pair (list str) bool) (!fs !fs-ro !try)
+    (let ((fresh (safe-openat dfd "." 576 0)))
+      (if (fx< fresh 0)
+        (cons nil nil)
+        (let* ((res0 (match (res/from-try (xa-try (lambda () -> (or i64 (list str)) (fd-readdir fresh))))
+                       ((res/Ok v) (if (numberp v) (cons nil nil) (cons v t)))
+                       ((res/Err _) (cons nil nil))))
+               (_cl (close-fd-quiet fresh)))
+          res0))))
+
+  ;; Safely read directory entries via a fresh openat(".") so concurrent actors never share dir offsets.
+  (def- safe-fd-readdir ((dfd i64)) -> (list str) (!fs !fs-ro !try)
+    (car (safe-fd-readdir-ex dfd)))
 
   ;; Walk directory segments from pinned dirfd using O_DIRECTORY|O_NOFOLLOW (576), optionally
   ;; creating missing directories with mode 0700 (448); keeps caller-owned root fd open when keep-first=t.
@@ -1345,12 +1364,65 @@
        (glob-eps-loop pat pn (fx+ pi 1) (put row (fx+ pi 1) t)))
       (t (glob-eps-loop pat pn (fx+ pi 1) row))))
 
-  ;; Advance one character c = s[si] across reachable pattern states in O(P) time, separating
-  ;; "**/" zero-segment start (pi) from mid-segment scan (pi+1, returning to pi only on '/').
+  ;; Helper scanning for closing ']' from j inside a bracket class (respecting '\x' escapes).
+  (def- glob-scan-class-close ((pat str) (pn i64) (j i64)) -> i64
+    (cond
+      ((fx>= j pn) -1)
+      ((and (fx= (byte pat j) 92) (fx< (fx+ j 1) pn)) (glob-scan-class-close pat pn (fx+ j 2)))
+      ((fx= (byte pat j) 93) j)
+      (t (glob-scan-class-close pat pn (fx+ j 1)))))
+
+  ;; Scan for the closing ']' of a bracket expression starting at pat[open-i] = '[' (returns -1 if unclosed).
+  (def- glob-find-class-end ((pat str) (pn i64) (open-i i64)) -> i64
+    (let* ((i0 (fx+ open-i 1))
+           (i1 (if (and (fx< i0 pn) (or (fx= (byte pat i0) 33) (fx= (byte pat i0) 94))) (fx+ i0 1) i0))
+           (i2 (if (and (fx< i1 pn) (fx= (byte pat i1) 93)) (fx+ i1 1) i1)))
+      (glob-scan-class-close pat pn i2)))
+
+  ;; Evaluate character membership inside pat[i..close-i) (supporting ranges a-z and backslash escapes).
+  (def- glob-class-body-match ((pat str) (i i64) (close-i i64) (c i64)) -> bool
+    (if (fx>= i close-i)
+      nil
+      (let* ((esc (and (fx= (byte pat i) 92) (fx< (fx+ i 1) close-i)))
+             (lo (if esc (byte pat (fx+ i 1)) (byte pat i)))
+             (nxt (if esc (fx+ i 2) (fx+ i 1))))
+        (cond
+          ((and (fx< (fx+ nxt 1) close-i) (fx= (byte pat nxt) 45))
+           (let* ((r-i (fx+ nxt 1))
+                  (r-esc (and (fx= (byte pat r-i) 92) (fx< (fx+ r-i 1) close-i)))
+                  (hi (if r-esc (byte pat (fx+ r-i 1)) (byte pat r-i)))
+                  (after (if r-esc (fx+ r-i 2) (fx+ r-i 1))))
+             (if (and (fx>= c lo) (fx<= c hi))
+               t
+               (glob-class-body-match pat after close-i c))))
+          ((fx= c lo) t)
+          (t (glob-class-body-match pat nxt close-i c))))))
+
+  ;; True when byte c matches bracket class pat[open-i..close-i] (supports [!...] / [^...], never matches '/').
+  (def- glob-class-match-p ((pat str) (open-i i64) (close-i i64) (c i64)) -> bool
+    (if (fx= c 47)
+      nil
+      (let* ((i0 (fx+ open-i 1))
+             (neg (and (fx< i0 close-i) (or (fx= (byte pat i0) 33) (fx= (byte pat i0) 94))))
+             (start (if neg (fx+ i0 1) i0))
+             (hit (glob-class-body-match pat start close-i c)))
+        (if neg (not hit) hit))))
+
+  ;; Advance one character c = s[si] across reachable pattern states in O(P) time, supporting
+  ;; "**/", "**", "*", "?", backslash escapes ("\x"), and bracket character classes ("[a-z]", "[!0-9]").
   (def- glob-step-char ((pat str) (pn i64) (c i64) (pi i64) (cur (map i64 bool)) (nxt (map i64 bool))) -> (map i64 bool)
     (cond
       ((fx>= pi pn) nxt)
       ((not (has cur pi)) (glob-step-char pat pn c (fx+ pi 1) cur nxt))
+      ((and (fx= (byte pat pi) 92) (fx< (fx+ pi 1) pn))
+       (glob-step-char pat pn c (fx+ pi 1) cur
+         (if (fx= (byte pat (fx+ pi 1)) c) (put nxt (fx+ pi 2) t) nxt)))
+      ((fx= (byte pat pi) 91)
+       (let ((cl (glob-find-class-end pat pn pi)))
+         (glob-step-char pat pn c (fx+ pi 1) cur
+           (if (and (fx> cl pi) (glob-class-match-p pat pi cl c))
+             (put nxt (fx+ cl 1) t)
+             nxt))))
       ((glob-in-dstar-scan-p pat pn pi)
        (let ((n1 (if (fx= c 47) (put nxt (fx- pi 1) t) (put nxt pi t))))
          (glob-step-char pat pn c (fx+ pi 1) cur n1)))
@@ -1361,7 +1433,7 @@
        (glob-step-char pat pn c (fx+ pi 1) cur (put nxt pi t)))
       ((fx= (byte pat pi) 42)
        (glob-step-char pat pn c (fx+ pi 1) cur (if (not (fx= c 47)) (put nxt pi t) nxt)))
-      ((or (fx= (byte pat pi) 63) (fx= (byte pat pi) c))
+      ((or (and (fx= (byte pat pi) 63) (not (fx= c 47))) (fx= (byte pat pi) c))
        (glob-step-char pat pn c (fx+ pi 1) cur (put nxt (fx+ pi 1) t)))
       (t (glob-step-char pat pn c (fx+ pi 1) cur nxt))))
 
@@ -1519,4 +1591,701 @@
       -> ToolResult (!io !fs !fs-ro !exec !actors !try !e)
     (execute-core-tool-ex pol call confirm-fn
       (lambda ((_p i64)) -> bool t)
-      (lambda () -> bool nil))))
+      (lambda () -> bool nil)))
+
+  ;; ================================================================
+  ;; Parallel Read-Only Tool Batch Execution (Supervised Green Actors)
+  ;; ================================================================
+
+  ;; Maximum concurrent read-only green worker actors spawned per batch wave.
+  (def- MAX-PARALLEL-RO-TOOLS () -> i64 8)
+
+  ;; One tool invocation descriptor inside a multi-tool LLM turn batch.
+  (struct ToolBatchCall
+    (call-id str)
+    (name str)
+    (args-json str))
+
+  ;; Completed outcome of one ToolBatchCall, returned in exact original call order.
+  (struct ToolBatchResult
+    (call-id str)
+    (name str)
+    (ok bool)
+    (output str))
+
+  ;; Return t ONLY for strictly read-only built-ins; mutating and MCP/unknown tools return nil.
+  (def tool-read-only-p ((name str)) -> bool
+    (or (equal name "read")
+        (equal name "grep")
+        (equal name "find")
+        (equal name "recall_memory")
+        (equal name "list_subagents")))
+
+  ;; Evaluate check-abort under xa-try, failing closed (t) if the abort callback faults.
+  (def- (try-batch-abort !e) ((check-abort (fn () bool !e))) -> bool (!try !e)
+    (let ((r (xa-try (lambda () -> bool (check-abort)))))
+      (if (eq (at r 0) 'ok) (at r 1) t)))
+
+  ;; Populate call-id and name from the originating ToolBatchCall when left empty by exec-one.
+  (def- normalize-batch-res ((c ToolBatchCall) (r ToolBatchResult)) -> ToolBatchResult
+    (make-toolbatchresult
+      (if (fx> (len (toolbatchresult-call-id r)) 0) (toolbatchresult-call-id r) (toolbatchcall-call-id c))
+      (if (fx> (len (toolbatchresult-name r)) 0) (toolbatchresult-name r) (toolbatchcall-name c))
+      (toolbatchresult-ok r)
+      (toolbatchresult-output r)))
+
+  ;; Execute one ToolBatchCall inside xa-try so a worker fault never wedges or crashes the batch.
+  (def- (exec-one-safe !e) ((c ToolBatchCall) (exec-one (fn (ToolBatchCall) ToolBatchResult !e)))
+      -> ToolBatchResult (!try !e)
+    (let ((r (xa-try (lambda () -> ToolBatchResult (exec-one c)))))
+      (if (eq (at r 0) 'ok)
+        (normalize-batch-res c (at r 1))
+        (make-toolbatchresult (toolbatchcall-call-id c) (toolbatchcall-name c)
+          nil (cat "tool batch worker fault: " (str (at r 1)))))))
+
+  ;; Split up to rem consecutive read-only calls from the head of calls into (chunk . rest).
+  (def- take-ro-chunk ((calls (list ToolBatchCall)) (rem i64) (acc (list ToolBatchCall)))
+      -> (pair (list ToolBatchCall) (list ToolBatchCall))
+    (if (or (null calls) (fx<= rem 0) (not (tool-read-only-p (toolbatchcall-name (car calls)))))
+      (cons (reverse acc) calls)
+      (take-ro-chunk (cdr calls) (fx- rem 1) (cons (car calls) acc))))
+
+  ;; Allocate a unique reference for correlating parallel batch worker replies.
+  (def- fresh-batch-ref () -> i64 (!io !actors)
+    (let ((r (aref/acr-make-ref)))
+      (if (null r) (sys-time-ns) r)))
+
+  ;; Spawn and monitor one green actor per read-only call in cs, returning #(idx call wpid) descriptors.
+  (def- (spawn-ro-workers !e) ((owner (pid (tuple sym i64 i64 ToolBatchResult)))
+                               (bref i64) (cs (list ToolBatchCall)) (idx i64)
+                               (exec-one (fn (ToolBatchCall) ToolBatchResult !e))
+                               (acc (list (tuple i64 ToolBatchCall (pid bool)))))
+      -> (list (tuple i64 ToolBatchCall (pid bool))) (!actors !try !e)
+    (if (null cs)
+      (reverse acc)
+      (let* ((c (car cs))
+             (wp (spawn
+                   (lambda () -> bool
+                     (let* ((res (exec-one-safe c exec-one))
+                            (_s (xa-try (lambda () -> bool
+                                          (not (null (send owner (vec 'tb-done bref idx res))))))))
+                       t))
+                   nil)))
+        (monitor wp)
+        (spawn-ro-workers owner bref (cdr cs) (fx+ idx 1) exec-one (cons (vec idx c wp) acc)))))
+
+  ;; True when target pid matches any active worker entry in ws.
+  (def- has-ro-worker-pid-p ((target (pid bool)) (ws (list (tuple i64 ToolBatchCall (pid bool))))) -> bool
+    (cond
+      ((null ws) nil)
+      ((equal target (at (car ws) 2)) t)
+      (t (has-ro-worker-pid-p target (cdr ws)))))
+
+  ;; Remove worker matching target pid from ws, returning (matched-entry . remaining-ws).
+  (def- take-ro-worker-pid ((target (pid bool)) (ws (list (tuple i64 ToolBatchCall (pid bool))))
+                            (acc (list (tuple i64 ToolBatchCall (pid bool)))))
+      -> (pair (? (tuple i64 ToolBatchCall (pid bool))) (list (tuple i64 ToolBatchCall (pid bool))))
+    (cond
+      ((null ws) (cons nil (reverse acc)))
+      ((equal target (at (car ws) 2))
+       (cons (car ws) (append (reverse acc) (cdr ws))))
+      (t (take-ro-worker-pid target (cdr ws) (cons (car ws) acc)))))
+
+  ;; Send untrappable 'kill to all remaining in-flight read-only batch workers on abort.
+  (def- kill-ro-workers! ((ws (list (tuple i64 ToolBatchCall (pid bool))))) -> bool (!actors !try)
+    (if (null ws)
+      t
+      (let* ((wp (at (car ws) 2))
+             (_k (xa-try (lambda () -> bool (sup/exit-actor wp 'kill)))))
+        (kill-ro-workers! (cdr ws)))))
+
+  ;; Drain any remaining queued 'tb-done messages for bref once all workers have exited.
+  (def- drain-queued-tb-done ((bref i64) (results (map i64 ToolBatchResult)))
+      -> (map i64 ToolBatchResult) !actors
+    (recv-match
+      ((vec 'tb-done r idx res) :when (fx= r bref)
+       (drain-queued-tb-done bref (put results idx res)))
+      ((:after 0) results)))
+
+  ;; Read raw UTF-8 text of a workspace-confined file up to max-bytes (without line numbers) for accurate diffs.
+  (def read-raw-file-bounded ((pol ToolPolicy) (raw-path str) (max-bytes i64))
+      -> (res/Result str str) (!fs !fs-ro !exec !try)
+    (let ((cap (cond ((fx<= max-bytes 0) 65536) ((fx> max-bytes 262144) 262144) (t max-bytes))))
+      (match (open-parent-dirfd-ex (toolpolicy-root-fd pol) (toolpolicy-workspace pol) raw-path nil)
+        ((res/Err e) (res/Err e))
+        ((res/Ok tup)
+         (let* ((dfd (at tup 0))
+                (close-p (at tup 1))
+                (leaf (at tup 2))
+                (fd (safe-openat dfd leaf 448 0))
+                (_cp (if close-p (close-fd-quiet dfd) t)))
+           (if (fx< fd 0)
+             (res/Err (cat "cannot open file: " raw-path))
+             (let ((fst (safe-fstat fd)))
+               (if (not (fdstat-reg-p fst))
+                 (let ((_cf (close-fd-quiet fd))) (res/Err (cat "not a regular file: " raw-path)))
+                 (let* ((init-cap (if (fx< cap 4096) cap 4096))
+                        (pr (pread-bounded-loop fd 0 cap (strbuf-new init-cap)))
+                        (_cf (close-fd-quiet fd)))
+                   (if (car pr)
+                     (res/Ok (cdr pr))
+                     (res/Err (cat "read failed: " raw-path))))))))))))
+
+  ;; Drain monitor 'down notices and late replies for killed workers until all workers exit (bounded 2s safety).
+  (def- drain-killed-ro-workers ((bref i64) (ws (list (tuple i64 ToolBatchCall (pid bool))))
+                                  (results (map i64 ToolBatchResult)) (dl-ns i64))
+      -> (map i64 ToolBatchResult) (!io !actors)
+    (if (or (null ws) (fx>= (sys-time-ns) dl-ns))
+      (drain-queued-tb-done bref results)
+      (recv-match
+        ((vec 'tb-done r idx res) :when (fx= r bref)
+         (drain-killed-ro-workers bref ws (put results idx res) dl-ns))
+        ((list 'down from _) :when (has-ro-worker-pid-p from ws)
+         (drain-killed-ro-workers bref (cdr (take-ro-worker-pid from ws nil)) results dl-ns))
+        ((:after 10)
+         (drain-killed-ro-workers bref ws results dl-ns)))))
+
+  ;; Synthesize aborted ToolBatchResult entries in reverse order for every unexecuted call in cs.
+  (def- append-aborted-results-rev ((cs (list ToolBatchCall)) (acc-rev (list ToolBatchResult)))
+      -> (list ToolBatchResult)
+    (if (null cs)
+      acc-rev
+      (let* ((c (car cs))
+             (ab (make-toolbatchresult (toolbatchcall-call-id c) (toolbatchcall-name c)
+                   nil "tool call aborted")))
+        (append-aborted-results-rev (cdr cs) (cons ab acc-rev)))))
+
+  ;; Assemble chunk results in exact 0..k-1 call order, filling missing entries with abort or exit errors.
+  (def- collect-ro-ordered ((cs (list ToolBatchCall)) (idx i64) (results (map i64 ToolBatchResult))
+                            (reasons (map i64 str)) (aborted-p bool) (acc (list ToolBatchResult)))
+      -> (list ToolBatchResult)
+    (if (null cs)
+      (reverse acc)
+      (let* ((c (car cs))
+             (hit (get results idx))
+             (res (if (not (null hit))
+                    hit
+                    (make-toolbatchresult (toolbatchcall-call-id c) (toolbatchcall-name c)
+                      nil (if aborted-p
+                            "tool call aborted"
+                            (cat "tool batch worker exited: " (get-or reasons idx "unknown")))))))
+        (collect-ro-ordered (cdr cs) (fx+ idx 1) results reasons aborted-p (cons res acc)))))
+
+  ;; Give aborted read-only workers up to grace-dl-ns to exit cooperatively (closing sockets) before kill.
+  (def- grace-abort-ro-workers ((bref i64) (ws (list (tuple i64 ToolBatchCall (pid bool))))
+                                (results (map i64 ToolBatchResult)) (grace-dl-ns i64))
+      -> (map i64 ToolBatchResult) (!io !actors !try)
+    (cond
+      ((null ws) (drain-queued-tb-done bref results))
+      ((fx>= (sys-time-ns) grace-dl-ns)
+       (kill-ro-workers! ws)
+       (drain-killed-ro-workers bref ws results (fx+ (sys-time-ns) 2000000000)))
+      (t
+       (recv-match
+         ((vec 'tb-done r idx res) :when (fx= r bref)
+          (grace-abort-ro-workers bref ws (put results idx res) grace-dl-ns))
+         ((list 'down from _) :when (has-ro-worker-pid-p from ws)
+          (grace-abort-ro-workers bref (cdr (take-ro-worker-pid from ws nil)) results grace-dl-ns))
+         ((:after 20)
+          (grace-abort-ro-workers bref ws results grace-dl-ns))))))
+
+  ;; Wait for all monitored workers in ws while polling check-abort every 20 ms; returns (aborted . all-chunk-results).
+  (def- (wait-ro-workers !e) ((bref i64) (cs (list ToolBatchCall))
+                              (ws (list (tuple i64 ToolBatchCall (pid bool))))
+                              (results (map i64 ToolBatchResult)) (reasons (map i64 str))
+                              (check-abort (fn () bool !e)))
+      -> (pair bool (list ToolBatchResult)) (!io !actors !try !e)
+    (cond
+      ((null ws)
+       (let ((final-res (drain-queued-tb-done bref results)))
+         (cons nil (collect-ro-ordered cs 0 final-res reasons nil nil))))
+      ((try-batch-abort check-abort)
+       (let ((final-res (grace-abort-ro-workers bref ws results (fx+ (sys-time-ns) 600000000))))
+         (cons t (collect-ro-ordered cs 0 final-res reasons t nil))))
+      (t
+       (recv-match
+         ((vec 'tb-done r idx res) :when (fx= r bref)
+          (wait-ro-workers bref cs ws (put results idx res) reasons check-abort))
+         ((list 'down from reason) :when (has-ro-worker-pid-p from ws)
+          (let* ((pr (take-ro-worker-pid from ws nil))
+                 (ent (car pr))
+                 (ws2 (cdr pr))
+                 (reasons2 (if (null ent) reasons (put reasons (at ent 0) (str reason)))))
+            (wait-ro-workers bref cs ws2 results reasons2 check-abort)))
+         ((:after 20)
+          (wait-ro-workers bref cs ws results reasons check-abort))))))
+
+  ;; Prepend xs in order onto reversed accumulator acc-rev.
+  (def- push-batch-results-rev ((xs (list ToolBatchResult)) (acc-rev (list ToolBatchResult)))
+      -> (list ToolBatchResult)
+    (if (null xs)
+      acc-rev
+      (push-batch-results-rev (cdr xs) (cons (car xs) acc-rev))))
+
+  ;; Walk calls: run >= 2 consecutive read-only calls concurrently in bounded chunks, serialize everything else,
+  ;; and synthesize aborted results for all remaining calls if cancelled so history stays balanced.
+  (def- (execute-tool-batch-loop !e1 !e2) ((calls (list ToolBatchCall))
+                                           (exec-one (fn (ToolBatchCall) ToolBatchResult !e1))
+                                           (check-abort (fn () bool !e2))
+                                           (acc-rev (list ToolBatchResult)))
+      -> (list ToolBatchResult) (!io !actors !try !e1 !e2)
+    (cond
+      ((null calls) (reverse acc-rev))
+      ((try-batch-abort check-abort)
+       (reverse (append-aborted-results-rev calls acc-rev)))
+      (t
+       (let* ((c0 (car calls))
+              (has-two-ro (and (not (null (cdr calls)))
+                               (tool-read-only-p (toolbatchcall-name c0))
+                               (tool-read-only-p (toolbatchcall-name (car (cdr calls)))))))
+         (if (not has-two-ro)
+           (let ((r0 (exec-one-safe c0 exec-one)))
+             (execute-tool-batch-loop (cdr calls) exec-one check-abort (cons r0 acc-rev)))
+           (let* ((split (take-ro-chunk calls (MAX-PARALLEL-RO-TOOLS) nil))
+                  (chunk (car split))
+                  (rest (cdr split))
+                  (me (self))
+                  (bref (fresh-batch-ref))
+                  (ws (spawn-ro-workers me bref chunk 0 exec-one nil))
+                  (outcome (wait-ro-workers bref chunk ws (map) (map) check-abort))
+                  (acc2 (push-batch-results-rev (cdr outcome) acc-rev)))
+             (if (car outcome)
+               (reverse (append-aborted-results-rev rest acc2))
+               (execute-tool-batch-loop rest exec-one check-abort acc2))))))))
+
+  ;; Execute a batch of ToolBatchCalls: parallelizes consecutive read-only runs (<= 8 actors) in exact order
+  ;; and serializes all mutating or single calls with cooperative abort checks.
+  (def (execute-tool-batch !e1 !e2) ((calls (list ToolBatchCall))
+                                     (exec-one (fn (ToolBatchCall) ToolBatchResult !e1))
+                                     (check-abort (fn () bool !e2)))
+      -> (list ToolBatchResult) (!io !actors !try !e1 !e2)
+    (execute-tool-batch-loop calls exec-one check-abort nil))
+
+  ;; ================================================================
+  ;; Pure Unified Inline Diff Formatter
+  ;; ================================================================
+
+  ;; Split s[pos..n) on '\n' (stripping optional '\r') into a vector of lines without phantom EOF line.
+  (def- split-diff-lines-loop ((s str) (pos i64) (n i64) (acc (list str))) -> (vec str)
+    (if (fx>= pos n)
+      (apply vec (reverse acc))
+      (let* ((nl (string-find s "\n" pos))
+             (end0 (if (fx< nl 0) n nl))
+             (end1 (if (and (fx> end0 pos) (fx= (byte s (fx- end0 1)) 13)) (fx- end0 1) end0))
+             (nxt (if (fx< nl 0) n (fx+ nl 1))))
+        (split-diff-lines-loop s nxt n (cons (sub s pos end1) acc)))))
+
+  ;; Convert text into a line vector (empty string yields 0-element vector).
+  (def- split-diff-lines ((s str)) -> (vec str)
+    (if (fx= (len s) 0) (vec) (split-diff-lines-loop s 0 (len s) nil)))
+
+  ;; Count identical leading lines between old-v and new-v up to min-n.
+  (def- diff-prefix-len ((old-v (vec str)) (new-v (vec str)) (i i64) (min-n i64)) -> i64
+    (if (or (fx>= i min-n) (not (equal (vec-ref old-v i) (vec-ref new-v i))))
+      i
+      (diff-prefix-len old-v new-v (fx+ i 1) min-n)))
+
+  ;; Count identical trailing lines between old-v and new-v without overlapping prefix p.
+  (def- diff-suffix-len ((old-v (vec str)) (new-v (vec str)) (old-n i64) (new-n i64) (p i64) (s i64)) -> i64
+    (if (or (fx>= s (fx- old-n p))
+            (fx>= s (fx- new-n p))
+            (not (equal (vec-ref old-v (fx- (fx- old-n 1) s))
+                        (vec-ref new-v (fx- (fx- new-n 1) s)))))
+      s
+      (diff-suffix-len old-v new-v old-n new-n p (fx+ s 1))))
+
+  ;; Collect prefixed diff lines from v[i..end) onto acc-rev.
+  (def- push-prefixed-range ((pfx str) (v (vec str)) (i i64) (end i64) (acc-rev (list str))) -> (list str)
+    (if (fx>= i end)
+      acc-rev
+      (push-prefixed-range pfx v (fx+ i 1) end (cons (cat pfx (vec-ref v i)) acc-rev))))
+
+  ;; Normalize display path for unified diff headers ("a/<path>", "b/<path>").
+  (def- normalize-diff-path ((p str)) -> str
+    (let* ((p1 (if (and (fx>= (len p) 2) (string-eq-at p 0 "./")) (sub p 2 (len p)) p))
+           (p2 (if (and (fx>= (len p1) 1) (fx= (byte p1 0) 47)) (sub p1 1 (len p1)) p1)))
+      (if (fx= (len p2) 0) "file" p2)))
+
+  ;; Take at most k strings from xs.
+  (def- take-str-list ((xs (list str)) (k i64) (acc (list str))) -> (list str)
+    (if (or (null xs) (fx<= k 0))
+      (reverse acc)
+      (take-str-list (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+  ;; True when any string in xs starts with '+' (ASCII 43).
+  (def- has-plus-line-p ((xs (list str))) -> bool
+    (cond
+      ((null xs) nil)
+      ((and (fx> (len (car xs)) 0) (fx= (byte (car xs) 0) 43)) t)
+      (t (has-plus-line-p (cdr xs)))))
+
+  ;; Cap diff body lines so header (3 lines) + body + truncation notice stay within cap-lines.
+  (def- cap-diff-body ((pre-del (list str)) (add-post (list str)) (has-adds bool) (cap-lines i64)) -> (list str)
+    (let* ((body (append pre-del add-post))
+           (tot (fx+ 3 (len body))))
+      (if (fx<= tot cap-lines)
+        body
+        (let* ((keep (if (fx> cap-lines 4) (fx- cap-lines 4) 1))
+               (pref (take-str-list body keep nil))
+               (kept (if (and has-adds (fx>= keep 4) (not (has-plus-line-p pref)))
+                       (let* ((k1 (fx/ keep 2))
+                              (k2 (fx- keep k1)))
+                         (append (take-str-list pre-del k1 nil) (take-str-list add-post k2 nil)))
+                       pref))
+               (omitted (fx- (len body) (len kept))))
+          (append kept (list (cat "... (" (str omitted) " more diff lines)")))))))
+
+  ;; Pure unified inline diff formatter with shared prefix/suffix trimming, 2-line context, and max-lines cap.
+  (def format-inline-diff ((path str) (old-text str) (new-text str) (max-lines i64)) -> str
+    (if (equal old-text new-text)
+      ""
+      (let* ((cpath (normalize-diff-path path))
+             (old-v (split-diff-lines old-text))
+             (new-v (split-diff-lines new-text))
+             (old-n (len old-v))
+             (new-n (len new-v))
+             (min-n (if (fx< old-n new-n) old-n new-n))
+             (p0 (diff-prefix-len old-v new-v 0 min-n))
+             (p (if (and (fx= p0 old-n) (fx= p0 new-n) (fx> p0 0)) (fx- p0 1) p0))
+             (s (diff-suffix-len old-v new-v old-n new-n p 0))
+             (old-end (fx- old-n s))
+             (new-end (fx- new-n s))
+             (ctx-pre (if (fx< p 2) p 2))
+             (ctx-post (if (fx< s 2) s 2))
+             (h0 (fx- p ctx-pre))
+             (c1 (fx+ ctx-pre (fx+ (fx- old-end p) ctx-post)))
+             (c2 (fx+ ctx-pre (fx+ (fx- new-end p) ctx-post)))
+             (l1 (if (fx= c1 0) 0 (fx+ h0 1)))
+             (l2 (if (fx= c2 0) 0 (fx+ h0 1)))
+             (hdr (list (cat "--- a/" cpath)
+                        (cat "+++ b/" cpath)
+                        (cat "@@ -" (str l1) "," (str c1) " +" (str l2) "," (str c2) " @@")))
+             (pd-rev (push-prefixed-range "-" old-v p old-end
+                       (push-prefixed-range " " old-v h0 p nil)))
+             (ap-rev (push-prefixed-range " " old-v old-end (fx+ old-end ctx-post)
+                       (push-prefixed-range "+" new-v p new-end nil)))
+             (cap (cond ((fx<= max-lines 0) 80) ((fx< max-lines 4) 4) (t max-lines))))
+        (if (fx= cap 4)
+          (cat (string-join (take-str-list (append hdr (append (reverse pd-rev) (reverse ap-rev))) 4 nil) "\n") "\n")
+          (let ((body (cap-diff-body (reverse pd-rev) (reverse ap-rev) (fx> new-end p) cap)))
+            (cat (string-join (append hdr body) "\n") "\n"))))))
+
+  ;; ================================================================
+  ;; Workspace-Confined Code File Scanner
+  ;; ================================================================
+
+  ;; Bounded workspace text/code file entry collected via symlink-safe FD traversal.
+  (struct CodeFileEntry
+    (rel-path str)
+    (content str))
+
+  ;; True for hidden, VCS, build, virtualenv, and cache directories skipped during code scanning.
+  (def- skip-code-scan-dir-p ((name str)) -> bool
+    (or (fx= (len name) 0)
+        (fx= (byte name 0) 46)
+        (skip-dir-name-p name)
+        (equal name "_build")
+        (equal name "_alien")))
+
+  ;; Return true when lowercase string s ends with suffix.
+  (def- ends-with-p ((s str) (suf str)) -> bool
+    (let ((ns (len s))
+          (np (len suf)))
+      (and (fx<= np ns) (string-eq-at s (fx- ns np) suf))))
+
+  ;; Return true when lowercase filename looks like a secret, key, certificate, or credential file.
+  (def- secret-filename-p ((name str)) -> bool
+    (let ((lo (ascii-lower-str name)))
+      (or (fx= (len lo) 0)
+          (fx= (byte lo 0) 46)
+          (ends-with-p lo ".pem")
+          (ends-with-p lo ".key")
+          (ends-with-p lo ".p12")
+          (ends-with-p lo ".pfx")
+          (ends-with-p lo ".jks")
+          (ends-with-p lo ".keystore")
+          (ends-with-p lo ".kdbx")
+          (ends-with-p lo ".crt")
+          (ends-with-p lo ".der")
+          (ends-with-p lo ".token")
+          (ends-with-p lo ".secret")
+          (ends-with-p lo ".secrets")
+          (equal lo "id_rsa")
+          (equal lo "id_ed25519")
+          (equal lo "id_ecdsa")
+          (equal lo "id_dsa")
+          (fx>= (string-find lo "secret" 0) 0)
+          (fx>= (string-find lo "credential" 0) 0)
+          (fx>= (string-find lo "password" 0) 0)
+          (fx>= (string-find lo "passwd" 0) 0)
+          (fx>= (string-find lo "private_key" 0) 0)
+          (fx>= (string-find lo "privkey" 0) 0)
+          (fx>= (string-find lo "apikey" 0) 0)
+          (fx>= (string-find lo "api_key" 0) 0)
+          (fx>= (string-find lo "auth_token" 0) 0))))
+
+  ;; Validate that a .gitignore pattern contains no unsupported POSIX classes, unclosed '[', or trailing '\'.
+  (def- gitignore-pat-valid-p ((pat str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((fx= (byte pat i) 92)
+       (if (fx< (fx+ i 1) n) (gitignore-pat-valid-p pat (fx+ i 2) n) nil))
+      ((fx= (byte pat i) 91)
+       (let ((cl (glob-find-class-end pat n i)))
+         (if (or (fx< cl 0) (fx>= (string-find (sub pat i (fx+ cl 1)) "[:" 0) 0))
+           nil
+           (gitignore-pat-valid-p pat (fx+ cl 1) n))))
+      (t (gitignore-pat-valid-p pat (fx+ i 1) n))))
+
+  ;; Strip CR and unescaped trailing ASCII SPACES (32) ONLY per gitignore(5) (tabs are literal!).
+  (def- trim-ignore-right ((s str) (j i64)) -> i64
+    (cond
+      ((fx<= j 0) 0)
+      ((fx= (byte s (fx- j 1)) 13) (trim-ignore-right s (fx- j 1)))
+      ((fx= (byte s (fx- j 1)) 32)
+       (if (and (fx>= j 2) (fx= (byte s (fx- j 2)) 92))
+         j
+         (trim-ignore-right s (fx- j 1))))
+      (t j)))
+
+  ;; One parsed scoped .gitignore rule preserving negation and directory-only semantics.
+  (struct IgnoreRule (dir-rel str) (neg-p bool) (dir-only-p bool) (pat str))
+
+  ;; Parse .gitignore rules scoped to dir-rel into IgnoreRule records; fails closed on >512 rules,
+  ;; patterns >512 bytes, or unsupported syntax (unclosed '[', POSIX '[:...:]', trailing lone '\').
+  (def- parse-gitignore-lines ((dir-rel str) (raw str) (pos i64) (n i64)
+                               (acc (list IgnoreRule))) -> (res/Result (list IgnoreRule) str)
+    (cond
+      ((fx>= pos n) (res/Ok (reverse acc)))
+      ((fx>= (len acc) 512) (res/Err ".gitignore rule count exceeds 512"))
+      (t
+       (let* ((nl (string-find raw "\n" pos))
+              (end (if (fx< nl 0) n nl))
+              (nxt (if (fx< nl 0) n (fx+ nl 1)))
+              (raw-ln (sub raw pos end))
+              (r1 (trim-ignore-right raw-ln (len raw-ln)))
+              (ln0 (sub raw-ln 0 r1)))
+         (if (or (fx= (len ln0) 0) (fx= (byte ln0 0) 35))
+           (parse-gitignore-lines dir-rel raw nxt n acc)
+           (let* ((neg-p (fx= (byte ln0 0) 33))
+                  (ln1 (if neg-p (sub ln0 1 (len ln0)) ln0))
+                  (dir-only-p (and (fx> (len ln1) 0) (fx= (byte ln1 (fx- (len ln1) 1)) 47)))
+                  (pat (if dir-only-p (sub ln1 0 (fx- (len ln1) 1)) ln1)))
+             (cond
+               ((fx= (len pat) 0)
+                (parse-gitignore-lines dir-rel raw nxt n acc))
+               ((or (fx> (len pat) 512) (not (gitignore-pat-valid-p pat 0 (len pat))))
+                (res/Err (cat "unsupported or oversized .gitignore rule: " pat)))
+               (t
+                (parse-gitignore-lines dir-rel raw nxt n
+                  (cons (make-ignorerule dir-rel neg-p dir-only-p pat) acc))))))))))
+
+  ;; Load .gitignore rules directly from pinned dfd via O_NOFOLLOW; fails closed on unreadable/oversized files.
+  (def- load-dir-gitignore ((dfd i64) (dir-rel str)) -> (res/Result (list IgnoreRule) str) (!fs !fs-ro !try)
+    (let ((fd (safe-openat dfd ".gitignore" 448 0)))
+      (cond
+        ((fx= fd -2) (res/Ok nil))
+        ((fx< fd 0) (res/Err "unreadable .gitignore"))
+        (t
+         (let ((fst (safe-fstat fd)))
+           (if (not (fdstat-reg-p fst))
+             (let ((_c (close-fd-quiet fd))) (res/Err "non-regular .gitignore"))
+             (let* ((pr (pread-bounded-loop fd 0 65537 (strbuf-new 2048)))
+                    (_c (close-fd-quiet fd)))
+               (cond
+                 ((not (car pr)) (res/Err "failed to read .gitignore"))
+                 ((fx> (len (cdr pr)) 65536) (res/Err ".gitignore exceeds 64 KiB"))
+                 (t (parse-gitignore-lines dir-rel (cdr pr) 0 (len (cdr pr)) nil))))))))))
+
+  ;; Return path of crel relative to dir-rel, or nil when crel is not inside dir-rel.
+  (def- rel-under-dir ((dir-rel str) (crel str)) -> (? str)
+    (cond
+      ((fx= (len dir-rel) 0) crel)
+      ((and (fx> (len crel) (len dir-rel))
+            (string-eq-at crel 0 dir-rel)
+            (fx= (byte crel (len dir-rel)) 47))
+       (sub crel (fx+ (len dir-rel) 1) (len crel)))
+      (t nil)))
+
+  ;; True when basename or scoped relative path matches one Git glob rule (*, ?, **, [...], \x via DP).
+  ;; Preserves directory-only trailing-'/' semantics for both positive and negated rules.
+  (def- gitignore-rule-matches-p ((rule IgnoreRule) (name str) (crel str) (is-dir-p bool)) -> bool
+    (if (and (ignorerule-dir-only-p rule) (not is-dir-p))
+      nil
+      (let ((sub-rel (rel-under-dir (ignorerule-dir-rel rule) crel)))
+        (cond
+          ((null sub-rel) nil)
+          ((fx> (len sub-rel) 4096) (not (ignorerule-neg-p rule)))
+          (t
+           (let* ((pat (ignorerule-pat rule))
+                  (rooted (and (fx> (len pat) 0) (fx= (byte pat 0) 47)))
+                  (p (if rooted (sub pat 1 (len pat)) pat)))
+             (cond
+               ((fx= (len p) 0) nil)
+               ((or rooted (fx>= (string-find p "/" 0) 0))
+                (or (glob-match-dp p sub-rel)
+                    (and (fx> (len p) 3) (string-eq-at p 0 "**/")
+                         (glob-match-dp (sub p 3 (len p)) sub-rel))
+                    (and (fx> (len sub-rel) (len p))
+                         (string-eq-at sub-rel 0 p)
+                         (fx= (byte sub-rel (len p)) 47))))
+               (t (glob-match-dp p name)))))))))
+
+  ;; Evaluate scoped .gitignore rules in order (last matching rule wins, honoring '!' negation and dir-only '/').
+  (def- gitignored-loop ((rules (list IgnoreRule)) (name str) (crel str) (is-dir-p bool) (cur bool)) -> bool
+    (if (null rules)
+      cur
+      (let* ((r (car rules))
+             (next (if (gitignore-rule-matches-p r name crel is-dir-p) (not (ignorerule-neg-p r)) cur)))
+        (gitignored-loop (cdr rules) name crel is-dir-p next))))
+
+  ;; True when entry is ignored by active scoped .gitignore rules (honoring '!' negation and dir-only '/').
+  (def- gitignored-p ((rules (list IgnoreRule)) (name str) (crel str) (is-dir-p bool)) -> bool
+    (gitignored-loop rules name crel is-dir-p nil))
+
+  ;; Compare two strings bytewise in ascending ASCII order (a < b).
+  (def- str-lt-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+    (cond
+      ((fx>= i nb) nil)
+      ((fx>= i na) t)
+      ((fx< (byte a i) (byte b i)) t)
+      ((fx> (byte a i) (byte b i)) nil)
+      (t (str-lt-loop a b (fx+ i 1) na nb))))
+
+  ;; Prepend reversed prefix rev-p onto tail xs in O(|rev-p|) tail-recursive steps.
+  (def- rev-prepend-strs ((rev-p (list str)) (xs (list str))) -> (list str)
+    (if (null rev-p) xs (rev-prepend-strs (cdr rev-p) (cons (car rev-p) xs))))
+
+  ;; Insert string s into sorted list xs in ascending ASCII order with O(1) call stack.
+  (def- insert-str-asc ((s str) (xs (list str)) (rev-p (list str))) -> (list str)
+    (cond
+      ((null xs) (rev-prepend-strs rev-p (list s)))
+      ((str-lt-loop s (car xs) 0 (len s) (len (car xs)))
+       (rev-prepend-strs rev-p (cons s xs)))
+      (t (insert-str-asc s (cdr xs) (cons (car xs) rev-p)))))
+
+  ;; Sort up to rem directory entry names in ascending ASCII order for deterministic traversal.
+  (def- sort-dir-entries ((es (list str)) (rem i64) (acc (list str))) -> (list str)
+    (if (or (null es) (fx<= rem 0))
+      acc
+      (sort-dir-entries (cdr es) (fx- rem 1) (insert-str-asc (car es) acc nil))))
+
+  ;; Open leaf inside dfd with O_NOFOLLOW (448), verify S_ISREG, read up to max-b via fd-pread,
+  ;; and skip binary files; returns (entry-opt . io-err-p) so unreadable files mark scans incomplete.
+  (def- read-confined-code-entry ((dfd i64) (leaf str) (rel str) (max-b i64)) -> (pair (? CodeFileEntry) bool) (!fs !fs-ro !try)
+    (let ((fd (safe-openat dfd leaf 448 0)))
+      (if (fx< fd 0)
+        (cons nil t)
+        (let ((fst (safe-fstat fd)))
+          (cond
+            ((not (vecp fst)) (let ((_c (close-fd-quiet fd))) (cons nil t)))
+            ((not (fdstat-reg-p fst))
+             (let ((_c (close-fd-quiet fd))) (cons nil nil)))
+            (t
+             (let* ((init-cap (if (fx< max-b 4096) max-b 4096))
+                    (pr (pread-bounded-loop fd 0 max-b (strbuf-new init-cap)))
+                    (_c (close-fd-quiet fd)))
+               (if (not (car pr))
+                 (cons nil t)
+                 (let* ((raw (cdr pr))
+                        (probe-n (if (fx< (len raw) 512) (len raw) 512)))
+                   (if (has-nul-loop raw 0 probe-n)
+                     (cons nil nil)
+                     (cons (make-codefileentry rel
+                             (sanitize-utf8-loop raw 0 (len raw) (strbuf-new (len raw))))
+                       nil)))))))))))
+
+  ;; Walk pinned directory fd via O_DIRECTORY|O_NOFOLLOW with nested .gitignore loading, collecting
+  ;; up to max-files non-secret text CodeFileEntries and returning #(acc dirs-seen incomplete-p).
+  ;; Enforces unconditional 4096-byte relative path limit (failing closed with incomplete-p = t).
+  (def- scan-code-fd-entries ((dfd i64) (rel str) (depth i64) (es (list str))
+                              (max-files i64) (max-b i64) (max-dirs i64) (dirs-seen i64)
+                              (ign (list IgnoreRule)) (acc (list CodeFileEntry)) (inc bool))
+      -> (tuple (list CodeFileEntry) i64 bool) (!fs !fs-ro !try)
+    (cond
+      ((null es) (vec acc dirs-seen inc))
+      ((fx>= (len acc) max-files) (vec acc dirs-seen t))
+      (t
+       (let* ((name (car es))
+              (crel (join-rel rel name)))
+         (cond
+           ((skip-code-scan-dir-p name)
+            (scan-code-fd-entries dfd rel depth (cdr es) max-files max-b max-dirs dirs-seen ign acc inc))
+           ((fx> (len crel) 4096)
+            ;; Unconditional 4096-byte path bound (even with no .gitignore rules): fail closed & mark incomplete.
+            (scan-code-fd-entries dfd rel depth (cdr es) max-files max-b max-dirs dirs-seen ign acc t))
+           (t
+            (let ((st (safe-fstatat dfd name 1)))
+              (cond
+                ((not (vecp st))
+                 ;; Stat failure marks scan incomplete so unreadable/transient entries are never pruned!
+                 (scan-code-fd-entries dfd rel depth (cdr es) max-files max-b max-dirs dirs-seen ign acc t))
+                ((fdstat-symlink-p st)
+                 (scan-code-fd-entries dfd rel depth (cdr es) max-files max-b max-dirs dirs-seen ign acc inc))
+                ((gitignored-p ign name crel (fdstat-dir-p st))
+                 (scan-code-fd-entries dfd rel depth (cdr es) max-files max-b max-dirs dirs-seen ign acc inc))
+                ((fdstat-reg-p st)
+                 (if (secret-filename-p name)
+                   (scan-code-fd-entries dfd rel depth (cdr es) max-files max-b max-dirs dirs-seen ign acc inc)
+                   (let* ((epr (read-confined-code-entry dfd name crel max-b))
+                          (ent (car epr)))
+                     (scan-code-fd-entries dfd rel depth (cdr es) max-files max-b max-dirs dirs-seen ign
+                       (if (null ent) acc (cons ent acc))
+                       (or inc (cdr epr))))))
+                ((fdstat-dir-p st)
+                 (if (or (fx>= depth 16) (fx>= dirs-seen max-dirs))
+                   (scan-code-fd-entries dfd rel depth (cdr es) max-files max-b max-dirs dirs-seen ign acc t)
+                   (let ((sfd (safe-openat dfd name 576 0)))
+                     (if (fx< sfd 0)
+                       (scan-code-fd-entries dfd rel depth (cdr es) max-files max-b max-dirs (fx+ dirs-seen 1) ign acc t)
+                       (match (load-dir-gitignore sfd crel)
+                         ((res/Err _)
+                          ;; Fail closed on unreadable/oversized/unsupported nested .gitignore: skip subtree and mark incomplete.
+                          (close-fd-quiet sfd)
+                          (scan-code-fd-entries dfd rel depth (cdr es) max-files max-b max-dirs (fx+ dirs-seen 1) ign acc t))
+                         ((res/Ok sub-ign)
+                          (let* ((rd-pr (safe-fd-readdir-ex sfd))
+                                 (raw-es (car rd-pr))
+                                 (rd-ok (cdr rd-pr))
+                                 (dir-trunc (or (not rd-ok) (fx> (len raw-es) 2048)))
+                                 (sub-es (sort-dir-entries raw-es 2048 nil))
+                                 (sub-res (scan-code-fd-entries sfd crel (fx+ depth 1) sub-es
+                                            max-files max-b max-dirs (fx+ dirs-seen 1)
+                                            (append ign sub-ign) acc (or inc dir-trunc)))
+                                 (_cls (close-fd-quiet sfd)))
+                            (scan-code-fd-entries dfd rel depth (cdr es) max-files max-b max-dirs
+                              (at sub-res 1) ign (at sub-res 0) (at sub-res 2)))))))))
+                (t
+                 (scan-code-fd-entries dfd rel depth (cdr es) max-files max-b max-dirs dirs-seen ign acc inc))))))))))
+
+  ;; Scan workspace text/code files using symlink-safe FD confinement + nested .gitignore glob matching,
+  ;; returning (entries . incomplete-p) so callers never misclassify capped/unreadable files as deleted.
+  (def scan-workspace-code-files-ex ((pol ToolPolicy) (max-files i64) (max-bytes-per-file i64))
+      -> (pair (list CodeFileEntry) bool) (!fs !fs-ro !try)
+    (let* ((cap-files (cond ((fx<= max-files 0) 128) ((fx> max-files 1024) 1024) (t max-files)))
+           (cap-bytes (cond ((fx<= max-bytes-per-file 0) 32768)
+                            ((fx> max-bytes-per-file 262144) 262144)
+                            (t max-bytes-per-file)))
+           (rfd (toolpolicy-root-fd pol))
+           (anchored (fx>= rfd 0))
+           (ws-res (if anchored (res/Ok rfd) (open-ws-root-fd (toolpolicy-workspace pol)))))
+      (match ws-res
+        ((res/Err _) (cons nil t))
+        ((res/Ok ws-fd)
+         (match (load-dir-gitignore ws-fd "")
+           ((res/Err _)
+            (if anchored t (close-fd-quiet ws-fd))
+            (cons nil t))
+           ((res/Ok ign)
+            (let* ((rd-pr (safe-fd-readdir-ex ws-fd))
+                   (raw-es (car rd-pr))
+                   (root-trunc (or (not (cdr rd-pr)) (fx> (len raw-es) 2048)))
+                   (root-es (sort-dir-entries raw-es 2048 nil))
+                   (res0 (scan-code-fd-entries ws-fd "" 0 root-es cap-files cap-bytes 2048 1 ign nil root-trunc))
+                   (_cl (if anchored t (close-fd-quiet ws-fd))))
+              (cons (reverse (at res0 0)) (at res0 2)))))))))
+
+  ;; Scan workspace text/code files using symlink-safe FD confinement, skipping hidden/secret/gitignored files and binaries.
+  (def scan-workspace-code-files ((pol ToolPolicy) (max-files i64) (max-bytes-per-file i64))
+      -> (list CodeFileEntry) (!fs !fs-ro !try)
+    (car (scan-workspace-code-files-ex pol max-files max-bytes-per-file))))

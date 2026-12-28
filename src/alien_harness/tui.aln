@@ -1,0 +1,687 @@
+;;; alien_harness/tui.aln -- Pure-Alien interactive terminal UI renderer,
+;;; session approval policy actor, and streaming REPL loop (`--ui tui`).
+;;; Verifies cleanly with --strict-types and stays strictly 7-bit ASCII.
+
+(module alien_harness.tui
+  (export
+    TuiConfig make-tuiconfig tuiconfig-color tuiconfig-provider tuiconfig-model
+    tuiconfig-branch tuiconfig-workspace tuiconfig-bash-policy tuiconfig-write-policy
+    tuiconfig-docs-count tuiconfig-skills-count
+    TurnSummary make-turnsummary turnsummary-in-tokens turnsummary-out-tokens
+    turnsummary-cache-read turnsummary-cache-write turnsummary-cost-micro-usd
+    turnsummary-elapsed-ms turnsummary-branch turnsummary-aborted
+    TuiHooks make-tuihooks tuihooks-on-prompt tuihooks-on-slash tuihooks-on-abort
+    TuiStreamEv EvThinking EvText EvToolStart EvToolEnd EvFlush EvStop
+    ApprovalReq AppCheck AppGrantAlways AppStop
+    sanitize-term-text sanitize-term-single-line escape-term-lossless ansi-wrap format-cost-usd format-banner format-thinking-delta
+    format-markdown-line format-tool-header format-tool-result
+    format-colored-diff format-turn-footer
+    approval-start approval-check approval-grant-always approval-prompt
+    approval-prompt-synced approval-stop flush-render-actor
+    tui-run tui-run-callbacks)
+
+  (import acr_ref :as aref)
+
+  ;; Interactive terminal configuration controlling color output and banner metadata.
+  (struct TuiConfig
+    (color bool)
+    (provider str)
+    (model str)
+    (branch str)
+    (workspace str)
+    (bash-policy str)
+    (write-policy str)
+    (docs-count i64)
+    (skills-count i64))
+
+  ;; Per-turn usage, cost, timing, branch, and abort metadata shown in the footer.
+  (struct TurnSummary
+    (in-tokens i64)
+    (out-tokens i64)
+    (cache-read i64)
+    (cache-write i64)
+    (cost-micro-usd i64)
+    (elapsed-ms i64)
+    (branch str)
+    (aborted bool))
+
+  ;; Streaming render events sent by an agent turn to the TUI renderer actor.
+  (data TuiStreamEv
+    (EvThinking (delta str))
+    (EvText (delta str))
+    (EvToolStart (name str) (detail str))
+    (EvToolEnd (name str) (ok bool) (preview str))
+    (EvFlush (ref i64) (reply (pid (tuple sym i64 sym))))
+    (EvStop (ref i64) (reply (pid (tuple sym i64 sym)))))
+
+  ;; Effect-polymorphic callback table connecting the TUI REPL loop to the agent runtime.
+  ;; on-prompt streams live events to its (pid TuiStreamEv) argument and returns TurnSummary.
+  (struct (TuiHooks !e1 !e2 !e3)
+    (on-prompt (fn (str (pid TuiStreamEv)) TurnSummary !e1))
+    (on-slash (fn (str) (pair bool str) !e2))
+    (on-abort (fn () bool !e3)))
+
+  ;; Request protocol served by the session-scoped tool approval actor.
+  (data ApprovalReq
+    (AppCheck (ref i64) (tool str) (reply (pid (tuple sym i64 bool))))
+    (AppGrantAlways (ref i64) (tool str) (reply (pid (tuple sym i64 sym))))
+    (AppStop (ref i64) (reply (pid (tuple sym i64 sym)))))
+
+  ;; ================================================================
+  ;; 1. Pure ASCII / String Utilities & ANSI Styling
+  ;; ================================================================
+
+  ;; Return true when byte b is ASCII whitespace (space, tab, LF, or CR).
+  (def- ascii-ws-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+
+  ;; Advance index i past leading ASCII whitespace bytes.
+  (def- skip-ws-fwd ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (ascii-ws-p (byte s i)))
+      (skip-ws-fwd s (fx+ i 1) n)
+      i))
+
+  ;; Retreat index j past trailing ASCII whitespace bytes down to start.
+  (def- skip-ws-back ((s str) (start i64) (j i64)) -> i64
+    (if (and (fx> j start) (ascii-ws-p (byte s (fx- j 1))))
+      (skip-ws-back s start (fx- j 1))
+      j))
+
+  ;; Trim leading and trailing ASCII whitespace from s.
+  (def- trim-ascii ((s str)) -> str
+    (let* ((n (len s))
+           (lo (skip-ws-fwd s 0 n))
+           (hi (skip-ws-back s lo n)))
+      (if (fx>= lo hi) "" (sub s lo hi))))
+
+  ;; Advance index i past leading spaces (byte 32) only.
+  (def- skip-spaces ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx= (byte s i) 32))
+      (skip-spaces s (fx+ i 1) n)
+      i))
+
+  ;; Format byte b (0..255) as two lowercase ASCII hex characters.
+  (def- hex-nibble ((v i64)) -> i64 (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+  ;; Neutralize C0 controls (incl. ESC/CR), DEL, and UTF-8 C1 controls (0xC2 0x80..0x9F) to prevent terminal spoofing.
+  (def- sanitize-term-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((c (byte s i)))
+        (cond
+          ((or (fx= c 10) (fx= c 9) (and (fx>= c 32) (fx< c 127)))
+           (sanitize-term-loop s (fx+ i 1) n (strbuf-push-byte! sb c)))
+          ((fx= c 27)
+           (sanitize-term-loop s (fx+ i 1) n (strbuf-push-str! sb "^[")))
+          ((and (fx= c 194) (fx< (fx+ i 1) n)
+                (fx>= (byte s (fx+ i 1)) 128) (fx<= (byte s (fx+ i 1)) 159))
+           (let* ((c1 (byte s (fx+ i 1)))
+                  ((s1 !strbuf) (strbuf-push-str! sb "\\u00"))
+                  ((s2 !strbuf) (strbuf-push-byte! s1 (hex-nibble (fxshr c1 4))))
+                  ((s3 !strbuf) (strbuf-push-byte! s2 (hex-nibble (fxand c1 15)))))
+             (sanitize-term-loop s (fx+ i 2) n s3)))
+          ((fx>= c 128)
+           (sanitize-term-loop s (fx+ i 1) n (strbuf-push-byte! sb c)))
+          (t
+           (let* (((s1 !strbuf) (strbuf-push-str! sb "\\x"))
+                  ((s2 !strbuf) (strbuf-push-byte! s1 (hex-nibble (fxshr c 4))))
+                  ((s3 !strbuf) (strbuf-push-byte! s2 (hex-nibble (fxand c 15)))))
+             (sanitize-term-loop s (fx+ i 1) n s3)))))))
+
+  ;; Escape terminal control sequences (ESC, CR, C0, DEL, UTF-8 C1) in untrusted text before terminal output.
+  (def sanitize-term-text ((s str)) -> str
+    (sanitize-term-loop s 0 (len s) (strbuf-new (len s))))
+
+  ;; Count consecutive ASCII space bytes starting at index i in s.
+  (def- count-space-run ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (and (fx< i n) (fx= (byte s i) 32))
+      (count-space-run s (fx+ i 1) n (fx+ acc 1))
+      acc))
+
+  ;; Append k literal ASCII spaces onto sb.
+  (def- push-n-spaces ((sb !strbuf) (k i64)) -> !strbuf
+    (if (fx<= k 0) sb (push-n-spaces (strbuf-push-byte! sb 32) (fx- k 1))))
+
+  ;; Escape ALL controls including newlines, tabs, CR, ESC, DEL, and UTF-8 C1.
+  ;; Preserves normal argument spacing (< 8 spaces) verbatim while condensing runs of >= 8 spaces
+  ;; into "[N spaces]" so space-padding spoofing is neutralized without altering quoted arguments.
+  (def- sanitize-single-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((c (byte s i)))
+        (cond
+          ((fx= c 32)
+           (let ((run (count-space-run s i n 0)))
+             (if (fx>= run 8)
+               (sanitize-single-loop s (fx+ i run) n
+                 (strbuf-push-str! sb (cat " [" (str run) " spaces] ")))
+               (sanitize-single-loop s (fx+ i run) n (push-n-spaces sb run)))))
+          ((and (fx> c 32) (fx< c 127))
+           (sanitize-single-loop s (fx+ i 1) n (strbuf-push-byte! sb c)))
+          ((fx= c 10)
+           (sanitize-single-loop s (fx+ i 1) n (strbuf-push-str! sb "\\n")))
+          ((fx= c 9)
+           (sanitize-single-loop s (fx+ i 1) n (strbuf-push-str! sb "\\t")))
+          ((fx= c 27)
+           (sanitize-single-loop s (fx+ i 1) n (strbuf-push-str! sb "^[")))
+          ((and (fx= c 194) (fx< (fx+ i 1) n)
+                (fx>= (byte s (fx+ i 1)) 128) (fx<= (byte s (fx+ i 1)) 159))
+           (let* ((c1 (byte s (fx+ i 1)))
+                  ((s1 !strbuf) (strbuf-push-str! sb "\\u00"))
+                  ((s2 !strbuf) (strbuf-push-byte! s1 (hex-nibble (fxshr c1 4))))
+                  ((s3 !strbuf) (strbuf-push-byte! s2 (hex-nibble (fxand c1 15)))))
+             (sanitize-single-loop s (fx+ i 2) n s3)))
+          ((fx>= c 128)
+           (sanitize-single-loop s (fx+ i 1) n (strbuf-push-byte! sb c)))
+          (t
+           (let* (((s1 !strbuf) (strbuf-push-str! sb "\\x"))
+                  ((s2 !strbuf) (strbuf-push-byte! s1 (hex-nibble (fxshr c 4))))
+                  ((s3 !strbuf) (strbuf-push-byte! s2 (hex-nibble (fxand c 15)))))
+             (sanitize-single-loop s (fx+ i 1) n s3)))))))
+
+  ;; Escape all control sequences including newlines/tabs while condensing >= 8-space padding runs.
+  (def sanitize-term-single-line ((s str)) -> str
+    (sanitize-single-loop s 0 (len s) (strbuf-new (len s))))
+
+  ;; Losslessly escape control bytes (C0, DEL, UTF-8 C1, backslash) preserving every literal space verbatim.
+  (def- escape-lossless-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((c (byte s i)))
+        (cond
+          ((fx= c 92)
+           (escape-lossless-loop s (fx+ i 1) n (strbuf-push-str! sb "\\\\")))
+          ((and (fx>= c 32) (fx< c 127))
+           (escape-lossless-loop s (fx+ i 1) n (strbuf-push-byte! sb c)))
+          ((fx= c 10)
+           (escape-lossless-loop s (fx+ i 1) n (strbuf-push-str! sb "\\n")))
+          ((fx= c 13)
+           (escape-lossless-loop s (fx+ i 1) n (strbuf-push-str! sb "\\r")))
+          ((fx= c 9)
+           (escape-lossless-loop s (fx+ i 1) n (strbuf-push-str! sb "\\t")))
+          ((fx= c 27)
+           (escape-lossless-loop s (fx+ i 1) n (strbuf-push-str! sb "\\x1b")))
+          ((and (fx= c 194) (fx< (fx+ i 1) n)
+                (fx>= (byte s (fx+ i 1)) 128) (fx<= (byte s (fx+ i 1)) 159))
+           (let* ((c1 (byte s (fx+ i 1)))
+                  ((s1 !strbuf) (strbuf-push-str! sb "\\u00"))
+                  ((s2 !strbuf) (strbuf-push-byte! s1 (hex-nibble (fxshr c1 4))))
+                  ((s3 !strbuf) (strbuf-push-byte! s2 (hex-nibble (fxand c1 15)))))
+             (escape-lossless-loop s (fx+ i 2) n s3)))
+          ((fx>= c 128)
+           (escape-lossless-loop s (fx+ i 1) n (strbuf-push-byte! sb c)))
+          (t
+           (let* (((s1 !strbuf) (strbuf-push-str! sb "\\x"))
+                  ((s2 !strbuf) (strbuf-push-byte! s1 (hex-nibble (fxshr c 4))))
+                  ((s3 !strbuf) (strbuf-push-byte! s2 (hex-nibble (fxand c 15)))))
+             (escape-lossless-loop s (fx+ i 1) n s3)))))))
+
+  ;; Return a lossless, untruncated, terminal-safe escaped representation preserving all spaces verbatim.
+  (def escape-term-lossless ((s str)) -> str
+    (escape-lossless-loop s 0 (len s) (strbuf-new (len s))))
+
+  ;; Count newline-separated lines in raw string s (1 for empty or single-line text).
+  (def- count-text-lines ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (count-text-lines s (fx+ i 1) n (if (fx= (byte s i) 10) (fx+ acc 1) acc))))
+
+  ;; Format an unspoofable single-line approval summary (escapes newlines/controls, condenses >= 8-space
+  ;; padding runs without altering short spacing, shows head + total length + tail when truncated).
+  (def- format-approval-summary ((raw str)) -> str
+    (let* ((raw-n (len raw))
+           (lns (count-text-lines raw 0 raw-n 1))
+           (one (sanitize-term-single-line raw))
+           (one-n (len one))
+           (clipped (if (fx> one-n 160)
+                      (cat (sub one 0 80) " ... [" (str raw-n) " chars; enter 'v' for full] ... "
+                        (sub one (fx- one-n 60) one-n))
+                      one)))
+      (if (fx> lns 1)
+        (cat clipped " [" (str lns) " lines]")
+        clipped)))
+
+  ;; Allocate a monotonic non-zero actor correlation reference via acr_ref.
+  (def- tui-fresh-ref () -> i64 (!io !actors)
+    (let ((r (aref/acr-make-ref)))
+      (cond
+        ((null r) (sys-time-ns))
+        ((fx> r 0) r)
+        (t (fx- 1 r)))))
+
+  ;; Wrap string s in ANSI SGR escape sequences using byte 27 when color is enabled.
+  (def ansi-wrap ((color bool) (code str) (s str)) -> str
+    (if (or (not color) (fx= (len code) 0) (fx= (len s) 0))
+      s
+      (let* (((sb0 !strbuf) (strbuf-new (fx+ (len s) (fx+ (len code) 16))))
+             ((sb1 !strbuf) (strbuf-push-byte! sb0 27))
+             ((sb2 !strbuf) (strbuf-push-byte! sb1 91))
+             ((sb3 !strbuf) (strbuf-push-str! sb2 code))
+             ((sb4 !strbuf) (strbuf-push-byte! sb3 109))
+             ((sb5 !strbuf) (strbuf-push-str! sb4 s))
+             ((sb6 !strbuf) (strbuf-push-byte! sb5 27))
+             ((sb7 !strbuf) (strbuf-push-str! sb6 "[0m")))
+        (strbuf-to-str sb7))))
+
+  ;; Zero-pad a non-negative integer in [0..9999] to exactly 4 ASCII digits.
+  (def- pad4 ((v i64)) -> str
+    (let ((s (str v)))
+      (cond
+        ((fx= (len s) 1) (cat "000" s))
+        ((fx= (len s) 2) (cat "00" s))
+        ((fx= (len s) 3) (cat "0" s))
+        (t s))))
+
+  ;; Format a micro-USD integer cost as "$D.DDDD" using pure integer arithmetic.
+  (def format-cost-usd ((micro-usd i64)) -> str
+    (let* ((neg (fx< micro-usd 0))
+           (raw-abs (if neg (fx- 0 micro-usd) micro-usd))
+           (abs-u (if (fx< raw-abs 0) (fx- 0 (fx+ micro-usd 1)) raw-abs))
+           (scaled (fx/ abs-u 100))
+           (dollars (fx/ scaled 10000))
+           (frac (fxmod scaled 10000)))
+      (cat (if neg "-$" "$") (str dollars) "." (pad4 frac))))
+
+  ;; Return value if non-empty, otherwise fallback.
+  (def- non-empty-or ((s str) (fallback str)) -> str
+    (if (fx> (len s) 0) s fallback))
+
+  ;; Render the startup banner summarizing model, branch, workspace, policies, and counts.
+  (def format-banner ((cfg TuiConfig)) -> str
+    (let* ((c (tuiconfig-color cfg))
+           (pm (sanitize-term-text
+                 (cat (non-empty-or (tuiconfig-provider cfg) "auto")
+                      "/"
+                      (non-empty-or (tuiconfig-model cfg) "default"))))
+           (br (sanitize-term-text (non-empty-or (tuiconfig-branch cfg) "main")))
+           (ws (sanitize-term-text (non-empty-or (tuiconfig-workspace cfg) ".")))
+           (bp (sanitize-term-text (non-empty-or (tuiconfig-bash-policy cfg) "ask")))
+           (wp (sanitize-term-text (non-empty-or (tuiconfig-write-policy cfg) "ask")))
+           (hdr (ansi-wrap c "1;36" "alien-harness interactive TUI"))
+           (sep (ansi-wrap c "2" "------------------------------------------------------------"))
+           (line1 (cat "model: " (ansi-wrap c "1" pm)
+                       " | branch: " (ansi-wrap c "32" br)))
+           (line2 (cat "workspace: " ws))
+           (line3 (cat "policies: bash=" bp " write=" wp
+                       " | docs=" (str (tuiconfig-docs-count cfg))
+                       " skills=" (str (tuiconfig-skills-count cfg))))
+           (hint (ansi-wrap c "2" "type a prompt, /help for commands, /quit or EOF to exit")))
+      (cat hdr "\n" sep "\n" line1 "\n" line2 "\n" line3 "\n" hint "\n" sep)))
+
+  ;; Style a streamed reasoning/thinking delta as dim italic text after neutralizing terminal controls.
+  (def format-thinking-delta ((color bool) (delta str)) -> str
+    (ansi-wrap color "2;3" (sanitize-term-text delta)))
+
+  ;; Count consecutive '#' bytes starting at offset i (clamped to <= 7).
+  (def- count-hashes ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (and (fx< i n) (fx< acc 7) (fx= (byte s i) 35))
+      (count-hashes s (fx+ i 1) n (fx+ acc 1))
+      acc))
+
+  ;; Return true when line is a Markdown ATX heading (# through ###### followed by space or EOL).
+  (def- md-heading-p ((line str)) -> bool
+    (let* ((n (len line))
+           (i (skip-spaces line 0 n))
+           (hc (count-hashes line i n 0))
+           (after (fx+ i hc)))
+      (and (fx>= hc 1)
+           (fx<= hc 6)
+           (or (fx>= after n)
+               (fx= (byte line after) 32)
+               (fx= (byte line after) 9)
+               (fx= (byte line after) 13)))))
+
+  ;; Return true when line opens or closes a fenced code block (```).
+  (def- md-fence-p ((line str)) -> bool
+    (let* ((n (len line))
+           (i (skip-spaces line 0 n)))
+      (and (fx<= (fx+ i 3) n) (string-eq-at line i "```"))))
+
+  ;; Format a single Markdown line after neutralizing terminal escape sequences, returning (styled . next-in-code).
+  (def format-markdown-line ((color bool) (raw-line str) (in-code bool)) -> (pair str bool)
+    (let ((line (sanitize-term-text raw-line)))
+      (cond
+        ((md-fence-p line)
+         (cons (ansi-wrap color "2;36" line) (not in-code)))
+        (in-code
+         (cons (ansi-wrap color "92" line) t))
+        ((md-heading-p line)
+         (cons (ansi-wrap color "1;36" line) nil))
+        (t
+         (let* ((n (len line))
+                (i (skip-spaces line 0 n)))
+           (if (and (fx<= (fx+ i 2) n) (string-eq-at line i "- "))
+             (let ((prefix (if (fx> i 0) (sub line 0 i) ""))
+                   (rest (sub line (fx+ i 2) n)))
+               (cons (cat prefix (ansi-wrap color "36" "- ") rest) nil))
+             (cons line nil)))))))
+
+  ;; Render a concise tool-invocation header line after neutralizing terminal controls.
+  (def format-tool-header ((color bool) (name str) (detail str)) -> str
+    (let* ((tag (ansi-wrap color "1;33" "[tool]"))
+           (nm (ansi-wrap color "1" (sanitize-term-text name)))
+           (det (sanitize-term-text detail)))
+      (if (fx> (len det) 0)
+        (cat tag " " nm " " (ansi-wrap color "2" det))
+        (cat tag " " nm))))
+
+  ;; Walk s to find the safe cut offset keeping <= max-chars bytes and <= max-lines lines.
+  (def- find-preview-cut ((s str) (i i64) (n i64) (lines i64) (max-chars i64) (max-lines i64))
+      -> (pair i64 bool)
+    (cond
+      ((fx>= i n) (cons n nil))
+      ((fx>= i max-chars) (cons max-chars t))
+      ((fx= (byte s i) 10)
+       (if (fx>= lines max-lines)
+         (cons i t)
+         (find-preview-cut s (fx+ i 1) n (fx+ lines 1) max-chars max-lines)))
+      (t (find-preview-cut s (fx+ i 1) n lines max-chars max-lines))))
+
+  ;; Truncate preview text cleanly to at most max-chars bytes and max-lines lines.
+  (def- truncate-preview ((s str) (max-chars i64) (max-lines i64)) -> str
+    (let* ((n (len s))
+           (cut (find-preview-cut s 0 n 1 max-chars max-lines))
+           (pos (car cut))
+           (did-trunc (cdr cut)))
+      (if (not did-trunc)
+        s
+        (let* ((cap (if (fx> max-chars 3) (fx- max-chars 3) max-chars))
+               (end0 (if (fx> pos cap) cap pos))
+               (end1 (skip-ws-back s 0 end0)))
+          (cat (sub s 0 end1) "...")))))
+
+  ;; Render a tool result header plus a sanitized preview truncated to <= 400 chars and <= 8 lines.
+  (def format-tool-result ((color bool) (name str) (ok bool) (preview str)) -> str
+    (let* ((badge (if ok
+                    (ansi-wrap color "32" "[ok]")
+                    (ansi-wrap color "31" "[err]")))
+           (head (cat badge " " (ansi-wrap color "1" (sanitize-term-text name))))
+           (safe-p (sanitize-term-text preview)))
+      (if (fx= (len safe-p) 0)
+        head
+        (cat head "\n" (truncate-preview safe-p 400 8)))))
+
+  ;; Style one unified-diff line based on its prefix (@@, +++/---, +, -) after control neutralization.
+  (def- color-diff-line ((color bool) (raw-line str)) -> str
+    (let* ((line (sanitize-term-text raw-line))
+           (n (len line)))
+      (cond
+        ((fx= n 0) line)
+        ((and (fx>= n 2) (string-eq-at line 0 "@@"))
+         (ansi-wrap color "36" line))
+        ((and (fx>= n 3) (or (string-eq-at line 0 "+++") (string-eq-at line 0 "---")))
+         (ansi-wrap color "1" line))
+        ((fx= (byte line 0) 43)
+         (ansi-wrap color "32" line))
+        ((fx= (byte line 0) 45)
+         (ansi-wrap color "31" line))
+        (t line))))
+
+  ;; Tail-recursively color every newline-delimited line of diff-text into out.
+  (def- color-diff-loop ((color bool) (s str) (i i64) (n i64) (out !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str out)
+      (let ((nl (string-find s "\n" i)))
+        (if (fx< nl 0)
+          (strbuf-to-str (strbuf-push-str! out (color-diff-line color (sub s i n))))
+          (let* ((ln (color-diff-line color (sub s i nl)))
+                 ((o1 !strbuf) (strbuf-push-str! out ln))
+                 ((o2 !strbuf) (strbuf-push-byte! o1 10)))
+            (color-diff-loop color s (fx+ nl 1) n o2))))))
+
+  ;; Color unified diff lines after neutralizing terminal controls: '-' red, '+' green, '@@' cyan.
+  (def format-colored-diff ((color bool) (diff-text str)) -> str
+    (let ((safe (sanitize-term-text diff-text)))
+      (if (or (not color) (fx= (len safe) 0))
+        safe
+        (color-diff-loop color safe 0 (len safe) (strbuf-new (fx+ (len safe) 64))))))
+
+  ;; Render the compact single-line turn footer with tokens, cost, branch, and timing.
+  (def format-turn-footer ((color bool) (sum TurnSummary)) -> str
+    (let* ((br (sanitize-term-text (non-empty-or (turnsummary-branch sum) "main")))
+           (base (cat "tokens: "
+                      (str (turnsummary-in-tokens sum))
+                      "/"
+                      (str (turnsummary-out-tokens sum))
+                      " (cache "
+                      (str (turnsummary-cache-read sum))
+                      "/"
+                      (str (turnsummary-cache-write sum))
+                      ") | cost: "
+                      (format-cost-usd (turnsummary-cost-micro-usd sum))
+                      " | branch: "
+                      br
+                      " | "
+                      (str (turnsummary-elapsed-ms sum))
+                      " ms"))
+           (body (ansi-wrap color "2" base)))
+      (if (turnsummary-aborted sum)
+        (cat body " | " (ansi-wrap color "1;33" "aborted"))
+        body)))
+
+  ;; ================================================================
+  ;; 2. Session-Scoped Interactive Approval Policy Actor
+  ;; ================================================================
+
+  ;; Tail-recursive approval actor loop remembering tools granted "always" for this session.
+  (def- approval-loop ((always (map str bool))) -> sym (!io !actors)
+    (recv-match
+      ((AppCheck ref tool reply)
+       (let ((ok (if (get-or always tool nil) t nil)))
+         (send reply (vec 'app-check ref ok))
+         (approval-loop always)))
+      ((AppGrantAlways ref tool reply)
+       (send reply (vec 'app-grant ref 'ok))
+       (approval-loop (put always tool t)))
+      ((AppStop ref reply)
+       (send reply (vec 'app-stop ref 'stopped))
+       'stopped)))
+
+  ;; Spawn a new ApprovalActor initialized with an empty session-allow map.
+  (def approval-start () -> (pid ApprovalReq) (!io !actors)
+    (spawn (lambda () (approval-loop (map))) nil))
+
+  ;; Check whether tool has already been granted session-wide approval (monotonic ref-correlated).
+  (def approval-check ((app (pid ApprovalReq)) (tool str)) -> bool (!io !actors)
+    (let (((me (pid (tuple sym i64 bool))) (self))
+          (ref (tui-fresh-ref)))
+      (send app (AppCheck ref tool me))
+      (recv-match
+        ((vec 'app-check r ok) :when (and (numberp r) (fx= r ref)) ok)
+        ((:after 5000) nil))))
+
+  ;; Record session-wide approval for tool in the ApprovalActor (monotonic ref-correlated).
+  (def approval-grant-always ((app (pid ApprovalReq)) (tool str)) -> sym (!io !actors)
+    (let (((me (pid (tuple sym i64 sym))) (self))
+          (ref (tui-fresh-ref)))
+      (send app (AppGrantAlways ref tool me))
+      (recv-match
+        ((vec 'app-grant r status) :when (and (numberp r) (fx= r ref)) status)
+        ((:after 5000) 'timeout))))
+
+  ;; Synchronously flush any buffered output on renderer actor rp before displaying an interactive prompt.
+  (def flush-render-actor ((rp (pid TuiStreamEv))) -> sym (!io !actors)
+    (let (((me (pid (tuple sym i64 sym))) (self))
+          (ref (tui-fresh-ref)))
+      (send rp (EvFlush ref me))
+      (recv-match
+        ((vec 'tui-render-flush r status) :when (and (numberp r) (fx= r ref)) status)
+        ((:after 5000) 'timeout))))
+
+  ;; Prompt loop supporting [y]es / [n]o / [a]lways / [v]iew (shows full escaped command on 'v').
+  (def- approval-prompt-loop ((app (pid ApprovalReq)) (color bool) (tool str)
+                              (safe-tool str) (safe-sum str) (full-escaped str) (show-view bool))
+      -> bool (!io !actors)
+    (write-stdout
+      (cat (ansi-wrap color "1;33" "Approve ")
+           (ansi-wrap color "1" safe-tool)
+           " (" safe-sum ")? [y]es / [n]o / [a]lways"
+           (if show-view " / [v]iew: " ": ")))
+    (let ((ln (read-line)))
+      (if (null ln)
+        nil
+        (let ((ans (string-downcase (trim-ascii ln))))
+          (cond
+            ((or (equal ans "y") (equal ans "yes")) t)
+            ((or (equal ans "a") (equal ans "always"))
+             (approval-grant-always app tool)
+             t)
+            ((and show-view (or (equal ans "v") (equal ans "view")))
+             (write-stdout (cat "Full escaped command: " full-escaped "\n"))
+             (approval-prompt-loop app color tool safe-tool safe-sum full-escaped nil))
+            (t nil))))))
+
+  ;; Prompt the user interactively to approve a tool call (neutralizing all terminal escape codes),
+  ;; failing closed on EOF or unknown input, and letting the user inspect the lossless escaped text via 'v'.
+  (def approval-prompt ((app (pid ApprovalReq)) (color bool) (tool str)
+                        (summary str) (diff-preview str)) -> bool (!io !actors)
+    (if (approval-check app tool)
+      t
+      (let* ((safe-tool (sanitize-term-single-line tool))
+             (lossless (escape-term-lossless summary))
+             (safe-sum (format-approval-summary summary))
+             (can-view (not (equal safe-sum summary))))
+        (if (fx> (len diff-preview) 0)
+          (write-stdout (cat (format-colored-diff color diff-preview) "\n"))
+          nil)
+        (approval-prompt-loop app color tool safe-tool safe-sum lossless can-view))))
+
+  ;; Flush renderer actor rp first (so streaming deltas never interleave), then run approval-prompt.
+  (def approval-prompt-synced ((app (pid ApprovalReq)) (rp (? (pid TuiStreamEv))) (color bool)
+                               (tool str) (summary str) (diff-preview str)) -> bool (!io !actors)
+    (if (not (null rp)) (flush-render-actor rp) 'ok)
+    (approval-prompt app color tool summary diff-preview))
+
+  ;; Cleanly stop the ApprovalActor and await monotonic ref-correlated confirmation.
+  (def approval-stop ((app (pid ApprovalReq))) -> sym (!io !actors)
+    (let (((me (pid (tuple sym i64 sym))) (self))
+          (ref (tui-fresh-ref)))
+      (send app (AppStop ref me))
+      (recv-match
+        ((vec 'app-stop r status) :when (and (numberp r) (fx= r ref)) status)
+        ((:after 5000) 'timeout))))
+
+  ;; ================================================================
+  ;; 3. Interactive Streaming REPL Loop
+  ;; ================================================================
+
+  ;; Drain complete newline-terminated lines through format-markdown-line, returning (in-code . tail).
+  (def- drain-md-lines ((color bool) (s str) (i i64) (n i64) (in-code bool)) -> (pair bool str) !io
+    (if (fx>= i n)
+      (cons in-code "")
+      (let ((nl (string-find s "\n" i)))
+        (if (fx< nl 0)
+          (cons in-code (sub s i n))
+          (let ((pr (format-markdown-line color (sub s i nl) in-code)))
+            (write-stdout (cat (car pr) "\n"))
+            (drain-md-lines color s (fx+ nl 1) n (cdr pr)))))))
+
+  ;; Flush any buffered partial Markdown line with optional trailing newline, returning next in-code.
+  (def- flush-md-tail ((color bool) (line-buf str) (in-code bool) (add-nl bool)) -> bool !io
+    (if (fx= (len line-buf) 0)
+      in-code
+      (let ((pr (format-markdown-line color line-buf in-code)))
+        (write-stdout (if add-nl (cat (car pr) "\n") (car pr)))
+        (cdr pr))))
+
+  ;; Stateful renderer actor loop serializing streamed thinking, Markdown text, and tool cards.
+  (def- tui-render-loop ((color bool) (in-code bool) (line-buf str)) -> sym (!io !actors)
+    (recv-match
+      ((EvThinking delta)
+       (let ((ic (flush-md-tail color line-buf in-code nil)))
+         (write-stdout (format-thinking-delta color delta))
+         (tui-render-loop color ic "")))
+      ((EvText delta)
+       (let* ((buf (if (fx= (len line-buf) 0) delta (cat line-buf delta)))
+              (res (drain-md-lines color buf 0 (len buf) in-code)))
+         (tui-render-loop color (car res) (cdr res))))
+      ((EvToolStart name detail)
+       (let ((ic (flush-md-tail color line-buf in-code t)))
+         (write-stdout (cat (format-tool-header color name detail) "\n"))
+         (tui-render-loop color ic "")))
+      ((EvToolEnd name ok preview)
+       (let ((ic (flush-md-tail color line-buf in-code t)))
+         (write-stdout (cat (format-tool-result color name ok preview) "\n"))
+         (tui-render-loop color ic "")))
+      ((EvFlush ref reply)
+       (let ((ic (flush-md-tail color line-buf in-code nil)))
+         (send reply (vec 'tui-render-flush ref 'ok))
+         (tui-render-loop color ic "")))
+      ((EvStop ref reply)
+       (flush-md-tail color line-buf in-code t)
+       (send reply (vec 'tui-render-stop ref 'stopped))
+       'stopped)))
+
+  ;; Cleanly stop the per-turn renderer actor and await monotonic ref-correlated flush confirmation.
+  (def- stop-render-actor ((rp (pid TuiStreamEv))) -> sym (!io !actors)
+    (let (((me (pid (tuple sym i64 sym))) (self))
+          (ref (tui-fresh-ref)))
+      (send rp (EvStop ref me))
+      (recv-match
+        ((vec 'tui-render-stop r status) :when (and (numberp r) (fx= r ref)) status)
+        ((:after 5000) 'timeout))))
+
+  ;; Run one regular prompt turn using a dedicated renderer actor and print the TurnSummary footer.
+  (def- (run-tui-turn-cb !e1) ((color bool)
+                               (on-prompt (fn (str (pid TuiStreamEv)) TurnSummary !e1))
+                               (prompt str)) -> bool (!io !actors !e1)
+    (let* ((rp (spawn (lambda () (tui-render-loop color nil "")) nil))
+           (summary (funcall on-prompt prompt rp)))
+      (stop-render-actor rp)
+      (write-stdout (cat (format-turn-footer color summary) "\n"))
+      t))
+
+  ;; Print sanitized slash-command output with a single trailing newline when non-empty.
+  (def- print-slash-out ((raw-out str)) -> bool !io
+    (let ((out (sanitize-term-text raw-out)))
+      (if (fx= (len out) 0)
+        t
+        (let ((ends-nl (fx= (byte out (fx- (len out) 1)) 10)))
+          (write-stdout (if ends-nl out (cat out "\n")))
+          t))))
+
+  ;; Tail-recursive interactive prompt loop passing callbacks directly (no escaping closures).
+  (def- (tui-loop-cb !e1 !e2 !e3) ((color bool)
+                                   (on-prompt (fn (str (pid TuiStreamEv)) TurnSummary !e1))
+                                   (on-slash (fn (str) (pair bool str) !e2))
+                                   (on-abort (fn () bool !e3))) -> i64 (!io !actors !e1 !e2 !e3)
+    (write-stdout (ansi-wrap color "1;36" "alien> "))
+    (let ((raw (read-line)))
+      (if (null raw)
+        (progn (write-stdout "\n") 0)
+        (let ((line (trim-ascii raw)))
+          (cond
+            ((fx= (len line) 0)
+             (tui-loop-cb color on-prompt on-slash on-abort))
+            ((or (equal line "/quit") (equal line "/exit"))
+             0)
+            ((equal line "/abort")
+             (let ((ab (funcall on-abort)))
+               (print-slash-out (if ab "abort requested" "no active turn to abort"))
+               (tui-loop-cb color on-prompt on-slash on-abort)))
+            ((and (fx>= (len line) 7) (string-eq-at line 0 "/skill:"))
+             (run-tui-turn-cb color on-prompt line)
+             (tui-loop-cb color on-prompt on-slash on-abort))
+            ((fx= (byte line 0) 47)
+             (let ((res (funcall on-slash line)))
+               (print-slash-out (cdr res))
+               (if (car res)
+                 (tui-loop-cb color on-prompt on-slash on-abort)
+                 0)))
+            (t
+             (run-tui-turn-cb color on-prompt line)
+             (tui-loop-cb color on-prompt on-slash on-abort)))))))
+
+  ;; Launch the interactive terminal UI session passing callbacks directly (zero escaping closures).
+  (def (tui-run-callbacks !e1 !e2 !e3) ((cfg TuiConfig)
+                                        (on-prompt (fn (str (pid TuiStreamEv)) TurnSummary !e1))
+                                        (on-slash (fn (str) (pair bool str) !e2))
+                                        (on-abort (fn () bool !e3))) -> i64 (!io !actors !e1 !e2 !e3)
+    (let ((color (tuiconfig-color cfg)))
+      (write-stdout (cat (format-banner cfg) "\n"))
+      (tui-loop-cb color on-prompt on-slash on-abort)))
+
+  ;; Launch the interactive terminal UI session: print banner and run the streaming REPL loop.
+  (def (tui-run !e1 !e2 !e3) ((cfg TuiConfig) (hooks (TuiHooks !e1 !e2 !e3)))
+      -> i64 (!io !actors !e1 !e2 !e3)
+    (tui-run-callbacks cfg (tuihooks-on-prompt hooks) (tuihooks-on-slash hooks) (tuihooks-on-abort hooks))))
