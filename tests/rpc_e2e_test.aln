@@ -1,0 +1,139 @@
+;;; tests/rpc_e2e_test.aln -- Pure-Alien live subprocess E2E test driving the compiled
+;;; build/alien-harness --mode rpc binary over stdin/stdout and verifying JSONL RPC
+;;; compliance, trailing-slash --db handling, custom wire keys, set_model rebinding
+;;; builder-1 while preserving its WorkerSpec, long-running subprocess /stop + reuse
+;;; (both in-session and after restart), steer/follow_up queueing + pendingMessageCount +
+;;; single agent_settled per prompt, ISO 8601 get_entries timestamps, strict fenced locks,
+;;; WAL checkpointing, and cross-process recall.
+
+(import json :as js)
+(import sh :as sh)
+
+;; True when haystack contains needle.
+(def- has-sub-p ((haystack str) (needle str)) -> bool
+  (fx>= (string-find haystack needle 0) 0))
+
+;; Count occurrences of needle across LF-delimited lines in s.
+(def- count-lines-with ((s str) (needle str) (i i64) (n i64) (start i64) (acc i64)) -> i64
+  (cond
+    ((fx>= i n)
+     (if (and (fx< start n) (has-sub-p (sub s start n) needle)) (fx+ acc 1) acc))
+    ((fx= (byte s i) 10)
+     (let ((hit (and (fx< start i) (has-sub-p (sub s start i) needle))))
+       (count-lines-with s needle (fx+ i 1) n (fx+ i 1) (if hit (fx+ acc 1) acc))))
+    (t (count-lines-with s needle (fx+ i 1) n start acc))))
+
+;; Split stdout on LF and verify every non-empty line parses as valid RFC 8259 JSON.
+(def- verify-jsonl-lines ((s str) (i i64) (n i64) (start i64) (good i64) (bad i64)) -> (pair i64 i64)
+  (cond
+    ((fx>= i n)
+     (if (fx< start n)
+       (if (car (js/parse (sub s start n))) (cons (fx+ good 1) bad) (cons good (fx+ bad 1)))
+       (cons good bad)))
+    ((fx= (byte s i) 10)
+     (if (fx< start i)
+       (let ((ok (car (js/parse (sub s start i)))))
+         (verify-jsonl-lines s (fx+ i 1) n (fx+ i 1)
+           (if ok (fx+ good 1) good) (if ok bad (fx+ bad 1))))
+       (verify-jsonl-lines s (fx+ i 1) n (fx+ i 1) good bad)))
+    (t (verify-jsonl-lines s (fx+ i 1) n start good bad))))
+
+;; Drive compiled ./build/alien-harness through 27 RPC commands, subprocess stop+reuse, and WAL reopen.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((bin "./build/alien-harness")
+         (db-dir (cat "/tmp/alien-harness-e2e-" (sh/rand-hex 6)))
+         (cmds (cat "{\"id\":\"h1\",\"type\":\"get_state\"}\n"
+                    "{\"id\":\"h2\",\"type\":\"get_commands\"}\n"
+                    "{\"id\":\"p1\",\"type\":\"prompt\",\"message\":\"/spawn lane-1 one-for-one\",\"streamingBehavior\":\"followUp\"}\n"
+                    "{\"id\":\"p2\",\"type\":\"prompt\",\"message\":\"/spawn builder-1 one-for-all\",\"streamingBehavior\":\"followUp\"}\n"
+                    "{\"id\":\"p3\",\"type\":\"prompt\",\"message\":\"default-task-while-lane1-exists\",\"streamingBehavior\":\"followUp\"}\n"
+                    "{\"id\":\"m1\",\"type\":\"set_model\",\"provider\":\"anthropic\",\"modelId\":\"claude-opus-4\"}\n"
+                    "{\"id\":\"p4\",\"type\":\"prompt\",\"message\":\"/fleet\",\"streamingBehavior\":\"followUp\"}\n"
+                    "{\"id\":\"p5\",\"type\":\"prompt\",\"message\":\"/spawn sleeper one-for-one /bin/sleep 25\",\"streamingBehavior\":\"followUp\"}\n"
+                    "{\"id\":\"p6\",\"type\":\"prompt\",\"message\":\"/stop sleeper\",\"streamingBehavior\":\"followUp\"}\n"
+                    "{\"id\":\"p7\",\"type\":\"prompt\",\"message\":\"/spawn sleeper one-for-one /bin/true\",\"streamingBehavior\":\"followUp\"}\n"
+                    "{\"id\":\"p8\",\"type\":\"prompt\",\"message\":\"/crash lane-1 provider_429\",\"streamingBehavior\":\"followUp\"}\n"
+                    "{\"id\":\"p9\",\"type\":\"prompt\",\"message\":\"/note arch wal-rule DurableTier2Sync protects harness state\",\"streamingBehavior\":\"followUp\"}\n"
+                    "{\"id\":\"p10\",\"type\":\"prompt\",\"message\":\"/recall DurableTier2Sync harness\",\"streamingBehavior\":\"followUp\"}\n"
+                    "{\"id\":\"p11\",\"type\":\"prompt\",\"message\":\"/lock acquire git:push-lock lane-1\",\"streamingBehavior\":\"followUp\"}\n"
+                    "{\"id\":\"p12\",\"type\":\"prompt\",\"message\":\"/lock acquire provider:google lane-1\",\"streamingBehavior\":\"followUp\"}\n"
+                    "{\"id\":\"p13\",\"type\":\"prompt\",\"message\":\"/msg remote:peer-node-1 ping ready\",\"streamingBehavior\":\"followUp\"}\n"
+                    "{\"id\":\"s1\",\"type\":\"steer\",\"message\":\"cleared-steer-msg\"}\n"
+                    "{\"id\":\"f1\",\"type\":\"follow_up\",\"message\":\"cleared-follow-msg\"}\n"
+                    "{\"id\":\"g2\",\"type\":\"get_state\"}\n"
+                    "{\"id\":\"q1\",\"type\":\"clear_queue\"}\n"
+                    "{\"id\":\"s2\",\"type\":\"steer\",\"message\":\"/note q steer-k steer-executed-ok\"}\n"
+                    "{\"id\":\"f2\",\"type\":\"follow_up\",\"message\":\"/note q follow-k followup-executed-ok\"}\n"
+                    "{\"id\":\"p14\",\"type\":\"prompt\",\"message\":\"/fleet\",\"streamingBehavior\":\"followUp\"}\n"
+                    "{\"id\":\"p15\",\"type\":\"prompt\",\"message\":\"/recall steer-executed-ok\",\"streamingBehavior\":\"followUp\"}\n"
+                    "{\"id\":\"p16\",\"type\":\"prompt\",\"message\":\"/recall followup-executed-ok\",\"streamingBehavior\":\"followUp\"}\n"
+                    "{\"id\":\"c1\",\"type\":\"compact\",\"customInstructions\":\"preserve invariants\"}\n"
+                    "{\"id\":\"e1\",\"type\":\"get_entries\"}\n"))
+         ;; Pass db-dir WITH trailing slash to verify path normalization on fresh creation.
+         (res (sh/exec-cmd (list bin "--mode" "rpc" "--no-session" "--extension" "ignored.ts"
+                                 "--lanes-widget-key" "host.lanes.v1"
+                                 "--call-protocol" "host:call:v1"
+                                 "--db" (cat db-dir "/"))
+                           cmds))
+         (rc (at res 0))
+         (out (at res 1))
+         (jl (verify-jsonl-lines out 0 (len out) 0 0 0))
+         (good-lines (car jl))
+         (bad-lines (cdr jl))
+         ;; Exactly 16 prompt commands -> MUST emit exactly 16 agent_settled events (not 18!).
+         (settled-cnt (count-lines-with out "\"type\":\"agent_settled\"" 0 (len out) 0 0))
+         ;; Both initial spawn and post-/stop in-session respawn of 'sleeper' must emit a text_delta (count = 2).
+         (sleeper-starts (count-lines-with out
+                           "\"type\":\"text_delta\",\"contentIndex\":0,\"delta\":\"Supervisor: started sleeper on anthropic/claude-opus-4"
+                           0 (len out) 0 0))
+         ;; Reopen DB: verify cross-process recall AND re-spawning previously stopped subprocess name 'sleeper'.
+         (cmds2 (cat "{\"id\":\"h3\",\"type\":\"get_state\"}\n"
+                     "{\"id\":\"p17\",\"type\":\"prompt\",\"message\":\"/spawn sleeper one-for-one /bin/true\",\"streamingBehavior\":\"followUp\"}\n"
+                     "{\"id\":\"p18\",\"type\":\"prompt\",\"message\":\"/recall DurableTier2Sync\",\"streamingBehavior\":\"followUp\"}\n"))
+         (res2 (sh/exec-cmd (list bin "--mode" "rpc" "--no-session" "--db" db-dir) cmds2))
+         (rc2 (at res2 0))
+         (out2 (at res2 1))
+         (jl2 (verify-jsonl-lines out2 0 (len out2) 0 0 0))
+         (all-ok (and (fx= rc 0) (fx= bad-lines 0) (fx>= good-lines 230)
+                      (fx= settled-cnt 16) (fx= sleeper-starts 2)
+                      (has-sub-p out "\"command\":\"get_state\"")
+                      (has-sub-p out "\"command\":\"get_commands\"")
+                      (has-sub-p out "\"name\":\"reset\"")
+                      (has-sub-p out "host.lanes.v1")
+                      (has-sub-p out "host:call:v1")
+                      (has-sub-p out "Dispatched durable task")
+                      ;; set_model MUST preserve builder-1's custom one-for-all strategy while switching model!
+                      (has-sub-p out "builder-1 [running] role=worker strategy=one-for-all model=anthropic/claude-opus-4")
+                      (has-sub-p out "Supervisor: stopped sleeper")
+                      (has-sub-p out "started sleeper on anthropic/claude-opus-4")
+                      (has-sub-p out "policy=transient")
+                      (has-sub-p out "anthropic/claude-sonnet-4")
+                      (has-sub-p out "[arch/wal-rule]")
+                      (has-sub-p out "Granted lock git:push-lock")
+                      (has-sub-p out "reserved internal lock namespace")
+                      (has-sub-p out "send_message")
+                      (has-sub-p out "\"command\":\"steer\",\"success\":true,\"data\":{\"disposition\":\"queued\"}")
+                      (has-sub-p out "\"command\":\"follow_up\",\"success\":true,\"data\":{\"disposition\":\"queued\"}")
+                      (has-sub-p out "\"pendingMessageCount\":2")
+                      (has-sub-p out "\"steering\":[\"cleared-steer-msg\"],\"followUp\":[\"cleared-follow-msg\"]")
+                      (has-sub-p out "[q/steer-k]")
+                      (has-sub-p out "[q/follow-k]")
+                      (has-sub-p out "\"command\":\"compact\",\"success\":true")
+                      (has-sub-p out "\"leafId\":\"e-")
+                      (has-sub-p out "Z\",\"message\"")
+                      (sh/exists-p (cat db-dir "/MANIFEST"))
+                      (sh/exists-p (cat db-dir "/ckpt.2.adbc"))
+                      (fx= rc2 0) (fx= (cdr jl2) 0)
+                      (has-sub-p out2 "started sleeper on")
+                      (has-sub-p out2 "[arch/wal-rule]")
+                      (has-sub-p out2 "protects harness state"))))
+    (sh/rm-rf db-dir)
+    (if all-ok
+      (progn
+        (print (cat "[PASS] Pure-Alien live RPC E2E: " (str good-lines)
+                    " + " (str (car jl2)) " valid JSONL frames (16/16 settled), Spec-preserving set_model, subprocess /stop+reuse & WAL reopen verified"))
+        0)
+      (progn
+        (print (cat "[FAIL] Pure-Alien live RPC E2E rc=" (str rc)
+                    " bad=" (str bad-lines) " settled=" (str settled-cnt) " rc2=" (str rc2)))
+        1))))

@@ -1,0 +1,508 @@
+;;; alien_harness/schema.aln -- Pure data model, AlienDB table schemas, deduplicated
+;;; pair-keyed provider failover ladder, and exact rolling restart-budget evaluation.
+;;; Verifies cleanly with --strict-types --caps none.
+
+(module alien_harness.schema
+  (export
+    TBL-WORKERS TBL-TASKS TBL-MAILBOX TBL-LOCKS TBL-BLACKBOARD TBL-EVENTS
+    ProviderEntry make-providerentry providerentry-provider providerentry-model
+    WorkerRec make-workerrec workerrec-pk workerrec-name workerrec-role workerrec-kind-tag
+    workerrec-strategy workerrec-restart-policy workerrec-provider workerrec-model
+    workerrec-state workerrec-restarts workerrec-win-start-ms workerrec-max-restarts
+    workerrec-win-ms workerrec-backoff-ms workerrec-last-exit workerrec-fail-window
+    workerrec-updated-ms
+    TaskRec make-taskrec taskrec-pk taskrec-title taskrec-payload taskrec-status
+    taskrec-worker taskrec-attempt taskrec-max-attempts taskrec-lease-until-ms
+    taskrec-result taskrec-created-ms taskrec-updated-ms
+    MailRec make-mailrec mailrec-pk mailrec-from-actor mailrec-to-actor mailrec-topic
+    mailrec-payload mailrec-status mailrec-created-ms mailrec-acked-ms
+    LockRec make-lockrec lockrec-pk lockrec-name lockrec-holder lockrec-epoch
+    lockrec-expires-ms lockrec-meta
+    NoteRec make-noterec noterec-pk noterec-ns noterec-author noterec-kind
+    noterec-key-name noterec-content noterec-created-ms
+    EventRec make-eventrec eventrec-pk eventrec-ts-ms eventrec-actor eventrec-kind
+    eventrec-detail
+    RecallHit make-recallhit recallhit-note recallhit-score
+    FleetStats make-fleetstats fleetstats-workers-total fleetstats-workers-running
+    fleetstats-workers-escalated fleetstats-tasks-queued fleetstats-tasks-running
+    fleetstats-tasks-done fleetstats-mail-pending fleetstats-locks-active
+    fleetstats-notes-total fleetstats-events-total fleetstats-db-epoch
+    fleetstats-db-lsn fleetstats-db-wal-bytes
+    RestartDecision RestartAllow RestartEscalate RestartNoop
+    all-table-schemas init-all-tables ensure-missing-tables
+    worker->row row->worker task->row row->task mail->row row->mail
+    lock->row row->lock note->row row->note event->row row->event
+    default-provider-ladder parse-provider-ladder ladder-find-entry ladder-find-by-provider
+    ladder-next-entry provider-entry-lock-key reserved-lock-name-p parse-aimd-streak
+    eval-restart-budget)
+
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db.store :as st)
+
+  ;; Reserved AlienDB table ID 1: supervised worker registry.
+  (def TBL-WORKERS () -> i64 1)
+
+  ;; Reserved AlienDB table ID 2: transactional task queue.
+  (def TBL-TASKS () -> i64 2)
+
+  ;; Reserved AlienDB table ID 3: durable actor mailbox and remote outbox.
+  (def TBL-MAILBOX () -> i64 3)
+
+  ;; Reserved AlienDB table ID 4: fenced locks and AIMD provider cooldowns.
+  (def TBL-LOCKS () -> i64 4)
+
+  ;; Reserved AlienDB table ID 5: shared blackboard and bounded compaction spills.
+  (def TBL-BLACKBOARD () -> i64 5)
+
+  ;; Reserved AlienDB table ID 6: bounded supervision and coordination audit log.
+  (def TBL-EVENTS () -> i64 6)
+
+  ;; One (provider, model) pair on the failover ladder.
+  (struct ProviderEntry
+    (provider str)
+    (model str))
+
+  ;; Persisted supervised worker state including kind-tag ("actor" | "subproc") and rolling window.
+  (struct WorkerRec
+    (pk i64)
+    (name str)
+    (role str)
+    (kind-tag str)
+    (strategy str)
+    (restart-policy str)
+    (provider str)
+    (model str)
+    (state str)
+    (restarts i64)
+    (win-start-ms i64)
+    (max-restarts i64)
+    (win-ms i64)
+    (backoff-ms i64)
+    (last-exit str)
+    (fail-window str)
+    (updated-ms i64))
+
+  ;; Persisted task queue item with transactional worker lease metadata.
+  (struct TaskRec
+    (pk i64)
+    (title str)
+    (payload str)
+    (status str)
+    (worker str)
+    (attempt i64)
+    (max-attempts i64)
+    (lease-until-ms i64)
+    (result str)
+    (created-ms i64)
+    (updated-ms i64))
+
+  ;; Durable cross-agent mailbox or remote-peer outbox message.
+  (struct MailRec
+    (pk i64)
+    (from-actor str)
+    (to-actor str)
+    (topic str)
+    (payload str)
+    (status str)
+    (created-ms i64)
+    (acked-ms i64))
+
+  ;; Fenced lock or AIMD provider cooldown record.
+  (struct LockRec
+    (pk i64)
+    (name str)
+    (holder str)
+    (epoch i64)
+    (expires-ms i64)
+    (meta str))
+
+  ;; Shared multi-agent blackboard entry or bounded compaction spill chunk.
+  (struct NoteRec
+    (pk i64)
+    (ns str)
+    (author str)
+    (kind str)
+    (key-name str)
+    (content str)
+    (created-ms i64))
+
+  ;; Append-only bounded supervision and coordination audit event.
+  (struct EventRec
+    (pk i64)
+    (ts-ms i64)
+    (actor str)
+    (kind str)
+    (detail str))
+
+  ;; Ranked BM25 recall match pairing a NoteRec with its relevance score.
+  (struct RecallHit
+    (note NoteRec)
+    (score f64))
+
+  ;; Snapshot summary of fleet health and AlienDB WAL state.
+  (struct FleetStats
+    (workers-total i64)
+    (workers-running i64)
+    (workers-escalated i64)
+    (tasks-queued i64)
+    (tasks-running i64)
+    (tasks-done i64)
+    (mail-pending i64)
+    (locks-active i64)
+    (notes-total i64)
+    (events-total i64)
+    (db-epoch i64)
+    (db-lsn i64)
+    (db-wal-bytes i64))
+
+  ;; Pure outcome of evaluating restart policy and rolling intensity budget on a worker exit.
+  (data RestartDecision
+    (RestartAllow (restarts i64) (win-start-ms i64) (backoff-ms i64) (fail-window str))
+    (RestartEscalate (restarts i64) (win-start-ms i64) (fail-window str) (reason str))
+    (RestartNoop (final-state str)))
+
+  ;; Extract an integer column from a row value vector with a fallback default.
+  (def- col-i64 ((vals (vec dbt/DbVal)) (idx i64)) -> i64
+    (if (fx>= idx (len vals))
+      0
+      (match (at vals idx)
+        ((dbt/DbInt n) n)
+        (_ 0))))
+
+  ;; Extract a text column from a row value vector with a fallback default.
+  (def- col-str ((vals (vec dbt/DbVal)) (idx i64)) -> str
+    (if (fx>= idx (len vals))
+      ""
+      (match (at vals idx)
+        ((dbt/DbText s) s)
+        (_ ""))))
+
+  ;; Build a typed column definition for AlienDB table schemas.
+  (def- col ((name str) (ty sym)) -> dbt/ColDef
+    (dbt/make-coldef name ty nil ""))
+
+  ;; Schema for table 1: supervised worker registry.
+  (def- workers-schema () -> dbt/TableSchema
+    (dbt/make-tableschema (TBL-WORKERS) "workers" 1 "pk"
+      (list (col "pk" 'i64) (col "name" 'str) (col "role" 'str) (col "kind_tag" 'str)
+            (col "strategy" 'str) (col "restart_policy" 'str) (col "provider" 'str)
+            (col "model" 'str) (col "state" 'str) (col "restarts" 'i64)
+            (col "win_start_ms" 'i64) (col "max_restarts" 'i64) (col "win_ms" 'i64)
+            (col "backoff_ms" 'i64) (col "last_exit" 'str) (col "fail_window" 'str)
+            (col "updated_ms" 'i64))
+      nil 'off))
+
+  ;; Schema for table 2: transactional task queue.
+  (def- tasks-schema () -> dbt/TableSchema
+    (dbt/make-tableschema (TBL-TASKS) "tasks" 1 "pk"
+      (list (col "pk" 'i64) (col "title" 'str) (col "payload" 'str) (col "status" 'str)
+            (col "worker" 'str) (col "attempt" 'i64) (col "max_attempts" 'i64)
+            (col "lease_until_ms" 'i64) (col "result" 'str) (col "created_ms" 'i64)
+            (col "updated_ms" 'i64))
+      nil 'off))
+
+  ;; Schema for table 3: durable actor mailbox and remote outbox.
+  (def- mailbox-schema () -> dbt/TableSchema
+    (dbt/make-tableschema (TBL-MAILBOX) "mailbox" 1 "pk"
+      (list (col "pk" 'i64) (col "from_actor" 'str) (col "to_actor" 'str) (col "topic" 'str)
+            (col "payload" 'str) (col "status" 'str) (col "created_ms" 'i64) (col "acked_ms" 'i64))
+      nil 'off))
+
+  ;; Schema for table 4: fenced locks and AIMD provider cooldowns.
+  (def- locks-schema () -> dbt/TableSchema
+    (dbt/make-tableschema (TBL-LOCKS) "locks" 1 "pk"
+      (list (col "pk" 'i64) (col "name" 'str) (col "holder" 'str) (col "epoch" 'i64)
+            (col "expires_ms" 'i64) (col "meta" 'str))
+      nil 'off))
+
+  ;; Schema for table 5: shared blackboard and bounded compaction spills.
+  (def- blackboard-schema () -> dbt/TableSchema
+    (dbt/make-tableschema (TBL-BLACKBOARD) "blackboard" 1 "pk"
+      (list (col "pk" 'i64) (col "ns" 'str) (col "author" 'str) (col "kind" 'str)
+            (col "key_name" 'str) (col "content" 'str) (col "created_ms" 'i64))
+      nil 'off))
+
+  ;; Schema for table 6: bounded supervision and coordination event log.
+  (def- events-schema () -> dbt/TableSchema
+    (dbt/make-tableschema (TBL-EVENTS) "events" 1 "pk"
+      (list (col "pk" 'i64) (col "ts_ms" 'i64) (col "actor" 'str)
+            (col "kind" 'str) (col "detail" 'str))
+      nil 'off))
+
+  ;; Ordered list of all 6 AlienDB schemas owned by alien-harness.
+  (def all-table-schemas () -> (list dbt/TableSchema)
+    (list (workers-schema) (tasks-schema) (mailbox-schema)
+          (locks-schema) (blackboard-schema) (events-schema)))
+
+  ;; Register every schema in a single pure AlienDB transaction.
+  (def- init-tables-loop ((tx st/DbTxn) (schemas (list dbt/TableSchema)))
+      -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+    (if (null schemas)
+      (res/Ok (cons tx t))
+      (match (st/db-txn-create-table tx (car schemas))
+        ((res/Ok next) (init-tables-loop next (cdr schemas)))
+        ((res/Err e) (res/Err e)))))
+
+  ;; Transaction body creating all 6 harness tables atomically.
+  (def init-all-tables ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+    (init-tables-loop tx (all-table-schemas)))
+
+  ;; Idempotently create only schemas missing from the transaction's staging snapshot.
+  (def- ensure-tables-loop ((tx st/DbTxn) (schemas (list dbt/TableSchema)))
+      -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+    (if (null schemas)
+      (res/Ok (cons tx t))
+      (let ((sc (car schemas)))
+        (match (st/db-table-by-id (st/dbtxn-staging-snap tx) (dbt/tableschema-id sc))
+          ((res/Ok _) (ensure-tables-loop tx (cdr schemas)))
+          ((res/Err _)
+           (match (st/db-txn-create-table tx sc)
+             ((res/Ok next) (ensure-tables-loop next (cdr schemas)))
+             ((res/Err e) (res/Err e))))))))
+
+  ;; Transaction body ensuring all 6 harness tables exist after reopen or partial create.
+  (def ensure-missing-tables ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
+    (ensure-tables-loop tx (all-table-schemas)))
+
+  ;; Encode WorkerRec into an AlienDB row.
+  (def worker->row ((w WorkerRec)) -> dbt/DbRow
+    (dbt/make-dbrow (workerrec-pk w)
+      (vec (dbt/DbInt (workerrec-pk w)) (dbt/DbText (workerrec-name w))
+           (dbt/DbText (workerrec-role w)) (dbt/DbText (workerrec-kind-tag w))
+           (dbt/DbText (workerrec-strategy w)) (dbt/DbText (workerrec-restart-policy w))
+           (dbt/DbText (workerrec-provider w)) (dbt/DbText (workerrec-model w))
+           (dbt/DbText (workerrec-state w)) (dbt/DbInt (workerrec-restarts w))
+           (dbt/DbInt (workerrec-win-start-ms w)) (dbt/DbInt (workerrec-max-restarts w))
+           (dbt/DbInt (workerrec-win-ms w)) (dbt/DbInt (workerrec-backoff-ms w))
+           (dbt/DbText (workerrec-last-exit w)) (dbt/DbText (workerrec-fail-window w))
+           (dbt/DbInt (workerrec-updated-ms w)))))
+
+  ;; Decode an AlienDB row into a WorkerRec.
+  (def row->worker ((row dbt/DbRow)) -> WorkerRec
+    (let ((v (dbt/dbrow-vals row)))
+      (make-workerrec (dbt/dbrow-pk row) (col-str v 1) (col-str v 2) (col-str v 3)
+        (col-str v 4) (col-str v 5) (col-str v 6) (col-str v 7)
+        (col-str v 8) (col-i64 v 9) (col-i64 v 10) (col-i64 v 11)
+        (col-i64 v 12) (col-i64 v 13) (col-str v 14) (col-str v 15) (col-i64 v 16))))
+
+  ;; Encode TaskRec into an AlienDB row.
+  (def task->row ((tk TaskRec)) -> dbt/DbRow
+    (dbt/make-dbrow (taskrec-pk tk)
+      (vec (dbt/DbInt (taskrec-pk tk)) (dbt/DbText (taskrec-title tk))
+           (dbt/DbText (taskrec-payload tk)) (dbt/DbText (taskrec-status tk))
+           (dbt/DbText (taskrec-worker tk)) (dbt/DbInt (taskrec-attempt tk))
+           (dbt/DbInt (taskrec-max-attempts tk)) (dbt/DbInt (taskrec-lease-until-ms tk))
+           (dbt/DbText (taskrec-result tk)) (dbt/DbInt (taskrec-created-ms tk))
+           (dbt/DbInt (taskrec-updated-ms tk)))))
+
+  ;; Decode an AlienDB row into a TaskRec.
+  (def row->task ((row dbt/DbRow)) -> TaskRec
+    (let ((v (dbt/dbrow-vals row)))
+      (make-taskrec (dbt/dbrow-pk row) (col-str v 1) (col-str v 2) (col-str v 3)
+        (col-str v 4) (col-i64 v 5) (col-i64 v 6) (col-i64 v 7)
+        (col-str v 8) (col-i64 v 9) (col-i64 v 10))))
+
+  ;; Encode MailRec into an AlienDB row.
+  (def mail->row ((m MailRec)) -> dbt/DbRow
+    (dbt/make-dbrow (mailrec-pk m)
+      (vec (dbt/DbInt (mailrec-pk m)) (dbt/DbText (mailrec-from-actor m))
+           (dbt/DbText (mailrec-to-actor m)) (dbt/DbText (mailrec-topic m))
+           (dbt/DbText (mailrec-payload m)) (dbt/DbText (mailrec-status m))
+           (dbt/DbInt (mailrec-created-ms m)) (dbt/DbInt (mailrec-acked-ms m)))))
+
+  ;; Decode an AlienDB row into a MailRec.
+  (def row->mail ((row dbt/DbRow)) -> MailRec
+    (let ((v (dbt/dbrow-vals row)))
+      (make-mailrec (dbt/dbrow-pk row) (col-str v 1) (col-str v 2) (col-str v 3)
+        (col-str v 4) (col-str v 5) (col-i64 v 6) (col-i64 v 7))))
+
+  ;; Encode LockRec into an AlienDB row.
+  (def lock->row ((lk LockRec)) -> dbt/DbRow
+    (dbt/make-dbrow (lockrec-pk lk)
+      (vec (dbt/DbInt (lockrec-pk lk)) (dbt/DbText (lockrec-name lk))
+           (dbt/DbText (lockrec-holder lk)) (dbt/DbInt (lockrec-epoch lk))
+           (dbt/DbInt (lockrec-expires-ms lk)) (dbt/DbText (lockrec-meta lk)))))
+
+  ;; Decode an AlienDB row into a LockRec.
+  (def row->lock ((row dbt/DbRow)) -> LockRec
+    (let ((v (dbt/dbrow-vals row)))
+      (make-lockrec (dbt/dbrow-pk row) (col-str v 1) (col-str v 2)
+        (col-i64 v 3) (col-i64 v 4) (col-str v 5))))
+
+  ;; Encode NoteRec into an AlienDB row.
+  (def note->row ((n NoteRec)) -> dbt/DbRow
+    (dbt/make-dbrow (noterec-pk n)
+      (vec (dbt/DbInt (noterec-pk n)) (dbt/DbText (noterec-ns n))
+           (dbt/DbText (noterec-author n)) (dbt/DbText (noterec-kind n))
+           (dbt/DbText (noterec-key-name n)) (dbt/DbText (noterec-content n))
+           (dbt/DbInt (noterec-created-ms n)))))
+
+  ;; Decode an AlienDB row into a NoteRec.
+  (def row->note ((row dbt/DbRow)) -> NoteRec
+    (let ((v (dbt/dbrow-vals row)))
+      (make-noterec (dbt/dbrow-pk row) (col-str v 1) (col-str v 2) (col-str v 3)
+        (col-str v 4) (col-str v 5) (col-i64 v 6))))
+
+  ;; Encode EventRec into an AlienDB row.
+  (def event->row ((ev EventRec)) -> dbt/DbRow
+    (dbt/make-dbrow (eventrec-pk ev)
+      (vec (dbt/DbInt (eventrec-pk ev)) (dbt/DbInt (eventrec-ts-ms ev))
+           (dbt/DbText (eventrec-actor ev)) (dbt/DbText (eventrec-kind ev))
+           (dbt/DbText (eventrec-detail ev)))))
+
+  ;; Decode an AlienDB row into an EventRec.
+  (def row->event ((row dbt/DbRow)) -> EventRec
+    (let ((v (dbt/dbrow-vals row)))
+      (make-eventrec (dbt/dbrow-pk row) (col-i64 v 1) (col-str v 2)
+        (col-str v 3) (col-str v 4))))
+
+  ;; Default public multi-provider failover ladder (overridable via --failover-ladder).
+  (def default-provider-ladder () -> (list ProviderEntry)
+    (list (make-providerentry "google" "gemini-2.5-pro")
+          (make-providerentry "anthropic" "claude-sonnet-4")
+          (make-providerentry "openai" "gpt-4.1")
+          (make-providerentry "meta" "llama-4-maverick")))
+
+  ;; Parse one "provider/model" token into a ProviderEntry, or nil if invalid.
+  (def- parse-provider-entry ((tok str)) -> (? ProviderEntry)
+    (let ((sl (bytes-find-byte-in tok 0 (len tok) 47)))
+      (if (and (fx> sl 0) (fx< (fx+ sl 1) (len tok)))
+        (make-providerentry (sub tok 0 sl) (sub tok (fx+ sl 1) (len tok)))
+        nil)))
+
+  ;; Split comma-separated "provider/model" entries, deduplicating exact (provider, model) pairs.
+  (def- parse-ladder-loop ((spec str) (i i64) (n i64) (seen (map str bool)) (acc (list ProviderEntry)))
+      -> (list ProviderEntry)
+    (if (fx>= i n)
+      (reverse acc)
+      (let* ((c (bytes-find-byte-in spec i n 44))
+             (end (if (fx< c 0) n c))
+             (tok (sub spec i end))
+             (ent (if (has seen tok) nil (parse-provider-entry tok)))
+             (seen2 (if (null ent) seen (put seen tok t)))
+             (acc2 (if (null ent) acc (cons ent acc))))
+        (if (fx< c 0) (reverse acc2) (parse-ladder-loop spec (fx+ c 1) n seen2 acc2)))))
+
+  ;; Parse a CLI --failover-ladder spec into deduplicated entries, falling back to defaults when empty.
+  (def parse-provider-ladder ((spec str)) -> (list ProviderEntry)
+    (let ((parsed (parse-ladder-loop spec 0 (len spec) (map) nil)))
+      (if (null parsed) (default-provider-ladder) parsed)))
+
+  ;; Find an exact (provider, model) entry on ladder, or nil if absent.
+  (def ladder-find-entry ((ladder (list ProviderEntry)) (prov str) (model str)) -> (? ProviderEntry)
+    (cond
+      ((null ladder) nil)
+      ((and (equal (providerentry-provider (car ladder)) prov)
+            (equal (providerentry-model (car ladder)) model))
+       (car ladder))
+      (t (ladder-find-entry (cdr ladder) prov model))))
+
+  ;; Find the first ladder entry matching provider, or nil if provider is off-ladder.
+  (def ladder-find-by-provider ((ladder (list ProviderEntry)) (prov str)) -> (? ProviderEntry)
+    (cond
+      ((null ladder) nil)
+      ((equal (providerentry-provider (car ladder)) prov) (car ladder))
+      (t (ladder-find-by-provider (cdr ladder) prov))))
+
+  ;; Walk ladder to locate the exact (provider, model) entry following (cur-prov, cur-model).
+  (def- ladder-next-pair-loop ((xs (list ProviderEntry)) (cp str) (cm str) (first ProviderEntry))
+      -> (? ProviderEntry)
+    (cond
+      ((null xs) nil)
+      ((and (equal (providerentry-provider (car xs)) cp)
+            (equal (providerentry-model (car xs)) cm))
+       (if (null (cdr xs)) first (car (cdr xs))))
+      (t (ladder-next-pair-loop (cdr xs) cp cm first))))
+
+  ;; Walk ladder to locate the entry following the first occurrence of cur-prov.
+  (def- ladder-next-prov-loop ((xs (list ProviderEntry)) (cp str) (first ProviderEntry)) -> ProviderEntry
+    (cond
+      ((null xs) first)
+      ((equal (providerentry-provider (car xs)) cp)
+       (if (null (cdr xs)) first (car (cdr xs))))
+      (t (ladder-next-prov-loop (cdr xs) cp first))))
+
+  ;; Return the next (provider, model) entry on the deduplicated cyclic ladder.
+  (def ladder-next-entry ((ladder (list ProviderEntry)) (cur-prov str) (cur-model str)) -> ProviderEntry
+    (if (null ladder)
+      (make-providerentry cur-prov cur-model)
+      (let* ((first (car ladder))
+             (exact (ladder-next-pair-loop ladder cur-prov cur-model first)))
+        (if (not (null exact)) exact (ladder-next-prov-loop ladder cur-prov first)))))
+
+  ;; Reserved internal lock key tracking AIMD cooldown for a (provider, model) ladder entry.
+  (def provider-entry-lock-key ((provider str) (model str)) -> str
+    (cat "aimd:provider:" provider "/" model))
+
+  ;; True when lock name belongs to an internal reserved namespace forbidden to user locks.
+  (def reserved-lock-name-p ((name str)) -> bool
+    (or (and (fx>= (len name) 5) (equal (sub name 0 5) "aimd:"))
+        (and (fx>= (len name) 9) (equal (sub name 0 9) "provider:"))))
+
+  ;; Parse a non-negative base-10 integer string, returning -1 on malformed input.
+  (def- parse-nonneg-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((b (byte s i)))
+        (if (and (fx>= b 48) (fx<= b 57))
+          (parse-nonneg-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)))
+          -1))))
+
+  ;; Extract persisted AIMD streak integer from LockRec.meta ("<reason>:streak=<N>"), or 0 if absent.
+  (def parse-aimd-streak ((meta str)) -> i64
+    (let ((p (string-find meta ":streak=" 0)))
+      (if (fx< p 0)
+        0
+        (let* ((start (fx+ p 8))
+               (v (if (fx< start (len meta)) (parse-nonneg-loop meta start (len meta) 0) -1)))
+          (if (fx> v 0) v 0)))))
+
+  ;; Parse comma-separated Unix ms fault timestamps, retaining only those within (cutoff, now].
+  (def- parse-window-loop ((csv str) (i i64) (n i64) (cutoff i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n)
+      (reverse acc)
+      (let* ((c (bytes-find-byte-in csv i n 44))
+             (end (if (fx< c 0) n c))
+             (v (if (fx> end i) (parse-nonneg-loop (sub csv i end) 0 (fx- end i) 0) -1))
+             (acc2 (if (fx> v cutoff) (cons v acc) acc)))
+        (if (fx< c 0) (reverse acc2) (parse-window-loop csv (fx+ c 1) n cutoff acc2)))))
+
+  ;; Serialize a list of i64 timestamps into a compact comma-separated string using !strbuf.
+  (def- join-ts-loop ((ts (list i64)) (first bool) (out !strbuf)) -> str
+    (if (null ts)
+      (strbuf-to-str out)
+      (let* (((o1 !strbuf) (if first out (strbuf-push-byte! out 44)))
+             ((o2 !strbuf) (strbuf-push-str! o1 (str (car ts)))))
+        (join-ts-loop (cdr ts) nil o2))))
+
+  ;; Clamp exponential restart backoff between 20 ms and 30000 ms.
+  (def- next-backoff-ms ((prev-ms i64) (restarts i64)) -> i64
+    (let* ((base (if (fx<= prev-ms 0) 20 prev-ms))
+           (scaled (if (fx<= restarts 1) 20 (fx* base 2))))
+      (if (fx> scaled 30000) 30000 scaled)))
+
+  ;; Evaluate restart policy and exact rolling sliding-window intensity budget deterministically.
+  (def eval-restart-budget ((w WorkerRec) (exit-reason str) (now-ms i64)) -> RestartDecision
+    (let ((pol (workerrec-restart-policy w))
+          (normal-p (or (equal exit-reason "normal") (equal exit-reason "shutdown"))))
+      (cond
+        ((equal pol "temporary")
+         (RestartNoop (if normal-p "completed" "failed")))
+        ((and (equal pol "transient") normal-p)
+         (RestartNoop "completed"))
+        (t
+         (let* ((win-ms (if (fx<= (workerrec-win-ms w) 0) 60000 (workerrec-win-ms w)))
+                (cutoff (fx- now-ms win-ms))
+                (kept (parse-window-loop (workerrec-fail-window w) 0 (len (workerrec-fail-window w)) cutoff nil))
+                (updated (append kept (list now-ms)))
+                (cnt (len updated))
+                (wstart (car updated))
+                (csv (join-ts-loop updated t (strbuf-new 96)))
+                (limit (workerrec-max-restarts w)))
+           (if (fx> cnt limit)
+             (RestartEscalate cnt wstart csv
+               (cat "restart intensity exceeded (" (str cnt) "/" (str limit)
+                    " in " (str win-ms) "ms): last_exit=" exit-reason))
+             (RestartAllow cnt wstart (next-backoff-ms (workerrec-backoff-ms w) cnt) csv)))))))
+)

@@ -1,0 +1,1514 @@
+;;; alien_harness/store.aln -- Single-writer stateful AlienDB actor (Tier-2 WAL + live BM25 FTS).
+;;; Owns the embedded DurableTier2Sync DiskDb handle with kernel-flocked/RENAME_NOREPLACE
+;;; race-free initialization, fail-closed fence checks, bounded retention across all tables,
+;;; O(N) fts-build reopen, and secondary indices.
+
+(module alien_harness.store
+  (export
+    StorePid StoreReq StoreResp StoreCast
+    ReqUpsertWorker ReqGetWorkerByName ReqListWorkers ReqRecordWorkerDown
+    ReqResetWorkerBudget ReqReleaseWorkerTasks
+    ReqEnqueueTask ReqClaimTask ReqClaimSpecificTask ReqFinishTask ReqListTasks
+    ReqPostMail ReqPollMail ReqPollRemoteOutbox ReqAckMail ReqConsumeMail
+    ReqAcquireLock ReqReleaseLock ReqListLocks
+    ReqRecordProviderFault ReqPickProvider
+    ReqPutNote ReqSearchNotes
+    ReqReconcileBoot ReqCheckpoint ReqStats ReqTailEvents ReqLogEvent ReqClose
+    RespOk RespErr RespWorker RespWorkerOpt RespWorkers RespDownResult
+    RespTask RespTaskOpt RespTasks RespMail RespMails RespLock RespLocks
+    RespProvider RespNote RespHits RespReconcile RespStats RespEvents
+    store-start store-call store-stop)
+
+  (import result :as res)
+  (import acr_otp :as gen)
+  (import db.types :as dbt)
+  (import db.store :as st)
+  (import db.storage :as stor)
+  (import db.fts :as fts)
+  (import sh :as sh)
+  (import alien_harness.schema :as sch)
+
+  ;; Synchronous request protocol served by the AlienDB Store actor.
+  (data StoreReq
+    (ReqUpsertWorker (w sch/WorkerRec))
+    (ReqGetWorkerByName (name str))
+    (ReqListWorkers)
+    (ReqRecordWorkerDown (name str) (exit-reason str) (now-ms i64))
+    (ReqResetWorkerBudget (name str) (provider str) (model str) (now-ms i64))
+    (ReqReleaseWorkerTasks (name str) (now-ms i64))
+    (ReqEnqueueTask (title str) (payload str) (max-attempts i64) (now-ms i64))
+    (ReqClaimTask (worker-name str) (lease-ms i64) (now-ms i64))
+    (ReqClaimSpecificTask (task-pk i64) (worker-name str) (lease-ms i64) (now-ms i64))
+    (ReqFinishTask (pk i64) (worker-name str) (attempt i64) (ok bool) (result str) (now-ms i64))
+    (ReqListTasks)
+    (ReqPostMail (from-actor str) (to-actor str) (topic str) (payload str) (now-ms i64))
+    (ReqPollMail (to-actor str))
+    (ReqPollRemoteOutbox)
+    (ReqAckMail (pk i64) (now-ms i64))
+    (ReqConsumeMail (pk i64) (wname str) (gen i64) (now-ms i64))
+    (ReqAcquireLock (name str) (holder str) (ttl-ms i64) (meta str) (now-ms i64))
+    (ReqReleaseLock (name str) (holder str) (epoch i64) (now-ms i64))
+    (ReqListLocks)
+    (ReqRecordProviderFault (provider str) (model str) (reason str) (base-cooldown-ms i64) (now-ms i64))
+    (ReqPickProvider (preferred-prov str) (preferred-model str) (now-ms i64))
+    (ReqPutNote (ns str) (author str) (kind str) (key-name str) (content str) (now-ms i64))
+    (ReqSearchNotes (query str) (k i64))
+    (ReqReconcileBoot (now-ms i64))
+    (ReqCheckpoint)
+    (ReqStats (now-ms i64))
+    (ReqTailEvents (limit i64))
+    (ReqLogEvent (actor str) (kind str) (detail str) (now-ms i64))
+    (ReqClose))
+
+  ;; Typed responses returned by the AlienDB Store actor.
+  (data StoreResp
+    (RespOk (ok bool))
+    (RespErr (msg str))
+    (RespWorker (w sch/WorkerRec))
+    (RespWorkerOpt (w (? sch/WorkerRec)))
+    (RespWorkers (ws (list sch/WorkerRec)))
+    (RespDownResult (w sch/WorkerRec) (decision sch/RestartDecision))
+    (RespTask (task sch/TaskRec))
+    (RespTaskOpt (task (? sch/TaskRec)))
+    (RespTasks (ts (list sch/TaskRec)))
+    (RespMail (m sch/MailRec))
+    (RespMails (ms (list sch/MailRec)))
+    (RespLock (granted bool) (lock sch/LockRec))
+    (RespLocks (ls (list sch/LockRec)))
+    (RespProvider (provider str) (model str))
+    (RespNote (note sch/NoteRec))
+    (RespHits (hits (list sch/RecallHit)))
+    (RespReconcile (workers (list sch/WorkerRec)) (requeued-tasks i64))
+    (RespStats (stats sch/FleetStats))
+    (RespEvents (evs (list sch/EventRec))))
+
+  ;; Asynchronous cast protocol for fire-and-forget audit logging.
+  (data StoreCast
+    (CastLog (ts-ms i64) (actor str) (kind str) (detail str)))
+
+  ;; Typed PID alias for the single-writer Store actor.
+  (type StorePid (pid (gen/GenMsg StoreReq StoreResp StoreCast)))
+
+  ;; Internal state owned exclusively by the single-writer Store actor with secondary indices.
+  (struct StoreState
+    (db stor/DiskDb)
+    (fts-idx fts/FtsIndex)
+    (doc-to-pk (map i64 i64))
+    (pk-to-doc (map i64 i64))
+    (oldest-note-pk i64)
+    (note-count i64)
+    (fts-tombstones i64)
+    (next-pks (map i64 i64))
+    (worker-pks (map str i64))
+    (lock-pks (map str i64))
+    (pending-mail (map str (list i64)))
+    (active-tasks (list i64))
+    (done-tasks (list i64))
+    (oldest-ev-pk i64)
+    (newest-ev-pk i64)
+    (aimd-streaks (map str i64))
+    (lock-epoch-floor i64)
+    (released-locks (map str bool))
+    (lock-prune-ticks i64)
+    (lock-sweep-wait i64)
+    (ladder (list sch/ProviderEntry))
+    (closed bool))
+
+  ;; Maximum in-memory row cap enforced by AlienDB across all tables.
+  (def- MAX-MEM-ROWS () -> i64 200000)
+
+  ;; Automatic WAL checkpoint threshold (2 MiB).
+  (def- CKPT-THRESH () -> i64 2097152)
+
+  ;; Bounded ring retention limit for audit events.
+  (def- MAX-EVENTS () -> i64 2000)
+
+  ;; Bounded retention limit for completed/failed task history rows.
+  (def- MAX-DONE-TASKS () -> i64 2000)
+
+  ;; Bounded retention limit for blackboard and compaction spill rows.
+  (def- MAX-NOTES () -> i64 10000)
+
+  ;; Bounded retention limit for released/expired user lock rows.
+  (def- MAX-RETAINED-LOCKS () -> i64 2000)
+
+  ;; Reserved metadata lock row storing the highest epoch ever pruned for strict monotonic fencing.
+  (def- LOCK-EPOCH-META-NAME () -> str "aimd:meta:lock-epoch")
+
+  ;; Minimum grants between full expired-lock sweeps when released-locks is empty (avoids O(N^2)).
+  (def- LOCK-SWEEP-INTERVAL () -> i64 256)
+
+  ;; Rebuild FTS linearly via fts-build once this many notes have been evicted.
+  (def- FTS-COMPACT-THRESH () -> i64 512)
+
+  ;; True when an xa-try result succeeded and returned integer 0 (POSIX syscall success).
+  (def- (try-zero-ok a) ((r (vec a))) -> bool
+    (and (vecp r) (eq (at r 0) 'ok) (equal (at r 1) 0)))
+
+  ;; Strip trailing slash bytes from a directory path while preserving root "/".
+  (def- strip-trailing-slashes-loop ((p str) (n i64)) -> str
+    (if (and (fx> n 1) (fx= (byte p (fx- n 1)) 47))
+      (strip-trailing-slashes-loop p (fx- n 1))
+      (sub p 0 n)))
+
+  ;; Normalize DB directory path so staging siblings never land inside a trailing-slash target.
+  (def- strip-trailing-slashes ((p str)) -> str
+    (strip-trailing-slashes-loop p (len p)))
+
+  ;; Find the parent directory of path (or "." when no slash is present).
+  (def- parent-dir-loop ((p str) (i i64)) -> str
+    (cond
+      ((fx< i 0) ".")
+      ((fx= (byte p i) 47) (if (fx= i 0) "/" (sub p 0 i)))
+      (t (parent-dir-loop p (fx- i 1)))))
+
+  ;; Return parent directory of path for Tier-2 directory fsync.
+  (def- parent-dir ((p str)) -> str
+    (let ((n (len p)))
+      (if (fx<= n 1) "." (parent-dir-loop p (fx- n (if (fx= (byte p (fx- n 1)) 47) 2 1))))))
+
+  ;; Compute max(pk) + 1 over a list of DbRows.
+  (def- max-pk-plus-one ((rows (list dbt/DbRow)) (best i64)) -> i64
+    (if (null rows)
+      (fx+ best 1)
+      (let ((pk (dbt/dbrow-pk (car rows))))
+        (max-pk-plus-one (cdr rows) (if (fx> pk best) pk best)))))
+
+  ;; Compute (min-pk . max-pk) over rows, returning (0 . 0) when empty.
+  (def- min-max-pk ((rows (list dbt/DbRow)) (lo i64) (hi i64)) -> (pair i64 i64)
+    (if (null rows)
+      (cons lo hi)
+      (let ((pk (dbt/dbrow-pk (car rows))))
+        (min-max-pk (cdr rows)
+          (if (or (fx= lo 0) (fx< pk lo)) pk lo)
+          (if (fx> pk hi) pk hi)))))
+
+  ;; Initialize per-table PK allocators from a recovered DbSnap (keeping mailbox PKs monotonic across empties).
+  (def- init-next-pks ((snap st/DbSnap)) -> (map i64 i64)
+    (let* ((ev-next (max-pk-plus-one (st/db-snap-all-rows snap (sch/TBL-EVENTS)) 0))
+           (m-raw (max-pk-plus-one (st/db-snap-all-rows snap (sch/TBL-MAILBOX)) 0))
+           (m-next (if (fx> ev-next m-raw) ev-next m-raw))
+           (m (map))
+           (m (put m (sch/TBL-WORKERS) (max-pk-plus-one (st/db-snap-all-rows snap (sch/TBL-WORKERS)) 0)))
+           (m (put m (sch/TBL-TASKS) (max-pk-plus-one (st/db-snap-all-rows snap (sch/TBL-TASKS)) 0)))
+           (m (put m (sch/TBL-MAILBOX) m-next))
+           (m (put m (sch/TBL-LOCKS) (max-pk-plus-one (st/db-snap-all-rows snap (sch/TBL-LOCKS)) 0)))
+           (m (put m (sch/TBL-BLACKBOARD) (max-pk-plus-one (st/db-snap-all-rows snap (sch/TBL-BLACKBOARD)) 0)))
+           (m (put m (sch/TBL-EVENTS) ev-next)))
+      m))
+
+  ;; Index worker name -> pk in one linear pass at boot.
+  (def- index-workers ((rows (list dbt/DbRow)) (m (map str i64))) -> (map str i64)
+    (if (null rows)
+      m
+      (let ((w (sch/row->worker (car rows))))
+        (index-workers (cdr rows) (put m (sch/workerrec-name w) (sch/workerrec-pk w))))))
+
+  ;; Index lock name -> pk, rehydrate AIMD streaks, lock-epoch floor, and deduplicated released user locks in O(N).
+  (def- index-locks-and-streaks ((rows (list dbt/DbRow)) (lm (map str i64)) (sm (map str i64))
+                                 (ep-floor i64) (rel (map str bool)))
+      -> (tuple (map str i64) (map str i64) i64 (map str bool))
+    (if (null rows)
+      (vec lm sm ep-floor rel)
+      (let* ((lk (sch/row->lock (car rows)))
+             (nm (sch/lockrec-name lk))
+             (st-v (sch/parse-aimd-streak (sch/lockrec-meta lk)))
+             (sm2 (if (fx> st-v 0) (put sm nm st-v) sm))
+             (ef2 (if (and (equal nm (LOCK-EPOCH-META-NAME)) (fx> (sch/lockrec-epoch lk) ep-floor))
+                    (sch/lockrec-epoch lk) ep-floor))
+             (rel2 (if (and (not (sch/reserved-lock-name-p nm)) (equal (sch/lockrec-holder lk) ""))
+                     (put rel nm t) rel)))
+        (index-locks-and-streaks (cdr rows) (put lm nm (sch/lockrec-pk lk)) sm2 ef2 rel2))))
+
+  ;; Remove one pk from an integer list while preserving order.
+  (def- remove-i64 ((xs (list i64)) (target i64) (acc (list i64))) -> (list i64)
+    (cond
+      ((null xs) (reverse acc))
+      ((fx= (car xs) target) (remove-i64 (cdr xs) target acc))
+      (t (remove-i64 (cdr xs) target (cons (car xs) acc)))))
+
+  ;; Append pk to the tail of a per-actor pending-mail PK list.
+  (def- push-mail-pk ((m (map str (list i64))) (to-a str) (pk i64)) -> (map str (list i64))
+    (put m to-a (append (get-or m to-a nil) (list pk))))
+
+  ;; Remove pk from a per-actor pending-mail map.
+  (def- drop-mail-pk ((m (map str (list i64))) (to-a str) (pk i64)) -> (map str (list i64))
+    (let ((rem (remove-i64 (get-or m to-a nil) pk nil)))
+      (if (null rem) (del m to-a) (put m to-a rem))))
+
+  ;; Reverse every list value in a map of actor -> reversed PK list in O(N).
+  (def- reverse-mail-lists ((ks (list str)) (m (map str (list i64)))) -> (map str (list i64))
+    (if (null ks)
+      m
+      (let ((k (car ks)))
+        (reverse-mail-lists (cdr ks) (put m k (reverse (get-or m k nil)))))))
+
+  ;; Index pending mailbox rows in strictly O(N) time by prepending and reversing once.
+  (def- index-mail-rev ((rows (list dbt/DbRow)) (m (map str (list i64)))) -> (map str (list i64))
+    (if (null rows)
+      (reverse-mail-lists (map-keys m) m)
+      (let ((mr (sch/row->mail (car rows))))
+        (if (equal (sch/mailrec-status mr) "pending")
+          (let ((to-a (sch/mailrec-to-actor mr)))
+            (index-mail-rev (cdr rows) (put m to-a (cons (sch/mailrec-pk mr) (get-or m to-a nil)))))
+          (index-mail-rev (cdr rows) m)))))
+
+  ;; Partition tasks into (active-pks . done-pks) in ascending PK order at boot.
+  (def- index-tasks ((rows (list dbt/DbRow)) (act (list i64)) (done (list i64))) -> (pair (list i64) (list i64))
+    (if (null rows)
+      (cons (reverse act) (reverse done))
+      (let* ((tk (sch/row->task (car rows)))
+             (stt (sch/taskrec-status tk))
+             (pk (sch/taskrec-pk tk)))
+        (if (or (equal stt "queued") (equal stt "running"))
+          (index-tasks (cdr rows) (cons pk act) done)
+          (index-tasks (cdr rows) act (cons pk done))))))
+
+  ;; Format searchable text for one blackboard NoteRec.
+  (def- note-search-text ((n sch/NoteRec)) -> str
+    (cat (sch/noterec-ns n) " " (sch/noterec-kind n) " " (sch/noterec-key-name n) " " (sch/noterec-content n)))
+
+  ;; Collect blackboard note texts into an affine vector and build doc<->pk maps in O(N).
+  (def- collect-fts-docs ((rows (list dbt/DbRow)) (i i64) (docs (!vec str))
+                          (d2p (map i64 i64)) (p2d (map i64 i64)))
+      -> (tuple (vec str) (map i64 i64) (map i64 i64))
+    (if (null rows)
+      (vec docs d2p p2d)
+      (let* ((note (sch/row->note (car rows)))
+             (pk (sch/noterec-pk note)))
+        (collect-fts-docs (cdr rows) (fx+ i 1)
+          (put docs i (note-search-text note))
+          (put d2p i pk)
+          (put p2d pk i)))))
+
+  ;; Rebuild the live BM25 FTS index in strictly O(N) time using fts/fts-build.
+  (def- rebuild-fts-linear ((rows (list dbt/DbRow))) -> (tuple fts/FtsIndex (map i64 i64) (map i64 i64))
+    (let ((n (len rows)))
+      (if (fx= n 0)
+        (vec (fts/fts-new (fts/fts-config-default)) (map) (map))
+        (let* ((tr (collect-fts-docs rows 0 (vec-make n "") (map) (map)))
+               (idx (fts/fts-build (fts/fts-config-default) (at tr 0))))
+          (vec idx (at tr 1) (at tr 2))))))
+
+  ;; Compute sweep wait budget max(256, n / 2) so every subsequent scan visits O(W) rows.
+  (def- sweep-wait-for ((n i64)) -> i64
+    (let ((half (fx/ n 2)))
+      (if (fx> half (LOCK-SWEEP-INTERVAL)) half (LOCK-SWEEP-INTERVAL))))
+
+  ;; Build initial StoreState from an open DiskDb (ensuring all 6 schemas exist and indexing in O(N)).
+  (def- hydrate-store-state ((ddb0 stor/DiskDb) (ladder (list sch/ProviderEntry)))
+      -> (res/Result StoreState str) (!fs !try)
+    (match (stor/disk-db-exec-txn-checked ddb0 sch/ensure-missing-tables)
+      ((stor/DiskTxnErr db1 e)
+       (stor/disk-db-close db1)
+       (res/Err (cat "ensure tables failed: " (dbt/db-err-msg e))))
+      ((stor/DiskTxnOk ddb _)
+       (if (stor/diskdb-fenced-p ddb)
+         (progn (stor/disk-db-close ddb) (res/Err "database writer fenced; reopen required"))
+         (let* ((snap (stor/diskdb-snap ddb))
+                (pks (init-next-pks snap))
+                (wpks (index-workers (st/db-snap-all-rows snap (sch/TBL-WORKERS)) (map)))
+                (ls-tr (index-locks-and-streaks (st/db-snap-all-rows snap (sch/TBL-LOCKS)) (map) (map) 0 (map)))
+                (pmail (index-mail-rev (st/db-snap-all-rows snap (sch/TBL-MAILBOX)) (map)))
+                (tp (index-tasks (st/db-snap-all-rows snap (sch/TBL-TASKS)) nil nil))
+                (ev-mm (min-max-pk (st/db-snap-all-rows snap (sch/TBL-EVENTS)) 0 0))
+                (brows (st/db-snap-all-rows snap (sch/TBL-BLACKBOARD)))
+                (nt-mm (min-max-pk brows 0 0))
+                (rebuilt (rebuild-fts-linear brows)))
+           (res/Ok (make-storestate ddb (at rebuilt 0) (at rebuilt 1) (at rebuilt 2)
+                     (car nt-mm) (len brows) 0 pks wpks (at ls-tr 0) pmail
+                     (car tp) (cdr tp) (car ev-mm) (cdr ev-mm) (at ls-tr 1)
+                     (at ls-tr 2) (at ls-tr 3) 0 (sweep-wait-for (len (at ls-tr 0))) ladder nil)))))))
+
+  ;; Open an existing DB and fsync its parent directory so no starter acknowledges writes before the
+  ;; published DB directory entry is durable on disk.
+  (def- open-durable-and-hydrate ((dir str) (ladder (list sch/ProviderEntry)) (err-prefix str))
+      -> (res/Result StoreState str) (!fs !try)
+    (let ((rc (fd-fsync-dir (parent-dir dir))))
+      (if (fx< rc 0)
+        (res/Err (cat "parent fsync failed: errno=" (str (fx* rc -1))))
+        (match (stor/disk-db-open-mode dir (MAX-MEM-ROWS) (CKPT-THRESH) (stor/DurableTier2Sync))
+          ((res/Err e) (res/Err (cat err-prefix (dbt/db-err-msg e))))
+          ((res/Ok ddb) (hydrate-store-state ddb ladder))))))
+
+  ;; Create a brand-new DB with all 6 tables inside a staging directory, publish atomically with
+  ;; sys-rename-noreplace + parent fd-fsync-dir, and always remove staging on race loss.
+  (def- create-staged-atomic ((dir str) (ladder (list sch/ProviderEntry)))
+      -> (res/Result StoreState str) (!fs !fs-ro !exec !try)
+    (let ((stage (cat dir ".init-" (sh/rand-hex 6))))
+      (match (stor/disk-db-create stage "alien-harness-v1" (stor/DurableTier2Sync)
+               (MAX-MEM-ROWS) (CKPT-THRESH))
+        ((res/Err e) (res/Err (cat "create stage db failed: " (dbt/db-err-msg e))))
+        ((res/Ok ddb0)
+         (match (stor/disk-db-exec-txn-checked ddb0 sch/init-all-tables)
+           ((stor/DiskTxnErr db1 e)
+            (stor/disk-db-close db1)
+            (sh/rm-rf stage)
+            (res/Err (cat "init stage tables failed: " (dbt/db-err-msg e))))
+           ((stor/DiskTxnOk db1 _)
+            (stor/disk-db-close db1)
+            (let* ((rn (xa-try (lambda () (sys-rename-noreplace stage dir))))
+                   (won (try-zero-ok rn)))
+              (if won
+                (open-durable-and-hydrate dir ladder "open after atomic create failed: ")
+                (progn
+                  (sh/rm-rf stage)
+                  (open-durable-and-hydrate dir ladder "open after concurrent create failed: "))))))))))
+
+  ;; Acquire an OS-kernel flock on <dir>/.init.lock (auto-released on crash/SIGKILL) to serialize
+  ;; initialization inside a pre-existing directory without stale lock files.
+  (def- create-in-existing-dir ((dir str) (ladder (list sch/ProviderEntry)) (retries i64)) -> (res/Result StoreState str) (!fs !fs-ro !exec !actors !try)
+    (let* ((lkpath (cat dir "/.init.lock"))
+           (lfd (fd-open lkpath 6 420)))
+      (if (fx< lfd 0)
+        (res/Err (cat "init lock open failed: errno=" (str (fx* lfd -1))))
+        (let ((lk (fd-flock lfd 6)))
+          (cond
+            ((fx= lk 0)
+             (if (sh/exists-p (cat dir "/MANIFEST"))
+               (progn
+                 (fd-close lfd)
+                 (open-durable-and-hydrate dir ladder "open db failed: "))
+               (match (stor/disk-db-create dir "alien-harness-v1" (stor/DurableTier2Sync)
+                        (MAX-MEM-ROWS) (CKPT-THRESH))
+                 ((res/Err e)
+                  (fd-close lfd)
+                  (res/Err (cat "create db failed: " (dbt/db-err-msg e))))
+                 ((res/Ok ddb0)
+                  (let ((rc (fd-fsync-dir (parent-dir dir))))
+                    (if (fx< rc 0)
+                      (progn
+                        (stor/disk-db-close ddb0)
+                        (fd-close lfd)
+                        (res/Err (cat "parent fsync failed: errno=" (str (fx* rc -1)))))
+                      (let ((res-st (hydrate-store-state ddb0 ladder)))
+                        (fd-close lfd)
+                        res-st)))))))
+            ((and (fx= lk -11) (fx> retries 0))
+             (fd-close lfd)
+             (recv-match ((:after 20) t))
+             (if (sh/exists-p (cat dir "/MANIFEST"))
+               (open-durable-and-hydrate dir ladder "open db failed: ")
+               (create-in-existing-dir dir ladder (fx- retries 1))))
+            (t
+             (fd-close lfd)
+             (res/Err (cat "init flock busy or failed: errno=" (str (fx* lk -1))))))))))
+
+  ;; Open an existing DurableTier2Sync AlienDB or create a fresh one without TOCTOU or trailing-slash races.
+  (def- open-or-create-db ((raw-dir str) (ladder (list sch/ProviderEntry)))
+      -> (res/Result StoreState str) (!fs !fs-ro !exec !actors !try)
+    (let ((dir (strip-trailing-slashes raw-dir))
+          (eff-ladder (if (null ladder) (sch/default-provider-ladder) ladder)))
+      (match (stor/disk-db-open-mode dir (MAX-MEM-ROWS) (CKPT-THRESH) (stor/DurableTier2Sync))
+        ((res/Ok ddb)
+         (let ((rc (fd-fsync-dir (parent-dir dir))))
+           (if (fx< rc 0)
+             (progn (stor/disk-db-close ddb) (res/Err (cat "parent fsync failed: errno=" (str (fx* rc -1)))))
+             (hydrate-store-state ddb eff-ladder))))
+        ((res/Err open-err)
+         (cond
+           ((sh/exists-p (cat dir "/MANIFEST"))
+            (res/Err (cat "open db failed: " (dbt/db-err-msg open-err))))
+           ((sh/exists-p dir) (create-in-existing-dir dir eff-ladder 50))
+           (t (create-staged-atomic dir eff-ladder)))))))
+
+  ;; Read the next monotonic PK for table tid and return (pk . updated-map).
+  (def- alloc-pk ((pks (map i64 i64)) (tid i64)) -> (pair i64 (map i64 i64))
+    (let* ((cur (get-or pks tid 1))
+           (next (if (fx<= cur 0) 1 cur)))
+      (cons next (put pks tid (fx+ next 1)))))
+
+  ;; Decode all rows of a table using decoder fn f in ascending PK order.
+  (def- (decode-rows a) ((rows (list dbt/DbRow)) (f (fn (dbt/DbRow) a)) (acc (list a))) -> (list a)
+    (if (null rows)
+      (reverse acc)
+      (decode-rows (cdr rows) f (cons (funcall f (car rows)) acc))))
+
+  ;; Look up one WorkerRec by name in O(1) using the secondary worker-pks index.
+  (def- get-worker-by-name ((s StoreState) (name str)) -> (? sch/WorkerRec)
+    (let ((pk (get (storestate-worker-pks s) name)))
+      (if (null pk)
+        nil
+        (match (st/db-snap-get (stor/diskdb-snap (storestate-db s)) (sch/TBL-WORKERS) pk)
+          ((res/Ok row) (sch/row->worker row))
+          ((res/Err _) nil)))))
+
+  ;; Look up one LockRec by name in O(1) using the secondary lock-pks index.
+  (def- get-lock-by-name ((s StoreState) (name str)) -> (? sch/LockRec)
+    (let ((pk (get (storestate-lock-pks s) name)))
+      (if (null pk)
+        nil
+        (match (st/db-snap-get (stor/diskdb-snap (storestate-db s)) (sch/TBL-LOCKS) pk)
+          ((res/Ok row) (sch/row->lock row))
+          ((res/Err _) nil)))))
+
+  ;; Delete excess oldest event rows inside tx so the events ring stays strictly <= MAX-EVENTS.
+  (def- prune-events-txn ((tx st/DbTxn) (lo i64) (hi i64)) -> (res/Result (pair st/DbTxn i64) dbt/DbErr)
+    (if (or (fx<= lo 0) (fx<= (fx+ (fx- hi lo) 1) (MAX-EVENTS)))
+      (res/Ok (cons tx lo))
+      (match (st/db-txn-del tx (sch/TBL-EVENTS) lo)
+        ((res/Ok tx1) (prune-events-txn tx1 (fx+ lo 1) hi))
+        ((res/Err _) (prune-events-txn tx (fx+ lo 1) hi)))))
+
+  ;; Append an EventRec and prune excess oldest events atomically inside an open DbTxn.
+  (def- txn-put-event-bounded ((tx st/DbTxn) (ev-pk i64) (old-lo i64) (ts-ms i64)
+                               (actor str) (kind str) (detail str))
+      -> (res/Result (pair st/DbTxn i64) dbt/DbErr)
+    (match (st/db-txn-put tx (sch/TBL-EVENTS)
+             (sch/event->row (sch/make-eventrec ev-pk ts-ms actor kind detail)))
+      ((res/Err e) (res/Err e))
+      ((res/Ok tx1)
+       (prune-events-txn tx1 (if (fx<= old-lo 0) ev-pk old-lo) ev-pk))))
+
+  ;; Prune oldest completed/failed task rows inside tx when done-pks exceeds MAX-DONE-TASKS.
+  (def- prune-done-tasks-txn ((tx st/DbTxn) (done (list i64))) -> (res/Result (pair st/DbTxn (list i64)) dbt/DbErr)
+    (if (or (null done) (fx<= (len done) (MAX-DONE-TASKS)))
+      (res/Ok (cons tx done))
+      (match (st/db-txn-del tx (sch/TBL-TASKS) (car done))
+        ((res/Ok tx1) (prune-done-tasks-txn tx1 (cdr done)))
+        ((res/Err _) (prune-done-tasks-txn tx (cdr done))))))
+
+  ;; Prune oldest blackboard notes inside tx when note count exceeds MAX-NOTES; returns evicted PKs.
+  (def- prune-notes-txn ((tx st/DbTxn) (lo i64) (hi i64) (cnt i64) (evicted (list i64)))
+      -> (res/Result (tuple st/DbTxn i64 i64 (list i64)) dbt/DbErr)
+    (if (or (fx<= lo 0) (fx> lo hi) (fx<= cnt (MAX-NOTES)))
+      (res/Ok (vec tx lo cnt (reverse evicted)))
+      (match (st/db-txn-del tx (sch/TBL-BLACKBOARD) lo)
+        ((res/Ok tx1) (prune-notes-txn tx1 (fx+ lo 1) hi (fx- cnt 1) (cons lo evicted)))
+        ((res/Err _) (prune-notes-txn tx (fx+ lo 1) hi cnt evicted)))))
+
+  ;; Apply FTS tombstones for evicted blackboard PKs, rebuilding linearly when tombstones reach threshold.
+  (def- apply-fts-evictions ((snap st/DbSnap) (idx fts/FtsIndex) (d2p (map i64 i64))
+                             (p2d (map i64 i64)) (evicted (list i64)) (tombs i64))
+      -> (tuple fts/FtsIndex (map i64 i64) (map i64 i64) i64)
+    (if (null evicted)
+      (if (fx>= tombs (FTS-COMPACT-THRESH))
+        (let ((reb (rebuild-fts-linear (st/db-snap-all-rows snap (sch/TBL-BLACKBOARD)))))
+          (vec (at reb 0) (at reb 1) (at reb 2) 0))
+        (vec idx d2p p2d tombs))
+      (let* ((pk (car evicted))
+             (did (get p2d pk)))
+        (if (null did)
+          (apply-fts-evictions snap idx d2p p2d (cdr evicted) tombs)
+          (apply-fts-evictions snap (fts/fts-delete-doc idx did) (del d2p did) (del p2d pk)
+            (cdr evicted) (fx+ tombs 1))))))
+
+  ;; Rebuild StoreState with updated DB handle, failing closed ONLY when writer is actually fenced.
+  (def- finish-db-update ((s StoreState) (db2 stor/DiskDb) (idx fts/FtsIndex) (d2p (map i64 i64))
+                          (p2d (map i64 i64)) (nt-lo i64) (nt-cnt i64) (tombs i64)
+                          (pks (map i64 i64)) (wpks (map str i64)) (lpks (map str i64))
+                          (pmail (map str (list i64))) (act-t (list i64)) (done-t (list i64))
+                          (ev-lo i64) (ev-hi i64) (streaks (map str i64)) (resp StoreResp))
+      -> (pair StoreState StoreResp)
+    (let ((s2 (make-storestate db2 idx d2p p2d nt-lo nt-cnt tombs pks wpks lpks pmail act-t done-t
+                ev-lo ev-hi streaks (storestate-lock-epoch-floor s) (storestate-released-locks s)
+                (storestate-lock-prune-ticks s) (storestate-lock-sweep-wait s)
+                (storestate-ladder s) (storestate-closed s))))
+      (if (stor/diskdb-fenced-p db2)
+        (cons s2 (RespErr "database writer fenced; reopen required"))
+        (cons s2 resp))))
+
+  ;; Rebuild StoreState updating lock pruning metadata (epoch floor, released set, sweep ticks and wait).
+  (def- with-lock-meta ((pr (pair StoreState StoreResp)) (ef i64) (rel (map str bool))
+                        (ticks i64) (sw-wait i64)) -> (pair StoreState StoreResp)
+    (let ((s (car pr)))
+      (cons (make-storestate (storestate-db s) (storestate-fts-idx s) (storestate-doc-to-pk s)
+              (storestate-pk-to-doc s) (storestate-oldest-note-pk s) (storestate-note-count s)
+              (storestate-fts-tombstones s) (storestate-next-pks s) (storestate-worker-pks s)
+              (storestate-lock-pks s) (storestate-pending-mail s) (storestate-active-tasks s)
+              (storestate-done-tasks s) (storestate-oldest-ev-pk s) (storestate-newest-ev-pk s)
+              (storestate-aimd-streaks s) ef rel ticks sw-wait (storestate-ladder s) (storestate-closed s))
+            (cdr pr))))
+
+  ;; Shorthand preserving unchanged FTS/note fields when updating non-note tables.
+  (def- finish-non-note ((s StoreState) (db2 stor/DiskDb) (pks (map i64 i64))
+                         (wpks (map str i64)) (lpks (map str i64)) (pmail (map str (list i64)))
+                         (act-t (list i64)) (done-t (list i64)) (ev-lo i64) (ev-hi i64)
+                         (streaks (map str i64)) (resp StoreResp)) -> (pair StoreState StoreResp)
+    (finish-db-update s db2 (storestate-fts-idx s) (storestate-doc-to-pk s) (storestate-pk-to-doc s)
+      (storestate-oldest-note-pk s) (storestate-note-count s) (storestate-fts-tombstones s)
+      pks wpks lpks pmail act-t done-t ev-lo ev-hi streaks resp))
+
+  ;; Commit a worker upsert by name (always allocating monotonic PKs safely) plus bounded audit event.
+  (def- handle-upsert-worker ((s StoreState) (w0 sch/WorkerRec)) -> (pair StoreState StoreResp) (!fs !try)
+    (let* ((existing (get-worker-by-name s (sch/workerrec-name w0)))
+           (pk-pr (if (null existing)
+                    (alloc-pk (storestate-next-pks s) (sch/TBL-WORKERS))
+                    (cons (sch/workerrec-pk existing) (storestate-next-pks s))))
+           (wpk (car pk-pr))
+           (ev-pr (alloc-pk (cdr pk-pr) (sch/TBL-EVENTS)))
+           (epk (car ev-pr))
+           (pks2 (cdr ev-pr))
+           (w (sch/make-workerrec wpk (sch/workerrec-name w0) (sch/workerrec-role w0)
+                (sch/workerrec-kind-tag w0) (sch/workerrec-strategy w0)
+                (sch/workerrec-restart-policy w0) (sch/workerrec-provider w0)
+                (sch/workerrec-model w0) (sch/workerrec-state w0) (sch/workerrec-restarts w0)
+                (sch/workerrec-win-start-ms w0) (sch/workerrec-max-restarts w0)
+                (sch/workerrec-win-ms w0) (sch/workerrec-backoff-ms w0)
+                (sch/workerrec-last-exit w0) (sch/workerrec-fail-window w0)
+                (sch/workerrec-updated-ms w0))))
+      (match (stor/disk-db-exec-txn-checked (storestate-db s)
+               (lambda ((tx st/DbTxn))
+                 (match (st/db-txn-put tx (sch/TBL-WORKERS) (sch/worker->row w))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok tx1)
+                    (txn-put-event-bounded tx1 epk (storestate-oldest-ev-pk s) (sch/workerrec-updated-ms w)
+                      (sch/workerrec-name w) "WORKER_UPSERT"
+                      (cat "state=" (sch/workerrec-state w) " model=" (sch/workerrec-model w)))))))
+        ((stor/DiskTxnErr db2 e)
+         (finish-non-note s db2 (storestate-next-pks s) (storestate-worker-pks s)
+           (storestate-lock-pks s) (storestate-pending-mail s) (storestate-active-tasks s)
+           (storestate-done-tasks s) (storestate-oldest-ev-pk s) (storestate-newest-ev-pk s)
+           (storestate-aimd-streaks s) (RespErr (dbt/db-err-msg e))))
+        ((stor/DiskTxnOk db2 new-lo)
+         (finish-non-note s db2 pks2 (put (storestate-worker-pks s) (sch/workerrec-name w) wpk)
+           (storestate-lock-pks s) (storestate-pending-mail s) (storestate-active-tasks s)
+           (storestate-done-tasks s) new-lo epk (storestate-aimd-streaks s) (RespWorker w))))))
+
+  ;; Requeue or fail any in-flight tasks leased to wname inside an already-open DbTxn.
+  (def- release-worker-tasks-txn ((tx st/DbTxn) (snap st/DbSnap) (pks (list i64)) (wname str)
+                                  (now-ms i64) (act-acc (list i64)) (done-acc (list i64)))
+      -> (res/Result (tuple st/DbTxn (list i64) (list i64)) dbt/DbErr)
+    (if (null pks)
+      (res/Ok (vec tx (reverse act-acc) (reverse done-acc)))
+      (let ((pk (car pks)))
+        (match (st/db-snap-get snap (sch/TBL-TASKS) pk)
+          ((res/Err _) (release-worker-tasks-txn tx snap (cdr pks) wname now-ms act-acc done-acc))
+          ((res/Ok row)
+           (let ((tk (sch/row->task row)))
+             (if (and (equal (sch/taskrec-status tk) "running") (equal (sch/taskrec-worker tk) wname))
+               (let* ((can-retry (fx< (sch/taskrec-attempt tk) (sch/taskrec-max-attempts tk)))
+                      (nst (if can-retry "queued" "failed"))
+                      (tk2 (sch/make-taskrec pk (sch/taskrec-title tk) (sch/taskrec-payload tk)
+                             nst "" (sch/taskrec-attempt tk) (sch/taskrec-max-attempts tk)
+                             0 (if can-retry (sch/taskrec-result tk) "worker_stopped_max_attempts")
+                             (sch/taskrec-created-ms tk) now-ms)))
+                 (match (st/db-txn-put tx (sch/TBL-TASKS) (sch/task->row tk2))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok tx1)
+                    (release-worker-tasks-txn tx1 snap (cdr pks) wname now-ms
+                      (if can-retry (cons pk act-acc) act-acc)
+                      (if can-retry done-acc (cons pk done-acc))))))
+               (release-worker-tasks-txn tx snap (cdr pks) wname now-ms (cons pk act-acc) done-acc))))))))
+
+  ;; Release all tasks leased to wname (used by /stop and sibling kills), pruning excess done tasks.
+  (def- handle-release-worker-tasks ((s StoreState) (wname str) (now-ms i64))
+      -> (pair StoreState StoreResp) (!fs !try)
+    (let ((snap (stor/diskdb-snap (storestate-db s))))
+      (match (stor/disk-db-exec-txn-checked (storestate-db s)
+               (lambda ((tx st/DbTxn))
+                 (match (release-worker-tasks-txn tx snap (storestate-active-tasks s) wname now-ms nil nil)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok tr)
+                    (match (prune-done-tasks-txn (at tr 0) (append (storestate-done-tasks s) (at tr 2)))
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok dpr) (res/Ok (cons (car dpr) (cons (at tr 1) (cdr dpr))))))))))
+        ((stor/DiskTxnErr db2 e)
+         (finish-non-note s db2 (storestate-next-pks s) (storestate-worker-pks s)
+           (storestate-lock-pks s) (storestate-pending-mail s) (storestate-active-tasks s)
+           (storestate-done-tasks s) (storestate-oldest-ev-pk s) (storestate-newest-ev-pk s)
+           (storestate-aimd-streaks s) (RespErr (dbt/db-err-msg e))))
+        ((stor/DiskTxnOk db2 pr)
+         (finish-non-note s db2 (storestate-next-pks s) (storestate-worker-pks s)
+           (storestate-lock-pks s) (storestate-pending-mail s) (car pr) (cdr pr)
+           (storestate-oldest-ev-pk s) (storestate-newest-ev-pk s)
+           (storestate-aimd-streaks s) (RespOk t))))))
+
+  ;; Record a worker exit, evaluate rolling restart budget, release+prune its tasks, and persist atomically.
+  (def- handle-record-down ((s StoreState) (name str) (exit-reason str) (now-ms i64))
+      -> (pair StoreState StoreResp) (!fs !try)
+    (let ((existing (get-worker-by-name s name)))
+      (if (null existing)
+        (cons s (RespErr (cat "unknown worker: " name)))
+        (let* ((dec (sch/eval-restart-budget existing exit-reason now-ms))
+               (ev-pr (alloc-pk (storestate-next-pks s) (sch/TBL-EVENTS)))
+               (epk (car ev-pr))
+               (pks2 (cdr ev-pr))
+               (w2 (match dec
+                     ((sch/RestartAllow cnt ws bo fw)
+                      (sch/make-workerrec (sch/workerrec-pk existing) (sch/workerrec-name existing)
+                        (sch/workerrec-role existing) (sch/workerrec-kind-tag existing)
+                        (sch/workerrec-strategy existing) (sch/workerrec-restart-policy existing)
+                        (sch/workerrec-provider existing) (sch/workerrec-model existing)
+                        "restarting" cnt ws (sch/workerrec-max-restarts existing)
+                        (sch/workerrec-win-ms existing) bo exit-reason fw now-ms))
+                     ((sch/RestartEscalate cnt ws fw _)
+                      (sch/make-workerrec (sch/workerrec-pk existing) (sch/workerrec-name existing)
+                        (sch/workerrec-role existing) (sch/workerrec-kind-tag existing)
+                        (sch/workerrec-strategy existing) (sch/workerrec-restart-policy existing)
+                        (sch/workerrec-provider existing) (sch/workerrec-model existing)
+                        "escalated" cnt ws (sch/workerrec-max-restarts existing)
+                        (sch/workerrec-win-ms existing) (sch/workerrec-backoff-ms existing)
+                        exit-reason fw now-ms))
+                     ((sch/RestartNoop fstate)
+                      (sch/make-workerrec (sch/workerrec-pk existing) (sch/workerrec-name existing)
+                        (sch/workerrec-role existing) (sch/workerrec-kind-tag existing)
+                        (sch/workerrec-strategy existing) (sch/workerrec-restart-policy existing)
+                        (sch/workerrec-provider existing) (sch/workerrec-model existing)
+                        fstate (sch/workerrec-restarts existing)
+                        (sch/workerrec-win-start-ms existing) (sch/workerrec-max-restarts existing)
+                        (sch/workerrec-win-ms existing) (sch/workerrec-backoff-ms existing)
+                        exit-reason (sch/workerrec-fail-window existing) now-ms))))
+               (ev-kind (match dec
+                          ((sch/RestartAllow _ _ _ _) "RESTART")
+                          ((sch/RestartEscalate _ _ _ _) "BUDGET_TRIP")
+                          ((sch/RestartNoop _) "DOWN")))
+               (ev-det (cat "exit=" exit-reason " state=" (sch/workerrec-state w2)
+                            " restarts=" (str (sch/workerrec-restarts w2))))
+               (snap (stor/diskdb-snap (storestate-db s))))
+          (match (stor/disk-db-exec-txn-checked (storestate-db s)
+                   (lambda ((tx st/DbTxn))
+                     (match (st/db-txn-put tx (sch/TBL-WORKERS) (sch/worker->row w2))
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok tx1)
+                        (match (release-worker-tasks-txn tx1 snap (storestate-active-tasks s) name now-ms nil nil)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok tr)
+                           (match (prune-done-tasks-txn (at tr 0) (append (storestate-done-tasks s) (at tr 2)))
+                             ((res/Err e) (res/Err e))
+                             ((res/Ok dpr)
+                              (match (txn-put-event-bounded (car dpr) epk (storestate-oldest-ev-pk s)
+                                       now-ms name ev-kind ev-det)
+                                ((res/Err e) (res/Err e))
+                                ((res/Ok epr) (res/Ok (cons (car epr) (vec (cdr epr) (at tr 1) (cdr dpr))))))))))))))
+            ((stor/DiskTxnErr db2 e)
+             (finish-non-note s db2 (storestate-next-pks s) (storestate-worker-pks s)
+               (storestate-lock-pks s) (storestate-pending-mail s) (storestate-active-tasks s)
+               (storestate-done-tasks s) (storestate-oldest-ev-pk s) (storestate-newest-ev-pk s)
+               (storestate-aimd-streaks s) (RespErr (dbt/db-err-msg e))))
+            ((stor/DiskTxnOk db2 out)
+             (finish-non-note s db2 pks2 (storestate-worker-pks s) (storestate-lock-pks s)
+               (storestate-pending-mail s) (at out 1) (at out 2) (at out 0) epk
+               (storestate-aimd-streaks s) (RespDownResult w2 dec))))))))
+
+  ;; Reset an escalated worker's rolling restart window and update its provider/model.
+  (def- handle-reset-worker-budget ((s StoreState) (name str) (prov str) (model str) (now-ms i64))
+      -> (pair StoreState StoreResp) (!fs !try)
+    (let ((existing (get-worker-by-name s name)))
+      (if (null existing)
+        (cons s (RespErr (cat "unknown worker: " name)))
+        (let ((w2 (sch/make-workerrec (sch/workerrec-pk existing) name (sch/workerrec-role existing)
+                    (sch/workerrec-kind-tag existing) (sch/workerrec-strategy existing)
+                    (sch/workerrec-restart-policy existing) prov model "running" 0 0
+                    (sch/workerrec-max-restarts existing) (sch/workerrec-win-ms existing)
+                    0 "reset_and_failover" "" now-ms)))
+          (handle-upsert-worker s w2)))))
+
+  ;; Enqueue a new durable task into table 2 and register its PK in active-tasks.
+  (def- handle-enqueue-task ((s StoreState) (title str) (payload str) (max-att i64) (now-ms i64))
+      -> (pair StoreState StoreResp) (!fs !try)
+    (let* ((tpk-pr (alloc-pk (storestate-next-pks s) (sch/TBL-TASKS)))
+           (tpk (car tpk-pr))
+           (epk-pr (alloc-pk (cdr tpk-pr) (sch/TBL-EVENTS)))
+           (epk (car epk-pr))
+           (pks2 (cdr epk-pr))
+           (ma (if (fx<= max-att 0) 3 max-att))
+           (tk (sch/make-taskrec tpk title payload "queued" "" 0 ma 0 "" now-ms now-ms)))
+      (match (stor/disk-db-exec-txn-checked (storestate-db s)
+               (lambda ((tx st/DbTxn))
+                 (match (st/db-txn-put tx (sch/TBL-TASKS) (sch/task->row tk))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok tx1)
+                    (txn-put-event-bounded tx1 epk (storestate-oldest-ev-pk s) now-ms
+                      "supervisor" "TASK_ENQUEUE" (cat "pk=" (str tpk) " title=" title))))))
+        ((stor/DiskTxnErr db2 e)
+         (finish-non-note s db2 (storestate-next-pks s) (storestate-worker-pks s)
+           (storestate-lock-pks s) (storestate-pending-mail s) (storestate-active-tasks s)
+           (storestate-done-tasks s) (storestate-oldest-ev-pk s) (storestate-newest-ev-pk s)
+           (storestate-aimd-streaks s) (RespErr (dbt/db-err-msg e))))
+        ((stor/DiskTxnOk db2 new-lo)
+         (finish-non-note s db2 pks2 (storestate-worker-pks s) (storestate-lock-pks s)
+           (storestate-pending-mail s) (append (storestate-active-tasks s) (list tpk))
+           (storestate-done-tasks s) new-lo epk (storestate-aimd-streaks s) (RespTask tk))))))
+
+  ;; True when TaskRec tk is eligible to be claimed at now-ms.
+  (def- task-claimable-p ((tk sch/TaskRec) (now-ms i64)) -> bool
+    (let ((stt (sch/taskrec-status tk)))
+      (and (fx< (sch/taskrec-attempt tk) (sch/taskrec-max-attempts tk))
+           (or (equal stt "queued")
+               (and (equal stt "running") (fx<= (sch/taskrec-lease-until-ms tk) now-ms))))))
+
+  ;; Find the first claimable active task PK using O(1) snapshot lookups.
+  (def- find-claimable-in-active ((snap st/DbSnap) (pks (list i64)) (now-ms i64)) -> (? sch/TaskRec)
+    (if (null pks)
+      nil
+      (match (st/db-snap-get snap (sch/TBL-TASKS) (car pks))
+        ((res/Err _) (find-claimable-in-active snap (cdr pks) now-ms))
+        ((res/Ok row)
+         (let ((tk (sch/row->task row)))
+           (if (task-claimable-p tk now-ms) tk (find-claimable-in-active snap (cdr pks) now-ms)))))))
+
+  ;; Commit an atomic SI claim for candidate TaskRec cand.
+  (def- commit-task-claim ((s StoreState) (cand sch/TaskRec) (worker-name str) (lease-ms i64) (now-ms i64))
+      -> (pair StoreState StoreResp) (!fs !try)
+    (let* ((epk-pr (alloc-pk (storestate-next-pks s) (sch/TBL-EVENTS)))
+           (epk (car epk-pr))
+           (pks2 (cdr epk-pr))
+           (claimed (sch/make-taskrec (sch/taskrec-pk cand) (sch/taskrec-title cand)
+                      (sch/taskrec-payload cand) "running" worker-name
+                      (fx+ (sch/taskrec-attempt cand) 1) (sch/taskrec-max-attempts cand)
+                      (fx+ now-ms (if (fx<= lease-ms 0) 30000 lease-ms))
+                      (sch/taskrec-result cand) (sch/taskrec-created-ms cand) now-ms)))
+      (match (stor/disk-db-exec-txn-checked (storestate-db s)
+               (lambda ((tx st/DbTxn))
+                 (match (st/db-txn-put tx (sch/TBL-TASKS) (sch/task->row claimed))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok tx1)
+                    (txn-put-event-bounded tx1 epk (storestate-oldest-ev-pk s) now-ms worker-name
+                      "TASK_CLAIM" (cat "task=" (str (sch/taskrec-pk claimed))
+                                        " attempt=" (str (sch/taskrec-attempt claimed))))))))
+        ((stor/DiskTxnErr db2 e)
+         (finish-non-note s db2 (storestate-next-pks s) (storestate-worker-pks s)
+           (storestate-lock-pks s) (storestate-pending-mail s) (storestate-active-tasks s)
+           (storestate-done-tasks s) (storestate-oldest-ev-pk s) (storestate-newest-ev-pk s)
+           (storestate-aimd-streaks s) (RespErr (dbt/db-err-msg e))))
+        ((stor/DiskTxnOk db2 new-lo)
+         (finish-non-note s db2 pks2 (storestate-worker-pks s) (storestate-lock-pks s)
+           (storestate-pending-mail s) (storestate-active-tasks s) (storestate-done-tasks s)
+           new-lo epk (storestate-aimd-streaks s) (RespTaskOpt claimed))))))
+
+  ;; Atomically claim one available active task for worker-name.
+  (def- handle-claim-task ((s StoreState) (worker-name str) (lease-ms i64) (now-ms i64))
+      -> (pair StoreState StoreResp) (!fs !try)
+    (let ((cand (find-claimable-in-active (stor/diskdb-snap (storestate-db s))
+                  (storestate-active-tasks s) now-ms)))
+      (if (null cand) (cons s (RespTaskOpt nil)) (commit-task-claim s cand worker-name lease-ms now-ms))))
+
+  ;; Atomically claim one specific task by PK if claimable.
+  (def- handle-claim-specific ((s StoreState) (tpk i64) (worker-name str) (lease-ms i64) (now-ms i64))
+      -> (pair StoreState StoreResp) (!fs !try)
+    (match (st/db-snap-get (stor/diskdb-snap (storestate-db s)) (sch/TBL-TASKS) tpk)
+      ((res/Err _) (cons s (RespTaskOpt nil)))
+      ((res/Ok row)
+       (let ((tk (sch/row->task row)))
+         (if (task-claimable-p tk now-ms)
+           (commit-task-claim s tk worker-name lease-ms now-ms)
+           (cons s (RespTaskOpt nil)))))))
+
+  ;; Mark a task completed or failed only when status=running, worker matches, and attempt matches.
+  (def- handle-finish-task ((s StoreState) (pk i64) (wname str) (att i64)
+                            (ok bool) (result str) (now-ms i64)) -> (pair StoreState StoreResp) (!fs !try)
+    (match (st/db-snap-get (stor/diskdb-snap (storestate-db s)) (sch/TBL-TASKS) pk)
+      ((res/Err _) (cons s (RespErr (cat "unknown task: " (str pk)))))
+      ((res/Ok row)
+       (let ((old (sch/row->task row)))
+         (if (or (not (equal (sch/taskrec-status old) "running"))
+                 (not (equal (sch/taskrec-worker old) wname))
+                 (not (fx= (sch/taskrec-attempt old) att)))
+           (cons s (RespErr (cat "fenced task completion rejected for task #" (str pk))))
+           (let* ((epk-pr (alloc-pk (storestate-next-pks s) (sch/TBL-EVENTS)))
+                  (epk (car epk-pr))
+                  (pks2 (cdr epk-pr))
+                  (requeue-p (and (not ok) (fx< (sch/taskrec-attempt old) (sch/taskrec-max-attempts old))))
+                  (stt (cond (ok "completed") (requeue-p "queued") (t "failed")))
+                  (upd (sch/make-taskrec pk (sch/taskrec-title old) (sch/taskrec-payload old)
+                         stt (if requeue-p "" wname) (sch/taskrec-attempt old) (sch/taskrec-max-attempts old)
+                         0 result (sch/taskrec-created-ms old) now-ms))
+                  (act2 (if requeue-p (storestate-active-tasks s) (remove-i64 (storestate-active-tasks s) pk nil)))
+                  (done1 (if requeue-p (storestate-done-tasks s) (append (storestate-done-tasks s) (list pk)))))
+             (match (stor/disk-db-exec-txn-checked (storestate-db s)
+                      (lambda ((tx st/DbTxn))
+                        (match (st/db-txn-put tx (sch/TBL-TASKS) (sch/task->row upd))
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok tx1)
+                           (match (prune-done-tasks-txn tx1 done1)
+                             ((res/Err e) (res/Err e))
+                             ((res/Ok dpr)
+                              (match (txn-put-event-bounded (car dpr) epk (storestate-oldest-ev-pk s)
+                                       now-ms wname (if ok "TASK_DONE" "TASK_FAIL")
+                                       (cat "task=" (str pk) " status=" stt))
+                                ((res/Err e) (res/Err e))
+                                ((res/Ok epr) (res/Ok (cons (car epr) (cons (cdr epr) (cdr dpr))))))))))))
+               ((stor/DiskTxnErr db2 e)
+                (finish-non-note s db2 (storestate-next-pks s) (storestate-worker-pks s)
+                  (storestate-lock-pks s) (storestate-pending-mail s) (storestate-active-tasks s)
+                  (storestate-done-tasks s) (storestate-oldest-ev-pk s) (storestate-newest-ev-pk s)
+                  (storestate-aimd-streaks s) (RespErr (dbt/db-err-msg e))))
+               ((stor/DiskTxnOk db2 pr)
+                (finish-non-note s db2 pks2 (storestate-worker-pks s) (storestate-lock-pks s)
+                  (storestate-pending-mail s) act2 (cdr pr) (car pr) epk
+                  (storestate-aimd-streaks s) (RespTaskOpt upd))))))))))
+
+  ;; Post a durable cross-agent or remote-peer mailbox message.
+  (def- handle-post-mail ((s StoreState) (from-a str) (to-a str) (topic str) (payload str) (now-ms i64))
+      -> (pair StoreState StoreResp) (!fs !try)
+    (let* ((mpk-pr (alloc-pk (storestate-next-pks s) (sch/TBL-MAILBOX)))
+           (mpk (car mpk-pr))
+           (epk-pr (alloc-pk (cdr mpk-pr) (sch/TBL-EVENTS)))
+           (epk (car epk-pr))
+           (pks2 (cdr epk-pr))
+           (mail (sch/make-mailrec mpk from-a to-a topic payload "pending" now-ms 0)))
+      (match (stor/disk-db-exec-txn-checked (storestate-db s)
+               (lambda ((tx st/DbTxn))
+                 (match (st/db-txn-put tx (sch/TBL-MAILBOX) (sch/mail->row mail))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok tx1)
+                    (txn-put-event-bounded tx1 epk (storestate-oldest-ev-pk s) now-ms from-a
+                      "MSG_POST" (cat "to=" to-a " topic=" topic " id=" (str mpk)))))))
+        ((stor/DiskTxnErr db2 e)
+         (finish-non-note s db2 (storestate-next-pks s) (storestate-worker-pks s)
+           (storestate-lock-pks s) (storestate-pending-mail s) (storestate-active-tasks s)
+           (storestate-done-tasks s) (storestate-oldest-ev-pk s) (storestate-newest-ev-pk s)
+           (storestate-aimd-streaks s) (RespErr (dbt/db-err-msg e))))
+        ((stor/DiskTxnOk db2 new-lo)
+         (finish-non-note s db2 pks2 (storestate-worker-pks s) (storestate-lock-pks s)
+           (push-mail-pk (storestate-pending-mail s) to-a mpk) (storestate-active-tasks s)
+           (storestate-done-tasks s) new-lo epk (storestate-aimd-streaks s) (RespMail mail))))))
+
+  ;; Fetch MailRecs for a list of pending PKs in O(|pending|) via direct snapshot lookups.
+  (def- fetch-mail-pks ((snap st/DbSnap) (pks (list i64)) (acc (list sch/MailRec))) -> (list sch/MailRec)
+    (if (null pks)
+      (reverse acc)
+      (match (st/db-snap-get snap (sch/TBL-MAILBOX) (car pks))
+        ((res/Err _) (fetch-mail-pks snap (cdr pks) acc))
+        ((res/Ok row) (fetch-mail-pks snap (cdr pks) (cons (sch/row->mail row) acc))))))
+
+  ;; Collect all pending remote:* outbox messages in linear time by prepending reversed chunks.
+  (def- poll-remote-rev ((snap st/DbSnap) (ks (list str)) (pm (map str (list i64)))
+                         (acc (list sch/MailRec))) -> (list sch/MailRec)
+    (if (null ks)
+      (reverse acc)
+      (let ((k (car ks)))
+        (if (and (fx> (len k) 7) (equal (sub k 0 7) "remote:"))
+          (poll-remote-rev snap (cdr ks) pm (fetch-mail-pks-rev snap (get-or pm k nil) acc))
+          (poll-remote-rev snap (cdr ks) pm acc)))))
+
+  ;; Prepend fetched MailRecs onto acc in O(|pks|) without intermediate list appends.
+  (def- fetch-mail-pks-rev ((snap st/DbSnap) (pks (list i64)) (acc (list sch/MailRec))) -> (list sch/MailRec)
+    (if (null pks)
+      acc
+      (match (st/db-snap-get snap (sch/TBL-MAILBOX) (car pks))
+        ((res/Err _) (fetch-mail-pks-rev snap (cdr pks) acc))
+        ((res/Ok row) (fetch-mail-pks-rev snap (cdr pks) (cons (sch/row->mail row) acc))))))
+
+  ;; Delete an acknowledged mailbox row durably so completed mail never accumulates toward the row cap.
+  (def- handle-ack-mail ((s StoreState) (pk i64) (now-ms i64)) -> (pair StoreState StoreResp) (!fs !try)
+    (match (st/db-snap-get (stor/diskdb-snap (storestate-db s)) (sch/TBL-MAILBOX) pk)
+      ((res/Err _) (cons s (RespOk nil)))
+      ((res/Ok row)
+       (let ((old (sch/row->mail row)))
+         (match (stor/disk-db-exec-txn-checked (storestate-db s)
+                  (lambda ((tx st/DbTxn))
+                    (match (st/db-txn-del tx (sch/TBL-MAILBOX) pk)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok tx1) (res/Ok (cons tx1 t))))))
+           ((stor/DiskTxnErr db2 e)
+            (finish-non-note s db2 (storestate-next-pks s) (storestate-worker-pks s)
+              (storestate-lock-pks s) (storestate-pending-mail s) (storestate-active-tasks s)
+              (storestate-done-tasks s) (storestate-oldest-ev-pk s) (storestate-newest-ev-pk s)
+              (storestate-aimd-streaks s) (RespErr (dbt/db-err-msg e))))
+           ((stor/DiskTxnOk db2 _)
+            (finish-non-note s db2 (storestate-next-pks s) (storestate-worker-pks s)
+              (storestate-lock-pks s) (drop-mail-pk (storestate-pending-mail s) (sch/mailrec-to-actor old) pk)
+              (storestate-active-tasks s) (storestate-done-tasks s) (storestate-oldest-ev-pk s)
+              (storestate-newest-ev-pk s) (storestate-aimd-streaks s) (RespOk t))))))))
+
+  ;; Atomically verify recipient+status, write bounded mail_handled note, and delete pending mail row.
+  (def- handle-consume-mail ((s StoreState) (pk i64) (wname str) (gen i64) (now-ms i64))
+      -> (pair StoreState StoreResp) (!fs !try)
+    (match (st/db-snap-get (stor/diskdb-snap (storestate-db s)) (sch/TBL-MAILBOX) pk)
+      ((res/Err _) (cons s (RespErr (cat "mail already consumed or missing: " (str pk)))))
+      ((res/Ok row)
+       (let ((m (sch/row->mail row)))
+         (if (or (not (equal (sch/mailrec-to-actor m) wname))
+                 (not (equal (sch/mailrec-status m) "pending")))
+           (cons s (RespErr (cat "mail recipient or status mismatch for #" (str pk))))
+           (let* ((npk-pr (alloc-pk (storestate-next-pks s) (sch/TBL-BLACKBOARD)))
+                  (npk (car npk-pr))
+                  (pks2 (cdr npk-pr))
+                  (note (sch/make-noterec npk "mailbox" wname "mail_handled"
+                          (cat "msg-" (str pk))
+                          (cat "from=" (sch/mailrec-from-actor m) " topic=" (sch/mailrec-topic m)
+                               " gen=" (str gen) " body=" (sch/mailrec-payload m))
+                          now-ms))
+                  (nlo0 (if (fx<= (storestate-oldest-note-pk s) 0) npk (storestate-oldest-note-pk s)))
+                  (ncnt0 (fx+ (storestate-note-count s) 1)))
+             (match (stor/disk-db-exec-txn-checked (storestate-db s)
+                      (lambda ((tx st/DbTxn))
+                        (match (st/db-txn-put tx (sch/TBL-BLACKBOARD) (sch/note->row note))
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok tx1)
+                           (match (st/db-txn-del tx1 (sch/TBL-MAILBOX) pk)
+                             ((res/Err e) (res/Err e))
+                             ((res/Ok tx2)
+                              (match (prune-notes-txn tx2 nlo0 npk ncnt0 nil)
+                                ((res/Err e) (res/Err e))
+                                ((res/Ok pr) (res/Ok (cons (at pr 0) (vec (at pr 1) (at pr 2) (at pr 3))))))))))))
+               ((stor/DiskTxnErr db2 e)
+                (finish-non-note s db2 (storestate-next-pks s) (storestate-worker-pks s)
+                  (storestate-lock-pks s) (storestate-pending-mail s) (storestate-active-tasks s)
+                  (storestate-done-tasks s) (storestate-oldest-ev-pk s) (storestate-newest-ev-pk s)
+                  (storestate-aimd-streaks s) (RespErr (dbt/db-err-msg e))))
+               ((stor/DiskTxnOk db2 pr)
+                (let* ((added (fts/fts-add-doc (storestate-fts-idx s) (note-search-text note)))
+                       (doc-id (cdr added))
+                       (d2p1 (if (fx>= doc-id 0) (put (storestate-doc-to-pk s) doc-id npk) (storestate-doc-to-pk s)))
+                       (p2d1 (if (fx>= doc-id 0) (put (storestate-pk-to-doc s) npk doc-id) (storestate-pk-to-doc s)))
+                       (ev (apply-fts-evictions (stor/diskdb-snap db2) (car added) d2p1 p2d1
+                             (at pr 2) (storestate-fts-tombstones s))))
+                  (finish-db-update s db2 (at ev 0) (at ev 1) (at ev 2) (at pr 0) (at pr 1) (at ev 3)
+                    pks2 (storestate-worker-pks s) (storestate-lock-pks s)
+                    (drop-mail-pk (storestate-pending-mail s) wname pk)
+                    (storestate-active-tasks s) (storestate-done-tasks s) (storestate-oldest-ev-pk s)
+                    (storestate-newest-ev-pk s) (storestate-aimd-streaks s) (RespNote note)))))))))))
+
+  ;; Prune explicitly released user locks from the deduplicated set in O(1) per deleted lock,
+  ;; tracking the highest deleted fencing epoch for strict monotonic continuity.
+  (def- prune-released-locks-loop ((tx st/DbTxn) (snap st/DbSnap) (ks (list str)) (keep-name str)
+                                   (now-ms i64) (lm (map str i64)) (rel (map str bool))
+                                   (to-drop i64) (ef i64))
+      -> (res/Result (tuple st/DbTxn (map str i64) (map str bool) i64) dbt/DbErr)
+    (if (or (null ks) (fx<= to-drop 0))
+      (res/Ok (vec tx lm rel ef))
+      (let* ((nm (car ks))
+             (lpk (get lm nm))
+             (rel1 (if (has rel nm) (del rel nm) rel)))
+        (if (or (null lpk) (equal nm keep-name) (sch/reserved-lock-name-p nm))
+          (prune-released-locks-loop tx snap (cdr ks) keep-name now-ms lm rel1 to-drop ef)
+          (match (st/db-snap-get snap (sch/TBL-LOCKS) lpk)
+            ((res/Err _)
+             (prune-released-locks-loop tx snap (cdr ks) keep-name now-ms (del lm nm) rel1 to-drop ef))
+            ((res/Ok row)
+             (let ((lk (sch/row->lock row)))
+               (if (not (or (equal (sch/lockrec-holder lk) "") (fx<= (sch/lockrec-expires-ms lk) now-ms)))
+                 (prune-released-locks-loop tx snap (cdr ks) keep-name now-ms lm rel1 to-drop ef)
+                 (match (st/db-txn-del tx (sch/TBL-LOCKS) lpk)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok tx1)
+                    (let ((ep (sch/lockrec-epoch lk)))
+                      (prune-released-locks-loop tx1 snap (cdr ks) keep-name now-ms (del lm nm) rel1
+                        (fx- to-drop 1) (if (fx> ep ef) ep ef)))))))))))))
+
+  ;; Amortized fallback sweep deleting all expired/released non-reserved user locks in one pass.
+  ;; Triggered only after lock-sweep-wait grants (max(256, N / 2) on hydrate, renewal, and sweep),
+  ;; keeping every scan proportional to O(W) rows (O(1) amortized scan work per grant across all
+  ;; workloads) and deleting each expired row at most once (O(log N)).
+  (def- prune-stale-locks-loop ((tx st/DbTxn) (rows (list dbt/DbRow)) (keep-name str) (now-ms i64)
+                                (lm (map str i64)) (ef i64))
+      -> (res/Result (tuple st/DbTxn (map str i64) i64) dbt/DbErr)
+    (if (null rows)
+      (res/Ok (vec tx lm ef))
+      (let* ((lk (sch/row->lock (car rows)))
+             (nm (sch/lockrec-name lk))
+             (stale-p (and (not (equal nm keep-name))
+                           (not (sch/reserved-lock-name-p nm))
+                           (or (equal (sch/lockrec-holder lk) "")
+                               (fx<= (sch/lockrec-expires-ms lk) now-ms)))))
+        (if (not stale-p)
+          (prune-stale-locks-loop tx (cdr rows) keep-name now-ms lm ef)
+          (match (st/db-txn-del tx (sch/TBL-LOCKS) (sch/lockrec-pk lk))
+            ((res/Err e) (res/Err e))
+            ((res/Ok tx1)
+             (let ((ep (sch/lockrec-epoch lk)))
+               (prune-stale-locks-loop tx1 (cdr rows) keep-name now-ms (del lm nm)
+                 (if (fx> ep ef) ep ef)))))))))
+
+  ;; Persist updated lock-epoch floor sentinel atomically when pruning raises the global monotonic floor.
+  (def- persist-epoch-floor-txn ((tx st/DbTxn) (lm (map str i64)) (pks (map i64 i64))
+                                 (old-ef i64) (new-ef i64))
+      -> (res/Result (tuple st/DbTxn (map str i64) (map i64 i64)) dbt/DbErr)
+    (if (fx<= new-ef old-ef)
+      (res/Ok (vec tx lm pks))
+      (let* ((mpk0 (get lm (LOCK-EPOCH-META-NAME)))
+             (pr (if (null mpk0) (alloc-pk pks (sch/TBL-LOCKS)) (cons mpk0 pks)))
+             (mpk (car pr))
+             (row (sch/lock->row (sch/make-lockrec mpk (LOCK-EPOCH-META-NAME) "" new-ef 0 "floor"))))
+        (match (st/db-txn-put tx (sch/TBL-LOCKS) row)
+          ((res/Err e) (res/Err e))
+          ((res/Ok tx1) (res/Ok (vec tx1 (put lm (LOCK-EPOCH-META-NAME) mpk) (cdr pr))))))))
+
+  ;; Commit a newly granted lock row, prune stale user locks preserving monotonic epochs
+  ;; (O(1) amortized scan + O(log N) per deleted row), and append a bounded LOCK_GRANT event atomically.
+  (def- commit-lock-grant ((s StoreState) (lpk i64) (pks1 (map i64 i64)) (name str) (holder str)
+                           (next-ep i64) (ttl-ms i64) (meta str) (streaks (map str i64)) (now-ms i64))
+      -> (pair StoreState StoreResp) (!fs !try)
+    (let* ((epk-pr (alloc-pk pks1 (sch/TBL-EVENTS)))
+           (epk (car epk-pr))
+           (pks2 (cdr epk-pr))
+           (lm1 (put (storestate-lock-pks s) name lpk))
+           (rel0 (let ((r (storestate-released-locks s)))
+                   (if (has r name) (del r name) r)))
+           (has-rel (fx> (len rel0) 0))
+           (excess (fx- (len lm1) (MAX-RETAINED-LOCKS)))
+           (ef0 (storestate-lock-epoch-floor s))
+           (ticks0 (storestate-lock-prune-ticks s))
+           (wait0 (storestate-lock-sweep-wait s))
+           (do-sweep (and (fx> excess 0) (not has-rel) (fx>= ticks0 wait0)))
+           (next-ticks (cond
+                         ((fx<= excess 0) 0)
+                         (do-sweep 0)
+                         ((not has-rel) (fx+ ticks0 1))
+                         (t ticks0)))
+           (lk (sch/make-lockrec lpk name holder next-ep (fx+ now-ms (if (fx<= ttl-ms 0) 30000 ttl-ms)) meta)))
+      (match (stor/disk-db-exec-txn-checked (storestate-db s)
+               (lambda ((tx st/DbTxn))
+                 (match (st/db-txn-put tx (sch/TBL-LOCKS) (sch/lock->row lk))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok tx1)
+                    (let ((pruned
+                            (cond
+                              ((and (fx> excess 0) has-rel)
+                               (prune-released-locks-loop tx1 (stor/diskdb-snap (storestate-db s))
+                                 (map-keys rel0) name now-ms lm1 rel0 (fx+ excess 32) ef0))
+                              (do-sweep
+                               (match (prune-stale-locks-loop tx1
+                                        (st/db-snap-all-rows (stor/diskdb-snap (storestate-db s)) (sch/TBL-LOCKS))
+                                        name now-ms lm1 ef0)
+                                 ((res/Err e) (res/Err e))
+                                 ((res/Ok r) (res/Ok (vec (at r 0) (at r 1) (map) (at r 2))))))
+                              (t (res/Ok (vec tx1 lm1 rel0 ef0))))))
+                      (match pruned
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok pr)
+                         (match (persist-epoch-floor-txn (at pr 0) (at pr 1) pks2 ef0 (at pr 3))
+                           ((res/Err e) (res/Err e))
+                           ((res/Ok fpr)
+                            (match (txn-put-event-bounded (at fpr 0) epk (storestate-oldest-ev-pk s) now-ms holder
+                                     "LOCK_GRANT" (cat "lock=" name " epoch=" (str next-ep)))
+                              ((res/Err e) (res/Err e))
+                              ((res/Ok ev-pr)
+                               (res/Ok (cons (car ev-pr)
+                                         (vec (cdr ev-pr) (at fpr 1) (at fpr 2) (at pr 2) (at pr 3)))))))))))))))
+        ((stor/DiskTxnErr db2 e)
+         (finish-non-note s db2 (storestate-next-pks s) (storestate-worker-pks s)
+           (storestate-lock-pks s) (storestate-pending-mail s) (storestate-active-tasks s)
+           (storestate-done-tasks s) (storestate-oldest-ev-pk s) (storestate-newest-ev-pk s)
+           (storestate-aimd-streaks s) (RespErr (dbt/db-err-msg e))))
+        ((stor/DiskTxnOk db2 out)
+         (let* ((lm-after (at out 1))
+                (next-wait (if (or do-sweep (fx<= excess 0))
+                             (sweep-wait-for (len lm-after))
+                             wait0)))
+           (with-lock-meta
+             (finish-non-note s db2 (at out 2) (storestate-worker-pks s) lm-after
+               (storestate-pending-mail s) (storestate-active-tasks s) (storestate-done-tasks s)
+               (at out 0) epk streaks (RespLock t lk))
+             (at out 4) (at out 3) next-ticks next-wait))))))
+
+  ;; Internal atomic lock acquire/renew (starts pruned/new locks strictly above lock-epoch-floor).
+  (def- acquire-lock-internal ((s StoreState) (name str) (holder str) (ttl-ms i64) (meta str)
+                               (streaks (map str i64)) (now-ms i64)) -> (pair StoreState StoreResp) (!fs !try)
+    (let ((existing (get-lock-by-name s name))
+          (ef (storestate-lock-epoch-floor s)))
+      (cond
+        ((null existing)
+         (let ((pk-pr (alloc-pk (storestate-next-pks s) (sch/TBL-LOCKS))))
+           (commit-lock-grant s (car pk-pr) (cdr pk-pr) name holder (fx+ ef 1) ttl-ms meta streaks now-ms)))
+        ((or (equal (sch/lockrec-holder existing) "")
+             (equal (sch/lockrec-holder existing) holder)
+             (fx<= (sch/lockrec-expires-ms existing) now-ms))
+         (let* ((cur-ep (sch/lockrec-epoch existing))
+                (base-ep (if (fx> cur-ep ef) cur-ep ef)))
+           (commit-lock-grant s (sch/lockrec-pk existing) (storestate-next-pks s)
+             name holder (fx+ base-ep 1) ttl-ms meta streaks now-ms)))
+        (t (cons s (RespLock nil existing))))))
+
+  ;; Release a fenced lock strictly requiring non-reserved name, matching holder, and positive matching epoch.
+  (def- handle-release-lock ((s StoreState) (name str) (holder str) (epoch i64) (now-ms i64))
+      -> (pair StoreState StoreResp) (!fs !try)
+    (cond
+      ((sch/reserved-lock-name-p name)
+       (cons s (RespErr (cat "reserved internal lock namespace: " name))))
+      ((fx<= epoch 0)
+       (cons s (RespErr "fenced lock release requires positive epoch")))
+      (t
+       (let ((existing (get-lock-by-name s name)))
+         (if (or (null existing)
+                 (not (equal (sch/lockrec-holder existing) holder))
+                 (not (fx= (sch/lockrec-epoch existing) epoch)))
+           (cons s (RespOk nil))
+           (let ((upd (sch/make-lockrec (sch/lockrec-pk existing) name "" (sch/lockrec-epoch existing) 0 "")))
+             (match (stor/disk-db-exec-txn-checked (storestate-db s)
+                      (lambda ((tx st/DbTxn))
+                        (match (st/db-txn-put tx (sch/TBL-LOCKS) (sch/lock->row upd))
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok tx1) (res/Ok (cons tx1 t))))))
+               ((stor/DiskTxnErr db2 e)
+                (finish-non-note s db2 (storestate-next-pks s) (storestate-worker-pks s)
+                  (storestate-lock-pks s) (storestate-pending-mail s) (storestate-active-tasks s)
+                  (storestate-done-tasks s) (storestate-oldest-ev-pk s) (storestate-newest-ev-pk s)
+                  (storestate-aimd-streaks s) (RespErr (dbt/db-err-msg e))))
+               ((stor/DiskTxnOk db2 _)
+                (with-lock-meta
+                  (finish-non-note s db2 (storestate-next-pks s) (storestate-worker-pks s)
+                    (storestate-lock-pks s) (storestate-pending-mail s) (storestate-active-tasks s)
+                    (storestate-done-tasks s) (storestate-oldest-ev-pk s) (storestate-newest-ev-pk s)
+                    (storestate-aimd-streaks s) (RespOk t))
+                  (storestate-lock-epoch-floor s)
+                  (put (storestate-released-locks s) name t)
+                  (storestate-lock-prune-ticks s)
+                  (storestate-lock-sweep-wait s))))))))))
+
+  ;; Record a (provider, model) fault with persisted AIMD streak that never shortens an active cooldown.
+  (def- handle-provider-fault ((s StoreState) (provider str) (model str) (reason str)
+                               (base-ms i64) (now-ms i64)) -> (pair StoreState StoreResp) (!fs !try)
+    (let* ((lname (sch/provider-entry-lock-key provider model))
+           (existing (get-lock-by-name s lname))
+           (prev-s (get-or (storestate-aimd-streaks s) lname
+                     (if (null existing) 0 (sch/parse-aimd-streak (sch/lockrec-meta existing)))))
+           (active-p (and (not (null existing)) (fx> (sch/lockrec-expires-ms existing) now-ms)))
+           (streak
+             (cond
+               (active-p (fx+ prev-s 1))
+               ((fx> prev-s 1) (fx- prev-s 1))
+               (t 1)))
+           (bms (if (fx<= base-ms 0) 5000 base-ms))
+           (shift (if (fx> streak 4) 4 (fx- streak 1)))
+           (raw-cd (fx* bms (fxshl 1 shift)))
+           (cd0 (if (fx> raw-cd 60000) 60000 raw-cd))
+           (rem-ms (if (null existing)
+                     0
+                     (let ((r (fx- (sch/lockrec-expires-ms existing) now-ms)))
+                       (if (fx> r 0) r 0))))
+           (cd (if (fx> rem-ms cd0) rem-ms cd0))
+           (streaks2 (put (storestate-aimd-streaks s) lname streak)))
+      (acquire-lock-internal s lname "aimd-cooldown" cd (cat reason ":streak=" (str streak)) streaks2 now-ms)))
+
+  ;; Walk configured failover ladder returning the first healthy entry, or least-cooled if all cooled.
+  (def- pick-best-entry-loop ((s StoreState) (ladder (list sch/ProviderEntry)) (cand sch/ProviderEntry)
+                              (left i64) (now-ms i64) (best sch/ProviderEntry) (best-exp i64))
+      -> sch/ProviderEntry
+    (if (fx<= left 0)
+      best
+      (let* ((lk (get-lock-by-name s (sch/provider-entry-lock-key
+                                       (sch/providerentry-provider cand) (sch/providerentry-model cand))))
+             (exp (if (null lk) 0 (sch/lockrec-expires-ms lk))))
+        (if (fx<= exp now-ms)
+          cand
+          (let ((nxt (sch/ladder-next-entry ladder (sch/providerentry-provider cand) (sch/providerentry-model cand))))
+            (if (or (fx< best-exp 0) (fx< exp best-exp))
+              (pick-best-entry-loop s ladder nxt (fx- left 1) now-ms cand exp)
+              (pick-best-entry-loop s ladder nxt (fx- left 1) now-ms best best-exp)))))))
+
+  ;; Respect the exact requested (provider, model) unless it is actively cooling down; only then fail over.
+  (def- handle-pick-provider ((s StoreState) (pref-p str) (pref-m str) (now-ms i64)) -> StoreResp
+    (let* ((exact-lk (get-lock-by-name s (sch/provider-entry-lock-key pref-p pref-m)))
+           (cooled-p (and (not (null exact-lk)) (fx> (sch/lockrec-expires-ms exact-lk) now-ms))))
+      (if (and (fx> (len pref-p) 0) (fx> (len pref-m) 0) (not cooled-p))
+        (RespProvider pref-p pref-m)
+        (let* ((lad (storestate-ladder s))
+               (start0 (sch/ladder-find-entry lad pref-p pref-m))
+               (start1 (if (not (null start0)) start0 (sch/ladder-find-by-provider lad pref-p)))
+               (start (cond ((not (null start1)) start1)
+                            ((not (null lad)) (car lad))
+                            (t (sch/make-providerentry pref-p pref-m))))
+               (picked (pick-best-entry-loop s lad start (len lad) now-ms start -1)))
+          (RespProvider (sch/providerentry-provider picked) (sch/providerentry-model picked))))))
+
+  ;; Commit a bounded blackboard/compaction-spill note to WAL and update live BM25 FTS.
+  (def- handle-put-note ((s StoreState) (ns str) (author str) (kind str) (kname str)
+                         (content str) (now-ms i64)) -> (pair StoreState StoreResp) (!fs !try)
+    (let* ((npk-pr (alloc-pk (storestate-next-pks s) (sch/TBL-BLACKBOARD)))
+           (npk (car npk-pr))
+           (pks2 (cdr npk-pr))
+           (note (sch/make-noterec npk ns author kind kname content now-ms))
+           (nlo0 (if (fx<= (storestate-oldest-note-pk s) 0) npk (storestate-oldest-note-pk s)))
+           (ncnt0 (fx+ (storestate-note-count s) 1)))
+      (match (stor/disk-db-exec-txn-checked (storestate-db s)
+               (lambda ((tx st/DbTxn))
+                 (match (st/db-txn-put tx (sch/TBL-BLACKBOARD) (sch/note->row note))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok tx1)
+                    (match (prune-notes-txn tx1 nlo0 npk ncnt0 nil)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok pr) (res/Ok (cons (at pr 0) (vec (at pr 1) (at pr 2) (at pr 3))))))))))
+        ((stor/DiskTxnErr db2 e)
+         (finish-non-note s db2 (storestate-next-pks s) (storestate-worker-pks s)
+           (storestate-lock-pks s) (storestate-pending-mail s) (storestate-active-tasks s)
+           (storestate-done-tasks s) (storestate-oldest-ev-pk s) (storestate-newest-ev-pk s)
+           (storestate-aimd-streaks s) (RespErr (dbt/db-err-msg e))))
+        ((stor/DiskTxnOk db2 pr)
+         (let* ((added (fts/fts-add-doc (storestate-fts-idx s) (note-search-text note)))
+                (doc-id (cdr added))
+                (d2p1 (if (fx>= doc-id 0) (put (storestate-doc-to-pk s) doc-id npk) (storestate-doc-to-pk s)))
+                (p2d1 (if (fx>= doc-id 0) (put (storestate-pk-to-doc s) npk doc-id) (storestate-pk-to-doc s)))
+                (ev (apply-fts-evictions (stor/diskdb-snap db2) (car added) d2p1 p2d1
+                      (at pr 2) (storestate-fts-tombstones s))))
+           (finish-db-update s db2 (at ev 0) (at ev 1) (at ev 2) (at pr 0) (at pr 1) (at ev 3)
+             pks2 (storestate-worker-pks s) (storestate-lock-pks s) (storestate-pending-mail s)
+             (storestate-active-tasks s) (storestate-done-tasks s) (storestate-oldest-ev-pk s)
+             (storestate-newest-ev-pk s) (storestate-aimd-streaks s) (RespNote note)))))))
+
+  ;; Resolve BM25 (doc-id . score) hits into RecallHit records from the current DbSnap.
+  (def- resolve-hits ((snap st/DbSnap) (d2p (map i64 i64)) (raw (list (pair i64 f64)))
+                      (acc (list sch/RecallHit))) -> (list sch/RecallHit)
+    (if (null raw)
+      (reverse acc)
+      (let* ((did (car (car raw)))
+             (score (cdr (car raw)))
+             (pk (get d2p did)))
+        (if (null pk)
+          (resolve-hits snap d2p (cdr raw) acc)
+          (match (st/db-snap-get snap (sch/TBL-BLACKBOARD) pk)
+            ((res/Err _) (resolve-hits snap d2p (cdr raw) acc))
+            ((res/Ok row)
+             (resolve-hits snap d2p (cdr raw)
+               (cons (sch/make-recallhit (sch/row->note row) score) acc))))))))
+
+  ;; Stage stale active/recovering workers on boot: green actors -> "recovering"; uncleanly-stopped
+  ;; OS subprocesses -> "stopping_unconfirmed" (blocking blind duplicates until operator /reset).
+  (def- reconcile-workers-txn ((tx st/DbTxn) (rows (list dbt/DbRow)) (now-ms i64)
+                               (acc (list sch/WorkerRec)))
+      -> (res/Result (pair st/DbTxn (list sch/WorkerRec)) dbt/DbErr)
+    (if (null rows)
+      (res/Ok (cons tx (reverse acc)))
+      (let* ((w (sch/row->worker (car rows)))
+             (stt (sch/workerrec-state w))
+             (stale-p (or (equal stt "running") (equal stt "restarting") (equal stt "recovering"))))
+        (if (not stale-p)
+          (reconcile-workers-txn tx (cdr rows) now-ms acc)
+          (let* ((is-sub (equal (sch/workerrec-kind-tag w) "subproc"))
+                 (next-stt (if is-sub "stopping_unconfirmed" "recovering"))
+                 (why (if is-sub "unclean_shutdown_subproc" "root_crash_recover"))
+                 (w2 (sch/make-workerrec (sch/workerrec-pk w) (sch/workerrec-name w) (sch/workerrec-role w)
+                       (sch/workerrec-kind-tag w) (sch/workerrec-strategy w)
+                       (sch/workerrec-restart-policy w) (sch/workerrec-provider w)
+                       (sch/workerrec-model w) next-stt (sch/workerrec-restarts w)
+                       (sch/workerrec-win-start-ms w) (sch/workerrec-max-restarts w)
+                       (sch/workerrec-win-ms w) (sch/workerrec-backoff-ms w)
+                       why (sch/workerrec-fail-window w) now-ms)))
+            (match (st/db-txn-put tx (sch/TBL-WORKERS) (sch/worker->row w2))
+              ((res/Err e) (res/Err e))
+              ((res/Ok tx1)
+               (reconcile-workers-txn tx1 (cdr rows) now-ms (if is-sub acc (cons w2 acc))))))))))
+
+  ;; Re-queue orphaned in-flight tasks with remaining attempts; mark exhausted ones "failed".
+  (def- reconcile-tasks-txn ((tx st/DbTxn) (snap st/DbSnap) (pks (list i64)) (now-ms i64)
+                             (requeued i64) (act-acc (list i64)) (done-acc (list i64)))
+      -> (res/Result (tuple st/DbTxn i64 (list i64) (list i64)) dbt/DbErr)
+    (if (null pks)
+      (res/Ok (vec tx requeued (reverse act-acc) (reverse done-acc)))
+      (let ((pk (car pks)))
+        (match (st/db-snap-get snap (sch/TBL-TASKS) pk)
+          ((res/Err _) (reconcile-tasks-txn tx snap (cdr pks) now-ms requeued act-acc done-acc))
+          ((res/Ok row)
+           (let ((tk (sch/row->task row)))
+             (if (equal (sch/taskrec-status tk) "running")
+               (let* ((can-retry (fx< (sch/taskrec-attempt tk) (sch/taskrec-max-attempts tk)))
+                      (nst (if can-retry "queued" "failed"))
+                      (tk2 (sch/make-taskrec pk (sch/taskrec-title tk) (sch/taskrec-payload tk)
+                             nst "" (sch/taskrec-attempt tk) (sch/taskrec-max-attempts tk)
+                             0 (if can-retry (sch/taskrec-result tk) "orphaned_max_attempts")
+                             (sch/taskrec-created-ms tk) now-ms)))
+                 (match (st/db-txn-put tx (sch/TBL-TASKS) (sch/task->row tk2))
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok tx1)
+                    (reconcile-tasks-txn tx1 snap (cdr pks) now-ms
+                      (if can-retry (fx+ requeued 1) requeued)
+                      (if can-retry (cons pk act-acc) act-acc)
+                      (if can-retry done-acc (cons pk done-acc))))))
+               (reconcile-tasks-txn tx snap (cdr pks) now-ms requeued (cons pk act-acc) done-acc))))))))
+
+  ;; Reconcile persisted workers and orphaned tasks after an unclean supervisor restart (pruning done tasks).
+  (def- handle-reconcile-boot ((s StoreState) (now-ms i64)) -> (pair StoreState StoreResp) (!fs !try)
+    (let* ((snap (stor/diskdb-snap (storestate-db s)))
+           (wrows (st/db-snap-all-rows snap (sch/TBL-WORKERS)))
+           (epk-pr (alloc-pk (storestate-next-pks s) (sch/TBL-EVENTS)))
+           (epk (car epk-pr))
+           (pks2 (cdr epk-pr)))
+      (match (stor/disk-db-exec-txn-checked (storestate-db s)
+               (lambda ((tx st/DbTxn))
+                 (match (reconcile-workers-txn tx wrows now-ms nil)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok wpr)
+                    (match (reconcile-tasks-txn (car wpr) snap (storestate-active-tasks s) now-ms 0 nil nil)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok tpr)
+                       (match (prune-done-tasks-txn (at tpr 0) (append (storestate-done-tasks s) (at tpr 3)))
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok dpr)
+                          (let ((rw (cdr wpr)) (rt (at tpr 1)))
+                            (match (txn-put-event-bounded (car dpr) epk (storestate-oldest-ev-pk s) now-ms
+                                     "supervisor" "RECOVER"
+                                     (cat "workers=" (str (len rw)) " requeued_tasks=" (str rt)))
+                              ((res/Err e) (res/Err e))
+                              ((res/Ok epr)
+                               (res/Ok (cons (car epr) (vec (cdr epr) rw rt (at tpr 2) (cdr dpr)))))))))))))))
+        ((stor/DiskTxnErr db2 e)
+         (finish-non-note s db2 (storestate-next-pks s) (storestate-worker-pks s)
+           (storestate-lock-pks s) (storestate-pending-mail s) (storestate-active-tasks s)
+           (storestate-done-tasks s) (storestate-oldest-ev-pk s) (storestate-newest-ev-pk s)
+           (storestate-aimd-streaks s) (RespErr (dbt/db-err-msg e))))
+        ((stor/DiskTxnOk db2 out)
+         (finish-non-note s db2 pks2 (storestate-worker-pks s) (storestate-lock-pks s)
+           (storestate-pending-mail s) (at out 3) (at out 4) (at out 0) epk
+           (storestate-aimd-streaks s) (RespReconcile (at out 1) (at out 2)))))))
+
+  ;; Fetch the last limit events in O(limit) via direct PK lookups from newest-ev-pk backward.
+  (def- tail-events-direct ((snap st/DbSnap) (pk i64) (lo i64) (rem i64) (acc (list sch/EventRec)))
+      -> (list sch/EventRec)
+    (if (or (fx<= rem 0) (fx< pk lo) (fx<= pk 0))
+      acc
+      (match (st/db-snap-get snap (sch/TBL-EVENTS) pk)
+        ((res/Err _) (tail-events-direct snap (fx- pk 1) lo rem acc))
+        ((res/Ok row) (tail-events-direct snap (fx- pk 1) lo (fx- rem 1) (cons (sch/row->event row) acc))))))
+
+  ;; Append a single bounded audit event row durably.
+  (def- handle-log-event ((s StoreState) (actor str) (kind str) (detail str) (now-ms i64))
+      -> (pair StoreState StoreResp) (!fs !try)
+    (let* ((epk-pr (alloc-pk (storestate-next-pks s) (sch/TBL-EVENTS)))
+           (epk (car epk-pr))
+           (pks2 (cdr epk-pr)))
+      (match (stor/disk-db-exec-txn-checked (storestate-db s)
+               (lambda ((tx st/DbTxn))
+                 (txn-put-event-bounded tx epk (storestate-oldest-ev-pk s) now-ms actor kind detail)))
+        ((stor/DiskTxnErr db2 e)
+         (finish-non-note s db2 (storestate-next-pks s) (storestate-worker-pks s)
+           (storestate-lock-pks s) (storestate-pending-mail s) (storestate-active-tasks s)
+           (storestate-done-tasks s) (storestate-oldest-ev-pk s) (storestate-newest-ev-pk s)
+           (storestate-aimd-streaks s) (RespErr (dbt/db-err-msg e))))
+        ((stor/DiskTxnOk db2 new-lo)
+         (finish-non-note s db2 pks2 (storestate-worker-pks s) (storestate-lock-pks s)
+           (storestate-pending-mail s) (storestate-active-tasks s) (storestate-done-tasks s)
+           new-lo epk (storestate-aimd-streaks s) (RespOk t))))))
+
+  ;; Count running and escalated workers in one pass over the small workers table.
+  (def- count-workers-loop ((rows (list dbt/DbRow)) (tot i64) (run i64) (esc i64)) -> (tuple i64 i64 i64)
+    (if (null rows)
+      (vec tot run esc)
+      (let ((stt (sch/workerrec-state (sch/row->worker (car rows)))))
+        (count-workers-loop (cdr rows) (fx+ tot 1)
+          (if (equal stt "running") (fx+ run 1) run)
+          (if (equal stt "escalated") (fx+ esc 1) esc)))))
+
+  ;; Count queued and running tasks over only active-task PKs.
+  (def- count-active-tasks ((snap st/DbSnap) (pks (list i64)) (q i64) (r i64)) -> (pair i64 i64)
+    (if (null pks)
+      (cons q r)
+      (match (st/db-snap-get snap (sch/TBL-TASKS) (car pks))
+        ((res/Err _) (count-active-tasks snap (cdr pks) q r))
+        ((res/Ok row)
+         (let ((stt (sch/taskrec-status (sch/row->task row))))
+           (count-active-tasks snap (cdr pks)
+             (if (equal stt "queued") (fx+ q 1) q)
+             (if (equal stt "running") (fx+ r 1) r)))))))
+
+  ;; Count non-expired locks in one pass over the locks table.
+  (def- count-active-locks ((rows (list dbt/DbRow)) (now-ms i64) (acc i64)) -> i64
+    (if (null rows)
+      acc
+      (let ((lk (sch/row->lock (car rows))))
+        (count-active-locks (cdr rows) now-ms
+          (if (and (fx> (len (sch/lockrec-holder lk)) 0) (fx> (sch/lockrec-expires-ms lk) now-ms))
+            (fx+ acc 1) acc)))))
+
+  ;; Compute FleetStats without scanning historical completed tasks or full audit tables.
+  (def- compute-stats ((s StoreState) (now-ms i64)) -> sch/FleetStats
+    (let* ((ddb (storestate-db s))
+           (snap (stor/diskdb-snap ddb))
+           (wc (count-workers-loop (st/db-snap-all-rows snap (sch/TBL-WORKERS)) 0 0 0))
+           (tc (count-active-tasks snap (storestate-active-tasks s) 0 0))
+           (mp (st/db-snap-count snap (sch/TBL-MAILBOX)))
+           (la (count-active-locks (st/db-snap-all-rows snap (sch/TBL-LOCKS)) now-ms 0))
+           (nt (st/db-snap-count snap (sch/TBL-BLACKBOARD)))
+           (ev (st/db-snap-count snap (sch/TBL-EVENTS))))
+      (sch/make-fleetstats (at wc 0) (at wc 1) (at wc 2) (car tc) (cdr tc) (len (storestate-done-tasks s))
+        mp la nt ev (stor/diskdb-epoch ddb) (st/dbsnap-lsn snap) (stor/diskdb-wal-bytes ddb))))
+
+  ;; Execute an explicit checkpoint and fail closed if the resulting handle is fenced or errored.
+  (def- handle-checkpoint ((s StoreState)) -> (pair StoreState StoreResp) (!fs !try)
+    (match (stor/disk-db-checkpoint (storestate-db s))
+      ((res/Err e) (cons s (RespErr (dbt/db-err-msg e))))
+      ((res/Ok db2)
+       (let ((err (cond
+                    ((stor/diskdb-fenced-p db2) "database writer fenced; reopen required")
+                    ((stor/disk-db-ckpt-failed-p db2) (cat "checkpoint failed: " (stor/disk-db-last-ckpt-err db2)))
+                    (t ""))))
+         (finish-non-note s db2 (storestate-next-pks s) (storestate-worker-pks s)
+           (storestate-lock-pks s) (storestate-pending-mail s) (storestate-active-tasks s)
+           (storestate-done-tasks s) (storestate-oldest-ev-pk s) (storestate-newest-ev-pk s)
+           (storestate-aimd-streaks s)
+           (if (fx> (len err) 0) (RespErr err) (RespOk t)))))))
+
+  ;; Synchronous request dispatcher owning the AlienDB DiskDb handle.
+  (def- store-handle-call ((s StoreState) (req StoreReq)) -> (pair StoreState StoreResp) (!fs !try)
+    (if (storestate-closed s)
+      (cons s (RespErr "store already closed"))
+      (match req
+        ((ReqUpsertWorker w) (handle-upsert-worker s w))
+        ((ReqGetWorkerByName nm) (cons s (RespWorkerOpt (get-worker-by-name s nm))))
+        ((ReqListWorkers)
+         (cons s (RespWorkers (decode-rows
+                   (st/db-snap-all-rows (stor/diskdb-snap (storestate-db s)) (sch/TBL-WORKERS))
+                   sch/row->worker nil))))
+        ((ReqRecordWorkerDown nm why now-ms) (handle-record-down s nm why now-ms))
+        ((ReqResetWorkerBudget nm prov mod now-ms) (handle-reset-worker-budget s nm prov mod now-ms))
+        ((ReqReleaseWorkerTasks nm now-ms) (handle-release-worker-tasks s nm now-ms))
+        ((ReqEnqueueTask title payload ma now-ms) (handle-enqueue-task s title payload ma now-ms))
+        ((ReqClaimTask wname lease-ms now-ms) (handle-claim-task s wname lease-ms now-ms))
+        ((ReqClaimSpecificTask tpk wname lease-ms now-ms) (handle-claim-specific s tpk wname lease-ms now-ms))
+        ((ReqFinishTask pk wname att ok result now-ms) (handle-finish-task s pk wname att ok result now-ms))
+        ((ReqListTasks)
+         (cons s (RespTasks (decode-rows
+                   (st/db-snap-all-rows (stor/diskdb-snap (storestate-db s)) (sch/TBL-TASKS))
+                   sch/row->task nil))))
+        ((ReqPostMail fa ta topic payload now-ms) (handle-post-mail s fa ta topic payload now-ms))
+        ((ReqPollMail ta)
+         (cons s (RespMails (fetch-mail-pks (stor/diskdb-snap (storestate-db s))
+                              (get-or (storestate-pending-mail s) ta nil) nil))))
+        ((ReqPollRemoteOutbox)
+         (let ((pm (storestate-pending-mail s)))
+           (cons s (RespMails (poll-remote-rev (stor/diskdb-snap (storestate-db s)) (map-keys pm) pm nil)))))
+        ((ReqAckMail pk now-ms) (handle-ack-mail s pk now-ms))
+        ((ReqConsumeMail pk wname gen now-ms) (handle-consume-mail s pk wname gen now-ms))
+        ((ReqAcquireLock nm holder ttl meta now-ms)
+         (if (sch/reserved-lock-name-p nm)
+           (cons s (RespErr (cat "reserved internal lock namespace: " nm)))
+           (acquire-lock-internal s nm holder ttl meta (storestate-aimd-streaks s) now-ms)))
+        ((ReqReleaseLock nm holder ep now-ms) (handle-release-lock s nm holder ep now-ms))
+        ((ReqListLocks)
+         (cons s (RespLocks (decode-rows
+                   (st/db-snap-all-rows (stor/diskdb-snap (storestate-db s)) (sch/TBL-LOCKS))
+                   sch/row->lock nil))))
+        ((ReqRecordProviderFault prov mod why base-ms now-ms)
+         (handle-provider-fault s prov mod why base-ms now-ms))
+        ((ReqPickProvider pref-p pref-m now-ms) (cons s (handle-pick-provider s pref-p pref-m now-ms)))
+        ((ReqPutNote ns author kind kname content now-ms)
+         (handle-put-note s ns author kind kname content now-ms))
+        ((ReqSearchNotes query k)
+         (let* ((raw (fts/fts-search-bm25 (storestate-fts-idx s) query (if (fx<= k 0) 5 k)))
+                (hits (resolve-hits (stor/diskdb-snap (storestate-db s)) (storestate-doc-to-pk s) raw nil)))
+           (cons s (RespHits hits))))
+        ((ReqReconcileBoot now-ms) (handle-reconcile-boot s now-ms))
+        ((ReqCheckpoint) (handle-checkpoint s))
+        ((ReqStats now-ms) (cons s (RespStats (compute-stats s now-ms))))
+        ((ReqTailEvents limit)
+         (let ((lim (if (fx<= limit 0) 10 limit)))
+           (cons s (RespEvents (tail-events-direct (stor/diskdb-snap (storestate-db s))
+                                 (storestate-newest-ev-pk s) (storestate-oldest-ev-pk s) lim nil)))))
+        ((ReqLogEvent actor kind detail now-ms) (handle-log-event s actor kind detail now-ms))
+        ((ReqClose)
+         (stor/disk-db-close (storestate-db s))
+         (cons (make-storestate (storestate-db s) (storestate-fts-idx s) (storestate-doc-to-pk s)
+                 (storestate-pk-to-doc s) (storestate-oldest-note-pk s) (storestate-note-count s)
+                 (storestate-fts-tombstones s) (storestate-next-pks s) (storestate-worker-pks s)
+                 (storestate-lock-pks s) (storestate-pending-mail s) (storestate-active-tasks s)
+                 (storestate-done-tasks s) (storestate-oldest-ev-pk s) (storestate-newest-ev-pk s)
+                 (storestate-aimd-streaks s) (storestate-lock-epoch-floor s)
+                 (storestate-released-locks s) (storestate-lock-prune-ticks s)
+                 (storestate-lock-sweep-wait s) (storestate-ladder s) t)
+               (RespOk t))))))
+
+  ;; Asynchronous cast handler for background audit log appends.
+  (def- store-handle-cast ((s StoreState) (msg StoreCast)) -> StoreState (!fs !try)
+    (if (storestate-closed s)
+      s
+      (match msg
+        ((CastLog ts actor kind detail) (car (handle-log-event s actor kind detail ts))))))
+
+  ;; Start the single-writer AlienDB Store actor for directory dir and provider ladder.
+  (def store-start ((dir str) (ladder (list sch/ProviderEntry)))
+      -> (res/Result StorePid str) (!io !fs !fs-ro !exec !actors !try)
+    (match (open-or-create-db dir ladder)
+      ((res/Err msg) (res/Err msg))
+      ((res/Ok st0) (res/Ok (gen/gen-start st0 store-handle-call store-handle-cast)))))
+
+  ;; Execute a synchronous typed call against the Store actor with timeout-ms.
+  (def store-call ((srv StorePid) (req StoreReq) (timeout-ms i64)) -> StoreResp (!io !actors)
+    (let ((ans (gen/gen-call srv req timeout-ms)))
+      (if (null ans) (RespErr "store call timeout or exited") ans)))
+
+  ;; Cleanly close the AlienDB handle and stop the Store actor.
+  (def store-stop ((srv StorePid)) -> bool (!io !actors)
+    (let ((_ (store-call srv (ReqClose) 5000)))
+      (gen/gen-stop srv 5000))))
