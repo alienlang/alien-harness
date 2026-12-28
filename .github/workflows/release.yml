@@ -1,6 +1,7 @@
 # Cross-platform static release matrix for alien-harness (linux-x86_64, linux-aarch64, darwin-arm64).
-# Builds pinned Alien toolchain at ALIEN_REV, compiles static alien-harness binary per target,
-# verifies --version and --self-test on native runners, and publishes versioned tarballs + SHA256SUMS.txt.
+# Bootstraps pinned Alien toolchain once on ubuntu-24.04, cross-compiles all three targets,
+# links macOS arm64 natively, verifies --version and --self-test on all three native runners,
+# and publishes versioned tarballs + SHA256SUMS.txt.
 
 name: Release
 
@@ -52,19 +53,10 @@ jobs:
           [[ $rev =~ ^[0-9a-fA-F]{40}$ ]]
           printf 'sha=%s\nalien_rev=%s\n' "$sha" "$rev" >> "$GITHUB_OUTPUT"
 
-  build:
+  compile:
     needs: resolve
+    runs-on: ubuntu-24.04
     timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {os: ubuntu-24.04, platform: linux-x86_64, cpu: x86_64, target: x86_64-linux}
-          - {os: ubuntu-24.04-arm, platform: linux-aarch64, cpu: aarch64, target: aarch64-linux}
-          - {os: macos-15, platform: darwin-arm64, cpu: arm64, target: aarch64-apple-darwin}
-    runs-on: ${{ matrix.os }}
-    env:
-      ARCHIVE: alien-harness-${{ matrix.platform }}.tar.gz
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -77,21 +69,68 @@ jobs:
           path: _alien
           persist-credentials: false
       - name: Install Linux build tools
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq build-essential
-      - name: Build pinned Alien toolchain
+      - name: Build pinned Alien toolchain on x86_64
         working-directory: _alien
         run: |
           set -euo pipefail
           make bootstrap
           NO_RENDER=1 make -j4 build/alien-compiler build/alien build/alien-run build/alien-fmt build/alien-test
-      - name: Build and verify alien-harness binary
+      - name: Compile linux-x86_64, linux-aarch64, and darwin-arm64 artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p staged/linux-x86_64 staged/linux-aarch64 staged/darwin-arm64
+          _alien/build/alien --acr --strict-types -O2 \
+            --lib-dir src --lib-dir _alien/lib \
+            --file src/main.aln --out-elf staged/linux-x86_64/alien-harness
+          _alien/build/alien --target aarch64-linux --acr --strict-types -O2 \
+            --lib-dir src --lib-dir _alien/lib \
+            --file src/main.aln --out-elf staged/linux-aarch64/alien-harness
+          _alien/build/alien --target aarch64-apple-darwin --acr --strict-types -O2 \
+            --lib-dir src --lib-dir _alien/lib \
+            --file src/main.aln --out-obj staged/darwin-arm64/alien-harness.o
+          ls -lh staged/*/*
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: staged-targets
+          path: staged/
+          if-no-files-found: error
+
+  build:
+    needs: [resolve, compile]
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, platform: linux-x86_64, cpu: x86_64}
+          - {os: ubuntu-24.04-arm, platform: linux-aarch64, cpu: aarch64}
+          - {os: macos-15, platform: darwin-arm64, cpu: arm64}
+    runs-on: ${{ matrix.os }}
+    env:
+      ARCHIVE: alien-harness-${{ matrix.platform }}.tar.gz
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: staged-targets
+          path: staged
+      - name: Link (macOS) and verify native alien-harness binary
         run: |
           set -euo pipefail
           [[ $(uname -m) == '${{ matrix.cpu }}' ]]
-          make ALIEN_DIR="$PWD/_alien" ALIEN_TARGET='${{ matrix.target }}' build
+          mkdir -p build
+          if [[ '${{ matrix.platform }}' == "darwin-arm64" ]]; then
+            clang -arch arm64 -Wl,-dead_strip staged/darwin-arm64/alien-harness.o -o build/alien-harness
+          else
+            cp "staged/${{ matrix.platform }}/alien-harness" build/alien-harness
+          fi
+          chmod 0755 build/alien-harness
           ver=$(./build/alien-harness --version)
           tag_ver="${TAG#v}"
           base_ver="${tag_ver%%-rc.*}"
