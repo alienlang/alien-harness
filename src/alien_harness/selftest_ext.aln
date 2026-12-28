@@ -569,12 +569,18 @@
                (t-ab0 (sys-time-ns))
                (ab-ok (if (null cli1)
                         nil
-                        (let ((r1 (llm/tls-write-all-abort cli1 big-ab (fx+ t-ab0 15000000000)
-                                    (lambda () -> bool
-                                      (fx>= (fx- (sys-time-ns) t-ab0) 150000000)))))
+                        (let* ((sl1 (tls/acr-tls-dir-slots cli1))
+                               (r1 (llm/tls-write-all-abort cli1 big-ab (fx+ t-ab0 15000000000)
+                                     (lambda () -> bool
+                                       (fx>= (fx- (sys-time-ns) t-ab0) 150000000))))
+                               (slots-wiped (and (not (secret-slot-live-p (at sl1 1)))
+                                                 (not (secret-slot-live-p (at sl1 2)))
+                                                 (not (secret-slot-live-p (at sl1 3)))
+                                                 (not (secret-slot-live-p (at sl1 4))))))
                           (match r1
                             ((res/Err (llm/LlmAborted _ _))
-                             (fx< (fx/ (fx- (sys-time-ns) t-ab0) 1000000) 1500))
+                             (and slots-wiped
+                                  (fx< (fx/ (fx- (sys-time-ns) t-ab0) 1000000) 1500)))
                             (_ nil)))))
                (cli2 (tls/acr-tls-connect-insecure "127.0.0.1" port2 4000))
                (bp-ok (if (null cli2)
