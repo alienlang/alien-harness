@@ -1,15 +1,24 @@
 ;;; src/alien_harness/llm.aln -- Pure-Alien streaming HTTP/1.1 + TLS 1.3 + SSE LLM client & agentic loop
-;;; Speaks Anthropic Messages, OpenAI Chat Completions (and OpenAI-compatible servers), and Google
-;;; Gemini SSE natively over acr_net/acr_tls with DNS resolution, SNI/CA verification, strict HTTP
-;;; framing, absolute deadlines, safe compaction, and credential-isolated AIMD failover.
+;;; Speaks Anthropic Messages (with prompt caching), OpenAI Chat Completions, OpenAI Responses
+;;; (/v1/responses), Google Gemini SSE, and dense HTTP embeddings natively over acr_net/acr_tls
+;;; with DNS resolution, SNI/CA verification, strict HTTP framing, micro-USD cost accounting,
+;;; absolute deadlines, safe compaction, and credential-isolated AIMD failover.
 
 (module alien_harness.llm
   (export
     LlmConfig make-llmconfig llmconfig-provider llmconfig-model llmconfig-api-key llmconfig-api-base
     llmconfig-max-tokens llmconfig-timeout-ms llmconfig-system-prompt llmconfig-max-turns
-    ChatMsg make-chatmsg chatmsg-role chatmsg-content chatmsg-tool-call-id chatmsg-tool-name chatmsg-tool-calls
-    StreamDelta DeltaText DeltaThinking DeltaToolCall DeltaUsage DeltaDone
-    SseAcc sseacc-text sseacc-thinking sseacc-tool-calls sseacc-in-tokens sseacc-out-tokens sseacc-stop-reason
+    LlmExtOpts make-llmextopts llmextopts-enable-cache llmextopts-api-dialect
+    llmextopts-reasoning-effort llmextopts-cost-in-per-mtok-micro llmextopts-cost-out-per-mtok-micro
+    default-llm-ext-opts
+    ChatMsg make-chatmsg make-chatmsg-ex chatmsg-role chatmsg-content chatmsg-tool-call-id
+    chatmsg-tool-name chatmsg-tool-calls chatmsg-entry-id chatmsg-reasoning-items
+    chatmsg-with-entry-id chatmsg-with-content chatmsg-with-tool-calls
+    chatmsg-with-reasoning-model strip-reasoning-items
+    StreamDelta DeltaText DeltaThinking DeltaToolCall DeltaUsage DeltaCacheUsage DeltaDone
+    SseAcc sseacc-text sseacc-thinking sseacc-tool-calls sseacc-reasoning-items sseacc-in-tokens sseacc-out-tokens
+    sseacc-cache-read sseacc-cache-write sseacc-cache-read-tokens sseacc-cache-write-tokens
+    sseacc-stop-reason
     LlmError LlmRateLimited LlmHttpErr LlmNetErr LlmParseErr LlmMidStreamErr LlmAborted
     llm-error-msg llm-error-retryable-p
     AgentTurnOutcome make-agentturnoutcome agentturnoutcome-ok agentturnoutcome-text
@@ -17,12 +26,27 @@
     agentturnoutcome-history agentturnoutcome-in-tokens agentturnoutcome-out-tokens
     agentturnoutcome-turns agentturnoutcome-provider agentturnoutcome-model
     agentturnoutcome-stop-reason agentturnoutcome-err
+    TurnCostStats make-turncoststats turncoststats-in-tokens turncoststats-out-tokens
+    turncoststats-cache-read turncoststats-cache-write turncoststats-cost-micro-usd
+    turncoststats-cost-in turncoststats-cost-out turncoststats-cost-cr turncoststats-cost-cw
+    make-turncoststats-full turncoststats-breakdown
+    AgentTurnMetrics
+    CostLedger make-costledger costledger-turns costledger-in-tokens costledger-out-tokens
+    costledger-cache-read costledger-cache-write costledger-total-cost-micro-usd
+    costledger-budget-micro-usd
+    cost-ledger-new cost-ledger-empty cost-ledger-record cost-ledger-record-turns
+    cost-ledger-over-budget-p format-micro-usd
+    model-cost-rates estimate-turn-cost-micro-usd estimate-turn-cost-with-opts
+    estimate-turn-cost-breakdown
     parse-url http-post-json http-post-json-ex http-post-sse-until http-post-sse-until-abort
     tls-write-all-abort
-    stream-llm-completion run-agent-loop
-    provider-dialect resolve-endpoint-url valid-api-base-url-p
+    build-provider-request build-provider-request-ex build-request-body build-request-body-ex
+    stream-llm-completion stream-llm-completion-ex
+    run-agent-loop run-agent-loop-ex run-agent-loop-tagged run-agent-turn run-agent-turn-ex
+    provider-dialect effective-dialect resolve-endpoint-url resolve-endpoint-url-ex valid-api-base-url-p
     resolve-provider-env-key resolve-provider-api-key
-    compact-history url-encode-segment)
+    compact-history url-encode-segment
+    embed-url-safe-p parse-embedding-json fetch-embedding-vec)
 
   (import result :as res)
   (import json :as js)
@@ -31,29 +55,97 @@
   (import acr_tls :as tls)
   (import acr_supervisor :as sup)
   (import alien_harness.tools :as tools)
+  (import alien_harness.llm_cost :as lcost)
 
-  ;; ================================================================
-  ;; Data Types
-  ;; ================================================================
+  ;; === Data Types ===
 
   ;; Outbound LLM provider connection and loop parameters.
   (struct LlmConfig
-    (provider str)
-    (model str)
-    (api-key str)
-    (api-base str)
-    (max-tokens i64)
-    (timeout-ms i64)
-    (system-prompt str)
-    (max-turns i64))
+    (provider str) (model str) (api-key str) (api-base str)
+    (max-tokens i64) (timeout-ms i64) (system-prompt str) (max-turns i64))
 
-  ;; Conversation turn message ("user", "assistant", or "tool").
-  (struct ChatMsg
-    (role str)
-    (content str)
-    (tool-call-id str)
-    (tool-name str)
-    (tool-calls (list tools/ToolCall)))
+  ;; Extended options for prompt caching, explicit API dialect, reasoning effort, and custom rates.
+  (struct LlmExtOpts
+    (enable-cache bool) (api-dialect str) (reasoning-effort str)
+    (cost-in-per-mtok-micro i64) (cost-out-per-mtok-micro i64))
+
+  ;; Return default LlmExtOpts (prompt caching enabled, auto dialect, built-in model cost table).
+  (def default-llm-ext-opts () -> LlmExtOpts (make-llmextopts t "" "" 0 0))
+
+  ;; Conversation turn message ("user", "assistant", or "tool") carrying exact journal entry ID
+  ;; and optional OpenAI Responses API reasoning output items for stateless multi-turn tool loops.
+  (struct ChatMsgCore
+    (role str) (content str) (tool-call-id str) (tool-name str) (tool-calls (list tools/ToolCall))
+    (entry-id str) (reasoning-items (list str)) (reasoning-model str))
+
+  ;; Public ChatMsg type alias preserving 5-arg make-chatmsg compatibility.
+  (type ChatMsg ChatMsgCore)
+
+  ;; Construct a ChatMsg with explicit entry-id and optional Responses reasoning items.
+  (def make-chatmsg-ex ((role str) (content str) (tcid str) (tnm str)
+                        (tcs (list tools/ToolCall)) (eid str) (ritems (list str))) -> ChatMsg
+    (make-chatmsgcore role content tcid tnm tcs eid ritems ""))
+
+  ;; Construct a ChatMsg (5-arg backward-compatible constructor).
+  (def make-chatmsg ((role str) (content str) (tcid str) (tnm str) (tcs (list tools/ToolCall))) -> ChatMsg
+    (make-chatmsgcore role content tcid tnm tcs "" nil ""))
+
+  ;; Read message role ("user", "assistant", or "tool").
+  (def chatmsg-role ((m ChatMsg)) -> str (chatmsgcore-role m))
+
+  ;; Read message text content.
+  (def chatmsg-content ((m ChatMsg)) -> str (chatmsgcore-content m))
+
+  ;; Read associated tool-call ID for "tool" messages.
+  (def chatmsg-tool-call-id ((m ChatMsg)) -> str (chatmsgcore-tool-call-id m))
+
+  ;; Read associated tool name for "tool" messages.
+  (def chatmsg-tool-name ((m ChatMsg)) -> str (chatmsgcore-tool-name m))
+
+  ;; Read assistant ToolCall list.
+  (def chatmsg-tool-calls ((m ChatMsg)) -> (list tools/ToolCall) (chatmsgcore-tool-calls m))
+
+  ;; Read exact journal entry ID attached to this ChatMsg ("" for synthetic/internal messages).
+  (def chatmsg-entry-id ((m ChatMsg)) -> str (chatmsgcore-entry-id m))
+
+  ;; Read raw OpenAI Responses reasoning output item JSON strings attached to this ChatMsg.
+  (def chatmsg-reasoning-items ((m ChatMsg)) -> (list str) (chatmsgcore-reasoning-items m))
+
+  ;; Return a copy of ChatMsg m with updated journal entry ID.
+  (def chatmsg-with-entry-id ((m ChatMsg) (eid str)) -> ChatMsg
+    (make-chatmsgcore (chatmsgcore-role m) (chatmsgcore-content m) (chatmsgcore-tool-call-id m)
+      (chatmsgcore-tool-name m) (chatmsgcore-tool-calls m) eid
+      (chatmsgcore-reasoning-items m) (chatmsgcore-reasoning-model m)))
+
+  ;; Return a copy of ChatMsg m with replaced text content (used by Pi context_edit replacements).
+  (def chatmsg-with-content ((m ChatMsg) (content str)) -> ChatMsg
+    (make-chatmsgcore (chatmsgcore-role m) content (chatmsgcore-tool-call-id m)
+      (chatmsgcore-tool-name m) (chatmsgcore-tool-calls m)
+      (chatmsgcore-entry-id m) (chatmsgcore-reasoning-items m) (chatmsgcore-reasoning-model m)))
+
+  ;; Return a copy of ChatMsg m with updated tool-calls list (used when context_edit omits a toolResult).
+  (def chatmsg-with-tool-calls ((m ChatMsg) (tcs (list tools/ToolCall))) -> ChatMsg
+    (make-chatmsgcore (chatmsgcore-role m) (chatmsgcore-content m) (chatmsgcore-tool-call-id m)
+      (chatmsgcore-tool-name m) tcs (chatmsgcore-entry-id m)
+      (chatmsgcore-reasoning-items m) (chatmsgcore-reasoning-model m)))
+
+  ;; Return a copy of ChatMsg m tagged with exact producing "provider/model" reasoning provenance.
+  (def chatmsg-with-reasoning-model ((m ChatMsg) (rmodel str)) -> ChatMsg
+    (make-chatmsgcore (chatmsgcore-role m) (chatmsgcore-content m) (chatmsgcore-tool-call-id m)
+      (chatmsgcore-tool-name m) (chatmsgcore-tool-calls m) (chatmsgcore-entry-id m)
+      (chatmsgcore-reasoning-items m) (string-downcase rmodel)))
+
+  ;; Strip Responses API reasoning output items from every ChatMsg (called on model switch/failover).
+  (def strip-reasoning-items ((ms (list ChatMsg))) -> (list ChatMsg)
+    (if (null ms)
+      nil
+      (let ((m (car ms)))
+        (cons (if (null (chatmsgcore-reasoning-items m))
+                m
+                (make-chatmsgcore (chatmsgcore-role m) (chatmsgcore-content m)
+                  (chatmsgcore-tool-call-id m) (chatmsgcore-tool-name m)
+                  (chatmsgcore-tool-calls m) (chatmsgcore-entry-id m) nil ""))
+          (strip-reasoning-items (cdr ms))))))
 
   ;; Streaming incremental events emitted token-by-token while reading SSE.
   (data StreamDelta
@@ -61,6 +153,7 @@
     (DeltaThinking (text str))
     (DeltaToolCall (call tools/ToolCall))
     (DeltaUsage (in-tokens i64) (out-tokens i64))
+    (DeltaCacheUsage (cache-read i64) (cache-write i64))
     (DeltaDone (stop-reason str)))
 
   ;; Typed LLM transport and protocol error domain.
@@ -74,23 +167,69 @@
 
   ;; Complete result of an agentic multi-turn tool-calling run.
   (struct AgentTurnOutcome
-    (ok bool)
-    (text str)
-    (thinking str)
-    (tool-results (list (tuple str str str bool)))
-    (history (list ChatMsg))
-    (in-tokens i64)
-    (out-tokens i64)
-    (turns i64)
-    (provider str)
-    (model str)
-    (stop-reason str)
-    (err str))
+    (ok bool) (text str) (thinking str) (tool-results (list (tuple str str str bool)))
+    (history (list ChatMsg)) (in-tokens i64) (out-tokens i64) (turns i64)
+    (provider str) (model str) (stop-reason str) (err str))
+
+  ;; Exact integer token, prompt-cache, and per-component micro-USD cost breakdown for a turn.
+  (struct TurnCostStatsCore
+    (in-tokens i64) (out-tokens i64) (cache-read i64) (cache-write i64) (cost-micro-usd i64)
+    (cost-in i64) (cost-out i64) (cost-cr i64) (cost-cw i64))
+
+  ;; Public TurnCostStats alias with exact per-component micro-USD breakdown.
+  (type TurnCostStats TurnCostStatsCore)
+
+  ;; Construct TurnCostStats with explicit per-component micro-USD breakdown.
+  (def make-turncoststats-full ((it i64) (ot i64) (cr i64) (cw i64)
+                                (ci i64) (co i64) (ccr i64) (ccw i64) (tot i64)) -> TurnCostStats
+    (make-turncoststatscore it ot cr cw tot ci co ccr ccw))
+
+  ;; Construct TurnCostStats (5-arg backward-compatible constructor).
+  (def make-turncoststats ((it i64) (ot i64) (cr i64) (cw i64) (tot i64)) -> TurnCostStats
+    (make-turncoststatscore it ot cr cw tot 0 0 0 0))
+
+  ;; Read uncached input token count from TurnCostStats.
+  (def turncoststats-in-tokens ((s TurnCostStats)) -> i64 (turncoststatscore-in-tokens s))
+
+  ;; Read output token count from TurnCostStats.
+  (def turncoststats-out-tokens ((s TurnCostStats)) -> i64 (turncoststatscore-out-tokens s))
+
+  ;; Read cache-read token count from TurnCostStats.
+  (def turncoststats-cache-read ((s TurnCostStats)) -> i64 (turncoststatscore-cache-read s))
+
+  ;; Read cache-write token count from TurnCostStats.
+  (def turncoststats-cache-write ((s TurnCostStats)) -> i64 (turncoststatscore-cache-write s))
+
+  ;; Read exact total micro-USD cost from TurnCostStats.
+  (def turncoststats-cost-micro-usd ((s TurnCostStats)) -> i64 (turncoststatscore-cost-micro-usd s))
+
+  ;; Read input-token micro-USD cost component from TurnCostStats.
+  (def turncoststats-cost-in ((s TurnCostStats)) -> i64 (turncoststatscore-cost-in s))
+
+  ;; Read output-token micro-USD cost component from TurnCostStats.
+  (def turncoststats-cost-out ((s TurnCostStats)) -> i64 (turncoststatscore-cost-out s))
+
+  ;; Read cache-read micro-USD cost component from TurnCostStats.
+  (def turncoststats-cost-cr ((s TurnCostStats)) -> i64 (turncoststatscore-cost-cr s))
+
+  ;; Read cache-write micro-USD cost component from TurnCostStats.
+  (def turncoststats-cost-cw ((s TurnCostStats)) -> i64 (turncoststatscore-cost-cw s))
+
+  ;; Return exact 5-tuple #(in out cache-read cache-write total) micro-USD cost breakdown.
+  (def turncoststats-breakdown ((s TurnCostStats)) -> (tuple i64 i64 i64 i64 i64)
+    (vec (turncoststatscore-cost-in s) (turncoststatscore-cost-out s)
+      (turncoststatscore-cost-cr s) (turncoststatscore-cost-cw s)
+      (turncoststatscore-cost-micro-usd s)))
+
+  ;; Paired agent turn outcome and exact micro-USD cost metrics returned by run-agent-turn-ex.
+  (type AgentTurnMetrics (pair AgentTurnOutcome TurnCostStats))
+
+  ;; Cumulative session cost ledger with optional micro-USD budget ceiling (<= 0 means uncapped).
+  (struct CostLedger
+    (turns i64) (in-tokens i64) (out-tokens i64) (cache-read i64) (cache-write i64)
+    (total-cost-micro-usd i64) (budget-micro-usd i64))
 
   ;; Unified plain TCP, single-owner TLS 1.3, duplex-split TLS 1.3, or closed connection handle.
-  ;; Duplex-split TLS allows cooperative abort to call (acr-tls-duplex-abort!) while a reader or
-  ;; writer is blocked, closing only the generation-tagged TCP handle with zero protocol I/O,
-  ;; waking the worker immediately, and scrubbing both TX and RX SecretSlots strictly after join.
   (data StreamConn
     (ConnPlain (fd i64))
     (ConnTls (conn tls/TLSConnection))
@@ -105,29 +244,24 @@
     (ReadErr (conn StreamConn) (msg str)))
 
   ;; Result of one chunked-encoding decode step.
-  (struct ChunkStep
-    (decoded str)
-    (rem str)
-    (done bool))
+  (struct ChunkStep (decoded str) (rem str) (done bool))
 
-  ;; Accumulated partial tool call keyed by stream block/choice index.
-  (struct PartialTool
-    (id str)
-    (name str)
-    (args str))
+  ;; Accumulated partial tool call keyed by stream block, choice, or Responses output_index.
+  (struct PartialTool (id str) (item-id str) (name str) (args str))
 
-  ;; Mutable-free SSE stream accumulator state across chunks.
+  ;; Mutable-free SSE stream accumulator state across chunks (including prompt-cache and Responses reasoning items).
   (struct SseAcc
-    (text str)
-    (thinking str)
-    (partials (map i64 PartialTool))
-    (tool-calls (list tools/ToolCall))
-    (in-tokens i64)
-    (out-tokens i64)
-    (stop-reason str)
-    (done bool)
-    (terminal bool)
-    (err (? LlmError)))
+    (text str) (thinking str) (partials (map i64 PartialTool)) (tool-calls (list tools/ToolCall))
+    (reasoning-items (list str))
+    (in-tokens i64) (out-tokens i64) (cache-read-tokens i64) (cache-write-tokens i64)
+    (gem-cand-tokens i64) (gem-thought-tokens i64)
+    (stop-reason str) (done bool) (terminal bool) (err (? LlmError)))
+
+  ;; Return cached input tokens read during this SSE stream.
+  (def sseacc-cache-read ((st SseAcc)) -> i64 (sseacc-cache-read-tokens st))
+
+  ;; Return cache-creation input tokens written during this SSE stream.
+  (def sseacc-cache-write ((st SseAcc)) -> i64 (sseacc-cache-write-tokens st))
 
   ;; Format a concise human-readable message for any LlmError.
   (def llm-error-msg ((e LlmError)) -> str
@@ -151,143 +285,13 @@
   ;; URL Parsing, Percent-Encoding & RFC 7230 Header Guards
   ;; ================================================================
 
-  ;; Reject control bytes (CR, LF, NUL, DEL) to prevent HTTP header/request smuggling.
-  (def- has-ctl-byte-loop ((s str) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) nil)
-      ((let ((b (byte s i))) (or (fx< b 32) (fx= b 127))) t)
-      (t (has-ctl-byte-loop s (fx+ i 1) n))))
-
-  ;; Reject space or control characters in URL components.
-  (def- url-token-safe-p ((s str)) -> bool
-    (and (not (has-ctl-byte-loop s 0 (len s)))
-         (fx< (string-find s " " 0) 0)))
-
-  ;; RFC 7230 tchar predicate for strict HTTP header names (rejects ':', spaces, CTLs).
-  (def- tchar-p ((b i64)) -> bool
-    (or (and (fx>= b 48) (fx<= b 57))
-        (and (fx>= b 65) (fx<= b 90))
-        (and (fx>= b 97) (fx<= b 122))
-        (fx= b 33) (fx= b 35) (fx= b 36) (fx= b 37) (fx= b 38) (fx= b 39)
-        (fx= b 42) (fx= b 43) (fx= b 45) (fx= b 46) (fx= b 94) (fx= b 95)
-        (fx= b 96) (fx= b 124) (fx= b 126)))
-
-  ;; Verify every byte of an HTTP header name is a valid RFC 7230 tchar.
-  (def- valid-header-name-loop ((s str) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) (fx> n 0))
-      ((not (tchar-p (byte s i))) nil)
-      (t (valid-header-name-loop s (fx+ i 1) n))))
-
-  ;; Return uppercase hex character byte for nibble 0..15.
-  (def- hex-nibble-byte ((v i64)) -> i64
-    (if (fx< v 10) (fx+ 48 v) (fx+ 65 (fx- v 10))))
-
-  ;; RFC 3986 unreserved byte check for URL path segment encoding.
-  (def- unreserved-url-byte-p ((b i64)) -> bool
-    (or (and (fx>= b 48) (fx<= b 57))
-        (and (fx>= b 65) (fx<= b 90))
-        (and (fx>= b 97) (fx<= b 122))
-        (fx= b 45) (fx= b 46) (fx= b 95) (fx= b 126)))
-
-  ;; Percent-encode one URL path segment safely (used for model IDs in Gemini URLs).
-  (def- url-encode-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-    (if (fx>= i n)
-      (strbuf-to-str sb)
-      (let ((b (byte s i)))
-        (if (unreserved-url-byte-p b)
-          (url-encode-loop s (fx+ i 1) n (strbuf-push-byte! sb b))
-          (let* (((sb1 !strbuf) (strbuf-push-byte! sb 37))
-                 ((sb2 !strbuf) (strbuf-push-byte! sb1 (hex-nibble-byte (fxand (fxshr b 4) 15))))
-                 ((sb3 !strbuf) (strbuf-push-byte! sb2 (hex-nibble-byte (fxand b 15)))))
-            (url-encode-loop s (fx+ i 1) n sb3))))))
-
-  ;; Percent-encode a single URL path segment safely.
+  ;; Percent-encode a single URL path segment safely (delegates to alien_harness.llm_cost).
   (def url-encode-segment ((s str)) -> str
-    (url-encode-loop s 0 (len s) (strbuf-new (fx+ (len s) 16))))
+    (lcost/url-encode-segment s))
 
-  ;; Parse decimal unsigned integer string, returning -1 on invalid input.
-  (def- parse-uint-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx>= i n)
-      (if (fx= n 0) -1 acc)
-      (let ((b (byte s i)))
-        (if (or (fx< b 48) (fx> b 57) (fx> acc 100000000))
-          -1
-          (parse-uint-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)))))))
-
-  ;; Parse hexadecimal integer prefix for HTTP/1.1 chunked sizes (requires >= 1 hex digit).
-  (def- parse-hex-loop ((s str) (i i64) (n i64) (acc i64) (digits i64)) -> i64
-    (if (fx>= i n)
-      (if (fx= digits 0) -1 acc)
-      (let ((b (byte s i)))
-        (cond
-          ((or (fx= b 59) (fx= b 32) (fx= b 9)) (if (fx= digits 0) -1 acc))
-          ((fx> acc 16777216) -1)
-          ((and (fx>= b 48) (fx<= b 57))
-           (parse-hex-loop s (fx+ i 1) n (fx+ (fx* acc 16) (fx- b 48)) (fx+ digits 1)))
-          ((and (fx>= b 65) (fx<= b 70))
-           (parse-hex-loop s (fx+ i 1) n (fx+ (fx* acc 16) (fx+ 10 (fx- b 65))) (fx+ digits 1)))
-          ((and (fx>= b 97) (fx<= b 102))
-           (parse-hex-loop s (fx+ i 1) n (fx+ (fx* acc 16) (fx+ 10 (fx- b 97))) (fx+ digits 1)))
-          (t -1)))))
-
-  ;; Parse "http(s)://host[:port][/path][?query]" into (is-tls, host, port, path),
-  ;; stripping #fragment, rejecting userinfo ('@'), and supporting bracketed IPv6 [::1]:port.
+  ;; Parse "http(s)://host[:port][/path][?query]" into (is-tls, host, port, path) (delegates to llm_cost).
   (def parse-url ((url str)) -> (res/Result (tuple bool str i64 str) str)
-    (cond
-      ((or (fx= (len url) 0) (not (url-token-safe-p url)))
-       (res/Err "invalid URL: empty or contains whitespace/control characters"))
-      (t
-       (let* ((hash (string-find url "#" 0))
-              (clean (if (fx>= hash 0) (sub url 0 hash) url)))
-         (cond
-           ((and (fx> (len clean) 8) (string-eq-at clean 0 "https://"))
-            (parse-url-rest t (sub clean 8 (len clean)) 443))
-           ((and (fx> (len clean) 7) (string-eq-at clean 0 "http://"))
-            (parse-url-rest nil (sub clean 7 (len clean)) 80))
-           (t (res/Err (cat "unsupported URL scheme: " clean))))))))
-
-  ;; Split authority (IPv6 bracketed or hostname[:port]) and request target path/query.
-  (def- parse-url-rest ((is-tls bool) (rest str) (def-port i64))
-      -> (res/Result (tuple bool str i64 str) str)
-    (let* ((sl (string-find rest "/" 0))
-           (qm (string-find rest "?" 0))
-           (cut (cond
-                  ((and (fx>= sl 0) (fx>= qm 0)) (if (fx< sl qm) sl qm))
-                  ((fx>= sl 0) sl)
-                  ((fx>= qm 0) qm)
-                  (t -1)))
-           (auth (if (fx< cut 0) rest (sub rest 0 cut)))
-           (path0 (if (fx< cut 0) "/" (sub rest cut (len rest))))
-           (path (if (and (fx> (len path0) 0) (fx= (byte path0 0) 63)) (cat "/" path0) path0)))
-      (cond
-        ((fx= (len auth) 0) (res/Err "missing URL host"))
-        ((fx>= (string-find auth "@" 0) 0) (res/Err "URL userinfo is not supported"))
-        ((fx= (byte auth 0) 91)
-         (let ((rb (string-find auth "]" 1)))
-           (if (fx<= rb 1)
-             (res/Err (cat "invalid IPv6 URL host: " auth))
-             (let ((host (sub auth 1 rb))
-                   (tail (sub auth (fx+ rb 1) (len auth))))
-               (cond
-                 ((fx= (len tail) 0) (res/Ok (vec is-tls host def-port path)))
-                 ((not (fx= (byte tail 0) 58)) (res/Err (cat "invalid IPv6 URL port: " auth)))
-                 (t
-                  (let* ((pstr (sub tail 1 (len tail)))
-                         (port (parse-uint-loop pstr 0 (len pstr) 0)))
-                    (if (or (fx< port 1) (fx> port 65535))
-                      (res/Err (cat "invalid URL port: " auth))
-                      (res/Ok (vec is-tls host port path))))))))))
-        (t
-         (let ((col (string-find auth ":" 0)))
-           (if (fx< col 0)
-             (res/Ok (vec is-tls auth def-port path))
-             (let* ((host (sub auth 0 col))
-                    (pstr (sub auth (fx+ col 1) (len auth)))
-                    (port (parse-uint-loop pstr 0 (len pstr) 0)))
-               (if (or (fx= (len host) 0) (fx< port 1) (fx> port 65535))
-                 (res/Err (cat "invalid URL host/port: " auth))
-                 (res/Ok (vec is-tls host port path))))))))))
+    (lcost/parse-url url))
 
   ;; Strip trailing '/' from an API base URL.
   (def- trim-slash ((s str)) -> str
@@ -296,42 +300,29 @@
         (trim-slash (sub s 0 (fx- n 1)))
         s)))
 
-  ;; Map provider name onto one of three wire dialects ("anthropic", "google", or "openai").
+  ;; Map provider name onto one of four wire dialects ("anthropic", "google", "openai-responses", or "openai").
   (def provider-dialect ((provider str)) -> str
     (let ((p (string-downcase provider)))
       (cond
         ((equal p "anthropic") "anthropic")
         ((or (equal p "google") (equal p "gemini")) "google")
+        ((or (equal p "openai-responses") (equal p "responses")) "openai-responses")
         (t "openai"))))
 
-  ;; Uppercase ASCII letters and normalize '-' to '_' for provider env key derivation.
-  (def- env-key-upper-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-    (if (fx>= i n)
-      (strbuf-to-str sb)
-      (let* ((c (byte s i))
-             (oc (cond
-                   ((and (fx>= c 97) (fx<= c 122)) (fx- c 32))
-                   ((and (fx>= c 65) (fx<= c 90)) c)
-                   ((and (fx>= c 48) (fx<= c 57)) c)
-                   (t 95))))
-        (env-key-upper-loop s (fx+ i 1) n (strbuf-push-byte! sb oc)))))
-
-  ;; Return the canonical environment variable name keyed by exact provider identity (not dialect).
-  (def resolve-provider-env-key ((provider str)) -> str
-    (let ((p (string-downcase provider)))
+  ;; Resolve active wire dialect honoring LlmExtOpts while forbidding cross-vendor credential redirection.
+  (def effective-dialect ((provider str) (opts LlmExtOpts)) -> str
+    (let* ((base-d (provider-dialect provider))
+           (ad (string-downcase (trim-ows (llmextopts-api-dialect opts)))))
       (cond
-        ((equal p "anthropic") "ANTHROPIC_API_KEY")
-        ((or (equal p "google") (equal p "gemini")) "GEMINI_API_KEY")
-        ((equal p "openai") "OPENAI_API_KEY")
-        ((equal p "groq") "GROQ_API_KEY")
-        ((equal p "openrouter") "OPENROUTER_API_KEY")
-        ((equal p "together") "TOGETHER_API_KEY")
-        ((equal p "mistral") "MISTRAL_API_KEY")
-        ((equal p "deepseek") "DEEPSEEK_API_KEY")
-        ((equal p "ollama") "OLLAMA_API_KEY")
-        ((equal p "vllm") "VLLM_API_KEY")
-        ((fx= (len p) 0) "OPENAI_API_KEY")
-        (t (cat (env-key-upper-loop p 0 (len p) (strbuf-new (len p))) "_API_KEY")))))
+        ((fx= (len ad) 0) base-d)
+        ((or (equal base-d "anthropic") (equal base-d "google")) base-d)
+        ((or (equal ad "openai-responses") (equal ad "responses")) "openai-responses")
+        ((or (equal ad "openai") (equal ad "openai-chat") (equal ad "chat-completions")) "openai")
+        (t base-d))))
+
+  ;; Return the canonical environment variable name keyed by exact provider identity (delegates to llm_cost).
+  (def resolve-provider-env-key ((provider str)) -> str
+    (lcost/resolve-provider-env-key provider))
 
   ;; Resolve a provider's API key from explicit env override (if non-empty) or provider's own env var.
   (def resolve-provider-api-key ((provider str) (explicit-env str)) -> str !exec
@@ -356,10 +347,16 @@
            ((res/Ok _) t)
            ((res/Err _) nil))))))
 
-  ;; Compute full streaming endpoint URL keyed by exact provider identity and validated api-base.
-  (def resolve-endpoint-url ((provider str) (model str) (api-base str)) -> str
+  ;; True when a trimmed API base URL ends with "/v1" (case-insensitive).
+  (def- base-ends-with-v1-p ((b str)) -> bool
+    (let* ((low (string-downcase b))
+           (n (len low)))
+      (and (fx>= n 3) (string-eq-at low (fx- n 3) "/v1"))))
+
+  ;; Compute full streaming endpoint URL respecting LlmExtOpts dialect overrides and validated api-base.
+  (def resolve-endpoint-url-ex ((provider str) (model str) (api-base str) (opts LlmExtOpts)) -> str
     (let ((p (string-downcase provider))
-          (d (provider-dialect provider))
+          (d (effective-dialect provider opts))
           (b (trim-slash api-base)))
       (cond
         ((and (fx> (len b) 0) (not (valid-api-base-url-p b))) "")
@@ -368,8 +365,17 @@
         ((equal d "google")
          (cat (if (fx> (len b) 0) b "https://generativelanguage.googleapis.com")
            "/v1beta/models/" (url-encode-segment model) ":streamGenerateContent?alt=sse"))
+        ((equal d "openai-responses")
+         (cond
+           ((fx> (len b) 0)
+            (if (base-ends-with-v1-p b) (cat b "/responses") (cat b "/v1/responses")))
+           ((or (equal p "openai") (equal p "openai-responses") (equal p "responses"))
+            "https://api.openai.com/v1/responses")
+           (t "")))
         ((fx> (len b) 0)
-         (cat b "/v1/chat/completions"))
+         (if (base-ends-with-v1-p b)
+           (cat b "/chat/completions")
+           (cat b "/v1/chat/completions")))
         ((equal p "openai") "https://api.openai.com/v1/chat/completions")
         ((equal p "groq") "https://api.groq.com/openai/v1/chat/completions")
         ((equal p "openrouter") "https://openrouter.ai/api/v1/chat/completions")
@@ -379,6 +385,10 @@
         ((equal p "ollama") "http://127.0.0.1:11434/v1/chat/completions")
         ((equal p "vllm") "http://127.0.0.1:8000/v1/chat/completions")
         (t ""))))
+
+  ;; Compute full streaming endpoint URL keyed by exact provider identity and validated api-base.
+  (def resolve-endpoint-url ((provider str) (model str) (api-base str)) -> str
+    (resolve-endpoint-url-ex provider model api-base (default-llm-ext-opts)))
 
   ;; ================================================================
   ;; Native DNS + TCP (IPv4/IPv6) + TLS 1.3 Connection Helpers
@@ -998,7 +1008,7 @@
       (res/Ok (strbuf-to-str sb))
       (let* ((k (car (car hs)))
              (v (cdr (car hs))))
-        (if (or (not (valid-header-name-loop k 0 (len k))) (has-ctl-byte-loop v 0 (len v)))
+        (if (or (not (lcost/valid-header-name-loop k 0 (len k))) (lcost/has-ctl-byte-loop v 0 (len v)))
           (res/Err (cat "unsafe HTTP header rejected: " k))
           (let* (((sb1 !strbuf) (strbuf-push-str! sb k))
                  ((sb2 !strbuf) (strbuf-push-str! sb1 ": "))
@@ -1058,7 +1068,7 @@
     (let ((sp1 (string-find head " " 0)))
       (if (or (fx< sp1 0) (fx> (fx+ sp1 4) (len head)))
         -1
-        (parse-uint-loop (sub head (fx+ sp1 1) (fx+ sp1 4)) 0 3 0))))
+        (lcost/parse-uint-loop (sub head (fx+ sp1 1) (fx+ sp1 4)) 0 3 0))))
 
   ;; Read HTTP response head (skipping 1xx interim responses), returning
   ;; (Ok (conn, status, headers, chunked?, content-length, body-prefix)) or (Err (conn . LlmError)).
@@ -1086,7 +1096,7 @@
                      (chunked (te-has-chunked-p te 0 (len te)))
                      (cl-raw (get-or hdrs "content-length" ""))
                      (cl (if (and (not chunked) (fx> (len cl-raw) 0))
-                           (parse-uint-loop cl-raw 0 (len cl-raw) 0)
+                           (lcost/parse-uint-loop cl-raw 0 (len cl-raw) 0)
                            -1)))
                 (if (and (not chunked) (fx> (len cl-raw) 0) (fx< cl 0))
                   (res/Err (cons conn (LlmParseErr "invalid Content-Length header")))
@@ -1111,7 +1121,7 @@
            (res/Err "HTTP chunk header exceeded 1 KiB")
            (res/Ok (make-chunkstep (strbuf-to-str acc) raw nil))))
         (t
-         (let ((sz (parse-hex-loop (sub raw 0 crlf) 0 crlf 0 0)))
+         (let ((sz (lcost/parse-hex-loop (sub raw 0 crlf) 0 crlf 0 0)))
            (cond
              ((fx< sz 0) (res/Err "malformed HTTP chunk size"))
              ((fx= sz 0)
@@ -1386,31 +1396,39 @@
     (http-post-sse-until-abort url headers body timeout-ms match-event (lambda () -> bool nil)))
 
   ;; ================================================================
-  ;; Provider JSON Request Serialization
+  ;; Provider JSON Request Serialization (with Prompt Caching & Responses API)
   ;; ================================================================
 
-  ;; Serialize ToolSpecs array for Anthropic ("input_schema"), OpenAI ("function"), or Gemini.
-  (def- encode-tools-json ((dialect str) (specs (list tools/ToolSpec)) (first bool) (sb !strbuf)) -> str
+  ;; Serialize ToolSpecs array for Anthropic (optional cache_control on last), Responses, OpenAI, or Gemini.
+  (def- encode-tools-json-ex ((dialect str) (enable-cache bool) (specs (list tools/ToolSpec))
+                              (first bool) (sb !strbuf)) -> str
     (if (null specs)
       (strbuf-to-str sb)
       (let* ((sp (car specs))
              (pfx (if first "" ","))
+             (is-last (null (cdr specs)))
              (item
                (cond
                  ((equal dialect "anthropic")
                   (cat "{\"name\":" (js/json-quote-str (tools/toolspec-name sp))
                     ",\"description\":" (js/json-quote-str (tools/toolspec-description sp))
-                    ",\"input_schema\":" (tools/toolspec-schema-json sp) "}"))
+                    ",\"input_schema\":" (tools/toolspec-schema-json sp)
+                    (if (and enable-cache is-last) ",\"cache_control\":{\"type\":\"ephemeral\"}" "")
+                    "}"))
                  ((equal dialect "google")
                   (cat "{\"name\":" (js/json-quote-str (tools/toolspec-name sp))
                     ",\"description\":" (js/json-quote-str (tools/toolspec-description sp))
                     ",\"parameters\":" (tools/toolspec-schema-json sp) "}"))
+                 ((equal dialect "openai-responses")
+                  (cat "{\"type\":\"function\",\"name\":" (js/json-quote-str (tools/toolspec-name sp))
+                    ",\"description\":" (js/json-quote-str (tools/toolspec-description sp))
+                    ",\"parameters\":" (tools/toolspec-schema-json sp) ",\"strict\":false}"))
                  (t
                   (cat "{\"type\":\"function\",\"function\":{\"name\":"
                     (js/json-quote-str (tools/toolspec-name sp))
                     ",\"description\":" (js/json-quote-str (tools/toolspec-description sp))
                     ",\"parameters\":" (tools/toolspec-schema-json sp) "}}")))))
-        (encode-tools-json dialect (cdr specs) nil (strbuf-push-str! sb (cat pfx item))))))
+        (encode-tools-json-ex dialect enable-cache (cdr specs) nil (strbuf-push-str! sb (cat pfx item))))))
 
   ;; Return safe canonical JSON object text for tool arguments (falling back to "{}" if invalid).
   (def- safe-json-obj-text ((raw str)) -> str
@@ -1418,52 +1436,68 @@
       ((res/Ok canonical) canonical)
       ((res/Err _) "{}")))
 
-  ;; Serialize tool calls on an assistant message for Anthropic, OpenAI, or Gemini.
-  (def- encode-tool-calls-json ((dialect str) (tcs (list tools/ToolCall)) (first bool) (sb !strbuf)) -> str
+  ;; Serialize tool calls on an assistant message for Anthropic, OpenAI, OpenAI Responses, or Gemini.
+  (def- encode-tool-calls-json-ex ((dialect str) (cache-last bool) (tcs (list tools/ToolCall))
+                                   (first bool) (sb !strbuf)) -> str
     (if (null tcs)
       (strbuf-to-str sb)
       (let* ((tc (car tcs))
              (pfx (if first "" ","))
+             (is-last (null (cdr tcs)))
              (args-raw (safe-json-obj-text (tools/toolcall-args-json tc)))
              (item
                (cond
                  ((equal dialect "anthropic")
                   (cat "{\"type\":\"tool_use\",\"id\":" (js/json-quote-str (tools/toolcall-id tc))
                     ",\"name\":" (js/json-quote-str (tools/toolcall-name tc))
-                    ",\"input\":" args-raw "}"))
+                    ",\"input\":" args-raw
+                    (if (and cache-last is-last) ",\"cache_control\":{\"type\":\"ephemeral\"}" "")
+                    "}"))
                  ((equal dialect "google")
                   (cat "{\"functionCall\":{\"name\":" (js/json-quote-str (tools/toolcall-name tc))
                     ",\"args\":" args-raw "}}"))
+                 ((equal dialect "openai-responses")
+                  (cat "{\"type\":\"function_call\",\"call_id\":" (js/json-quote-str (tools/toolcall-id tc))
+                    ",\"name\":" (js/json-quote-str (tools/toolcall-name tc))
+                    ",\"arguments\":" (js/json-quote-str args-raw) "}"))
                  (t
                   (cat "{\"id\":" (js/json-quote-str (tools/toolcall-id tc))
                     ",\"type\":\"function\",\"function\":{\"name\":"
                     (js/json-quote-str (tools/toolcall-name tc))
                     ",\"arguments\":" (js/json-quote-str args-raw) "}}")))))
-        (encode-tool-calls-json dialect (cdr tcs) nil (strbuf-push-str! sb (cat pfx item))))))
+        (encode-tool-calls-json-ex dialect cache-last (cdr tcs) nil (strbuf-push-str! sb (cat pfx item))))))
 
-  ;; Serialize conversation history for Anthropic Messages API.
-  (def- encode-anthropic-msgs ((ms (list ChatMsg)) (first bool) (sb !strbuf)) -> str
+  ;; Serialize conversation history for Anthropic Messages API (marking final block cached when enabled).
+  (def- encode-anthropic-msgs-ex ((ms (list ChatMsg)) (enable-cache bool) (first bool) (sb !strbuf)) -> str
     (if (null ms)
       (strbuf-to-str sb)
       (let* ((m (car ms))
              (role (chatmsg-role m))
              (pfx (if first "" ","))
+             (cache-here (and enable-cache (null (cdr ms))))
              (item
                (cond
                  ((equal role "tool")
                   (cat "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":"
                     (js/json-quote-str (chatmsg-tool-call-id m))
-                    ",\"content\":" (js/json-quote-str (chatmsg-content m)) "}]}"))
+                    ",\"content\":" (js/json-quote-str (chatmsg-content m))
+                    (if cache-here ",\"cache_control\":{\"type\":\"ephemeral\"}" "")
+                    "}]}"))
                  ((and (equal role "assistant") (not (null (chatmsg-tool-calls m))))
                   (let ((txt-part (if (fx> (len (chatmsg-content m)) 0)
                                     (cat "{\"type\":\"text\",\"text\":" (js/json-quote-str (chatmsg-content m)) "},")
                                     "")))
                     (cat "{\"role\":\"assistant\",\"content\":[" txt-part
-                      (encode-tool-calls-json "anthropic" (chatmsg-tool-calls m) t (strbuf-new 256)) "]}")))
+                      (encode-tool-calls-json-ex "anthropic" cache-here (chatmsg-tool-calls m) t (strbuf-new 256))
+                      "]}")))
+                 ((and cache-here (fx> (len (chatmsg-content m)) 0))
+                  (cat "{\"role\":" (js/json-quote-str role)
+                    ",\"content\":[{\"type\":\"text\",\"text\":" (js/json-quote-str (chatmsg-content m))
+                    ",\"cache_control\":{\"type\":\"ephemeral\"}}]}"))
                  (t
                   (cat "{\"role\":" (js/json-quote-str role)
                     ",\"content\":" (js/json-quote-str (chatmsg-content m)) "}")))))
-        (encode-anthropic-msgs (cdr ms) nil (strbuf-push-str! sb (cat pfx item))))))
+        (encode-anthropic-msgs-ex (cdr ms) enable-cache nil (strbuf-push-str! sb (cat pfx item))))))
 
   ;; Serialize conversation history for OpenAI Chat Completions API.
   (def- encode-openai-msgs ((ms (list ChatMsg)) (first bool) (sb !strbuf)) -> str
@@ -1480,11 +1514,52 @@
                  ((and (equal role "assistant") (not (null (chatmsg-tool-calls m))))
                   (cat "{\"role\":\"assistant\",\"content\":" (js/json-quote-str (chatmsg-content m))
                     ",\"tool_calls\":["
-                    (encode-tool-calls-json "openai" (chatmsg-tool-calls m) t (strbuf-new 256)) "]}"))
+                    (encode-tool-calls-json-ex "openai" nil (chatmsg-tool-calls m) t (strbuf-new 256)) "]}"))
                  (t
                   (cat "{\"role\":" (js/json-quote-str role)
                     ",\"content\":" (js/json-quote-str (chatmsg-content m)) "}")))))
         (encode-openai-msgs (cdr ms) nil (strbuf-push-str! sb (cat pfx item))))))
+
+  ;; Join raw JSON reasoning output items with trailing commas so they precede assistant output items.
+  (def- join-raw-json-prefix ((xs (list str)) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str sb)
+      (join-raw-json-prefix (cdr xs) (strbuf-push-str! (strbuf-push-str! sb (car xs)) ","))))
+
+  ;; Serialize conversation history into OpenAI Responses API (/v1/responses) input items array,
+  ;; replaying captured reasoning output items ONLY when target model matches producing model.
+  (def- encode-responses-input ((ms (list ChatMsg)) (cur-rmodel str) (first bool) (sb !strbuf)) -> str
+    (if (null ms)
+      (strbuf-to-str sb)
+      (let* ((m (car ms))
+             (role (chatmsg-role m))
+             (pfx (if first "" ","))
+             (rmod (chatmsgcore-reasoning-model m))
+             (r-ok (and (fx> (len cur-rmodel) 0)
+                        (equal role "assistant")
+                        (not (null (chatmsg-reasoning-items m)))
+                        (equal rmod cur-rmodel)))
+             (r-pfx (if r-ok
+                      (join-raw-json-prefix (chatmsg-reasoning-items m) (strbuf-new 256))
+                      ""))
+             (item
+               (cond
+                 ((equal role "tool")
+                  (cat "{\"type\":\"function_call_output\",\"call_id\":"
+                    (js/json-quote-str (chatmsg-tool-call-id m))
+                    ",\"output\":" (js/json-quote-str (chatmsg-content m)) "}"))
+                 ((and (equal role "assistant") (not (null (chatmsg-tool-calls m))))
+                  (let ((txt-item (if (fx> (len (chatmsg-content m)) 0)
+                                    (cat "{\"role\":\"assistant\",\"content\":"
+                                      (js/json-quote-str (chatmsg-content m)) "},")
+                                    ""))
+                        (fc-items (encode-tool-calls-json-ex "openai-responses" nil
+                                    (chatmsg-tool-calls m) t (strbuf-new 256))))
+                    (cat r-pfx txt-item fc-items)))
+                 (t
+                  (cat r-pfx "{\"role\":" (js/json-quote-str role)
+                    ",\"content\":" (js/json-quote-str (chatmsg-content m)) "}")))))
+        (encode-responses-input (cdr ms) cur-rmodel nil (strbuf-push-str! sb (cat pfx item))))))
 
   ;; Serialize conversation history for Google Gemini streamGenerateContent API (uses tool-name cleanly).
   (def- encode-gemini-msgs ((ms (list ChatMsg)) (first bool) (sb !strbuf)) -> str
@@ -1505,32 +1580,48 @@
                                     (cat "{\"text\":" (js/json-quote-str (chatmsg-content m)) "},")
                                     "")))
                     (cat "{\"role\":\"model\",\"parts\":[" txt-part
-                      (encode-tool-calls-json "google" (chatmsg-tool-calls m) t (strbuf-new 256)) "]}")))
+                      (encode-tool-calls-json-ex "google" nil (chatmsg-tool-calls m) t (strbuf-new 256)) "]}")))
                  (t
                   (cat "{\"role\":" (js/json-quote-str (if (equal role "assistant") "model" "user"))
                     ",\"parts\":[{\"text\":" (js/json-quote-str (chatmsg-content m)) "}]}")))))
         (encode-gemini-msgs (cdr ms) nil (strbuf-push-str! sb (cat pfx item))))))
 
-  ;; Build provider-specific streaming JSON request body and HTTP headers (with OpenAI stream_options).
-  (def- build-provider-request ((cfg LlmConfig) (history (list ChatMsg)) (specs (list tools/ToolSpec)))
+  ;; True when an OpenAI model supports the Responses API reasoning.effort parameter.
+  (def- openai-reasoning-model-p ((model str)) -> bool
+    (let ((m (string-downcase (trim-ows model))))
+      (or (and (fx>= (len m) 2) (string-eq-at m 0 "o1"))
+          (and (fx>= (len m) 2) (string-eq-at m 0 "o3"))
+          (and (fx>= (len m) 2) (string-eq-at m 0 "o4"))
+          (and (fx>= (len m) 5) (string-eq-at m 0 "gpt-5"))
+          (fx>= (string-find m "codex" 0) 0))))
+
+  ;; Build provider-specific streaming JSON request body and HTTP headers honoring LlmExtOpts.
+  (def build-provider-request-ex ((cfg LlmConfig) (history (list ChatMsg))
+                                  (specs (list tools/ToolSpec)) (opts LlmExtOpts))
       -> (pair (list (pair str str)) str)
-    (let* ((d (provider-dialect (llmconfig-provider cfg)))
+    (let* ((d (effective-dialect (llmconfig-provider cfg) opts))
+           (ec (llmextopts-enable-cache opts))
            (max-t (if (fx<= (llmconfig-max-tokens cfg) 0) 4096 (llmconfig-max-tokens cfg)))
            (sys (llmconfig-system-prompt cfg))
            (key (llmconfig-api-key cfg))
-           (tools-str (encode-tools-json d specs t (strbuf-new 1024))))
+           (tools-str (encode-tools-json-ex d ec specs t (strbuf-new 1024))))
       (cond
         ((equal d "anthropic")
          (let* ((hdrs (list (cons "content-type" "application/json")
                         (cons "accept" "text/event-stream")
                         (cons "anthropic-version" "2023-06-01")
                         (cons "x-api-key" key)))
+                (sys-part (cond
+                            ((fx= (len sys) 0) "")
+                            (ec (cat ",\"system\":[{\"type\":\"text\",\"text\":" (js/json-quote-str sys)
+                                  ",\"cache_control\":{\"type\":\"ephemeral\"}}]"))
+                            (t (cat ",\"system\":" (js/json-quote-str sys)))))
                 (body (cat "{\"model\":" (js/json-quote-str (llmconfig-model cfg))
                         ",\"max_tokens\":" (str max-t)
                         ",\"stream\":true"
-                        (if (fx> (len sys) 0) (cat ",\"system\":" (js/json-quote-str sys)) "")
+                        sys-part
                         (if (fx> (len tools-str) 0) (cat ",\"tools\":[" tools-str "]") "")
-                        ",\"messages\":[" (encode-anthropic-msgs history t (strbuf-new 1024)) "]}")))
+                        ",\"messages\":[" (encode-anthropic-msgs-ex history ec t (strbuf-new 1024)) "]}")))
            (cons hdrs body)))
         ((equal d "google")
          (let* ((hdrs (list (cons "content-type" "application/json")
@@ -1544,6 +1635,32 @@
                           (cat ",\"tools\":[{\"functionDeclarations\":[" tools-str "]}]")
                           "")
                         ",\"generationConfig\":{\"maxOutputTokens\":" (str max-t) "}}")))
+           (cons hdrs body)))
+        ((equal d "openai-responses")
+         (let* ((base-hdrs (list (cons "content-type" "application/json")
+                             (cons "accept" "text/event-stream")))
+                (hdrs (if (fx> (len key) 0)
+                        (cons (cons "authorization" (cat "Bearer " key)) base-hdrs)
+                        base-hdrs))
+                (is-rm (openai-reasoning-model-p (llmconfig-model cfg)))
+                (re (string-downcase (trim-ows (llmextopts-reasoning-effort opts))))
+                (re-part (if (and is-rm (fx> (len re) 0) (not (equal re "off")))
+                           (cat ",\"reasoning\":{\"effort\":" (js/json-quote-str re) "}")
+                           ""))
+                (inc-part (if is-rm ",\"include\":[\"reasoning.encrypted_content\"]" ""))
+                (body (cat "{\"model\":" (js/json-quote-str (llmconfig-model cfg))
+                        (if (fx> (len sys) 0) (cat ",\"instructions\":" (js/json-quote-str sys)) "")
+                        ",\"store\":false,\"stream\":true,\"max_output_tokens\":" (str max-t)
+                        re-part inc-part
+                        (if (fx> (len tools-str) 0) (cat ",\"tools\":[" tools-str "]") "")
+                        ",\"input\":["
+                        (encode-responses-input history
+                          (if is-rm
+                            (cat (string-downcase (llmconfig-provider cfg)) "/"
+                              (string-downcase (llmconfig-model cfg)))
+                            "")
+                          t (strbuf-new 1024))
+                        "]}")))
            (cons hdrs body)))
         (t
          (let* ((base-hdrs (list (cons "content-type" "application/json") (cons "accept" "text/event-stream")))
@@ -1564,6 +1681,20 @@
                         (if (fx> (len tools-str) 0) (cat ",\"tools\":[" tools-str "]") "")
                         ",\"messages\":[" sys-msg (encode-openai-msgs history t (strbuf-new 1024)) "]}")))
            (cons hdrs body))))))
+
+  ;; Build provider-specific streaming JSON request body and HTTP headers with default options.
+  (def build-provider-request ((cfg LlmConfig) (history (list ChatMsg)) (specs (list tools/ToolSpec)))
+      -> (pair (list (pair str str)) str)
+    (build-provider-request-ex cfg history specs (default-llm-ext-opts)))
+
+  ;; Build serialized JSON request body string honoring LlmExtOpts.
+  (def build-request-body-ex ((cfg LlmConfig) (history (list ChatMsg))
+                              (specs (list tools/ToolSpec)) (opts LlmExtOpts)) -> str
+    (cdr (build-provider-request-ex cfg history specs opts)))
+
+  ;; Build serialized JSON request body string using default LlmExtOpts.
+  (def build-request-body ((cfg LlmConfig) (history (list ChatMsg)) (specs (list tools/ToolSpec))) -> str
+    (cdr (build-provider-request-ex cfg history specs (default-llm-ext-opts))))
 
   ;; ================================================================
   ;; Real-Time Multi-Provider SSE Event Parsing (Strict Error & Terminal Checks)
@@ -1586,13 +1717,67 @@
   (def- (jint a) ((m a) (k str) (defv i64)) -> i64
     (js/json-get-int m k defv))
 
+  ;; Create a fresh empty SseAcc state.
+  (def- sse-init () -> SseAcc
+    (make-sseacc "" "" (map) nil nil 0 0 0 0 0 0 "" nil nil nil))
+
   ;; Record a fatal SSE protocol/provider error on SseAcc.
   (def- sse-set-err ((st SseAcc) (e LlmError)) -> SseAcc
     (make-sseacc (sseacc-text st) (sseacc-thinking st) (sseacc-partials st)
-      (sseacc-tool-calls st) (sseacc-in-tokens st) (sseacc-out-tokens st)
+      (sseacc-tool-calls st) (sseacc-reasoning-items st) (sseacc-in-tokens st) (sseacc-out-tokens st)
+      (sseacc-cache-read-tokens st) (sseacc-cache-write-tokens st)
+      (sseacc-gem-cand-tokens st) (sseacc-gem-thought-tokens st)
       (sseacc-stop-reason st) t nil e))
 
-  ;; Validate & flush all accumulated partial OpenAI tool calls (rejects malformed JSON arguments).
+  ;; Return updated SseAcc with appended assistant text delta.
+  (def- sse-append-text ((st SseAcc) (tx str)) -> SseAcc
+    (make-sseacc (cat (sseacc-text st) tx) (sseacc-thinking st) (sseacc-partials st)
+      (sseacc-tool-calls st) (sseacc-reasoning-items st) (sseacc-in-tokens st) (sseacc-out-tokens st)
+      (sseacc-cache-read-tokens st) (sseacc-cache-write-tokens st)
+      (sseacc-gem-cand-tokens st) (sseacc-gem-thought-tokens st)
+      (sseacc-stop-reason st) (sseacc-done st) (sseacc-terminal st) (sseacc-err st)))
+
+  ;; Return updated SseAcc with appended reasoning/thinking delta.
+  (def- sse-append-thinking ((st SseAcc) (tk str)) -> SseAcc
+    (make-sseacc (sseacc-text st) (cat (sseacc-thinking st) tk) (sseacc-partials st)
+      (sseacc-tool-calls st) (sseacc-reasoning-items st) (sseacc-in-tokens st) (sseacc-out-tokens st)
+      (sseacc-cache-read-tokens st) (sseacc-cache-write-tokens st)
+      (sseacc-gem-cand-tokens st) (sseacc-gem-thought-tokens st)
+      (sseacc-stop-reason st) (sseacc-done st) (sseacc-terminal st) (sseacc-err st)))
+
+  ;; Return updated SseAcc with appended Responses API reasoning output item JSON.
+  (def- sse-append-reasoning-item ((st SseAcc) (raw-item str)) -> SseAcc
+    (make-sseacc (sseacc-text st) (sseacc-thinking st) (sseacc-partials st)
+      (sseacc-tool-calls st) (append (sseacc-reasoning-items st) (list raw-item))
+      (sseacc-in-tokens st) (sseacc-out-tokens st)
+      (sseacc-cache-read-tokens st) (sseacc-cache-write-tokens st)
+      (sseacc-gem-cand-tokens st) (sseacc-gem-thought-tokens st)
+      (sseacc-stop-reason st) (sseacc-done st) (sseacc-terminal st) (sseacc-err st)))
+
+  ;; Return updated SseAcc with updated partial-tool map and completed tool-call list.
+  (def- sse-with-tools ((st SseAcc) (pm (map i64 PartialTool)) (tcs (list tools/ToolCall))) -> SseAcc
+    (make-sseacc (sseacc-text st) (sseacc-thinking st) pm tcs (sseacc-reasoning-items st)
+      (sseacc-in-tokens st) (sseacc-out-tokens st)
+      (sseacc-cache-read-tokens st) (sseacc-cache-write-tokens st)
+      (sseacc-gem-cand-tokens st) (sseacc-gem-thought-tokens st)
+      (sseacc-stop-reason st) (sseacc-done st) (sseacc-terminal st) (sseacc-err st)))
+
+  ;; Return updated SseAcc with updated token usage, cache usage, stop-reason, done, and terminal flags.
+  (def- sse-with-usage ((st SseAcc) (it i64) (ot i64) (cr i64) (cw i64)
+                        (sr str) (done bool) (term bool)) -> SseAcc
+    (make-sseacc (sseacc-text st) (sseacc-thinking st) (sseacc-partials st)
+      (sseacc-tool-calls st) (sseacc-reasoning-items st) it ot cr cw
+      (sseacc-gem-cand-tokens st) (sseacc-gem-thought-tokens st)
+      sr done term (sseacc-err st)))
+
+  ;; Return updated SseAcc tracking Gemini candidate and thought output counters independently.
+  (def- sse-with-gemini-usage ((st SseAcc) (it i64) (cand-t i64) (th-t i64) (ot i64)
+                               (cr i64) (cw i64)) -> SseAcc
+    (make-sseacc (sseacc-text st) (sseacc-thinking st) (sseacc-partials st)
+      (sseacc-tool-calls st) (sseacc-reasoning-items st) it ot cr cw cand-t th-t
+      (sseacc-stop-reason st) (sseacc-done st) (sseacc-terminal st) (sseacc-err st)))
+
+  ;; Validate & flush all accumulated partial tool calls (rejects malformed JSON arguments).
   (def- (flush-partials-loop !e) ((ks (list i64)) (pm (map i64 PartialTool)) (acc (list tools/ToolCall))
                                   (on-delta (fn (StreamDelta) bool !e)))
       -> (res/Result (list tools/ToolCall) LlmError) !e
@@ -1622,7 +1807,7 @@
          (LlmHttpErr 500 (if (fx> (len msg) 0) msg et)))
         (t (LlmParseErr (if (fx> (len msg) 0) msg et))))))
 
-  ;; Process one Anthropic SSE JSON data payload, failing cleanly on error events & bad tool JSON.
+  ;; Process one Anthropic SSE JSON data payload (including prompt-cache usage counters).
   (def- (handle-anthropic-sse v !e) ((obj (map str v)) (st SseAcc)
                                      (on-delta (fn (StreamDelta) bool !e)))
       -> SseAcc !e
@@ -1637,10 +1822,8 @@
          (let ((idx (jint obj "index" 0))
                (cb (get obj "content_block")))
            (if (and (mapp cb) (equal (jstr cb "type" "") "tool_use"))
-             (let ((pt (make-partialtool (jstr cb "id" (cat "tc-" (str idx))) (jstr cb "name" "") "")))
-               (make-sseacc (sseacc-text st) (sseacc-thinking st) (put (sseacc-partials st) idx pt)
-                 (sseacc-tool-calls st) (sseacc-in-tokens st) (sseacc-out-tokens st)
-                 (sseacc-stop-reason st) (sseacc-done st) (sseacc-terminal st) (sseacc-err st)))
+             (let ((pt (make-partialtool (jstr cb "id" (cat "tc-" (str idx))) "" (jstr cb "name" "") "")))
+               (sse-with-tools st (put (sseacc-partials st) idx pt) (sseacc-tool-calls st)))
              st)))
         ((equal et "content_block_delta")
          (let ((idx (jint obj "index" 0))
@@ -1652,26 +1835,19 @@
                  ((equal dt "text_delta")
                   (let ((tx (jstr dl "text" "")))
                     (if (fx> (len tx) 0) (on-delta (DeltaText tx)) t)
-                    (make-sseacc (cat (sseacc-text st) tx) (sseacc-thinking st) (sseacc-partials st)
-                      (sseacc-tool-calls st) (sseacc-in-tokens st) (sseacc-out-tokens st)
-                      (sseacc-stop-reason st) (sseacc-done st) (sseacc-terminal st) (sseacc-err st))))
+                    (sse-append-text st tx)))
                  ((equal dt "thinking_delta")
                   (let ((tk (jstr dl "thinking" "")))
                     (if (fx> (len tk) 0) (on-delta (DeltaThinking tk)) t)
-                    (make-sseacc (sseacc-text st) (cat (sseacc-thinking st) tk) (sseacc-partials st)
-                      (sseacc-tool-calls st) (sseacc-in-tokens st) (sseacc-out-tokens st)
-                      (sseacc-stop-reason st) (sseacc-done st) (sseacc-terminal st) (sseacc-err st))))
+                    (sse-append-thinking st tk)))
                  ((equal dt "input_json_delta")
                   (let ((pt (get (sseacc-partials st) idx))
                         (pj (jstr dl "partial_json" "")))
                     (if (null pt)
                       st
-                      (let ((pt2 (make-partialtool (partialtool-id pt) (partialtool-name pt)
-                                   (cat (partialtool-args pt) pj))))
-                        (make-sseacc (sseacc-text st) (sseacc-thinking st)
-                          (put (sseacc-partials st) idx pt2) (sseacc-tool-calls st)
-                          (sseacc-in-tokens st) (sseacc-out-tokens st)
-                          (sseacc-stop-reason st) (sseacc-done st) (sseacc-terminal st) (sseacc-err st))))))
+                      (let ((pt2 (make-partialtool (partialtool-id pt) (partialtool-item-id pt)
+                                   (partialtool-name pt) (cat (partialtool-args pt) pj))))
+                        (sse-with-tools st (put (sseacc-partials st) idx pt2) (sseacc-tool-calls st))))))
                  (t st))))))
         ((equal et "content_block_stop")
          (let* ((idx (jint obj "index" 0))
@@ -1685,29 +1861,42 @@
                  ((res/Ok clean-ag)
                   (let ((tc (tools/make-toolcall (partialtool-id pt) (partialtool-name pt) clean-ag)))
                     (on-delta (DeltaToolCall tc))
-                    (make-sseacc (sseacc-text st) (sseacc-thinking st) (del (sseacc-partials st) idx)
-                      (append (sseacc-tool-calls st) (list tc)) (sseacc-in-tokens st) (sseacc-out-tokens st)
-                      (sseacc-stop-reason st) (sseacc-done st) (sseacc-terminal st) (sseacc-err st)))))))))
+                    (sse-with-tools st (del (sseacc-partials st) idx)
+                      (append (sseacc-tool-calls st) (list tc))))))))))
         ((equal et "message_delta")
          (let* ((dl (get obj "delta"))
                 (us (get obj "usage"))
                 (sr (if (mapp dl) (jstr dl "stop_reason" (sseacc-stop-reason st)) (sseacc-stop-reason st)))
-                (ot (if (mapp us) (jint us "output_tokens" (sseacc-out-tokens st)) (sseacc-out-tokens st))))
-           (on-delta (DeltaUsage (sseacc-in-tokens st) ot))
-           (make-sseacc (sseacc-text st) (sseacc-thinking st) (sseacc-partials st)
-             (sseacc-tool-calls st) (sseacc-in-tokens st) ot sr (sseacc-done st) (sseacc-terminal st) (sseacc-err st))))
+                (it (if (mapp us) (jint us "input_tokens" (sseacc-in-tokens st)) (sseacc-in-tokens st)))
+                (ot (if (mapp us) (jint us "output_tokens" (sseacc-out-tokens st)) (sseacc-out-tokens st)))
+                (cr (if (mapp us) (jint us "cache_read_input_tokens" (sseacc-cache-read-tokens st))
+                      (sseacc-cache-read-tokens st)))
+                (cw (if (mapp us) (jint us "cache_creation_input_tokens" (sseacc-cache-write-tokens st))
+                      (sseacc-cache-write-tokens st))))
+           (on-delta (DeltaUsage it ot))
+           (if (and (mapp us) (or (not (fx= cr (sseacc-cache-read-tokens st)))
+                                  (not (fx= cw (sseacc-cache-write-tokens st)))))
+             (on-delta (DeltaCacheUsage cr cw))
+             t)
+           (sse-with-usage st it ot cr cw sr (sseacc-done st) (sseacc-terminal st))))
         ((equal et "message_start")
          (let* ((msg (get obj "message"))
                 (us (if (mapp msg) (get msg "usage") nil))
-                (it (if (mapp us) (jint us "input_tokens" (sseacc-in-tokens st)) (sseacc-in-tokens st))))
-           (make-sseacc (sseacc-text st) (sseacc-thinking st) (sseacc-partials st)
-             (sseacc-tool-calls st) it (sseacc-out-tokens st) (sseacc-stop-reason st)
-             (sseacc-done st) (sseacc-terminal st) (sseacc-err st))))
+                (it (if (mapp us) (jint us "input_tokens" (sseacc-in-tokens st)) (sseacc-in-tokens st)))
+                (cr (if (mapp us) (jint us "cache_read_input_tokens" (sseacc-cache-read-tokens st))
+                      (sseacc-cache-read-tokens st)))
+                (cw (if (mapp us) (jint us "cache_creation_input_tokens" (sseacc-cache-write-tokens st))
+                      (sseacc-cache-write-tokens st))))
+           (if (and (mapp us) (or (fx> cr 0) (fx> cw 0)))
+             (on-delta (DeltaCacheUsage cr cw))
+             t)
+           (sse-with-usage st it (sseacc-out-tokens st) cr cw
+             (sseacc-stop-reason st) (sseacc-done st) (sseacc-terminal st))))
         ((equal et "message_stop")
          (on-delta (DeltaDone (sseacc-stop-reason st)))
-         (make-sseacc (sseacc-text st) (sseacc-thinking st) (sseacc-partials st)
-           (sseacc-tool-calls st) (sseacc-in-tokens st) (sseacc-out-tokens st)
-           (sseacc-stop-reason st) t t (sseacc-err st)))
+         (sse-with-usage st (sseacc-in-tokens st) (sseacc-out-tokens st)
+           (sseacc-cache-read-tokens st) (sseacc-cache-write-tokens st)
+           (sseacc-stop-reason st) t t))
         (t st))))
 
   ;; Merge OpenAI incremental delta.tool_calls entries into partial tool map.
@@ -1725,14 +1914,15 @@
                  (nm0 (jstr fn-obj "name" ""))
                  (ag0 (jstr fn-obj "arguments" ""))
                  (pt (if (null prev)
-                       (make-partialtool (if (fx> (len id0) 0) id0 (cat "tc-" (str idx))) nm0 ag0)
+                       (make-partialtool (if (fx> (len id0) 0) id0 (cat "tc-" (str idx))) "" nm0 ag0)
                        (make-partialtool
                          (if (fx> (len id0) 0) id0 (partialtool-id prev))
+                         (partialtool-item-id prev)
                          (if (fx> (len nm0) 0) (cat (partialtool-name prev) nm0) (partialtool-name prev))
                          (cat (partialtool-args prev) ag0)))))
             (merge-openai-tcs arr (fx+ i 1) n (put pm idx pt)))))))
 
-  ;; Process one OpenAI Chat Completions SSE JSON payload (detects errors, finish_reason, usage).
+  ;; Process one OpenAI Chat Completions SSE JSON payload (detects errors, finish_reason, usage, cached_tokens).
   (def- (handle-openai-sse v !e) ((obj (map str v)) (st SseAcc)
                                   (on-delta (fn (StreamDelta) bool !e)))
       -> SseAcc !e
@@ -1740,13 +1930,19 @@
       (if (mapp err-obj)
         (sse-set-err st (classify-stream-err (jstr err-obj "type" "error") (jstr err-obj "message" "OpenAI error")))
         (let* ((us (get obj "usage"))
-               (it (if (mapp us) (jint us "prompt_tokens" (sseacc-in-tokens st)) (sseacc-in-tokens st)))
+               (ptd (if (mapp us) (jget us "prompt_tokens_details") (jnode nil)))
+               (cr (if (mapp ptd) (jint ptd "cached_tokens" (sseacc-cache-read-tokens st))
+                     (sseacc-cache-read-tokens st)))
+               (raw-it (if (mapp us) (jint us "prompt_tokens" -1) -1))
+               ;; OpenAI prompt_tokens includes cached_tokens; normalize to uncached input tokens.
+               (it (if (fx>= raw-it 0) (if (fx> raw-it cr) (fx- raw-it cr) 0) (sseacc-in-tokens st)))
                (ot (if (mapp us) (jint us "completion_tokens" (sseacc-out-tokens st)) (sseacc-out-tokens st)))
+               (cw (sseacc-cache-write-tokens st))
                (ch (get obj "choices")))
           (if (and (mapp us) (or (fx> it 0) (fx> ot 0))) (on-delta (DeltaUsage it ot)) t)
+          (if (and (mapp ptd) (fx> cr 0)) (on-delta (DeltaCacheUsage cr cw)) t)
           (if (or (not (vecp ch)) (fx= (len ch) 0))
-            (make-sseacc (sseacc-text st) (sseacc-thinking st) (sseacc-partials st)
-              (sseacc-tool-calls st) it ot (sseacc-stop-reason st) (sseacc-done st) (sseacc-terminal st) (sseacc-err st))
+            (sse-with-usage st it ot cr cw (sseacc-stop-reason st) (sseacc-done st) (sseacc-terminal st))
             (let ((c0 (at ch 0)))
               (if (not (mapp c0))
                 st
@@ -1763,7 +1959,154 @@
                   (if (fx> (len tk) 0) (on-delta (DeltaThinking tk)) t)
                   (if (fx> (len tx) 0) (on-delta (DeltaText tx)) t)
                   (make-sseacc (cat (sseacc-text st) tx) (cat (sseacc-thinking st) tk) pm2
-                    (sseacc-tool-calls st) it ot fr (sseacc-done st) term (sseacc-err st))))))))))
+                    (sseacc-tool-calls st) (sseacc-reasoning-items st) it ot cr cw
+                    (sseacc-gem-cand-tokens st) (sseacc-gem-thought-tokens st)
+                    fr (sseacc-done st) term (sseacc-err st))))))))))
+
+  ;; Scan partial tool map keys to match an OpenAI Responses item_id or call_id when output_index is omitted.
+  (def- find-partial-by-ids ((ks (list i64)) (pm (map i64 PartialTool)) (iid str) (cid str)) -> i64
+    (if (null ks)
+      -1
+      (let* ((k (car ks))
+             (pt (get pm k)))
+        (if (and (not (null pt))
+                 (or (and (fx> (len iid) 0)
+                          (or (equal (partialtool-item-id pt) iid) (equal (partialtool-id pt) iid)))
+                     (and (fx> (len cid) 0) (equal (partialtool-id pt) cid))))
+          k
+          (find-partial-by-ids (cdr ks) pm iid cid)))))
+
+  ;; Resolve partial tool key in OpenAI Responses SSE from output_index, item_id, or call_id.
+  (def- (resolve-resp-partial-idx v) ((obj (map str v)) (pm (map i64 PartialTool))) -> i64
+    (let ((explicit-idx (jint obj "output_index" -1)))
+      (if (and (fx>= explicit-idx 0) (has pm explicit-idx))
+        explicit-idx
+        (let* ((iid (jstr obj "item_id" ""))
+               (cid (jstr obj "call_id" ""))
+               (by-id (find-partial-by-ids (map-keys pm) pm iid cid)))
+          (cond
+            ((fx>= by-id 0) by-id)
+            ((fx>= explicit-idx 0) explicit-idx)
+            (t 0))))))
+
+  ;; Map OpenAI Responses incomplete_details.reason onto canonical stopReason.
+  (def- (responses-incomplete-reason v) ((resp v) (obj (map str v))) -> str
+    (let* ((inc (if (mapp resp) (jget resp "incomplete_details") (jget obj "incomplete_details")))
+           (rsn (string-downcase (if (mapp inc) (jstr inc "reason" "") ""))))
+      (cond
+        ((equal rsn "max_output_tokens") "max_tokens")
+        ((equal rsn "content_filter") "content_filter")
+        ((fx> (len rsn) 0) rsn)
+        (t "max_tokens"))))
+
+  ;; Finalize an OpenAI Responses stream on response.completed or response.incomplete.
+  (def- (finish-responses-sse v !e) ((et str) (obj (map str v)) (st SseAcc)
+                                     (on-delta (fn (StreamDelta) bool !e))) -> SseAcc !e
+    (let* ((resp (jget obj "response"))
+           (us (if (mapp resp) (jget resp "usage") (jget obj "usage")))
+           (itd (if (mapp us) (jget us "input_tokens_details") (jnode nil)))
+           (cr (if (mapp itd) (jint itd "cached_tokens" (sseacc-cache-read-tokens st))
+                 (sseacc-cache-read-tokens st)))
+           (raw-it (if (mapp us) (jint us "input_tokens" -1) -1))
+           ;; OpenAI Responses input_tokens includes cached_tokens; normalize to uncached input tokens.
+           (it (if (fx>= raw-it 0) (if (fx> raw-it cr) (fx- raw-it cr) 0) (sseacc-in-tokens st)))
+           (ot (if (mapp us) (jint us "output_tokens" (sseacc-out-tokens st)) (sseacc-out-tokens st)))
+           (cw (sseacc-cache-write-tokens st))
+           (def-st (if (equal et "response.incomplete") "incomplete" "completed"))
+           (status (string-downcase (if (mapp resp) (jstr resp "status" def-st) (jstr obj "status" def-st))))
+           (st0 (sse-with-usage st it ot cr cw (sseacc-stop-reason st) nil nil)))
+      (if (and (mapp us) (or (fx> it 0) (fx> ot 0))) (on-delta (DeltaUsage it ot)) t)
+      (if (and (mapp itd) (fx> cr 0)) (on-delta (DeltaCacheUsage cr cw)) t)
+      (cond
+        ((equal status "failed")
+         (let* ((err-obj (if (mapp resp) (jget resp "error") (jget obj "error")))
+                (ek (if (mapp err-obj) (jstr err-obj "code" (jstr err-obj "type" "error")) "error"))
+                (em (if (mapp err-obj) (jstr err-obj "message" ek) "OpenAI Responses failed")))
+           (sse-set-err st0 (classify-stream-err ek em))))
+        ((equal status "incomplete")
+         (let ((ir (responses-incomplete-reason resp obj)))
+           (on-delta (DeltaDone ir))
+           (make-sseacc (sseacc-text st0) (sseacc-thinking st0) (map) nil (sseacc-reasoning-items st0)
+             it ot cr cw 0 0 ir t t nil)))
+        (t
+         ;; Only finalized function_call_arguments.done tool calls execute; drop any unfinalized partials.
+         (let ((sr (if (null (sseacc-tool-calls st0)) "end_turn" "tool_use")))
+           (on-delta (DeltaDone sr))
+           (make-sseacc (sseacc-text st0) (sseacc-thinking st0) (map) (sseacc-tool-calls st0)
+             (sseacc-reasoning-items st0) it ot cr cw 0 0 sr t t nil))))))
+
+  ;; Process one OpenAI Responses API (/v1/responses) SSE JSON payload.
+  (def- (handle-responses-sse v !e) ((obj (map str v)) (st SseAcc)
+                                     (on-delta (fn (StreamDelta) bool !e))) -> SseAcc !e
+    (let ((et (jstr obj "type" "")))
+      (cond
+        ((or (equal et "error") (equal et "response.failed"))
+         (let* ((resp (jget obj "response"))
+                (err-obj (if (mapp resp) (jget resp "error") (jget obj "error")))
+                (ek (if (mapp err-obj)
+                      (jstr err-obj "code" (jstr err-obj "type" "error"))
+                      (jstr obj "code" "error")))
+                (em (if (mapp err-obj)
+                      (jstr err-obj "message" ek)
+                      (jstr obj "message" "OpenAI Responses error"))))
+           (sse-set-err st (classify-stream-err ek em))))
+        ((or (equal et "response.output_text.delta") (equal et "response.refusal.delta"))
+         (let ((tx (jstr obj "delta" "")))
+           (if (fx> (len tx) 0) (on-delta (DeltaText tx)) t)
+           (sse-append-text st tx)))
+        ((or (equal et "response.reasoning_summary_text.delta")
+             (equal et "response.reasoning_text.delta"))
+         (let ((tk (jstr obj "delta" "")))
+           (if (fx> (len tk) 0) (on-delta (DeltaThinking tk)) t)
+           (sse-append-thinking st tk)))
+        ((equal et "response.output_item.added")
+         (let ((item (jget obj "item")))
+           (if (and (mapp item) (equal (jstr item "type" "") "function_call"))
+             (let* ((idx (jint obj "output_index" (len (sseacc-partials st))))
+                    (iid (jstr item "id" ""))
+                    (cid0 (jstr item "call_id" ""))
+                    (cid (cond
+                           ((fx> (len cid0) 0) cid0)
+                           ((fx> (len iid) 0) iid)
+                           (t (cat "call-" (str idx)))))
+                    (pt (make-partialtool cid iid (jstr item "name" "") (jstr item "arguments" ""))))
+               (sse-with-tools st (put (sseacc-partials st) idx pt) (sseacc-tool-calls st)))
+             st)))
+        ((equal et "response.function_call_arguments.delta")
+         (let* ((idx (resolve-resp-partial-idx obj (sseacc-partials st)))
+                (pt (get (sseacc-partials st) idx))
+                (dj (jstr obj "delta" "")))
+           (if (null pt)
+             st
+             (let ((pt2 (make-partialtool (partialtool-id pt) (partialtool-item-id pt)
+                          (partialtool-name pt) (cat (partialtool-args pt) dj))))
+               (sse-with-tools st (put (sseacc-partials st) idx pt2) (sseacc-tool-calls st))))))
+        ((equal et "response.function_call_arguments.done")
+         (let* ((idx (resolve-resp-partial-idx obj (sseacc-partials st)))
+                (pt (get (sseacc-partials st) idx)))
+           (if (null pt)
+             st
+             (let* ((done-ag (jstr obj "arguments" ""))
+                    (raw-ag (cond
+                              ((fx> (len done-ag) 0) done-ag)
+                              ((fx> (len (partialtool-args pt)) 0) (partialtool-args pt))
+                              (t "{}"))))
+               (match (tools/validate-json-object-str raw-ag)
+                 ((res/Err msg)
+                  (sse-set-err st (LlmParseErr (cat "invalid Responses tool JSON: " msg))))
+                 ((res/Ok clean-ag)
+                  (let ((tc (tools/make-toolcall (partialtool-id pt) (partialtool-name pt) clean-ag)))
+                    (on-delta (DeltaToolCall tc))
+                    (sse-with-tools st (del (sseacc-partials st) idx)
+                      (append (sseacc-tool-calls st) (list tc))))))))))
+        ((equal et "response.output_item.done")
+         (let ((item (jget obj "item")))
+           (if (and (mapp item) (equal (jstr item "type" "") "reasoning"))
+             (sse-append-reasoning-item st (js/json-stringify item))
+             st)))
+        ((or (equal et "response.completed") (equal et "response.incomplete"))
+         (finish-responses-sse et obj st on-delta))
+        (t st))))
 
   ;; Walk Gemini candidate content parts emitting text, thinking, and uniquely-ID'd functionCalls.
   (def- (handle-gemini-parts v !e) ((parts (vec v)) (i i64) (n i64) (st SseAcc)
@@ -1781,14 +2124,10 @@
                    (cond
                      ((and is-th (fx> (len tx) 0))
                       (on-delta (DeltaThinking tx))
-                      (make-sseacc (sseacc-text st) (cat (sseacc-thinking st) tx) (sseacc-partials st)
-                        (sseacc-tool-calls st) (sseacc-in-tokens st) (sseacc-out-tokens st)
-                        (sseacc-stop-reason st) (sseacc-done st) (sseacc-terminal st) (sseacc-err st)))
+                      (sse-append-thinking st tx))
                      ((fx> (len tx) 0)
                       (on-delta (DeltaText tx))
-                      (make-sseacc (cat (sseacc-text st) tx) (sseacc-thinking st) (sseacc-partials st)
-                        (sseacc-tool-calls st) (sseacc-in-tokens st) (sseacc-out-tokens st)
-                        (sseacc-stop-reason st) (sseacc-done st) (sseacc-terminal st) (sseacc-err st)))
+                      (sse-append-text st tx))
                      (t st)))
                  (st2
                    (if (mapp fc)
@@ -1797,14 +2136,12 @@
                             (cid (cat "gem-tc-" (str (fx+ (len (sseacc-tool-calls st1)) 1))))
                             (tc (tools/make-toolcall cid nm ag)))
                        (on-delta (DeltaToolCall tc))
-                       (make-sseacc (sseacc-text st1) (sseacc-thinking st1) (sseacc-partials st1)
-                         (append (sseacc-tool-calls st1) (list tc)) (sseacc-in-tokens st1)
-                         (sseacc-out-tokens st1) (sseacc-stop-reason st1) (sseacc-done st1)
-                         (sseacc-terminal st1) (sseacc-err st1)))
+                       (sse-with-tools st1 (sseacc-partials st1)
+                         (append (sseacc-tool-calls st1) (list tc))))
                      st1)))
             (handle-gemini-parts parts (fx+ i 1) n st2 on-delta))))))
 
-  ;; Process one Google Gemini SSE JSON payload (detects error objects and finishReason).
+  ;; Process one Google Gemini SSE JSON payload (detects error objects, finishReason, cachedContentTokenCount).
   (def- (handle-gemini-sse v !e) ((obj (map str v)) (st SseAcc)
                                   (on-delta (fn (StreamDelta) bool !e)))
       -> SseAcc !e
@@ -1812,11 +2149,21 @@
       (if (mapp err-obj)
         (sse-set-err st (classify-stream-err (jstr err-obj "status" "error") (jstr err-obj "message" "Gemini error")))
         (let* ((um (get obj "usageMetadata"))
-               (it (if (mapp um) (jint um "promptTokenCount" (sseacc-in-tokens st)) (sseacc-in-tokens st)))
-               (ot (if (mapp um) (jint um "candidatesTokenCount" (sseacc-out-tokens st)) (sseacc-out-tokens st)))
-               (st0 (make-sseacc (sseacc-text st) (sseacc-thinking st) (sseacc-partials st)
-                      (sseacc-tool-calls st) it ot (sseacc-stop-reason st) (sseacc-done st)
-                      (sseacc-terminal st) (sseacc-err st)))
+               (cr (if (mapp um) (jint um "cachedContentTokenCount" (sseacc-cache-read-tokens st))
+                     (sseacc-cache-read-tokens st)))
+               (raw-it (if (mapp um) (jint um "promptTokenCount" -1) -1))
+               ;; Gemini promptTokenCount includes cachedContentTokenCount; normalize to uncached input tokens.
+               (it (if (fx>= raw-it 0) (if (fx> raw-it cr) (fx- raw-it cr) 0) (sseacc-in-tokens st)))
+               (cand-ot (if (mapp um) (jint um "candidatesTokenCount" -1) -1))
+               (th-ot (if (mapp um) (jint um "thoughtsTokenCount" -1) -1))
+               (new-cand (if (fx>= cand-ot 0) cand-ot (sseacc-gem-cand-tokens st)))
+               (new-th (if (fx>= th-ot 0) th-ot (sseacc-gem-thought-tokens st)))
+               (ot (if (or (fx>= cand-ot 0) (fx>= th-ot 0))
+                     (fx+ new-cand new-th)
+                     (sseacc-out-tokens st)))
+               (cw (sseacc-cache-write-tokens st))
+               (_dc (if (and (mapp um) (fx> cr 0)) (on-delta (DeltaCacheUsage cr cw)) t))
+               (st0 (sse-with-gemini-usage st it new-cand new-th ot cr cw))
                (cands (get obj "candidates")))
           (if (or (not (vecp cands)) (fx= (len cands) 0))
             st0
@@ -1831,9 +2178,9 @@
                        (st1 (if (vecp parts)
                               (handle-gemini-parts parts 0 (len parts) st0 on-delta)
                               st0)))
-                  (make-sseacc (sseacc-text st1) (sseacc-thinking st1) (sseacc-partials st1)
-                    (sseacc-tool-calls st1) (sseacc-in-tokens st1) (sseacc-out-tokens st1)
-                    fr (sseacc-done st1) term (sseacc-err st1))))))))))
+                  (sse-with-usage st1 (sseacc-in-tokens st1) (sseacc-out-tokens st1)
+                    (sseacc-cache-read-tokens st1) (sseacc-cache-write-tokens st1)
+                    fr (sseacc-done st1) term)))))))))
 
   ;; Strip trailing '\r' from an SSE line.
   (def- strip-cr ((s str)) -> str
@@ -1846,7 +2193,8 @@
   (def- (handle-sse-line !e) ((dialect str) (line-raw str) (st SseAcc)
                               (on-delta (fn (StreamDelta) bool !e))) -> SseAcc !e
     (let ((ln (strip-cr line-raw)))
-      (if (or (not (null (sseacc-err st)))
+      (if (or (sseacc-done st)
+              (not (null (sseacc-err st)))
               (not (and (fx>= (len ln) 5) (string-eq-at ln 0 "data:"))))
         st
         (let* ((payload0 (sub ln 5 (len ln)))
@@ -1867,12 +2215,18 @@
                     ((res/Ok flushed)
                      (on-delta (DeltaDone fr))
                      (make-sseacc (sseacc-text st) (sseacc-thinking st) (map)
-                       (append (sseacc-tool-calls st) flushed) (sseacc-in-tokens st) (sseacc-out-tokens st)
+                       (append (sseacc-tool-calls st) flushed) (sseacc-reasoning-items st)
+                       (sseacc-in-tokens st) (sseacc-out-tokens st)
+                       (sseacc-cache-read-tokens st) (sseacc-cache-write-tokens st)
+                       (sseacc-gem-cand-tokens st) (sseacc-gem-thought-tokens st)
                        fr t t (sseacc-err st)))))
                  (t
                   (on-delta (DeltaDone fr))
                   (make-sseacc (sseacc-text st) (sseacc-thinking st) (map)
-                    (sseacc-tool-calls st) (sseacc-in-tokens st) (sseacc-out-tokens st)
+                    (sseacc-tool-calls st) (sseacc-reasoning-items st)
+                    (sseacc-in-tokens st) (sseacc-out-tokens st)
+                    (sseacc-cache-read-tokens st) (sseacc-cache-write-tokens st)
+                    (sseacc-gem-cand-tokens st) (sseacc-gem-thought-tokens st)
                     fr t t (sseacc-err st))))))
             (t
              (let ((pr (js/json-parse payload)))
@@ -1881,6 +2235,7 @@
                   (sse-set-err st (LlmParseErr "malformed JSON in SSE data frame")))
                  ((equal dialect "anthropic") (handle-anthropic-sse (cdr pr) st on-delta))
                  ((equal dialect "google") (handle-gemini-sse (cdr pr) st on-delta))
+                 ((equal dialect "openai-responses") (handle-responses-sse (cdr pr) st on-delta))
                  (t (handle-openai-sse (cdr pr) st on-delta))))))))))
 
   ;; Drain all newline-delimited SSE lines from line-buf, returning (remaining-buf . next-state).
@@ -1913,6 +2268,7 @@
   (def- tool-batch-stop-ok-p ((dialect str) (fr str)) -> bool
     (cond
       ((equal dialect "anthropic") (equal fr "tool_use"))
+      ((equal dialect "openai-responses") (equal fr "tool_use"))
       ((equal dialect "google") (equal fr "STOP"))
       (t (or (equal fr "tool_calls") (equal fr "function_call")))))
 
@@ -1942,11 +2298,17 @@
            ((res/Err e) (res/Err (cons conn (wrap-stream-err fin0 e))))
            ((res/Ok flushed)
             (res/Ok (cons conn (make-sseacc (sseacc-text fin0) (sseacc-thinking fin0) (map)
-                                 (append (sseacc-tool-calls fin0) flushed) (sseacc-in-tokens fin0)
-                                 (sseacc-out-tokens fin0) fr t t nil))))))
+                                 (append (sseacc-tool-calls fin0) flushed) (sseacc-reasoning-items fin0)
+                                 (sseacc-in-tokens fin0) (sseacc-out-tokens fin0)
+                                 (sseacc-cache-read-tokens fin0) (sseacc-cache-write-tokens fin0)
+                                 (sseacc-gem-cand-tokens fin0) (sseacc-gem-thought-tokens fin0)
+                                 fr t t nil))))))
         (t
          (res/Ok (cons conn (make-sseacc (sseacc-text fin0) (sseacc-thinking fin0) (map)
-                              (sseacc-tool-calls fin0) (sseacc-in-tokens fin0) (sseacc-out-tokens fin0)
+                              (sseacc-tool-calls fin0) (sseacc-reasoning-items fin0)
+                              (sseacc-in-tokens fin0) (sseacc-out-tokens fin0)
+                              (sseacc-cache-read-tokens fin0) (sseacc-cache-write-tokens fin0)
+                              (sseacc-gem-cand-tokens fin0) (sseacc-gem-thought-tokens fin0)
                               fr t t nil)))))))
 
   ;; Compute next per-read deadline = min(now + idle-ms, total-dl-ns).
@@ -2042,7 +2404,7 @@
                         (chunked (te-has-chunked-p te 0 (len te)))
                         (cl-raw (get-or hdrs "content-length" ""))
                         (cl (if (and (not chunked) (fx> (len cl-raw) 0))
-                              (parse-uint-loop cl-raw 0 (len cl-raw) 0)
+                              (lcost/parse-uint-loop cl-raw 0 (len cl-raw) 0)
                               -1)))
                    (if (and (not chunked) (fx> (len cl-raw) 0) (fx< cl 0))
                      (res/Err (cons conn (LlmParseErr "invalid Content-Length header")))
@@ -2055,61 +2417,155 @@
               ((ReadEof c2) (res/Err (cons c2 (LlmNetErr "EOF before HTTP response headers"))))
               ((ReadData c2 bytes) (read-http-head-abort c2 (cat buf bytes) dl-ns skips-left check-abort)))))))))
 
-  ;; Stream one LLM completion turn over native DNS+TCP/TLS with idle timeout, generous total ceiling,
-  ;; cooperative abort, and guaranteed latest-StreamConn close on every exit path.
-  (def (stream-llm-completion !e1 !e2) ((cfg LlmConfig) (history (list ChatMsg)) (specs (list tools/ToolSpec))
-                                        (on-delta (fn (StreamDelta) bool !e1))
-                                        (check-abort (fn () bool !e2)))
+  ;; Stream one LLM completion turn honoring LlmExtOpts over native DNS+TCP/TLS with cooperative abort
+  ;; and guaranteed latest-StreamConn close on every exit path.
+  (def (stream-llm-completion-ex !e1 !e2) ((cfg LlmConfig) (history (list ChatMsg)) (specs (list tools/ToolSpec))
+                                           (on-delta (fn (StreamDelta) bool !e1))
+                                           (check-abort (fn () bool !e2))
+                                           (opts LlmExtOpts))
       -> (res/Result SseAcc LlmError) (!io !fs-ro !actors !try !e1 !e2)
-    (let* ((dialect (provider-dialect (llmconfig-provider cfg)))
-           (url (resolve-endpoint-url (llmconfig-provider cfg) (llmconfig-model cfg) (llmconfig-api-base cfg)))
+    (let* ((dialect (effective-dialect (llmconfig-provider cfg) opts))
+           (url (resolve-endpoint-url-ex (llmconfig-provider cfg) (llmconfig-model cfg)
+                  (llmconfig-api-base cfg) opts))
            (idle-ms (if (fx<= (llmconfig-timeout-ms cfg) 0) 60000 (llmconfig-timeout-ms cfg)))
            (total-ms (let ((t10 (fx* idle-ms 10))) (if (fx> t10 600000) t10 600000)))
            (now-ns (sys-time-ns))
            (head-dl-ns (fx+ now-ns (fx* idle-ms 1000000)))
            (total-dl-ns (fx+ now-ns (fx* total-ms 1000000)))
-           (req-pr (build-provider-request cfg history specs)))
+           (req-pr (build-provider-request-ex cfg history specs opts)))
       (match (try-check-abort check-abort)
         ((res/Err emsg) (res/Err (LlmNetErr (cat "abort check fault: " emsg))))
         ((res/Ok ab)
          (if ab
            (res/Err (LlmAborted "" ""))
            (match (parse-url url)
-          ((res/Err msg) (res/Err (LlmNetErr msg)))
-          ((res/Ok u)
-           (match (format-http-post (at u 1) (at u 2) (at u 0) (at u 3) (car req-pr) (cdr req-pr))
-             ((res/Err e) (res/Err e))
-             ((res/Ok wire)
-              (match (conn-open-abort (at u 0) (at u 1) (at u 2) head-dl-ns check-abort)
+             ((res/Err msg) (res/Err (LlmNetErr msg)))
+             ((res/Ok u)
+              (match (format-http-post (at u 1) (at u 2) (at u 0) (at u 3) (car req-pr) (cdr req-pr))
                 ((res/Err e) (res/Err e))
-                ((res/Ok c0)
-                 (match (conn-write-all-abort c0 wire head-dl-ns check-abort)
-                   ((res/Err ce) (conn-close (car ce)) (res/Err (cdr ce)))
-                   ((res/Ok c1)
-                    (match (read-http-head-abort c1 "" head-dl-ns 4 check-abort)
+                ((res/Ok wire)
+                 (match (conn-open-abort (at u 0) (at u 1) (at u 2) head-dl-ns check-abort)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok c0)
+                    (match (conn-write-all-abort c0 wire head-dl-ns check-abort)
                       ((res/Err ce) (conn-close (car ce)) (res/Err (cdr ce)))
-                      ((res/Ok hd)
-                       (let ((c2 (at hd 0)) (st-code (at hd 1)) (chkd (at hd 3))
-                             (cl (at hd 4)) (pref (at hd 5)))
-                         (cond
-                           ((or (fx= st-code 429) (fx= st-code 529))
-                            (let ((eb-res (read-http-body-all c2 chkd cl pref "" 8192
-                                            (fx+ (sys-time-ns) 2000000000))))
-                              (match eb-res
-                                ((res/Ok pr) (conn-close (car pr)) (res/Err (LlmRateLimited st-code (cdr pr))))
-                                ((res/Err ce) (conn-close (car ce)) (res/Err (LlmRateLimited st-code ""))))))
-                           ((or (fx< st-code 200) (fx>= st-code 300))
-                            (let ((eb-res (read-http-body-all c2 chkd cl pref "" 8192
-                                            (fx+ (sys-time-ns) 2000000000))))
-                              (match eb-res
-                                ((res/Ok pr) (conn-close (car pr)) (res/Err (LlmHttpErr st-code (cdr pr))))
-                                ((res/Err ce) (conn-close (car ce)) (res/Err (LlmHttpErr st-code ""))))))
-                           (t
-                            (let ((init (make-sseacc "" "" (map) nil 0 0 "" nil nil nil)))
-                              (match (stream-sse-loop c2 dialect chkd cl pref "" (len pref) init
-                                       idle-ms total-dl-ns on-delta check-abort)
-                                ((res/Err ce) (conn-close (car ce)) (res/Err (cdr ce)))
-                                ((res/Ok pr) (conn-close (car pr)) (res/Ok (cdr pr)))))))))))))))))))))))
+                      ((res/Ok c1)
+                       (match (read-http-head-abort c1 "" head-dl-ns 4 check-abort)
+                         ((res/Err ce) (conn-close (car ce)) (res/Err (cdr ce)))
+                         ((res/Ok hd)
+                          (let ((c2 (at hd 0)) (st-code (at hd 1)) (chkd (at hd 3))
+                                (cl (at hd 4)) (pref (at hd 5)))
+                            (cond
+                              ((or (fx= st-code 429) (fx= st-code 529))
+                               (let ((eb-res (read-http-body-all c2 chkd cl pref "" 8192
+                                               (fx+ (sys-time-ns) 2000000000))))
+                                 (match eb-res
+                                   ((res/Ok pr) (conn-close (car pr)) (res/Err (LlmRateLimited st-code (cdr pr))))
+                                   ((res/Err ce) (conn-close (car ce)) (res/Err (LlmRateLimited st-code ""))))))
+                              ((or (fx< st-code 200) (fx>= st-code 300))
+                               (let ((eb-res (read-http-body-all c2 chkd cl pref "" 8192
+                                               (fx+ (sys-time-ns) 2000000000))))
+                                 (match eb-res
+                                   ((res/Ok pr) (conn-close (car pr)) (res/Err (LlmHttpErr st-code (cdr pr))))
+                                   ((res/Err ce) (conn-close (car ce)) (res/Err (LlmHttpErr st-code ""))))))
+                              (t
+                               (match (stream-sse-loop c2 dialect chkd cl pref "" (len pref) (sse-init)
+                                        idle-ms total-dl-ns on-delta check-abort)
+                                 ((res/Err ce) (conn-close (car ce)) (res/Err (cdr ce)))
+                                 ((res/Ok pr) (conn-close (car pr)) (res/Ok (cdr pr))))))))))))))))))))))
+
+  ;; Stream one LLM completion turn over native DNS+TCP/TLS using default LlmExtOpts.
+  (def (stream-llm-completion !e1 !e2) ((cfg LlmConfig) (history (list ChatMsg)) (specs (list tools/ToolSpec))
+                                        (on-delta (fn (StreamDelta) bool !e1))
+                                        (check-abort (fn () bool !e2)))
+      -> (res/Result SseAcc LlmError) (!io !fs-ro !actors !try !e1 !e2)
+    (stream-llm-completion-ex cfg history specs on-delta check-abort (default-llm-ext-opts)))
+
+  ;; === Exact Integer Micro-USD Cost Accounting & Session Cost Ledger ===
+
+  ;; Return built-in (in-cents-per-mtok . out-cents-per-mtok) pricing for provider/model.
+  (def model-cost-rates ((provider str) (model str)) -> (pair i64 i64)
+    (lcost/model-cost-rates provider model))
+
+  ;; Clamp integer x into [0, hi] to prevent signed 64-bit overflow in exact cost math.
+  (def- clamp-i64 ((x i64) (hi i64)) -> i64
+    (lcost/clamp-i64 x hi))
+
+  ;; Clamp negative integer inputs to 0.
+  (def- nonneg-i64 ((x i64)) -> i64 (if (fx> x 0) x 0))
+
+  ;; Compute exact micro-USD from micro-USD/MTok rates (cache_read = 0.1x, cache_write = 1.25x).
+  (def- compute-cost-from-micro ((in-micro i64) (out-micro i64)
+                                 (in-tok i64) (out-tok i64)
+                                 (cache-read i64) (cache-write i64)) -> i64
+    (at (lcost/compute-cost-breakdown-micro in-micro out-micro in-tok out-tok cache-read cache-write) 4))
+
+  ;; Estimate per-component micro-USD breakdown #(in out cache-read cache-write total) honoring provider/model rates.
+  (def estimate-turn-cost-breakdown ((provider str) (model str) (opts LlmExtOpts)
+                                     (in-tok i64) (out-tok i64)
+                                     (cache-read i64) (cache-write i64))
+      -> (tuple i64 i64 i64 i64 i64)
+    (let* ((rates (lcost/model-cost-rates provider model))
+           (cf (lcost/cache-read-factor20 provider model))
+           (ci (llmextopts-cost-in-per-mtok-micro opts))
+           (co (llmextopts-cost-out-per-mtok-micro opts))
+           (in-micro (if (fx> ci 0) ci (fx* (car rates) 10000)))
+           (out-micro (if (fx> co 0) co (fx* (cdr rates) 10000))))
+      (lcost/compute-cost-breakdown-micro-ex in-micro out-micro cf in-tok out-tok cache-read cache-write)))
+
+  ;; Estimate exact integer micro-USD cost for a turn using built-in provider/model pricing.
+  (def estimate-turn-cost-micro-usd ((provider str) (model str) (in-tok i64) (out-tok i64)
+                                     (cache-read i64) (cache-write i64)) -> i64
+    (at (estimate-turn-cost-breakdown provider model (default-llm-ext-opts)
+          in-tok out-tok cache-read cache-write) 4))
+
+  ;; Estimate exact integer micro-USD cost honoring custom micro-USD/MTok overrides in LlmExtOpts.
+  (def estimate-turn-cost-with-opts ((provider str) (model str) (opts LlmExtOpts)
+                                     (in-tok i64) (out-tok i64)
+                                     (cache-read i64) (cache-write i64)) -> i64
+    (at (estimate-turn-cost-breakdown provider model opts in-tok out-tok cache-read cache-write) 4))
+
+  ;; Create a new empty CostLedger with an optional micro-USD budget ceiling (<= 0 means uncapped).
+  (def cost-ledger-new ((budget-micro-usd i64)) -> CostLedger
+    (make-costledger 0 0 0 0 0 0 (if (fx> budget-micro-usd 0) budget-micro-usd 0)))
+
+  ;; Create a new uncapped empty CostLedger.
+  (def cost-ledger-empty () -> CostLedger
+    (make-costledger 0 0 0 0 0 0 0))
+
+  ;; Record TurnCostStats and exact API round-trip count into an immutable CostLedger (with saturating bounds).
+  (def cost-ledger-record-turns ((lg CostLedger) (st TurnCostStats) (api-turns i64)) -> CostLedger
+    (let ((dt (if (fx> api-turns 0) api-turns 1)))
+      (make-costledger
+        (fx+ (costledger-turns lg) dt)
+        (fx+ (costledger-in-tokens lg) (clamp-i64 (turncoststats-in-tokens st) 1000000000))
+        (fx+ (costledger-out-tokens lg) (clamp-i64 (turncoststats-out-tokens st) 1000000000))
+        (fx+ (costledger-cache-read lg) (clamp-i64 (turncoststats-cache-read st) 1000000000))
+        (fx+ (costledger-cache-write lg) (clamp-i64 (turncoststats-cache-write st) 1000000000))
+        (fx+ (costledger-total-cost-micro-usd lg)
+          (clamp-i64 (turncoststats-cost-micro-usd st) 1000000000000))
+        (costledger-budget-micro-usd lg))))
+
+  ;; Record one TurnCostStats entry (1 API turn) into an immutable CostLedger.
+  (def cost-ledger-record ((lg CostLedger) (st TurnCostStats)) -> CostLedger
+    (cost-ledger-record-turns lg st 1))
+
+  ;; True when a CostLedger has a positive budget ceiling and spend has reached or exceeded it.
+  (def cost-ledger-over-budget-p ((lg CostLedger)) -> bool
+    (let ((b (costledger-budget-micro-usd lg)))
+      (and (fx> b 0) (fx>= (costledger-total-cost-micro-usd lg) b))))
+
+  ;; Left-pad decimal string with '0' to width w for exact 6-decimal micro-USD formatting.
+  (def- pad6-zeros ((s str)) -> str
+    (let ((n (len s)))
+      (if (fx>= n 6) s (pad6-zeros (cat "0" s)))))
+
+  ;; Format integer micro-USD as exact "$D.MMMMMM" ASCII string.
+  (def format-micro-usd ((micro i64)) -> str
+    (let* ((v (nonneg-i64 micro))
+           (whole (fx/ v 1000000))
+           (frac (fxmod v 1000000)))
+      (cat "$" (str whole) "." (pad6-zeros (str frac)))))
 
   ;; ================================================================
   ;; Safe Turn-Boundary Compaction & Credential-Isolated Failover Loop
@@ -2129,12 +2585,12 @@
       (t (cons ms extra))))
 
   ;; Compact conversation history above 40 messages on a safe turn boundary
-  ;; (preserving opening goal, summary notice, and complete recent call/result exchanges).
+  ;; (preserving opening goal without stale entry-id, summary notice, and exact tagged recent tail).
   (def compact-history ((ms (list ChatMsg))) -> (list ChatMsg)
     (let ((n (len ms)))
       (if (fx<= n 40)
         ms
-        (let* ((first-msg (car ms))
+        (let* ((first-msg (chatmsg-with-entry-id (car ms) ""))
                (raw-drop (fx- n 17))
                (raw-tail (drop-msgs (cdr ms) raw-drop))
                (aligned (skip-orphan-tools raw-tail 0))
@@ -2145,21 +2601,48 @@
                           "" "" nil)))
           (cons first-msg (cons summary tail))))))
 
-  ;; Execute a list of tool calls sequentially, returning (tool-ChatMsgs . tool-result-tuples).
-  (def- (run-tool-calls !e) ((tcs (list tools/ToolCall))
-                             (exec-tool (fn (tools/ToolCall) tools/ToolResult !e))
-                             (acc-m (list ChatMsg))
-                             (acc-r (list (tuple str str str bool))))
-      -> (pair (list ChatMsg) (list (tuple str str str bool))) !e
+  ;; Convert LLM ToolCalls into ToolBatchCall records preserving arrival order.
+  (def- toolcalls->batch ((tcs (list tools/ToolCall)) (acc (list tools/ToolBatchCall)))
+      -> (list tools/ToolBatchCall)
     (if (null tcs)
+      (reverse acc)
+      (let ((tc (car tcs)))
+        (toolcalls->batch (cdr tcs)
+          (cons (tools/make-toolbatchcall (tools/toolcall-id tc) (tools/toolcall-name tc)
+                  (tools/toolcall-args-json tc))
+            acc)))))
+
+  ;; Convert ToolBatchResult list into (tool-ChatMsgs . tool-result-tuples) preserving exact order.
+  (def- batch-results->msgs ((rs (list tools/ToolBatchResult)) (acc-m (list ChatMsg))
+                             (acc-r (list (tuple str str str bool))))
+      -> (pair (list ChatMsg) (list (tuple str str str bool)))
+    (if (null rs)
       (cons (reverse acc-m) (reverse acc-r))
-      (let* ((tc (car tcs))
-             (tr (exec-tool tc))
-             (ok (tools/toolresult-ok tr))
-             (body (if ok (tools/toolresult-output tr) (cat "ERROR: " (tools/toolresult-output tr))))
-             (msg (make-chatmsg "tool" body (tools/toolcall-id tc) (tools/toolcall-name tc) nil))
-             (rec (vec (tools/toolcall-id tc) (tools/toolcall-name tc) body (not ok))))
-        (run-tool-calls (cdr tcs) exec-tool (cons msg acc-m) (cons rec acc-r)))))
+      (let* ((r (car rs))
+             (ok (tools/toolbatchresult-ok r))
+             (cid (tools/toolbatchresult-call-id r))
+             (nm (tools/toolbatchresult-name r))
+             (body (if ok (tools/toolbatchresult-output r) (cat "ERROR: " (tools/toolbatchresult-output r))))
+             (msg (make-chatmsg "tool" body cid nm nil))
+             (rec (vec cid nm body (not ok))))
+        (batch-results->msgs (cdr rs) (cons msg acc-m) (cons rec acc-r)))))
+
+  ;; Execute a list of tool calls via parallel read-only wave batching (tools/execute-tool-batch),
+  ;; preserving exact arrival order and serializing all mutating/MCP tool calls.
+  (def- (run-tool-calls !e1 !e2) ((tcs (list tools/ToolCall))
+                                  (exec-tool (fn (tools/ToolCall) tools/ToolResult !e1))
+                                  (check-abort (fn () bool !e2)))
+      -> (pair (list ChatMsg) (list (tuple str str str bool))) (!io !actors !try !e1 !e2)
+    (let* ((bcalls (toolcalls->batch tcs nil))
+           (bres (tools/execute-tool-batch bcalls
+                   (lambda ((bc tools/ToolBatchCall))
+                     (let* ((tc (tools/make-toolcall (tools/toolbatchcall-call-id bc)
+                                  (tools/toolbatchcall-name bc) (tools/toolbatchcall-args-json bc)))
+                            (tr (exec-tool tc)))
+                       (tools/make-toolbatchresult (tools/toolcall-id tc) (tools/toolcall-name tc)
+                         (tools/toolresult-ok tr) (tools/toolresult-output tr))))
+                   check-abort)))
+      (batch-results->msgs bres nil nil)))
 
   ;; Append queued steering strings as user ChatMsgs between turns.
   (def- steers->msgs ((ss (list str)) (acc (list ChatMsg))) -> (list ChatMsg)
@@ -2167,15 +2650,26 @@
       (reverse acc)
       (steers->msgs (cdr ss) (cons (make-chatmsg "user" (car ss) "" "" nil) acc))))
 
+  ;; Adapt LlmExtOpts across provider failover so a cross-provider hop uses native dialect/rates.
+  (def- adapt-failover-opts ((old-cfg LlmConfig) (new-cfg LlmConfig) (opts LlmExtOpts)) -> LlmExtOpts
+    (if (equal (string-downcase (llmconfig-provider old-cfg))
+               (string-downcase (llmconfig-provider new-cfg)))
+      (if (equal (llmconfig-model old-cfg) (llmconfig-model new-cfg))
+        opts
+        (make-llmextopts (llmextopts-enable-cache opts) (llmextopts-api-dialect opts)
+          (llmextopts-reasoning-effort opts) 0 0))
+      (make-llmextopts (llmextopts-enable-cache opts) "" (llmextopts-reasoning-effort opts) 0 0)))
+
   ;; Stream one turn with up to 3 automatic AIMD provider failover hops (never after visible output).
-  (def- (stream-with-failover !e1 !e2 !e3) ((cfg LlmConfig) (history (list ChatMsg)) (specs (list tools/ToolSpec))
-                                            (hops-left i64)
-                                            (on-delta (fn (StreamDelta) bool !e1))
-                                            (check-abort (fn () bool !e2))
-                                            (on-failover (fn (str str str) (? LlmConfig) !e3)))
-      -> (res/Result (pair SseAcc LlmConfig) LlmError) (!io !fs-ro !actors !try !e1 !e2 !e3)
-    (match (stream-llm-completion cfg history specs on-delta check-abort)
-      ((res/Ok acc) (res/Ok (cons acc cfg)))
+  (def- (stream-with-failover-ex !e1 !e2 !e3) ((cfg LlmConfig) (history (list ChatMsg))
+                                               (specs (list tools/ToolSpec))
+                                               (hops-left i64) (opts LlmExtOpts)
+                                               (on-delta (fn (StreamDelta) bool !e1))
+                                               (check-abort (fn () bool !e2))
+                                               (on-failover (fn (str str str) (? LlmConfig) !e3)))
+      -> (res/Result (tuple SseAcc LlmConfig LlmExtOpts) LlmError) (!io !fs-ro !actors !try !e1 !e2 !e3)
+    (match (stream-llm-completion-ex cfg history specs on-delta check-abort opts)
+      ((res/Ok acc) (res/Ok (vec acc cfg opts)))
       ((res/Err e)
        (if (or (fx<= hops-left 0) (not (llm-error-retryable-p e)))
          (res/Err e)
@@ -2184,78 +2678,213 @@
                    (and (equal (llmconfig-provider cfg2) (llmconfig-provider cfg))
                         (equal (llmconfig-model cfg2) (llmconfig-model cfg))))
              (res/Err e)
-             (stream-with-failover cfg2 history specs (fx- hops-left 1) on-delta check-abort on-failover)))))))
+             (stream-with-failover-ex cfg2 (strip-reasoning-items history) specs (fx- hops-left 1)
+               (adapt-failover-opts cfg cfg2 opts) on-delta check-abort on-failover)))))))
 
-  ;; Tail-recursive multi-turn agentic loop (stream -> tools -> steer -> compact -> next turn).
+  ;; Internal multi-turn accumulator tracking token totals, cache counts, and exact per-segment cost components.
+  (struct LoopAcc
+    (turn i64) (max-t i64) (tot-in i64) (tot-out i64) (tot-cr i64) (tot-cw i64)
+    (seg-prov str) (seg-mod str) (seg-opts LlmExtOpts)
+    (seg-in i64) (seg-out i64) (seg-cr i64) (seg-cw i64)
+    (prior-bd (tuple i64 i64 i64 i64 i64))
+    (last-txt str) (last-th str) (tr-acc (list (tuple str str str bool))))
+
+  ;; Add two 5-tuple micro-USD cost breakdowns component-wise.
+  (def- add-cost-bd ((a (tuple i64 i64 i64 i64 i64)) (b (tuple i64 i64 i64 i64 i64)))
+      -> (tuple i64 i64 i64 i64 i64)
+    (vec (fx+ (at a 0) (at b 0)) (fx+ (at a 1) (at b 1))
+      (fx+ (at a 2) (at b 2)) (fx+ (at a 3) (at b 3)) (fx+ (at a 4) (at b 4))))
+
+  ;; Compute exact breakdown for LoopAcc's active provider/model segment.
+  (def- loopacc-cur-seg-bd ((la LoopAcc)) -> (tuple i64 i64 i64 i64 i64)
+    (if (and (fx= (loopacc-seg-in la) 0) (fx= (loopacc-seg-out la) 0)
+             (fx= (loopacc-seg-cr la) 0) (fx= (loopacc-seg-cw la) 0))
+      (vec 0 0 0 0 0)
+      (estimate-turn-cost-breakdown (loopacc-seg-prov la) (loopacc-seg-mod la)
+        (loopacc-seg-opts la) (loopacc-seg-in la) (loopacc-seg-out la)
+        (loopacc-seg-cr la) (loopacc-seg-cw la))))
+
+  ;; Finalize accumulated LoopAcc counters into a segment-exact TurnCostStats record.
+  (def- loopacc-stats ((la LoopAcc)) -> TurnCostStats
+    (let ((tot-bd (add-cost-bd (loopacc-prior-bd la) (loopacc-cur-seg-bd la))))
+      (make-turncoststats-full (loopacc-tot-in la) (loopacc-tot-out la)
+        (loopacc-tot-cr la) (loopacc-tot-cw la)
+        (at tot-bd 0) (at tot-bd 1) (at tot-bd 2) (at tot-bd 3) (at tot-bd 4))))
+
+  ;; Advance LoopAcc after one completed SSE turn (preserving exact per-provider component costs across failover).
+  (def- loopacc-advance ((la LoopAcc) (acc SseAcc) (prov str) (mod str) (opts LlmExtOpts)
+                         (tr2 (list (tuple str str str bool)))) -> LoopAcc
+    (let* ((di (sseacc-in-tokens acc))
+           (do (sseacc-out-tokens acc))
+           (dcr (sseacc-cache-read-tokens acc))
+           (dcw (sseacc-cache-write-tokens acc))
+           (same-seg (and (equal prov (loopacc-seg-prov la)) (equal mod (loopacc-seg-mod la))))
+           (flushed (if same-seg
+                      (loopacc-prior-bd la)
+                      (add-cost-bd (loopacc-prior-bd la) (loopacc-cur-seg-bd la)))))
+      (make-loopacc
+        (fx+ (loopacc-turn la) 1)
+        (loopacc-max-t la)
+        (fx+ (loopacc-tot-in la) di)
+        (fx+ (loopacc-tot-out la) do)
+        (fx+ (loopacc-tot-cr la) dcr)
+        (fx+ (loopacc-tot-cw la) dcw)
+        prov mod opts
+        (if same-seg (fx+ (loopacc-seg-in la) di) di)
+        (if same-seg (fx+ (loopacc-seg-out la) do) do)
+        (if same-seg (fx+ (loopacc-seg-cr la) dcr) dcr)
+        (if same-seg (fx+ (loopacc-seg-cw la) dcw) dcw)
+        flushed
+        (sseacc-text acc)
+        (sseacc-thinking acc)
+        tr2)))
+
+  ;; Tail-recursive multi-turn agentic loop returning (AgentTurnOutcome . TurnCostStats).
   ;; Polls steering BOTH after tool batches AND before returning a text-only final reply.
-  (def- (agent-loop-step !e1 !e2 !e3 !e4 !e5) ((cfg LlmConfig) (history (list ChatMsg)) (specs (list tools/ToolSpec))
-                                               (turn i64) (max-t i64) (tot-in i64) (tot-out i64)
-                                               (last-txt str) (last-th str)
-                                               (tr-acc (list (tuple str str str bool)))
-                                               (on-delta (fn (StreamDelta) bool !e1))
-                                               (exec-tool (fn (tools/ToolCall) tools/ToolResult !e2))
-                                               (poll-steers (fn () (list str) !e3))
-                                               (check-abort (fn () bool !e4))
-                                               (on-failover (fn (str str str) (? LlmConfig) !e5)))
-      -> AgentTurnOutcome (!io !fs-ro !actors !try !e1 !e2 !e3 !e4 !e5)
-    (cond
-      ((check-abort)
-       (make-agentturnoutcome nil last-txt last-th tr-acc history tot-in tot-out turn
-         (llmconfig-provider cfg) (llmconfig-model cfg) "aborted" "aborted"))
-      ((fx>= turn max-t)
-       (make-agentturnoutcome nil "" "" tr-acc history tot-in tot-out turn
-         (llmconfig-provider cfg) (llmconfig-model cfg) "max_turns"
-         (cat "reached max_turns (" (str max-t) ") before final assistant response")))
-      (t
-       (let ((hist0 (compact-history history)))
-         (match (stream-with-failover cfg hist0 specs 3 on-delta check-abort on-failover)
-           ((res/Err e)
-            (match e
-              ((LlmAborted pt pth)
-               ;; Carry partial streamed text/thinking on abort and commit to history (never pending tools).
-               (let* ((ftxt (if (fx> (len pt) 0) pt last-txt))
-                      (fth (if (fx> (len pth) 0) pth last-th))
-                      (hist-ab (if (fx> (len pt) 0)
-                                 (append hist0 (list (make-chatmsg "assistant" pt "" "" nil)))
-                                 hist0)))
-                 (make-agentturnoutcome nil ftxt fth tr-acc hist-ab tot-in tot-out turn
-                   (llmconfig-provider cfg) (llmconfig-model cfg) "aborted" "aborted")))
-              ((LlmMidStreamErr msg pt pth)
-               (let ((hist-ms (if (fx> (len pt) 0)
-                                (append hist0 (list (make-chatmsg "assistant" pt "" "" nil)))
-                                hist0)))
-                 (make-agentturnoutcome nil pt pth tr-acc hist-ms tot-in tot-out turn
-                   (llmconfig-provider cfg) (llmconfig-model cfg) "error" msg)))
-              (_
-               (make-agentturnoutcome nil last-txt last-th tr-acc hist0 tot-in tot-out turn
-                 (llmconfig-provider cfg) (llmconfig-model cfg) "error" (llm-error-msg e)))))
-           ((res/Ok pr)
-            (let* ((acc (car pr))
-                   (cfg2 (cdr pr))
-                   (prov (llmconfig-provider cfg2))
-                   (mod (llmconfig-model cfg2))
-                   (in2 (fx+ tot-in (sseacc-in-tokens acc)))
-                   (out2 (fx+ tot-out (sseacc-out-tokens acc)))
-                   (tcs (sseacc-tool-calls acc))
-                   (a-msg (make-chatmsg "assistant" (sseacc-text acc) "" "" tcs))
-                   (hist1 (append hist0 (list a-msg))))
-              (if (null tcs)
-                (let ((steers (steers->msgs (poll-steers) nil)))
-                  (if (not (null steers))
-                    (agent-loop-step cfg2 (append hist1 steers) specs (fx+ turn 1) max-t in2 out2
-                      (sseacc-text acc) (sseacc-thinking acc) tr-acc
-                      on-delta exec-tool poll-steers check-abort on-failover)
-                    (make-agentturnoutcome t (sseacc-text acc) (sseacc-thinking acc) tr-acc
-                      hist1 in2 out2 (fx+ turn 1) prov mod
-                      (if (fx> (len (sseacc-stop-reason acc)) 0) (sseacc-stop-reason acc) "end_turn") "")))
-                (let* ((tr-pr (run-tool-calls tcs exec-tool nil nil))
-                       (tool-msgs (car tr-pr))
-                       (tr2 (append tr-acc (cdr tr-pr)))
-                       (steers (steers->msgs (poll-steers) nil))
-                       (hist2 (append hist1 (append tool-msgs steers))))
-                  (agent-loop-step cfg2 hist2 specs (fx+ turn 1) max-t in2 out2
-                    (sseacc-text acc) (sseacc-thinking acc) tr2
-                    on-delta exec-tool poll-steers check-abort on-failover))))))))))
+  (def- (agent-loop-step-ex !e1 !e2 !e3 !e4 !e5) ((cfg LlmConfig) (history (list ChatMsg))
+                                                  (specs (list tools/ToolSpec))
+                                                  (la LoopAcc) (opts LlmExtOpts)
+                                                  (on-delta (fn (StreamDelta) bool !e1))
+                                                  (exec-tool (fn (tools/ToolCall) tools/ToolResult !e2))
+                                                  (poll-steers (fn () (list str) !e3))
+                                                  (check-abort (fn () bool !e4))
+                                                  (on-failover (fn (str str str) (? LlmConfig) !e5)))
+      -> AgentTurnMetrics (!io !fs-ro !actors !try !e1 !e2 !e3 !e4 !e5)
+    (let ((turn (loopacc-turn la))
+          (max-t (loopacc-max-t la))
+          (tot-in (loopacc-tot-in la))
+          (tot-out (loopacc-tot-out la))
+          (last-txt (loopacc-last-txt la))
+          (last-th (loopacc-last-th la))
+          (tr-acc (loopacc-tr-acc la)))
+      (cond
+        ((check-abort)
+         (cons (make-agentturnoutcome nil last-txt last-th tr-acc history tot-in tot-out turn
+                 (llmconfig-provider cfg) (llmconfig-model cfg) "aborted" "aborted")
+           (loopacc-stats la)))
+        ((fx>= turn max-t)
+         (cons (make-agentturnoutcome nil "" "" tr-acc history tot-in tot-out turn
+                 (llmconfig-provider cfg) (llmconfig-model cfg) "max_turns"
+                 (cat "reached max_turns (" (str max-t) ") before final assistant response"))
+           (loopacc-stats la)))
+        (t
+         (let ((hist0 (compact-history history)))
+           (match (stream-with-failover-ex cfg hist0 specs 3 opts on-delta check-abort on-failover)
+             ((res/Err e)
+              (match e
+                ((LlmAborted pt pth)
+                 ;; Carry partial streamed text/thinking on abort and commit to history (never pending tools).
+                 (let* ((ftxt (if (fx> (len pt) 0) pt last-txt))
+                        (fth (if (fx> (len pth) 0) pth last-th))
+                        (hist-ab (if (fx> (len pt) 0)
+                                   (append hist0 (list (make-chatmsg "assistant" pt "" "" nil)))
+                                   hist0)))
+                   (cons (make-agentturnoutcome nil ftxt fth tr-acc hist-ab tot-in tot-out turn
+                           (llmconfig-provider cfg) (llmconfig-model cfg) "aborted" "aborted")
+                     (loopacc-stats la))))
+                ((LlmMidStreamErr msg pt pth)
+                 (let ((hist-ms (if (fx> (len pt) 0)
+                                  (append hist0 (list (make-chatmsg "assistant" pt "" "" nil)))
+                                  hist0)))
+                   (cons (make-agentturnoutcome nil pt pth tr-acc hist-ms tot-in tot-out turn
+                           (llmconfig-provider cfg) (llmconfig-model cfg) "error" msg)
+                     (loopacc-stats la))))
+                (_
+                 (cons (make-agentturnoutcome nil last-txt last-th tr-acc hist0 tot-in tot-out turn
+                         (llmconfig-provider cfg) (llmconfig-model cfg) "error" (llm-error-msg e))
+                   (loopacc-stats la)))))
+             ((res/Ok t3)
+              (let* ((acc (at t3 0))
+                     (cfg2 (at t3 1))
+                     (opts2 (at t3 2))
+                     (prov (llmconfig-provider cfg2))
+                     (mod (llmconfig-model cfg2))
+                     (tcs (sseacc-tool-calls acc))
+                     (a-msg (make-chatmsgcore "assistant" (sseacc-text acc) "" "" tcs ""
+                              (sseacc-reasoning-items acc)
+                              (cat (string-downcase prov) "/" (string-downcase mod))))
+                     (hist1 (append hist0 (list a-msg))))
+                (if (null tcs)
+                  (let* ((la1 (loopacc-advance la acc prov mod opts2 tr-acc))
+                         (steers (steers->msgs (poll-steers) nil)))
+                    (if (not (null steers))
+                      (agent-loop-step-ex cfg2 (append hist1 steers) specs la1 opts2
+                        on-delta exec-tool poll-steers check-abort on-failover)
+                      (cons (make-agentturnoutcome t (sseacc-text acc) (sseacc-thinking acc) tr-acc
+                              hist1 (loopacc-tot-in la1) (loopacc-tot-out la1) (loopacc-turn la1) prov mod
+                              (if (fx> (len (sseacc-stop-reason acc)) 0)
+                                (sseacc-stop-reason acc)
+                                "end_turn")
+                              "")
+                        (loopacc-stats la1))))
+                  (let* ((tr-pr (run-tool-calls tcs exec-tool check-abort))
+                         (tool-msgs (car tr-pr))
+                         (tr2 (append tr-acc (cdr tr-pr)))
+                         (la2 (loopacc-advance la acc prov mod opts2 tr2))
+                         (steers (steers->msgs (poll-steers) nil))
+                         (hist2 (append hist1 (append tool-msgs steers))))
+                    (agent-loop-step-ex cfg2 hist2 specs la2 opts2
+                      on-delta exec-tool poll-steers check-abort on-failover)))))))))))
+
+  ;; Stamp aid onto the final assistant message in history (if untagged) so entry IDs stay exact after compaction.
+  (def- stamp-last-assistant-id ((ms (list ChatMsg)) (aid str)) -> (list ChatMsg)
+    (if (or (null ms) (fx= (len aid) 0))
+      ms
+      (let* ((rev (reverse ms))
+             (last-m (car rev)))
+        (if (and (equal (chatmsg-role last-m) "assistant") (fx= (len (chatmsg-entry-id last-m)) 0))
+          (reverse (cons (chatmsg-with-entry-id last-m aid) (cdr rev)))
+          ms))))
+
+  ;; Run one complete user prompt stamping exact journal entry IDs (uid, aid) directly onto ChatMsgs
+  ;; so even automatic 40-message compaction preserves 100% exact firstKeptEntryId alignment.
+  (def (run-agent-loop-tagged !e1 !e2 !e3 !e4 !e5) ((cfg LlmConfig) (history (list ChatMsg)) (user-prompt str)
+                                                   (specs (list tools/ToolSpec))
+                                                   (on-delta (fn (StreamDelta) bool !e1))
+                                                   (exec-tool (fn (tools/ToolCall) tools/ToolResult !e2))
+                                                   (poll-steers (fn () (list str) !e3))
+                                                   (check-abort (fn () bool !e4))
+                                                   (on-failover (fn (str str str) (? LlmConfig) !e5))
+                                                   (opts LlmExtOpts) (uid str) (aid str))
+      -> AgentTurnMetrics (!io !fs-ro !actors !try !e1 !e2 !e3 !e4 !e5)
+    (let* ((mt (let ((m (llmconfig-max-turns cfg))) (cond ((fx<= m 0) 12) ((fx> m 64) 64) (t m))))
+           (hist1 (append history (list (make-chatmsg-ex "user" user-prompt "" "" nil uid nil))))
+           (la0 (make-loopacc 0 mt 0 0 0 0 (llmconfig-provider cfg) (llmconfig-model cfg)
+                  opts 0 0 0 0 (vec 0 0 0 0 0) "" "" nil))
+           (pr (agent-loop-step-ex cfg hist1 specs la0 opts on-delta exec-tool poll-steers check-abort on-failover))
+           (out (car pr)))
+      (cons (make-agentturnoutcome (agentturnoutcome-ok out) (agentturnoutcome-text out)
+              (agentturnoutcome-thinking out) (agentturnoutcome-tool-results out)
+              (stamp-last-assistant-id (agentturnoutcome-history out) aid)
+              (agentturnoutcome-in-tokens out) (agentturnoutcome-out-tokens out)
+              (agentturnoutcome-turns out) (agentturnoutcome-provider out) (agentturnoutcome-model out)
+              (agentturnoutcome-stop-reason out) (agentturnoutcome-err out))
+        (cdr pr))))
+
+  ;; Run one complete user prompt through the multi-turn loop returning (AgentTurnOutcome . TurnCostStats).
+  (def (run-agent-loop-ex !e1 !e2 !e3 !e4 !e5) ((cfg LlmConfig) (history (list ChatMsg)) (user-prompt str)
+                                                (specs (list tools/ToolSpec))
+                                                (on-delta (fn (StreamDelta) bool !e1))
+                                                (exec-tool (fn (tools/ToolCall) tools/ToolResult !e2))
+                                                (poll-steers (fn () (list str) !e3))
+                                                (check-abort (fn () bool !e4))
+                                                (on-failover (fn (str str str) (? LlmConfig) !e5))
+                                                (opts LlmExtOpts))
+      -> AgentTurnMetrics (!io !fs-ro !actors !try !e1 !e2 !e3 !e4 !e5)
+    (run-agent-loop-tagged cfg history user-prompt specs on-delta exec-tool
+      poll-steers check-abort on-failover opts "" ""))
+
+  ;; Alias of run-agent-loop-ex returning (AgentTurnOutcome . TurnCostStats) with LlmExtOpts.
+  (def (run-agent-turn-ex !e1 !e2 !e3 !e4 !e5) ((cfg LlmConfig) (history (list ChatMsg)) (user-prompt str)
+                                                (specs (list tools/ToolSpec))
+                                                (on-delta (fn (StreamDelta) bool !e1))
+                                                (exec-tool (fn (tools/ToolCall) tools/ToolResult !e2))
+                                                (poll-steers (fn () (list str) !e3))
+                                                (check-abort (fn () bool !e4))
+                                                (on-failover (fn (str str str) (? LlmConfig) !e5))
+                                                (opts LlmExtOpts))
+      -> AgentTurnMetrics (!io !fs-ro !actors !try !e1 !e2 !e3 !e4 !e5)
+    (run-agent-loop-ex cfg history user-prompt specs on-delta exec-tool poll-steers check-abort on-failover opts))
 
   ;; Run one complete user prompt through the multi-turn streaming agentic loop.
   (def (run-agent-loop !e1 !e2 !e3 !e4 !e5) ((cfg LlmConfig) (history (list ChatMsg)) (user-prompt str)
@@ -2266,6 +2895,83 @@
                                              (check-abort (fn () bool !e4))
                                              (on-failover (fn (str str str) (? LlmConfig) !e5)))
       -> AgentTurnOutcome (!io !fs-ro !actors !try !e1 !e2 !e3 !e4 !e5)
-    (let* ((mt (let ((m (llmconfig-max-turns cfg))) (cond ((fx<= m 0) 12) ((fx> m 64) 64) (t m))))
-           (hist1 (append history (list (make-chatmsg "user" user-prompt "" "" nil)))))
-      (agent-loop-step cfg hist1 specs 0 mt 0 0 "" "" nil on-delta exec-tool poll-steers check-abort on-failover))))
+    (car (run-agent-loop-ex cfg history user-prompt specs on-delta exec-tool
+           poll-steers check-abort on-failover (default-llm-ext-opts))))
+
+  ;; Alias of run-agent-loop returning AgentTurnOutcome with default LlmExtOpts.
+  (def (run-agent-turn !e1 !e2 !e3 !e4 !e5) ((cfg LlmConfig) (history (list ChatMsg)) (user-prompt str)
+                                             (specs (list tools/ToolSpec))
+                                             (on-delta (fn (StreamDelta) bool !e1))
+                                             (exec-tool (fn (tools/ToolCall) tools/ToolResult !e2))
+                                             (poll-steers (fn () (list str) !e3))
+                                             (check-abort (fn () bool !e4))
+                                             (on-failover (fn (str str str) (? LlmConfig) !e5)))
+      -> AgentTurnOutcome (!io !fs-ro !actors !try !e1 !e2 !e3 !e4 !e5)
+    (run-agent-loop cfg history user-prompt specs on-delta exec-tool poll-steers check-abort on-failover))
+
+  ;; ================================================================
+  ;; Hardened Dense Embeddings HTTP Client & Pure SIMD Vector Parser
+  ;; ================================================================
+
+  ;; Parse OpenAI (data[0].embedding), Ollama (embedding / embeddings[0]), or bare JSON float array
+  ;; into an L2-normalized f32-vec of validated dimension 1..8192.
+  (def parse-embedding-json ((body str)) -> (res/Result f32-vec str)
+    (lcost/parse-embedding-json body))
+
+  ;; True when host is a numeric local loopback IP literal (127.0.0.1 or ::1; rejects DNS names like localhost).
+  (def- loopback-host-p ((host str)) -> bool
+    (let ((h (string-downcase (trim-ows host))))
+      (or (equal h "127.0.0.1") (equal h "::1") (equal h "[::1]"))))
+
+  ;; True when an embeddings URL uses https:// or targets an explicit local loopback address.
+  (def embed-url-safe-p ((url str)) -> bool
+    (match (parse-url url)
+      ((res/Err _) nil)
+      ((res/Ok u) (or (at u 0) (loopback-host-p (at u 1))))))
+
+  ;; Fetch and L2-normalize a dense embedding vector over hardened abortable HTTP/1.1 + TLS 1.3
+  ;; requiring HTTPS for all non-loopback hosts and zero leaked SecretSlots on timeout/abort.
+  (def (fetch-embedding-vec !e) ((url str) (model str) (api-key str) (text str)
+                                 (timeout-ms i64) (check-abort (fn () bool !e)))
+      -> (res/Result f32-vec str) (!io !fs-ro !actors !try !e)
+    (match (try-check-abort check-abort)
+      ((res/Err emsg) (res/Err (cat "abort check fault: " emsg)))
+      ((res/Ok ab)
+       (if ab
+         (res/Err "aborted")
+         (match (parse-url url)
+           ((res/Err msg) (res/Err msg))
+           ((res/Ok u)
+            (let* ((is-tls (at u 0)) (host (at u 1)) (port (at u 2)) (path (at u 3)))
+              (if (and (not is-tls) (not (loopback-host-p host)))
+                (res/Err "embeddings URL requires https:// for non-loopback hosts")
+                (let* ((tmo (if (fx<= timeout-ms 0) 30000 timeout-ms))
+                       (dl-ns (fx+ (sys-time-ns) (fx* tmo 1000000)))
+                       (base-hdrs (list (cons "content-type" "application/json")
+                                    (cons "accept" "application/json")))
+                       (hdrs (if (fx> (len api-key) 0)
+                               (cons (cons "authorization" (cat "Bearer " api-key)) base-hdrs)
+                               base-hdrs))
+                       (body (cat "{\"model\":" (js/json-quote-str model)
+                               ",\"input\":" (js/json-quote-str text) "}")))
+                  (match (format-http-post host port is-tls path hdrs body)
+                    ((res/Err e) (res/Err (llm-error-msg e)))
+                    ((res/Ok req-bytes)
+                     (match (conn-open-abort is-tls host port dl-ns check-abort)
+                       ((res/Err e) (res/Err (llm-error-msg e)))
+                       ((res/Ok c0)
+                        (match (conn-write-all-abort c0 req-bytes dl-ns check-abort)
+                          ((res/Err ce) (conn-close (car ce)) (res/Err (llm-error-msg (cdr ce))))
+                          ((res/Ok c1)
+                           (match (read-http-head-abort c1 "" dl-ns 4 check-abort)
+                             ((res/Err ce) (conn-close (car ce)) (res/Err (llm-error-msg (cdr ce))))
+                             ((res/Ok hd)
+                              (let ((c2 (at hd 0)) (st (at hd 1)) (chkd (at hd 3))
+                                    (cl (at hd 4)) (pref (at hd 5)))
+                                (match (read-http-body-all-abort c2 chkd cl pref "" 8388608 dl-ns check-abort)
+                                  ((res/Err ce) (conn-close (car ce)) (res/Err (llm-error-msg (cdr ce))))
+                                  ((res/Ok pr)
+                                   (conn-close (car pr))
+                                   (if (or (fx< st 200) (fx>= st 300))
+                                     (res/Err (cat "HTTP " (str st) ": " (cdr pr)))
+                                     (parse-embedding-json (cdr pr))))))))))))))))))))))))

@@ -1,0 +1,989 @@
+;;; src/alien_harness/context.aln -- Project context discovery, .alien-harness.sexp config
+;;; loader, progressive-disclosure SKILL.md loader, XML catalog renderer, and system prompt composer.
+;;; Uses bounded FD-confined reads (fd-open + fd-pread + fd-close) with zero shell-outs.
+
+(module alien_harness.context
+  (export
+    ContextDoc make-contextdoc contextdoc-path contextdoc-content
+    ProjectConfig make-projectconfig projectconfig-provider projectconfig-model
+    projectconfig-api-dialect projectconfig-bash-policy projectconfig-write-policy
+    projectconfig-max-turns projectconfig-skills-dirs projectconfig-embed-url
+    projectconfig-embed-model projectconfig-prompt-cache
+    SkillMeta make-skillmeta skillmeta-name skillmeta-description skillmeta-location skillmeta-ws-rel
+    discover-project-docs discover-project-docs-fd
+    default-project-config parse-project-config-sexp load-project-config load-project-config-fd
+    parse-skill-frontmatter discover-skills discover-skills-fd load-skill-body load-skill-body-fd
+    find-skill render-skills-xml build-system-prompt)
+
+  (import result :as res)
+  (import path :as pth)
+  (import sh :as sh)
+
+  ;; ================================================================
+  ;; Data Types
+  ;; ================================================================
+
+  ;; Discovered project instruction document (e.g. AGENTS.md or CLAUDE.md).
+  (struct ContextDoc
+    (path str)
+    (content str))
+
+  ;; Typed configuration loaded from a workspace .alien-harness.sexp file.
+  (struct ProjectConfig
+    (provider str)
+    (model str)
+    (api-dialect str)
+    (bash-policy str)
+    (write-policy str)
+    (max-turns i64)
+    (skills-dirs (list str))
+    (embed-url str)
+    (embed-model str)
+    (prompt-cache bool))
+
+  ;; Metadata header for a discovered progressive-disclosure skill (SKILL.md).
+  ;; ws-rel is non-empty for workspace-confined skills so reloads never fall back to unconfined paths.
+  (struct SkillMeta
+    (name str)
+    (description str)
+    (location str)
+    (ws-rel str))
+
+  ;; ================================================================
+  ;; Bounded FD Helpers & UTF-8 / XML Sanitization
+  ;; ================================================================
+
+  ;; True when fd-fstat/fd-fstatat vector represents a regular file (S_IFREG = 32768).
+  (def- fdstat-reg-p ((st (or i64 (vec i64)))) -> bool
+    (and (vecp st) (fx= (fxand (at st 3) 61440) 32768)))
+
+  ;; True when fd-fstat/fd-fstatat vector represents a directory (S_IFDIR = 16384).
+  (def- fdstat-dir-p ((st (or i64 (vec i64)))) -> bool
+    (and (vecp st) (fx= (fxand (at st 3) 61440) 16384)))
+
+  ;; Safely close an fd >= 0, ignoring close errors.
+  (def- close-fd-quiet ((fd i64)) -> bool (!fs !try)
+    (if (fx< fd 0)
+      t
+      (let ((_ (xa-try (lambda () -> i64 (fd-close fd))))) t)))
+
+  ;; Safely inspect an open descriptor via fd-fstat, returning -22 on exception.
+  (def- safe-fstat ((fd i64)) -> (or i64 (vec i64)) (!fs-ro !try)
+    (match (res/from-try (xa-try (lambda () -> (or i64 (vec i64)) (fd-fstat fd))))
+      ((res/Ok v) v)
+      ((res/Err _) -22)))
+
+  ;; Safely inspect entry name inside dfd via fd-fstatat, returning -22 on exception.
+  (def- safe-fstatat ((dfd i64) (name str) (flags i64)) -> (or i64 (vec i64)) (!fs-ro !try)
+    (match (res/from-try (xa-try (lambda () -> (or i64 (vec i64)) (fd-fstatat dfd name flags))))
+      ((res/Ok v) v)
+      ((res/Err _) -22)))
+
+  ;; Safely open a directory or file via fd-openat, returning negative errno on failure.
+  (def- safe-openat ((dfd i64) (name str) (flags i64) (mode i64)) -> i64 (!fs !try)
+    (match (res/from-try (xa-try (lambda () -> i64 (fd-openat dfd name flags mode))))
+      ((res/Ok v) v)
+      ((res/Err _) -22)))
+
+  ;; Safely read directory entries via a fresh dirfd open so concurrent callers never share seek offsets.
+  (def- safe-fd-readdir ((dfd i64)) -> (list str) (!fs !fs-ro !try)
+    (let ((fresh (safe-openat dfd "." 576 0)))
+      (if (fx< fresh 0)
+        nil
+        (let* ((res0 (match (res/from-try (xa-try (lambda () -> (or i64 (list str)) (fd-readdir fresh))))
+                       ((res/Ok v) (if (numberp v) nil v))
+                       ((res/Err _) nil)))
+               (_cl (close-fd-quiet fresh)))
+          res0))))
+
+  ;; True when ASCII byte is safe printable or tab/LF/CR whitespace (excludes C0/DEL/ESC controls).
+  (def- safe-ascii-byte-p ((c i64)) -> bool
+    (or (and (fx>= c 32) (fx< c 127))
+        (fx= c 9)
+        (fx= c 10)
+        (fx= c 13)))
+
+  ;; True when bytes at src[i..i+2) form a valid non-C1 2-byte UTF-8 scalar (U+00A0..U+07FF).
+  (def- valid-utf8-2-p ((c i64) (c1 i64)) -> bool
+    (and (fx>= c 194) (fx<= c 223)
+         (fx= (fxand c1 192) 128)
+         (not (and (fx= c 194) (fx< c1 160)))))
+
+  ;; True when bytes form a valid non-overlong non-surrogate 3-byte UTF-8 scalar (U+0800..U+FFFF).
+  (def- valid-utf8-3-p ((c i64) (c1 i64) (c2 i64)) -> bool
+    (and (fx>= c 224) (fx<= c 239)
+         (fx= (fxand c1 192) 128)
+         (fx= (fxand c2 192) 128)
+         (not (and (fx= c 224) (fx< c1 160)))
+         (not (and (fx= c 237) (fx>= c1 160)))))
+
+  ;; True when bytes form a valid non-overlong 4-byte UTF-8 scalar (U+10000..U+10FFFF).
+  (def- valid-utf8-4-p ((c i64) (c1 i64) (c2 i64) (c3 i64)) -> bool
+    (and (fx>= c 240) (fx<= c 244)
+         (fx= (fxand c1 192) 128)
+         (fx= (fxand c2 192) 128)
+         (fx= (fxand c3 192) 128)
+         (not (and (fx= c 240) (fx< c1 144)))
+         (not (and (fx= c 244) (fx>= c1 144)))))
+
+  ;; Replace control bytes, overlongs, surrogates, C1 controls, and invalid UTF-8 sequences with '?'.
+  (def- sanitize-utf8-loop ((src str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((c (byte src i)))
+        (cond
+          ((fx< c 128)
+           (sanitize-utf8-loop src (fx+ i 1) n
+             (strbuf-push-byte! sb (if (safe-ascii-byte-p c) c 63))))
+          ((and (fx< (fx+ i 1) n) (valid-utf8-2-p c (byte src (fx+ i 1))))
+           (sanitize-utf8-loop src (fx+ i 2) n (strbuf-push-str! sb (sub src i (fx+ i 2)))))
+          ((and (fx< (fx+ i 2) n) (valid-utf8-3-p c (byte src (fx+ i 1)) (byte src (fx+ i 2))))
+           (sanitize-utf8-loop src (fx+ i 3) n (strbuf-push-str! sb (sub src i (fx+ i 3)))))
+          ((and (fx< (fx+ i 3) n)
+                (valid-utf8-4-p c (byte src (fx+ i 1)) (byte src (fx+ i 2)) (byte src (fx+ i 3))))
+           (sanitize-utf8-loop src (fx+ i 4) n (strbuf-push-str! sb (sub src i (fx+ i 4)))))
+          (t (sanitize-utf8-loop src (fx+ i 1) n (strbuf-push-byte! sb 63)))))))
+
+  ;; Sanitize raw file bytes to valid UTF-8 without embedded NUL bytes.
+  (def- sanitize-utf8 ((raw str)) -> str
+    (sanitize-utf8-loop raw 0 (len raw) (strbuf-new (len raw))))
+
+  ;; Read at most rem bytes from an open fd via fd-pread without loading whole files into RAM.
+  (def- pread-bounded-loop ((fd i64) (off i64) (rem i64) (sb !strbuf)) -> (res/Result str str) (!fs-ro !try)
+    (if (fx<= rem 0)
+      (res/Ok (strbuf-to-str sb))
+      (let* ((want (if (fx< rem 32768) rem 32768))
+             (r (xa-try (lambda () -> str (fd-pread fd want off)))))
+        (if (not (eq (at r 0) 'ok))
+          (res/Err "read failed")
+          (let ((chunk (at r 1)))
+            (if (fx= (len chunk) 0)
+              (res/Ok (strbuf-to-str sb))
+              (pread-bounded-loop fd (fx+ off (len chunk)) (fx- rem (len chunk))
+                (strbuf-push-str! sb chunk))))))))
+
+  ;; Read at most max-bytes from an open regular file descriptor, closing fd on return.
+  (def- read-fd-bounded ((fd i64) (max-bytes i64) (label str)) -> (res/Result str str) (!fs !fs-ro !try)
+    (let ((st (safe-fstat fd)))
+      (if (not (fdstat-reg-p st))
+        (let ((_c (close-fd-quiet fd)))
+          (res/Err (cat "not a regular file: " label)))
+        (let* ((cap (if (fx<= max-bytes 0) 32768 max-bytes))
+               (init (if (fx< cap 32768) cap 32768))
+               (rr (pread-bounded-loop fd 0 cap (strbuf-new init)))
+               (_c (close-fd-quiet fd)))
+          (match rr
+            ((res/Err e) (res/Err (cat e ": " label)))
+            ((res/Ok raw) (res/Ok (sanitize-utf8 raw))))))))
+
+  ;; Split a strictly workspace-relative path into safe path segments (rejecting leading /, .., ., NUL).
+  (def- split-rel-segs-loop ((s str) (pos i64) (n i64) (acc (list str))) -> (? (list str))
+    (if (fx>= pos n)
+      (reverse acc)
+      (let* ((sl (string-find s "/" pos))
+             (end (if (fx< sl 0) n sl))
+             (seg (sub s pos end))
+             (nxt (if (fx< sl 0) n (fx+ sl 1))))
+        (cond
+          ((fx= (len seg) 0) (split-rel-segs-loop s nxt n acc))
+          ((or (equal seg ".") (equal seg "..") (pth/has-nul-p seg)) nil)
+          (t (split-rel-segs-loop s nxt n (cons seg acc)))))))
+
+  ;; Parse a workspace-relative path into non-empty safe segments, returning nil for absolute or escaping paths.
+  (def- parse-ws-rel-segs ((raw str)) -> (? (list str))
+    (let ((s (str-trim raw)))
+      (cond
+        ((or (fx= (len s) 0) (pth/has-nul-p s) (fx= (byte s 0) 47)) nil)
+        (t
+         (let ((segs (split-rel-segs-loop s 0 (len s) nil)))
+           (if (null segs) nil segs))))))
+
+  ;; Walk directory segments from pinned base-fd using O_DIRECTORY|O_NOFOLLOW (576) at every component.
+  (def- walk-dir-nofollow ((cur-fd i64) (keep-cur bool) (segs (list str))) -> i64 (!fs !try)
+    (if (null segs)
+      (if keep-cur (safe-openat cur-fd "." 576 0) cur-fd)
+      (let* ((nxt (safe-openat cur-fd (car segs) 576 0))
+             (_cl (if keep-cur t (close-fd-quiet cur-fd))))
+        (if (fx< nxt 0)
+          nxt
+          (walk-dir-nofollow nxt nil (cdr segs))))))
+
+  ;; Open a workspace-relative directory starting from pinned ws-fd without following any symlink component.
+  (def- open-dir-rel-nofollow ((ws-fd i64) (rel str)) -> i64 (!fs !try)
+    (let ((segs (parse-ws-rel-segs rel)))
+      (if (null segs) -22 (walk-dir-nofollow ws-fd t segs))))
+
+  ;; Split non-empty segments into (parent-segs . leaf).
+  (def- split-rel-parent-leaf ((segs (list str)) (acc (list str))) -> (pair (list str) str)
+    (if (null (cdr segs))
+      (cons (reverse acc) (car segs))
+      (split-rel-parent-leaf (cdr segs) (cons (car segs) acc))))
+
+  ;; Open and read a workspace-relative regular file from pinned ws-fd with O_NOFOLLOW at every component.
+  (def- read-rel-fd-bounded ((ws-fd i64) (rel str) (max-bytes i64) (label str))
+      -> (res/Result str str) (!fs !fs-ro !try)
+    (let ((segs (parse-ws-rel-segs rel)))
+      (if (null segs)
+        (res/Err (cat "invalid relative path: " label))
+        (let* ((pl (split-rel-parent-leaf segs nil))
+               (pfd (if (null (car pl)) ws-fd (walk-dir-nofollow ws-fd t (car pl))))
+               (close-p (not (null (car pl)))))
+          (if (fx< pfd 0)
+            (res/Err (cat "cannot open parent dir: " label))
+            (let* ((ffd (safe-openat pfd (cdr pl) 448 0))
+                   (_cp (if close-p (close-fd-quiet pfd) t)))
+              (if (fx< ffd 0)
+                (res/Err (cat "cannot open file: " label))
+                (read-fd-bounded ffd max-bytes label))))))))
+
+  ;; Open a regular file read-only via pinned parent directory (O_DIRECTORY|O_NOFOLLOW) and leaf O_NOFOLLOW.
+  (def- read-path-bounded ((file-path str) (max-bytes i64)) -> (res/Result str str) (!fs !fs-ro !try)
+    (cond
+      ((or (fx= (len file-path) 0) (pth/has-nul-p file-path))
+       (res/Err "invalid empty or NUL path"))
+      (t
+       (let ((r (xa-try (lambda () -> i64 (fd-open file-path 448 0)))))
+         (if (or (not (eq (at r 0) 'ok)) (fx< (at r 1) 0))
+           (res/Err (cat "cannot open file: " file-path))
+           (read-fd-bounded (at r 1) max-bytes file-path))))))
+
+  ;; Take at most n elements from a list without traversing the remainder.
+  (def- take-first-n ((xs (list str)) (n i64) (acc (list str))) -> (list str)
+    (if (or (null xs) (fx<= n 0))
+      (reverse acc)
+      (take-first-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Append XML-escaped text for &, <, >, and " into sb.
+  (def- xml-escape-loop ((src str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((c (byte src i)))
+        (cond
+          ((fx= c 38) (xml-escape-loop src (fx+ i 1) n (strbuf-push-str! sb "&amp;")))
+          ((fx= c 60) (xml-escape-loop src (fx+ i 1) n (strbuf-push-str! sb "&lt;")))
+          ((fx= c 62) (xml-escape-loop src (fx+ i 1) n (strbuf-push-str! sb "&gt;")))
+          ((fx= c 34) (xml-escape-loop src (fx+ i 1) n (strbuf-push-str! sb "&quot;")))
+          (t (xml-escape-loop src (fx+ i 1) n (strbuf-push-byte! sb c)))))))
+
+  ;; Escape &, <, >, and " for safe XML element text and double-quoted attributes.
+  (def- xml-escape ((src str)) -> str
+    (xml-escape-loop src 0 (len src) (strbuf-new (len src))))
+
+  ;; True when ASCII byte is space or HTAB..CR whitespace.
+  (def- ws-byte-p ((b i64)) -> bool
+    (and (fx<= b 32) (or (fx= b 32) (and (fx>= b 9) (fx<= b 13)))))
+
+  ;; Find first index >= start where ASCII whitespace ends.
+  (def- trim-left-idx ((src str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (ws-byte-p (byte src i)))
+      (trim-left-idx src (fx+ i 1) n)
+      i))
+
+  ;; Find exclusive end index where trailing ASCII whitespace begins.
+  (def- trim-right-idx ((src str) (lo i64) (hi i64)) -> i64
+    (if (and (fx> hi lo) (ws-byte-p (byte src (fx- hi 1))))
+      (trim-right-idx src lo (fx- hi 1))
+      hi))
+
+  ;; Trim leading and trailing ASCII whitespace from src.
+  (def- str-trim ((src str)) -> str
+    (let* ((n (len src))
+           (lo (trim-left-idx src 0 n))
+           (hi (trim-right-idx src lo n)))
+      (if (and (fx= lo 0) (fx= hi n)) src (sub src lo hi))))
+
+  ;; Return the last byte offset of byte b in src, or -1 if absent.
+  (def- last-byte-idx ((src str) (b i64) (i i64)) -> i64
+    (cond
+      ((fx< i 0) -1)
+      ((fx= (byte src i) b) i)
+      (t (last-byte-idx src b (fx- i 1)))))
+
+  ;; Return true when src ends with suffix.
+  (def- str-ends-with-p ((src str) (suffix str)) -> bool
+    (let ((ns (len src))
+          (np (len suffix)))
+      (and (fx<= np ns) (string-eq-at src (fx- ns np) suffix))))
+
+  ;; Split src on LF ('\n') into a list of line strings.
+  (def- split-lines-loop ((src str) (pos i64) (n i64) (acc (list str))) -> (list str)
+    (let ((nl (string-find src "\n" pos)))
+      (if (fx< nl 0)
+        (reverse (cons (sub src pos n) acc))
+        (split-lines-loop src (fx+ nl 1) n (cons (sub src pos nl) acc)))))
+
+  ;; Split src on newline characters into a list of lines.
+  (def- str-split-lines ((src str)) -> (list str)
+    (split-lines-loop src 0 (len src) nil))
+
+  ;; Compare strings lexicographically byte-by-byte starting at index i.
+  (def- str-lt-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+    (cond
+      ((fx>= i na) (fx< na nb))
+      ((fx>= i nb) nil)
+      ((fx< (byte a i) (byte b i)) t)
+      ((fx> (byte a i) (byte b i)) nil)
+      (t (str-lt-loop a b (fx+ i 1) na nb))))
+
+  ;; Insert string x into an already sorted ascending string list.
+  (def- insert-str-sorted ((x str) (xs (list str))) -> (list str)
+    (cond
+      ((null xs) (list x))
+      ((str-lt-loop x (car xs) 0 (len x) (len (car xs))) (cons x xs))
+      (t (cons (car xs) (insert-str-sorted x (cdr xs))))))
+
+  ;; Sort a list of strings in ascending lexicographic order.
+  (def- sort-strings-asc ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs)
+      acc
+      (sort-strings-asc (cdr xs) (insert-str-sorted (car xs) acc))))
+
+  ;; Join directory and child entry without producing duplicate slashes.
+  (def- join-path ((dir str) (name str)) -> str
+    (let ((d (pth/strip-trailing-slash dir)))
+      (cond
+        ((fx= (len d) 0) name)
+        ((equal d "/") (cat "/" name))
+        (t (cat d "/" name)))))
+
+  ;; Return parent directory of a normalized path, or "" if no parent exists.
+  (def- parent-dir ((p str)) -> str
+    (let ((clean (pth/strip-trailing-slash p)))
+      (cond
+        ((fx= (len clean) 0) "")
+        ((equal clean "/") "/")
+        (t
+         (let ((idx (last-byte-idx clean 47 (fx- (len clean) 1))))
+           (cond
+             ((fx< idx 0) "")
+             ((fx= idx 0) "/")
+             (t (sub clean 0 idx))))))))
+
+  ;; Normalize ws-root lexically, resolving relative paths against sh/cwd when available.
+  (def- resolve-ws-root ((ws-root str)) -> str !fs-ro
+    (let ((clean (pth/strip-trailing-slash ws-root)))
+      (cond
+        ((or (fx= (len clean) 0) (pth/has-nul-p clean)) "")
+        ((fx= (byte clean 0) 47) (pth/normalize-lexical clean))
+        (t
+         (let ((cw (sh/cwd)))
+           (if (and (stringp cw) (fx> (len cw) 0))
+             (pth/normalize-lexical (join-path cw clean))
+             (pth/normalize-lexical clean)))))))
+
+  ;; ================================================================
+  ;; 1. Project Context Discovery (AGENTS.md / CLAUDE.md)
+  ;; ================================================================
+
+  ;; Attempt to read one project instruction doc from an already-pinned directory fd.
+  (def- try-read-doc-fd ((dfd i64) (dir str) (fname str) (rem i64) (acc (list ContextDoc)))
+      -> (pair (list ContextDoc) i64) (!fs !fs-ro !try)
+    (if (fx<= rem 0)
+      (cons acc 0)
+      (let ((fp (join-path dir fname))
+            (ffd (safe-openat dfd fname 448 0)))
+        (if (fx< ffd 0)
+          (cons acc rem)
+          (match (read-fd-bounded ffd rem fp)
+            ((res/Err _) (cons acc rem))
+            ((res/Ok content)
+             (if (fx= (len (str-trim content)) 0)
+               (cons acc rem)
+               (let ((used (len content)))
+                 (cons (cons (make-contextdoc fp content) acc)
+                       (if (fx> used rem) 0 (fx- rem used)))))))))))
+
+  ;; Walk upward from dir collecting AGENTS.md and CLAUDE.md via pinned O_DIRECTORY|O_NOFOLLOW fds.
+  (def- discover-docs-loop ((dir str) (depth i64) (max-depth i64) (rem i64) (acc (list ContextDoc)))
+      -> (list ContextDoc) (!fs !fs-ro !try)
+    (if (or (fx= (len dir) 0) (fx> depth max-depth) (fx<= rem 0))
+      acc
+      (let* ((dr (xa-try (lambda () -> i64 (fd-open dir 576 0))))
+             (p2 (if (and (eq (at dr 0) 'ok) (fx>= (at dr 1) 0))
+                   (let* ((dfd (at dr 1))
+                          (p1 (try-read-doc-fd dfd dir "AGENTS.md" rem acc))
+                          (p1b (try-read-doc-fd dfd dir "CLAUDE.md" (cdr p1) (car p1)))
+                          (_cl (close-fd-quiet dfd)))
+                     p1b)
+                   (cons acc rem)))
+             (acc2 (car p2))
+             (rem2 (cdr p2))
+             (up (parent-dir dir)))
+        (if (or (equal dir "/") (fx= (len up) 0) (equal up dir) (fx<= rem2 0))
+          acc2
+          (discover-docs-loop up (fx+ depth 1) max-depth rem2 acc2)))))
+
+  ;; Discover AGENTS.md and CLAUDE.md starting strictly from pinned ws-fd, then walking safe ancestors.
+  (def discover-project-docs-fd ((ws-fd i64) (ws-root str) (max-depth i64) (max-bytes i64))
+      -> (list ContextDoc) (!fs !fs-ro !try)
+    (let* ((root (resolve-ws-root ws-root))
+           (dlim (if (fx<= max-depth 0) 6 max-depth))
+           (blim (if (fx<= max-bytes 0) 32768 max-bytes)))
+      (if (fx< ws-fd 0)
+        (discover-project-docs ws-root max-depth max-bytes)
+        (let* ((p1 (try-read-doc-fd ws-fd root "AGENTS.md" blim nil))
+               (p2 (try-read-doc-fd ws-fd root "CLAUDE.md" (cdr p1) (car p1)))
+               (acc1 (car p2))
+               (rem1 (cdr p2))
+               (up (parent-dir root)))
+          (if (or (fx= (len root) 0) (equal root "/") (fx= (len up) 0) (equal up root)
+                  (fx<= rem1 0) (fx< dlim 1))
+            acc1
+            (discover-docs-loop up 1 dlim rem1 acc1))))))
+
+  ;; Walk upward from ws-root up to max-depth (default 6, stopping at /) loading AGENTS.md and CLAUDE.md
+  ;; with bounded FD reads capped by max-bytes (default 32768), returning docs in ancestor-first order.
+  (def discover-project-docs ((ws-root str) (max-depth i64) (max-bytes i64))
+      -> (list ContextDoc) (!fs !fs-ro !try)
+    (let ((root (resolve-ws-root ws-root)))
+      (if (fx= (len root) 0)
+        nil
+        (let ((dlim (if (fx<= max-depth 0) 6 max-depth))
+              (blim (if (fx<= max-bytes 0) 32768 max-bytes)))
+          (discover-docs-loop root 0 dlim blim nil)))))
+
+  ;; ================================================================
+  ;; 2. Project Config Loader (.alien-harness.sexp)
+  ;; ================================================================
+
+  ;; Default empty ProjectConfig with prompt caching enabled.
+  (def default-project-config () -> ProjectConfig
+    (make-projectconfig "" "" "" "" "" 0 nil "" "" t))
+
+  ;; Typed S-expression node for safe pure parsing of .alien-harness.sexp files.
+  (data Sexp
+    (SexpStr (val str))
+    (SexpInt (val i64))
+    (SexpSym (val str))
+    (SexpList (items (list Sexp))))
+
+  ;; True when ASCII byte is an S-expression delimiter (whitespace, parens, quote, or comment).
+  (def- sexp-delim-p ((b i64)) -> bool
+    (or (ws-byte-p b) (fx= b 40) (fx= b 41) (fx= b 34) (fx= b 59)))
+
+  ;; Skip ASCII whitespace and semicolon line comments starting at index i.
+  (def- skip-ws-comments ((src str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((ws-byte-p (byte src i)) (skip-ws-comments src (fx+ i 1) n))
+      ((fx= (byte src i) 59)
+       (let ((nl (string-find src "\n" i)))
+         (if (fx< nl 0) n (skip-ws-comments src (fx+ nl 1) n))))
+      (t i)))
+
+  ;; Parse a double-quoted string literal starting right after the opening quote.
+  (def- parse-sexp-str ((src str) (i i64) (n i64) (sb !strbuf)) -> (res/Result (pair Sexp i64) str)
+    (if (fx>= i n)
+      (res/Err "unterminated string literal")
+      (let ((c (byte src i)))
+        (cond
+          ((fx= c 34) (res/Ok (cons (SexpStr (strbuf-to-str sb)) (fx+ i 1))))
+          ((fx= c 92)
+           (if (fx>= (fx+ i 1) n)
+             (res/Err "unterminated escape sequence")
+             (let* ((ec (byte src (fx+ i 1)))
+                    (ch (cond ((fx= ec 110) 10) ((fx= ec 114) 13) ((fx= ec 116) 9) (t ec))))
+               (parse-sexp-str src (fx+ i 2) n (strbuf-push-byte! sb ch)))))
+          (t (parse-sexp-str src (fx+ i 1) n (strbuf-push-byte! sb c)))))))
+
+  ;; Parse a non-negative integer from decimal digits in src[i..end), returning nil on non-digits.
+  (def- parse-uint-slice ((src str) (i i64) (end i64) (acc i64)) -> (? i64)
+    (cond
+      ((fx>= i end) acc)
+      ((and (fx>= (byte src i) 48) (fx<= (byte src i) 57))
+       (parse-uint-slice src (fx+ i 1) end (fx+ (fx* acc 10) (fx- (byte src i) 48))))
+      (t nil)))
+
+  ;; Parse an atom token as SexpInt if strictly signed decimal, else SexpSym.
+  (def- parse-atom-token ((tok str)) -> Sexp
+    (let ((n (len tok)))
+      (cond
+        ((fx= n 0) (SexpSym ""))
+        ((and (fx= (byte tok 0) 45) (fx> n 1) (fx<= n 18))
+         (let ((v (parse-uint-slice tok 1 n 0)))
+           (if (null v) (SexpSym tok) (SexpInt (fx- 0 v)))))
+        ((and (fx>= (byte tok 0) 48) (fx<= (byte tok 0) 57) (fx<= n 17))
+         (let ((v (parse-uint-slice tok 0 n 0)))
+           (if (null v) (SexpSym tok) (SexpInt v))))
+        (t (SexpSym tok)))))
+
+  ;; Find exclusive end offset of an atom token starting at i.
+  (def- atom-end ((src str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (sexp-delim-p (byte src i)))
+      i
+      (atom-end src (fx+ i 1) n)))
+
+  ;; Parse one S-expression starting at index i with bounded nesting depth.
+  (def- parse-sexp-one ((src str) (i i64) (n i64) (depth i64)) -> (res/Result (pair Sexp i64) str)
+    (if (fx> depth 16)
+      (res/Err "nesting too deep")
+      (let ((j (skip-ws-comments src i n)))
+        (cond
+          ((fx>= j n) (res/Err "unexpected EOF"))
+          ((fx= (byte src j) 41) (res/Err "unexpected ')'"))
+          ((fx= (byte src j) 34) (parse-sexp-str src (fx+ j 1) n (strbuf-new 32)))
+          ((fx= (byte src j) 40) (parse-sexp-list src (fx+ j 1) n (fx+ depth 1) nil))
+          (t
+           (let ((e (atom-end src j n)))
+             (res/Ok (cons (parse-atom-token (sub src j e)) e))))))))
+
+  ;; Parse S-expression list items until matching ')'.
+  (def- parse-sexp-list ((src str) (i i64) (n i64) (depth i64) (acc (list Sexp)))
+      -> (res/Result (pair Sexp i64) str)
+    (let ((j (skip-ws-comments src i n)))
+      (cond
+        ((fx>= j n) (res/Err "unterminated '('"))
+        ((fx= (byte src j) 41) (res/Ok (cons (SexpList (reverse acc)) (fx+ j 1))))
+        (t
+         (match (parse-sexp-one src j n depth)
+           ((res/Err e) (res/Err e))
+           ((res/Ok pr) (parse-sexp-list src (cdr pr) n depth (cons (car pr) acc))))))))
+
+  ;; Extract string elements from a typed Sexp list, ignoring non-string items.
+  (def- sexp-str-list ((xs (list Sexp)) (acc (list str))) -> (list str)
+    (if (null xs)
+      (reverse acc)
+      (match (car xs)
+        ((SexpStr s) (sexp-str-list (cdr xs) (cons s acc)))
+        (_ (sexp-str-list (cdr xs) acc)))))
+
+  ;; Apply one parsed (key value) Sexp pair onto cfg, ignoring unknown or wrong-typed entries.
+  (def- apply-config-entry ((cfg ProjectConfig) (entry Sexp)) -> ProjectConfig
+    (match entry
+      ((SexpList items)
+       (if (or (null items) (null (cdr items)) (not (null (cdr (cdr items)))))
+         cfg
+         (match (car items)
+           ((SexpSym k)
+            (let ((v (car (cdr items)))
+                  (prov (projectconfig-provider cfg))
+                  (mod (projectconfig-model cfg))
+                  (dial (projectconfig-api-dialect cfg))
+                  (bpol (projectconfig-bash-policy cfg))
+                  (wpol (projectconfig-write-policy cfg))
+                  (mt (projectconfig-max-turns cfg))
+                  (sdirs (projectconfig-skills-dirs cfg))
+                  (eurl (projectconfig-embed-url cfg))
+                  (emod (projectconfig-embed-model cfg))
+                  (pcache (projectconfig-prompt-cache cfg)))
+              (match v
+                ((SexpStr sv)
+                 (cond
+                   ((equal k "provider") (make-projectconfig sv mod dial bpol wpol mt sdirs eurl emod pcache))
+                   ((equal k "model") (make-projectconfig prov sv dial bpol wpol mt sdirs eurl emod pcache))
+                   ((equal k "api-dialect") (make-projectconfig prov mod sv bpol wpol mt sdirs eurl emod pcache))
+                   ((equal k "bash-policy") (make-projectconfig prov mod dial sv wpol mt sdirs eurl emod pcache))
+                   ((equal k "write-policy") (make-projectconfig prov mod dial bpol sv mt sdirs eurl emod pcache))
+                   ((equal k "embed-url") (make-projectconfig prov mod dial bpol wpol mt sdirs sv emod pcache))
+                   ((equal k "embed-model") (make-projectconfig prov mod dial bpol wpol mt sdirs eurl sv pcache))
+                   (t cfg)))
+                ((SexpInt iv)
+                 (if (equal k "max-turns")
+                   (make-projectconfig prov mod dial bpol wpol (if (fx< iv 0) 0 iv) sdirs eurl emod pcache)
+                   cfg))
+                ((SexpList lv)
+                 (if (equal k "skills-dirs")
+                   (make-projectconfig prov mod dial bpol wpol mt (sexp-str-list lv nil) eurl emod pcache)
+                   cfg))
+                ((SexpSym bv)
+                 (cond
+                   ((and (equal k "skills-dirs") (equal bv "nil"))
+                    (make-projectconfig prov mod dial bpol wpol mt nil eurl emod pcache))
+                   ((equal k "prompt-cache")
+                    (cond
+                      ((or (equal bv "nil") (equal bv "false"))
+                       (make-projectconfig prov mod dial bpol wpol mt sdirs eurl emod nil))
+                      ((or (equal bv "t") (equal bv "true"))
+                       (make-projectconfig prov mod dial bpol wpol mt sdirs eurl emod t))
+                      (t cfg)))
+                   (t cfg))))))
+           (_ cfg))))
+      (_ cfg)))
+
+  ;; Fold parsed Sexp entries into a ProjectConfig record.
+  (def- fold-config-entries ((entries (list Sexp)) (cfg ProjectConfig)) -> ProjectConfig
+    (if (null entries)
+      cfg
+      (fold-config-entries (cdr entries) (apply-config-entry cfg (car entries)))))
+
+  ;; True when a single-element list wraps an inner list of (key value) Sexp pairs.
+  (def- wrapped-pair-list-p ((items (list Sexp))) -> bool
+    (if (or (null items) (not (null (cdr items))))
+      nil
+      (match (car items)
+        ((SexpList inner)
+         (if (null inner)
+           nil
+           (match (car inner)
+             ((SexpList _) t)
+             (_ nil))))
+        (_ nil))))
+
+  ;; Parse flat (key value) S-expression pairs from raw text without crashing on malformed input.
+  (def parse-project-config-sexp ((raw str)) -> ProjectConfig
+    (if (fx= (len (str-trim raw)) 0)
+      (default-project-config)
+      (let ((wrapped (cat "(" raw "\n)")))
+        (match (parse-sexp-one wrapped 0 (len wrapped) 0)
+          ((res/Err _) (default-project-config))
+          ((res/Ok pr)
+           (if (fx< (skip-ws-comments wrapped (cdr pr) (len wrapped)) (len wrapped))
+             (default-project-config)
+             (match (car pr)
+               ((SexpList items)
+                (let ((entries
+                        (if (wrapped-pair-list-p items)
+                          (match (car items)
+                            ((SexpList inner) inner)
+                            (_ items))
+                          items)))
+                  (fold-config-entries entries (default-project-config))))
+               (_ (default-project-config)))))))))
+
+  ;; Load .alien-harness.sexp directly from pinned ws-fd via O_NOFOLLOW, returning defaults if absent.
+  (def load-project-config-fd ((ws-fd i64)) -> ProjectConfig (!fs !fs-ro !try)
+    (if (fx< ws-fd 0)
+      (default-project-config)
+      (match (read-rel-fd-bounded ws-fd ".alien-harness.sexp" 65536 ".alien-harness.sexp")
+        ((res/Err _) (default-project-config))
+        ((res/Ok raw) (parse-project-config-sexp raw)))))
+
+  ;; Load <ws-root>/.alien-harness.sexp if present using a pinned O_DIRECTORY|O_NOFOLLOW root open.
+  (def load-project-config ((ws-root str)) -> ProjectConfig (!fs !fs-ro !try)
+    (let ((root (resolve-ws-root ws-root)))
+      (if (fx= (len root) 0)
+        (default-project-config)
+        (let ((dr (xa-try (lambda () -> i64 (fd-open root 576 0)))))
+          (if (or (not (eq (at dr 0) 'ok)) (fx< (at dr 1) 0))
+            (default-project-config)
+            (let* ((wfd (at dr 1))
+                   (cfg (load-project-config-fd wfd))
+                   (_cl (close-fd-quiet wfd)))
+              cfg))))))
+
+  ;; ================================================================
+  ;; 3. Progressive-Disclosure Skills Loader (SKILL.md)
+  ;; ================================================================
+
+  ;; Strip trailing CR (\r) if present on a CRLF line.
+  (def- strip-cr ((line str)) -> str
+    (let ((n (len line)))
+      (if (and (fx> n 0) (fx= (byte line (fx- n 1)) 13))
+        (sub line 0 (fx- n 1))
+        line)))
+
+  ;; Strip matching surrounding single or double quotes from a trimmed YAML scalar value.
+  (def- strip-quotes ((val str)) -> str
+    (let* ((tv (str-trim val))
+           (n (len tv)))
+      (if (fx< n 2)
+        tv
+        (let ((c0 (byte tv 0))
+              (c1 (byte tv (fx- n 1))))
+          (if (or (and (fx= c0 34) (fx= c1 34))
+                  (and (fx= c0 39) (fx= c1 39)))
+            (sub tv 1 (fx- n 1))
+            tv)))))
+
+  ;; True when a line consists solely of "---" plus optional ASCII whitespace.
+  (def- fm-delim-p ((line str)) -> bool
+    (equal (str-trim (strip-cr line)) "---"))
+
+  ;; Return the first non-empty trimmed line from lines, or "" if none exists.
+  (def- first-nonempty-line ((lines (list str))) -> str
+    (if (null lines)
+      ""
+      (let ((tl (str-trim (strip-cr (car lines)))))
+        (if (fx> (len tl) 0) tl (first-nonempty-line (cdr lines))))))
+
+  ;; True when a line starts with an ASCII space or tab (YAML block continuation).
+  (def- indented-line-p ((line str)) -> bool
+    (and (fx> (len line) 0)
+         (or (fx= (byte line 0) 32) (fx= (byte line 0) 9))))
+
+  ;; Collect indented YAML block-scalar continuation lines after description: | or >.
+  (def- collect-yaml-block ((lines (list str)) (acc (list str))) -> (pair str (list str))
+    (cond
+      ((null lines) (cons (string-join (reverse acc) " ") nil))
+      ((fm-delim-p (car lines)) (cons (string-join (reverse acc) " ") lines))
+      ((indented-line-p (car lines))
+       (let ((tl (str-trim (strip-cr (car lines)))))
+         (collect-yaml-block (cdr lines) (if (fx> (len tl) 0) (cons tl acc) acc))))
+      (t (cons (string-join (reverse acc) " ") lines))))
+
+  ;; Parse YAML frontmatter lines until closing "---", returning #(name desc body-lines).
+  (def- scan-frontmatter ((lines (list str)) (name str) (desc str)) -> (tuple str str (list str))
+    (if (null lines)
+      (vec name desc nil)
+      (let ((line (strip-cr (car lines))))
+        (if (fm-delim-p line)
+          (vec name desc (cdr lines))
+          (let ((colon (string-find line ":" 0)))
+            (if (fx<= colon 0)
+              (scan-frontmatter (cdr lines) name desc)
+              (let ((k (str-trim (sub line 0 colon)))
+                    (rv (str-trim (sub line (fx+ colon 1) (len line)))))
+                (cond
+                  ((equal k "name")
+                   (let ((nv (strip-quotes rv)))
+                     (scan-frontmatter (cdr lines) (if (fx> (len nv) 0) nv name) desc)))
+                  ((equal k "description")
+                   (if (or (equal rv "|") (equal rv ">") (equal rv "|-") (equal rv ">-"))
+                     (let ((bp (collect-yaml-block (cdr lines) nil)))
+                       (scan-frontmatter (cdr bp) name (if (fx> (len (car bp)) 0) (car bp) desc)))
+                     (let ((dv (strip-quotes rv)))
+                       (scan-frontmatter (cdr lines) name (if (fx> (len dv) 0) dv desc)))))
+                  (t (scan-frontmatter (cdr lines) name desc))))))))))
+
+  ;; Check whether frontmatter closes with a "---" delimiter line before EOF.
+  (def- has-closing-delim-p ((lines (list str))) -> bool
+    (cond
+      ((null lines) nil)
+      ((fm-delim-p (car lines)) t)
+      (t (has-closing-delim-p (cdr lines)))))
+
+  ;; Parse SKILL.md YAML frontmatter for name and description with explicit workspace-relative provenance.
+  (def- parse-skill-frontmatter-rel ((raw str) (fallback-name str) (location str) (ws-rel str)) -> SkillMeta
+    (let ((lines (str-split-lines raw)))
+      (if (and (pairp lines) (fm-delim-p (car lines)) (has-closing-delim-p (cdr lines)))
+        (let* ((res0 (scan-frontmatter (cdr lines) "" ""))
+               (nm0 (at res0 0))
+               (ds0 (at res0 1))
+               (body (at res0 2))
+               (nm (if (fx> (len nm0) 0) nm0 fallback-name))
+               (ds (if (fx> (len ds0) 0) ds0 (first-nonempty-line body))))
+          (make-skillmeta nm ds location ws-rel))
+        (make-skillmeta fallback-name (first-nonempty-line lines) location ws-rel))))
+
+  ;; Parse SKILL.md YAML frontmatter for name and description with fallback to fallback-name and body line.
+  (def parse-skill-frontmatter ((raw str) (fallback-name str) (location str)) -> SkillMeta
+    (parse-skill-frontmatter-rel raw fallback-name location ""))
+
+  ;; True when a SkillMeta list already contains an entry with the given name.
+  (def- skill-name-seen-p ((skills (list SkillMeta)) (name str)) -> bool
+    (cond
+      ((null skills) nil)
+      ((equal (skillmeta-name (car skills)) name) t)
+      (t (skill-name-seen-p (cdr skills) name))))
+
+  ;; True when a directory entry name is safe to traverse as a direct child directory.
+  (def- valid-child-entry-p ((name str)) -> bool
+    (and (fx> (len name) 0)
+         (not (equal name "."))
+         (not (equal name ".."))
+         (not (pth/has-nul-p name))
+         (fx< (string-find name "/" 0) 0)))
+
+  ;; Scan sorted subdirectory entries of an open skill dir fd for <subdir>/SKILL.md up to max-skills.
+  ;; ws-rel-base is non-empty for workspace-confined skill roots and "" for external operator dirs.
+  (def- scan-skill-subdirs ((dfd i64) (base-dir str) (ws-rel-base str) (entries (list str))
+                            (max-skills i64) (acc (list SkillMeta)))
+      -> (list SkillMeta) (!fs !fs-ro !try)
+    (cond
+      ((or (null entries) (fx>= (len acc) max-skills)) acc)
+      ((not (valid-child-entry-p (car entries)))
+       (scan-skill-subdirs dfd base-dir ws-rel-base (cdr entries) max-skills acc))
+      (t
+       (let* ((sub-name (car entries))
+              (st (safe-fstatat dfd sub-name 1)))
+         (if (not (fdstat-dir-p st))
+           (scan-skill-subdirs dfd base-dir ws-rel-base (cdr entries) max-skills acc)
+           (let ((sfd (safe-openat dfd sub-name 576 0)))
+             (if (fx< sfd 0)
+               (scan-skill-subdirs dfd base-dir ws-rel-base (cdr entries) max-skills acc)
+               (let ((mfd (safe-openat sfd "SKILL.md" 448 0))
+                     (_cls (close-fd-quiet sfd)))
+                 (if (fx< mfd 0)
+                   (scan-skill-subdirs dfd base-dir ws-rel-base (cdr entries) max-skills acc)
+                   (let* ((loc (join-path (join-path base-dir sub-name) "SKILL.md"))
+                          (wrel (if (fx> (len ws-rel-base) 0)
+                                  (join-path (join-path ws-rel-base sub-name) "SKILL.md")
+                                  ""))
+                          (rr (read-fd-bounded mfd 8192 loc)))
+                     (match rr
+                       ((res/Err _) (scan-skill-subdirs dfd base-dir ws-rel-base (cdr entries) max-skills acc))
+                       ((res/Ok raw)
+                        (let* ((sk (parse-skill-frontmatter-rel raw sub-name loc wrel))
+                               (nm (skillmeta-name sk)))
+                          (if (or (fx= (len nm) 0) (skill-name-seen-p acc nm))
+                            (scan-skill-subdirs dfd base-dir ws-rel-base (cdr entries) max-skills acc)
+                            (scan-skill-subdirs dfd base-dir ws-rel-base (cdr entries) max-skills (cons sk acc))))))))))))))))
+
+  ;; Collect up to max-skills from an already-opened directory fd, capping raw readdir entries before sorting.
+  (def- scan-skill-dfd ((dfd i64) (base-dir str) (ws-rel-base str) (max-skills i64) (acc (list SkillMeta)))
+      -> (list SkillMeta) (!fs !fs-ro !try)
+    (let ((st (safe-fstat dfd)))
+      (if (not (fdstat-dir-p st))
+        (let ((_c (close-fd-quiet dfd))) acc)
+        (let* ((raw-es (take-first-n (safe-fd-readdir dfd) 256 nil))
+               (entries (sort-strings-asc raw-es nil))
+               (acc2 (scan-skill-subdirs dfd base-dir ws-rel-base entries max-skills acc))
+               (_c (close-fd-quiet dfd)))
+          acc2))))
+
+  ;; Open one workspace-relative skills directory via pinned ws-fd (O_DIRECTORY|O_NOFOLLOW at every component).
+  (def- scan-ws-skill-rel ((ws-fd i64) (root str) (rel str) (max-skills i64) (acc (list SkillMeta)))
+      -> (list SkillMeta) (!fs !fs-ro !try)
+    (if (fx>= (len acc) max-skills)
+      acc
+      (let ((segs (parse-ws-rel-segs rel)))
+        (if (null segs)
+          acc
+          (let ((dfd (walk-dir-nofollow ws-fd t segs)))
+            (if (fx< dfd 0)
+              acc
+              (let ((norm-rel (string-join segs "/")))
+                (scan-skill-dfd dfd (join-path root norm-rel) norm-rel max-skills acc))))))))
+
+  ;; Walk workspace-relative skill directories confined inside ws-fd.
+  (def- scan-ws-skill-rels ((ws-fd i64) (root str) (rels (list str)) (max-skills i64) (acc (list SkillMeta)))
+      -> (list SkillMeta) (!fs !fs-ro !try)
+    (if (or (null rels) (fx>= (len acc) max-skills))
+      acc
+      (scan-ws-skill-rels ws-fd root (cdr rels) max-skills
+        (scan-ws-skill-rel ws-fd root (car rels) max-skills acc))))
+
+  ;; Open one trusted operator skills directory without following leaf symlinks and collect skills.
+  (def- scan-skill-dir ((dir str) (max-skills i64) (acc (list SkillMeta)))
+      -> (list SkillMeta) (!fs !fs-ro !try)
+    (cond
+      ((or (fx= (len dir) 0) (pth/has-nul-p dir) (fx>= (len acc) max-skills)) acc)
+      (t
+       (let ((r (xa-try (lambda () -> i64 (fd-open dir 576 0)))))
+         (if (or (not (eq (at r 0) 'ok)) (fx< (at r 1) 0))
+           acc
+           (scan-skill-dfd (at r 1) dir "" max-skills acc))))))
+
+  ;; Resolve each operator-supplied extra skill directory against ws-root when relative.
+  (def- resolve-extra-dirs ((root str) (dirs (list str)) (acc (list str))) -> (list str)
+    (if (null dirs)
+      (reverse acc)
+      (let ((d (str-trim (car dirs))))
+        (cond
+          ((or (fx= (len d) 0) (pth/has-nul-p d)) (resolve-extra-dirs root (cdr dirs) acc))
+          ((fx= (byte d 0) 47) (resolve-extra-dirs root (cdr dirs) (cons (pth/normalize-lexical d) acc)))
+          ((fx> (len root) 0)
+           (resolve-extra-dirs root (cdr dirs) (cons (pth/normalize-lexical (join-path root d)) acc)))
+          (t (resolve-extra-dirs root (cdr dirs) (cons (pth/normalize-lexical d) acc)))))))
+
+  ;; Walk a list of trusted skill base directories accumulating deduplicated skills up to max-skills.
+  (def- scan-skill-dirs ((dirs (list str)) (max-skills i64) (acc (list SkillMeta)))
+      -> (list SkillMeta) (!fs !fs-ro !try)
+    (if (or (null dirs) (fx>= (len acc) max-skills))
+      acc
+      (scan-skill-dirs (cdr dirs) max-skills (scan-skill-dir (car dirs) max-skills acc))))
+
+  ;; Discover up to 64 skills: workspace defaults + project rel dirs strictly confined via pinned ws-fd,
+  ;; plus operator-supplied trusted CLI dirs.
+  (def discover-skills-fd ((ws-fd i64) (ws-root str) (ws-rel-dirs (list str)) (trusted-dirs (list str)))
+      -> (list SkillMeta) (!fs !fs-ro !try)
+    (let* ((root (resolve-ws-root ws-root))
+           (ws-rels (append (list ".alien-harness/skills" ".agents/skills") ws-rel-dirs))
+           (acc1 (if (and (fx>= ws-fd 0) (fx> (len root) 0))
+                   (scan-ws-skill-rels ws-fd root ws-rels 64 nil)
+                   nil))
+           (extras (resolve-extra-dirs root trusted-dirs nil))
+           (acc2 (scan-skill-dirs extras 64 acc1)))
+      (reverse acc2)))
+
+  ;; Discover up to 64 deduplicated SKILL.md entries from workspace default dirs (confined via pinned root fd)
+  ;; and extra-dirs, reading at most 8 KiB of frontmatter per file.
+  (def discover-skills ((ws-root str) (extra-dirs (list str)))
+      -> (list SkillMeta) (!fs !fs-ro !try)
+    (let ((root (resolve-ws-root ws-root)))
+      (if (fx= (len root) 0)
+        (reverse (scan-skill-dirs (resolve-extra-dirs root extra-dirs nil) 64 nil))
+        (match (res/from-try (xa-try (lambda () -> i64 (fd-open root 576 0))))
+          ((res/Ok wfd)
+           (if (fx>= wfd 0)
+             (let* ((res (discover-skills-fd wfd root nil extra-dirs))
+                    (_cl (close-fd-quiet wfd)))
+               res)
+             (reverse (scan-skill-dirs (resolve-extra-dirs root extra-dirs nil) 64 nil))))
+          ((res/Err _)
+           (reverse (scan-skill-dirs (resolve-extra-dirs root extra-dirs nil) 64 nil)))))))
+
+  ;; Extract relative path if loc is strictly under root + "/", else nil.
+  (def- strip-root-prefix ((root str) (loc str)) -> (? str)
+    (let* ((r (pth/strip-trailing-slash root))
+           (pref (if (equal r "/") "/" (cat r "/"))))
+      (if (and (fx> (len r) 0)
+               (fx> (len loc) (len pref))
+               (string-eq-at loc 0 pref))
+        (sub loc (len pref) (len loc))
+        nil)))
+
+  ;; Load the body of a discovered SKILL.md: workspace-origin skills ALWAYS walk strictly from pinned
+  ;; ws-fd with component-by-component O_NOFOLLOW (zero external path fallback); only external operator
+  ;; --skills-dir entries use bounded O_NOFOLLOW path opens.
+  (def load-skill-body-fd ((ws-fd i64) (ws-root str) (sk SkillMeta) (max-bytes i64))
+      -> (res/Result str str) (!fs !fs-ro !try)
+    (let* ((cap (if (fx<= max-bytes 0) 65536 max-bytes))
+           (wrel (skillmeta-ws-rel sk))
+           (loc (skillmeta-location sk)))
+      (if (fx> (len wrel) 0)
+        (if (fx< ws-fd 0)
+          (res/Err (cat "workspace root fd unavailable for confined skill: " loc))
+          (read-rel-fd-bounded ws-fd wrel cap loc))
+        (let ((rel (if (fx>= ws-fd 0) (strip-root-prefix (resolve-ws-root ws-root) loc) nil)))
+          (if (not (null rel))
+            (read-rel-fd-bounded ws-fd rel cap loc)
+            (read-path-bounded loc cap))))))
+
+  ;; Load the body of a discovered SKILL.md bounded by max-bytes (default 65536).
+  (def load-skill-body ((sk SkillMeta) (max-bytes i64)) -> (res/Result str str) (!fs !fs-ro !try)
+    (let ((cap (if (fx<= max-bytes 0) 65536 max-bytes)))
+      (read-path-bounded (skillmeta-location sk) cap)))
+
+  ;; Look up a SkillMeta by exact name, returning nil if absent.
+  (def find-skill ((skills (list SkillMeta)) (name str)) -> (? SkillMeta)
+    (cond
+      ((null skills) nil)
+      ((equal (skillmeta-name (car skills)) name) (car skills))
+      (t (find-skill (cdr skills) name))))
+
+  ;; Append XML entries for each SkillMeta into sb.
+  (def- render-skills-items ((skills (list SkillMeta)) (sb !strbuf)) -> str
+    (if (null skills)
+      (strbuf-to-str (strbuf-push-str! sb "</available_skills>\n</skills>"))
+      (let* ((sk (car skills))
+             (item (cat "  <skill>\n"
+                        "    <name>" (xml-escape (skillmeta-name sk)) "</name>\n"
+                        "    <description>" (xml-escape (skillmeta-description sk)) "</description>\n"
+                        "    <location>" (xml-escape (skillmeta-location sk)) "</location>\n"
+                        "  </skill>\n")))
+        (render-skills-items (cdr skills) (strbuf-push-str! sb item)))))
+
+  ;; Render a progressive-disclosure XML skill catalog with escaping for &, <, >, and ".
+  (def render-skills-xml ((skills (list SkillMeta))) -> str
+    (if (null skills)
+      ""
+      (render-skills-items skills (strbuf-push-str! (strbuf-new 256) "<skills>\n<available_skills>\n"))))
+
+  ;; Append XML-escaped <doc> entries so untrusted project docs cannot close the <project_context> wrapper.
+  (def- render-docs-items ((docs (list ContextDoc)) (sb !strbuf)) -> str
+    (if (null docs)
+      (strbuf-to-str (strbuf-push-str! sb "</project_context>"))
+      (let* ((d (car docs))
+             (body (xml-escape (contextdoc-content d)))
+             (item (cat "<doc path=\"" (xml-escape (contextdoc-path d)) "\">\n"
+                        body
+                        (if (str-ends-with-p body "\n") "" "\n")
+                        "</doc>\n")))
+        (render-docs-items (cdr docs) (strbuf-push-str! sb item)))))
+
+  ;; Render discovered project context documents wrapped in <project_context>.
+  (def- render-docs-xml ((docs (list ContextDoc))) -> str
+    (if (null docs)
+      ""
+      (render-docs-items docs (strbuf-push-str! (strbuf-new 256) "<project_context>\n"))))
+
+  ;; Compose base-prompt, discovered <project_context> docs, and <skills> catalog cleanly.
+  (def build-system-prompt ((base-prompt str) (docs (list ContextDoc)) (skills (list SkillMeta))) -> str
+    (let* ((s-base (str-trim base-prompt))
+           (s-docs (render-docs-xml docs))
+           (s-skills (render-skills-xml skills))
+           (parts (if (fx> (len s-skills) 0) (list s-skills) nil))
+           (parts2 (if (fx> (len s-docs) 0) (cons s-docs parts) parts))
+           (parts3 (if (fx> (len s-base) 0) (cons s-base parts2) parts2)))
+      (string-join parts3 "\n\n"))))

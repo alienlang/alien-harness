@@ -1,0 +1,388 @@
+;;; src/alien_harness/llm_cost.aln -- Pure integer micro-USD LLM pricing & SIMD embedding JSON parser
+;;; Verifies cleanly with --strict-types --caps none. Provides overflow-safe integer micro-USD
+;;; pricing tables (cache_read = 0.1x, cache_write = 1.25x) and L2-normalized f32-vec decoding.
+
+(module alien_harness.llm_cost
+  (export
+    model-cost-rates cache-read-factor20 clamp-i64 compute-cost-breakdown-micro
+    compute-cost-breakdown-micro-ex parse-embedding-json
+    has-ctl-byte-loop url-token-safe-p valid-header-name-loop url-encode-segment
+    parse-uint-loop parse-hex-loop parse-url resolve-provider-env-key)
+
+  (import result :as res)
+  (import json :as js)
+
+  ;; True when byte b is ASCII space or horizontal tab.
+  (def- ows-p ((b i64)) -> bool (or (fx= b 32) (fx= b 9)))
+
+  ;; Trim leading and trailing ASCII OWS spaces/tabs.
+  (def- trim-ows ((s str)) -> str
+    (let* ((n (len s))
+           (lo (trim-lo s 0 n))
+           (hi (trim-hi s lo n)))
+      (sub s lo hi)))
+
+  ;; Scan forward past leading OWS bytes.
+  (def- trim-lo ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (ows-p (byte s i))) (trim-lo s (fx+ i 1) n) i))
+
+  ;; Scan backward past trailing OWS bytes.
+  (def- trim-hi ((s str) (lo i64) (hi i64)) -> i64
+    (if (and (fx> hi lo) (ows-p (byte s (fx- hi 1)))) (trim-hi s lo (fx- hi 1)) hi))
+
+  ;; True when haystack contains needle.
+  (def- str-contains-p ((haystack str) (needle str)) -> bool
+    (fx>= (string-find haystack needle 0) 0))
+
+  ;; Return built-in (in-cents-per-mtok . out-cents-per-mtok) pricing for provider/model (0/0 for unknown).
+  (def model-cost-rates ((provider str) (model str)) -> (pair i64 i64)
+    (let ((p (string-downcase (trim-ows provider)))
+          (m (string-downcase (trim-ows model))))
+      (cond
+        ((or (equal p "ollama") (equal p "vllm") (equal p "local")
+             (equal p "llamacpp") (equal p "lmstudio")) (cons 0 0))
+        ((or (str-contains-p m "opus-4-5") (str-contains-p m "opus-4-6")
+             (str-contains-p m "opus-4.5") (str-contains-p m "opus-4.6")
+             (str-contains-p m "opus-5")) (cons 500 2500))
+        ((str-contains-p m "opus") (cons 1500 7500))
+        ((str-contains-p m "sonnet") (cons 300 1500))
+        ((str-contains-p m "claude-3-haiku") (cons 25 125))
+        ((or (str-contains-p m "3-5-haiku") (str-contains-p m "3.5-haiku")) (cons 80 400))
+        ((str-contains-p m "haiku") (cons 100 500))
+        ((str-contains-p m "gpt-5-nano") (cons 5 40))
+        ((str-contains-p m "gpt-5-mini") (cons 25 200))
+        ((str-contains-p m "gpt-5") (cons 125 1000))
+        ((str-contains-p m "gpt-4o-mini") (cons 15 60))
+        ((str-contains-p m "gpt-4o") (cons 250 1000))
+        ((str-contains-p m "gpt-4.1-nano") (cons 10 40))
+        ((str-contains-p m "gpt-4.1-mini") (cons 40 160))
+        ((str-contains-p m "gpt-4.1") (cons 200 800))
+        ((or (str-contains-p m "o3-mini") (str-contains-p m "o4-mini")) (cons 110 440))
+        ((str-contains-p m "o3") (cons 200 800))
+        ((str-contains-p m "o1") (cons 1500 6000))
+        ((str-contains-p m "flash-lite") (cons 10 40))
+        ((str-contains-p m "flash") (cons 30 250))
+        ((and (or (str-contains-p m "gemini") (equal p "google") (equal p "gemini"))
+              (str-contains-p m "pro")) (cons 125 1000))
+        ((or (str-contains-p m "deepseek") (equal p "deepseek")) (cons 27 110))
+        ((equal p "anthropic") (cons 300 1500))
+        ((or (equal p "google") (equal p "gemini")) (cons 125 1000))
+        ((or (equal p "openai") (equal p "openai-responses") (equal p "responses")) (cons 200 800))
+        (t (cons 0 0)))))
+
+  ;; Clamp integer x into [0, hi] to prevent signed 64-bit overflow in exact cost math.
+  (def clamp-i64 ((x i64) (hi i64)) -> i64
+    (cond ((fx<= x 0) 0) ((fx> x hi) hi) (t x)))
+
+  ;; Compute exact (quotient . remainder) of (a * b) / 20000000 without intermediate fixnum overflow.
+  (def- mul-div-20m ((a0 i64) (b0 i64)) -> (pair i64 i64)
+    (let* ((d 20000000)
+           (a (clamp-i64 a0 1000000000))
+           (b (clamp-i64 b0 250000000000))
+           (qa (fx/ a d)) (ra (fxmod a d)) (qb (fx/ b d)) (rb (fxmod b d))
+           (prod-r (fx* ra rb))
+           (q-hi (fx+ (fx* (fx* qa qb) d) (fx+ (fx* qa rb) (fx* ra qb)))))
+      (cons (fx+ q-hi (fx/ prod-r d)) (fxmod prod-r d))))
+
+  ;; Return model-specific cache-read multiplier scaled by 20 (2 = 0.1x, 5 = 0.25x, 10 = 0.5x).
+  (def cache-read-factor20 ((provider str) (model str)) -> i64
+    (let ((p (string-downcase (trim-ows provider)))
+          (m (string-downcase (trim-ows model))))
+      (cond
+        ((equal p "anthropic") 2)
+        ((or (str-contains-p m "gemini-2.5") (str-contains-p m "gemini-3") (str-contains-p m "gemini-4")) 2)
+        ((or (equal p "google") (equal p "gemini") (str-contains-p m "gemini")) 5)
+        ((or (str-contains-p m "gpt-5") (str-contains-p m "deepseek") (equal p "deepseek")) 2)
+        ((or (str-contains-p m "o3-mini") (str-contains-p m "o4-mini")
+             (str-contains-p m "o1") (str-contains-p m "gpt-4o")) 10)
+        ((or (str-contains-p m "o3") (str-contains-p m "gpt-4.1")) 5)
+        (t 2))))
+
+  ;; Increment the component at index best-idx (0..3) by 1 and zero its remainder for largest-remainder carry.
+  (def- distribute-one-carry ((ci i64) (co i64) (ccr i64) (ccw i64)
+                              (ri i64) (ro i64) (rcr i64) (rcw i64) (rem-carry i64)) -> (tuple i64 i64 i64 i64)
+    (cond
+      ((fx<= rem-carry 0) (vec ci co ccr ccw))
+      ((and (fx>= ri ro) (fx>= ri rcr) (fx>= ri rcw))
+       (distribute-one-carry (fx+ ci 1) co ccr ccw -1 ro rcr rcw (fx- rem-carry 1)))
+      ((and (fx>= ro rcr) (fx>= ro rcw))
+       (distribute-one-carry ci (fx+ co 1) ccr ccw ri -1 rcr rcw (fx- rem-carry 1)))
+      ((fx>= rcr rcw)
+       (distribute-one-carry ci co (fx+ ccr 1) ccw ri ro -1 rcw (fx- rem-carry 1)))
+      (t
+       (distribute-one-carry ci co ccr (fx+ ccw 1) ri ro rcr -1 (fx- rem-carry 1)))))
+
+  ;; Compute exact micro-USD breakdown #(in out cache-read cache-write total) with explicit cache-read factor/20.
+  ;; Preserves exact fractional carry across components so total == floor(exact_sum / 20_000_000) AND
+  ;; in + out + cache-read + cache-write == total with zero rounding undercount or mismatch.
+  (def compute-cost-breakdown-micro-ex ((in-micro i64) (out-micro i64) (cr-fac20 i64)
+                                        (in-tok i64) (out-tok i64)
+                                        (cache-read i64) (cache-write i64))
+      -> (tuple i64 i64 i64 i64 i64)
+    (let* ((im (clamp-i64 in-micro 10000000000))
+           (om (clamp-i64 out-micro 10000000000))
+           (cf (clamp-i64 cr-fac20 20))
+           (p-in (mul-div-20m in-tok (fx* im 20)))
+           (p-out (mul-div-20m out-tok (fx* om 20)))
+           (p-cr (mul-div-20m cache-read (fx* im cf)))
+           (p-cw (mul-div-20m cache-write (fx* im 25)))
+           (r-sum (fx+ (fx+ (cdr p-in) (cdr p-out)) (fx+ (cdr p-cr) (cdr p-cw))))
+           (carry (fx/ r-sum 20000000))
+           (adj (distribute-one-carry (car p-in) (car p-out) (car p-cr) (car p-cw)
+                  (cdr p-in) (cdr p-out) (cdr p-cr) (cdr p-cw) carry))
+           (ci (at adj 0))
+           (co (at adj 1))
+           (ccr (at adj 2))
+           (ccw (at adj 3))
+           (tot (fx+ (fx+ ci co) (fx+ ccr ccw))))
+      (vec ci co ccr ccw tot)))
+
+  ;; Compute per-component exact micro-USD breakdown #(in out cache-read cache-write total) at 0.1x cache read.
+  (def compute-cost-breakdown-micro ((in-micro i64) (out-micro i64)
+                                     (in-tok i64) (out-tok i64)
+                                     (cache-read i64) (cache-write i64))
+      -> (tuple i64 i64 i64 i64 i64)
+    (compute-cost-breakdown-micro-ex in-micro out-micro 2 in-tok out-tok cache-read cache-write))
+
+  ;; Identity wrapper preserving generic JSON node typing.
+  (def- (jnode a) ((x a)) -> a x)
+
+  ;; Look up key k in a parsed JSON object map.
+  (def- (jget v) ((m (map str v)) (k str)) -> v (get m k))
+
+  ;; Extract string field k from JSON map m or return fallback def.
+  (def- (jstr v) ((m (map str v)) (k str) (def str)) -> str
+    (let ((val (get m k))) (if (stringp val) val def)))
+
+  ;; Convert one parsed JSON number node (f64, fixnum, or BigInt) into a finite f64.
+  (def- (json-num->f64 a) ((raw a)) -> (res/Result f64 str)
+    (let ((el (jnode raw)))
+      (cond
+        ((f64p el)
+         (let ((fv (f64 el)))
+           (if (let ((d (f64- fv fv))) (f64= d d))
+             (res/Ok fv)
+             (res/Err "non-finite float in embedding vector"))))
+        ((fixnump el) (res/Ok (f64 el)))
+        ((numberp el)
+         (let ((fv (f64 el)))
+           (if (let ((d (f64- fv fv))) (f64= d d))
+             (res/Ok fv)
+             (res/Err "non-finite integer in embedding vector"))))
+        (t (res/Err "non-numeric element in embedding array")))))
+
+  ;; Populate an affine !f32-vec from a parsed JSON array of numbers.
+  (def- (fill-embedding-lanes v) ((arr (vec v)) (i i64) (n i64) (dst !f32-vec))
+      -> (res/Result f32-vec str)
+    (if (fx>= i n)
+      (res/Ok dst)
+      (match (json-num->f64 (at arr i))
+        ((res/Err msg) (res/Err msg))
+        ((res/Ok fv) (fill-embedding-lanes arr (fx+ i 1) n (f32-vec-set dst i fv))))))
+
+  ;; Validate dimension (1..8192), decode numeric lanes, and L2-normalize with SIMD dot/scale.
+  (def- (decode-and-normalize-vec v) ((arr (vec v))) -> (res/Result f32-vec str)
+    (let ((dim (len arr)))
+      (if (or (fx< dim 1) (fx> dim 8192))
+        (res/Err (cat "embedding dimension out of bounds (1..8192): " (str dim)))
+        (match (fill-embedding-lanes arr 0 dim (f32-vec-make dim 0.0))
+          ((res/Err msg) (res/Err msg))
+          ((res/Ok raw-vec)
+           (let ((nsq (f32-vec-dot raw-vec raw-vec)))
+             (if (not (and (let ((d (f64- nsq nsq))) (f64= d d)) (f64> nsq 0.0)))
+               (res/Err "embedding vector has zero or non-finite L2 norm")
+               (res/Ok (f32-vec-scale raw-vec (f64/ 1.0 (f64sqrt nsq)))))))))))
+
+  ;; Parse OpenAI (data[0].embedding), Ollama (embedding / embeddings[0]), or bare JSON float array
+  ;; into an L2-normalized f32-vec of validated dimension 1..8192.
+  (def parse-embedding-json ((body str)) -> (res/Result f32-vec str)
+    (let ((pr (js/json-parse body)))
+      (if (not (car pr))
+        (res/Err (cat "invalid embedding JSON: " (str (cdr pr))))
+        (let ((root (jnode (cdr pr))))
+          (cond
+            ((vecp root) (decode-and-normalize-vec root))
+            ((mapp root)
+             (let ((err-v (jget root "error"))
+                   (d0 (jget root "data"))
+                   (e0 (jget root "embedding"))
+                   (es0 (jget root "embeddings")))
+               (cond
+                 ((mapp err-v)
+                  (res/Err (cat "embedding API error: " (jstr err-v "message" "error"))))
+                 ((and (stringp err-v) (fx> (len err-v) 0))
+                  (res/Err (cat "embedding API error: " err-v)))
+                 ((and (vecp d0) (fx> (len d0) 0) (mapp (at d0 0)) (vecp (jget (at d0 0) "embedding")))
+                  (decode-and-normalize-vec (jget (at d0 0) "embedding")))
+                 ((vecp e0) (decode-and-normalize-vec e0))
+                 ((and (vecp es0) (fx> (len es0) 0) (vecp (at es0 0)))
+                  (decode-and-normalize-vec (at es0 0)))
+                 (t (res/Err "embedding JSON missing data[0].embedding or embedding array")))))
+            (t (res/Err "embedding JSON root must be an object or array")))))))
+
+  ;; Reject control bytes (CR, LF, NUL, DEL) to prevent HTTP header/request smuggling.
+  (def has-ctl-byte-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((let ((b (byte s i))) (or (fx< b 32) (fx= b 127))) t)
+      (t (has-ctl-byte-loop s (fx+ i 1) n))))
+
+  ;; Reject space or control characters in URL components.
+  (def url-token-safe-p ((s str)) -> bool
+    (and (not (has-ctl-byte-loop s 0 (len s)))
+         (fx< (string-find s " " 0) 0)))
+
+  ;; RFC 7230 tchar predicate for strict HTTP header names (rejects ':', spaces, CTLs).
+  (def- tchar-p ((b i64)) -> bool
+    (or (and (fx>= b 48) (fx<= b 57))
+        (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 97) (fx<= b 122))
+        (fx= b 33) (fx= b 35) (fx= b 36) (fx= b 37) (fx= b 38) (fx= b 39)
+        (fx= b 42) (fx= b 43) (fx= b 45) (fx= b 46) (fx= b 94) (fx= b 95)
+        (fx= b 96) (fx= b 124) (fx= b 126)))
+
+  ;; Verify every byte of an HTTP header name is a valid RFC 7230 tchar.
+  (def valid-header-name-loop ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) (fx> n 0))
+      ((not (tchar-p (byte s i))) nil)
+      (t (valid-header-name-loop s (fx+ i 1) n))))
+
+  ;; Return uppercase hex character byte for nibble 0..15.
+  (def- hex-nibble-byte ((v i64)) -> i64
+    (if (fx< v 10) (fx+ 48 v) (fx+ 65 (fx- v 10))))
+
+  ;; RFC 3986 unreserved byte check for URL path segment encoding.
+  (def- unreserved-url-byte-p ((b i64)) -> bool
+    (or (and (fx>= b 48) (fx<= b 57))
+        (and (fx>= b 65) (fx<= b 90))
+        (and (fx>= b 97) (fx<= b 122))
+        (fx= b 45) (fx= b 46) (fx= b 95) (fx= b 126)))
+
+  ;; Percent-encode one URL path segment safely (used for model IDs in Gemini URLs).
+  (def- url-encode-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((b (byte s i)))
+        (if (unreserved-url-byte-p b)
+          (url-encode-loop s (fx+ i 1) n (strbuf-push-byte! sb b))
+          (let* (((sb1 !strbuf) (strbuf-push-byte! sb 37))
+                 ((sb2 !strbuf) (strbuf-push-byte! sb1 (hex-nibble-byte (fxand (fxshr b 4) 15))))
+                 ((sb3 !strbuf) (strbuf-push-byte! sb2 (hex-nibble-byte (fxand b 15)))))
+            (url-encode-loop s (fx+ i 1) n sb3))))))
+
+  ;; Percent-encode a single URL path segment safely.
+  (def url-encode-segment ((s str)) -> str
+    (url-encode-loop s 0 (len s) (strbuf-new (fx+ (len s) 16))))
+
+  ;; Parse decimal unsigned integer string, returning -1 on invalid input.
+  (def parse-uint-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      (if (fx= n 0) -1 acc)
+      (let ((b (byte s i)))
+        (if (or (fx< b 48) (fx> b 57) (fx> acc 100000000))
+          -1
+          (parse-uint-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)))))))
+
+  ;; Parse hexadecimal integer prefix for HTTP/1.1 chunked sizes (requires >= 1 hex digit).
+  (def parse-hex-loop ((s str) (i i64) (n i64) (acc i64) (digits i64)) -> i64
+    (if (fx>= i n)
+      (if (fx= digits 0) -1 acc)
+      (let ((b (byte s i)))
+        (cond
+          ((or (fx= b 59) (fx= b 32) (fx= b 9)) (if (fx= digits 0) -1 acc))
+          ((fx> acc 16777216) -1)
+          ((and (fx>= b 48) (fx<= b 57))
+           (parse-hex-loop s (fx+ i 1) n (fx+ (fx* acc 16) (fx- b 48)) (fx+ digits 1)))
+          ((and (fx>= b 65) (fx<= b 70))
+           (parse-hex-loop s (fx+ i 1) n (fx+ (fx* acc 16) (fx+ 10 (fx- b 65))) (fx+ digits 1)))
+          ((and (fx>= b 97) (fx<= b 102))
+           (parse-hex-loop s (fx+ i 1) n (fx+ (fx* acc 16) (fx+ 10 (fx- b 97))) (fx+ digits 1)))
+          (t -1)))))
+
+  ;; Split authority (IPv6 bracketed or hostname[:port]) and request target path/query.
+  (def- parse-url-rest ((is-tls bool) (rest str) (def-port i64))
+      -> (res/Result (tuple bool str i64 str) str)
+    (let* ((sl (string-find rest "/" 0))
+           (qm (string-find rest "?" 0))
+           (cut (cond
+                  ((and (fx>= sl 0) (fx>= qm 0)) (if (fx< sl qm) sl qm))
+                  ((fx>= sl 0) sl)
+                  ((fx>= qm 0) qm)
+                  (t -1)))
+           (auth (if (fx< cut 0) rest (sub rest 0 cut)))
+           (path0 (if (fx< cut 0) "/" (sub rest cut (len rest))))
+           (path (if (and (fx> (len path0) 0) (fx= (byte path0 0) 63)) (cat "/" path0) path0)))
+      (cond
+        ((fx= (len auth) 0) (res/Err "missing URL host"))
+        ((fx>= (string-find auth "@" 0) 0) (res/Err "URL userinfo is not supported"))
+        ((fx= (byte auth 0) 91)
+         (let ((rb (string-find auth "]" 1)))
+           (if (fx<= rb 1)
+             (res/Err (cat "invalid IPv6 URL host: " auth))
+             (let ((host (sub auth 1 rb))
+                   (tail (sub auth (fx+ rb 1) (len auth))))
+               (cond
+                 ((fx= (len tail) 0) (res/Ok (vec is-tls host def-port path)))
+                 ((not (fx= (byte tail 0) 58)) (res/Err (cat "invalid IPv6 URL port: " auth)))
+                 (t
+                  (let* ((pstr (sub tail 1 (len tail)))
+                         (port (parse-uint-loop pstr 0 (len pstr) 0)))
+                    (if (or (fx< port 1) (fx> port 65535))
+                      (res/Err (cat "invalid URL port: " auth))
+                      (res/Ok (vec is-tls host port path))))))))))
+        (t
+         (let ((col (string-find auth ":" 0)))
+           (if (fx< col 0)
+             (res/Ok (vec is-tls auth def-port path))
+             (let* ((host (sub auth 0 col))
+                    (pstr (sub auth (fx+ col 1) (len auth)))
+                    (port (parse-uint-loop pstr 0 (len pstr) 0)))
+               (if (or (fx= (len host) 0) (fx< port 1) (fx> port 65535))
+                 (res/Err (cat "invalid URL host/port: " auth))
+                 (res/Ok (vec is-tls host port path))))))))))
+
+  ;; Parse "http(s)://host[:port][/path][?query]" into (is-tls, host, port, path),
+  ;; stripping #fragment, rejecting userinfo ('@'), and supporting bracketed IPv6 [::1]:port.
+  (def parse-url ((url str)) -> (res/Result (tuple bool str i64 str) str)
+    (cond
+      ((or (fx= (len url) 0) (not (url-token-safe-p url)))
+       (res/Err "invalid URL: empty or contains whitespace/control characters"))
+      (t
+       (let* ((hash (string-find url "#" 0))
+              (clean (if (fx>= hash 0) (sub url 0 hash) url)))
+         (cond
+           ((and (fx> (len clean) 8) (string-eq-at clean 0 "https://"))
+            (parse-url-rest t (sub clean 8 (len clean)) 443))
+           ((and (fx> (len clean) 7) (string-eq-at clean 0 "http://"))
+            (parse-url-rest nil (sub clean 7 (len clean)) 80))
+           (t (res/Err (cat "unsupported URL scheme: " clean))))))))
+
+  ;; Uppercase ASCII letters and normalize '-' to '_' for provider env key derivation.
+  (def- env-key-upper-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let* ((c (byte s i))
+             (oc (cond
+                   ((and (fx>= c 97) (fx<= c 122)) (fx- c 32))
+                   ((and (fx>= c 65) (fx<= c 90)) c)
+                   ((and (fx>= c 48) (fx<= c 57)) c)
+                   (t 95))))
+        (env-key-upper-loop s (fx+ i 1) n (strbuf-push-byte! sb oc)))))
+
+  ;; Return the canonical environment variable name keyed by exact provider identity (not dialect).
+  (def resolve-provider-env-key ((provider str)) -> str
+    (let ((p (string-downcase provider)))
+      (cond
+        ((equal p "anthropic") "ANTHROPIC_API_KEY")
+        ((or (equal p "google") (equal p "gemini")) "GEMINI_API_KEY")
+        ((or (equal p "openai") (equal p "openai-responses") (equal p "responses")) "OPENAI_API_KEY")
+        ((equal p "groq") "GROQ_API_KEY")
+        ((equal p "openrouter") "OPENROUTER_API_KEY")
+        ((equal p "together") "TOGETHER_API_KEY")
+        ((equal p "mistral") "MISTRAL_API_KEY")
+        ((equal p "deepseek") "DEEPSEEK_API_KEY")
+        ((equal p "ollama") "OLLAMA_API_KEY")
+        ((equal p "vllm") "VLLM_API_KEY")
+        ((fx= (len p) 0) "OPENAI_API_KEY")
+        (t (cat (env-key-upper-loop p 0 (len p) (strbuf-new (len p))) "_API_KEY"))))))

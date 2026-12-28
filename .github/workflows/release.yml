@@ -1,0 +1,179 @@
+# Cross-platform static release matrix for alien-harness (linux-x86_64, linux-aarch64, darwin-arm64).
+# Builds pinned Alien toolchain at ALIEN_REV, compiles static alien-harness binary per target,
+# verifies --version and --self-test on native runners, and publishes versioned tarballs + SHA256SUMS.txt.
+
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing vMAJOR.MINOR.PATCH tag
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: alien-harness-release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+  LC_ALL: C
+
+jobs:
+  resolve:
+    if: github.repository == 'alienlang/alien-harness' && (github.ref_type == 'tag' || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-24.04
+    outputs:
+      sha: ${{ steps.ref.outputs.sha }}
+      alien_rev: ${{ steps.ref.outputs.alien_rev }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: ref
+        run: |
+          set -euo pipefail
+          n='(0|[1-9][0-9]{0,8})'
+          [[ $TAG =~ ^v$n\.$n\.$n(-rc\.$n)?$ ]]
+          sha=$(git rev-parse --verify "refs/tags/$TAG^{commit}")
+          git merge-base --is-ancestor "$sha" refs/remotes/origin/main
+          rev=$(git show "$sha:ALIEN_REV" | tr -d ' \t\r\n')
+          [[ $rev =~ ^[0-9a-fA-F]{40}$ ]]
+          printf 'sha=%s\nalien_rev=%s\n' "$sha" "$rev" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: resolve
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04, platform: linux-x86_64, cpu: x86_64, target: x86_64-linux}
+          - {os: ubuntu-24.04-arm, platform: linux-aarch64, cpu: aarch64, target: aarch64-linux}
+          - {os: macos-15, platform: darwin-arm64, cpu: arm64, target: aarch64-apple-darwin}
+    runs-on: ${{ matrix.os }}
+    env:
+      ARCHIVE: alien-harness-${{ matrix.platform }}.tar.gz
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: alienlang/alien
+          ref: ${{ needs.resolve.outputs.alien_rev }}
+          path: _alien
+          persist-credentials: false
+      - name: Install Linux build tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq build-essential
+      - name: Build pinned Alien toolchain
+        working-directory: _alien
+        run: |
+          set -euo pipefail
+          make bootstrap
+          NO_RENDER=1 make -j4 build/alien-compiler build/alien build/alien-run build/alien-fmt build/alien-test
+      - name: Build and verify alien-harness binary
+        run: |
+          set -euo pipefail
+          [[ $(uname -m) == '${{ matrix.cpu }}' ]]
+          make ALIEN_DIR="$PWD/_alien" ALIEN_TARGET='${{ matrix.target }}' build
+          ver=$(./build/alien-harness --version)
+          tag_ver="${TAG#v}"
+          base_ver="${tag_ver%%-rc.*}"
+          echo "Built: $ver (tag: $tag_ver, base: $base_ver)"
+          [[ $ver == "alien-harness $tag_ver" || ( $TAG == *-rc.* && $ver == "alien-harness $base_ver" ) ]]
+          ./build/alien-harness --self-test
+          mkdir -p dist/alien-harness/bin
+          cp build/alien-harness dist/alien-harness/bin/alien-harness
+          chmod 0755 dist/alien-harness/bin/alien-harness
+          test -f LICENSE
+          cp README.md LICENSE dist/alien-harness/
+          printf '%s\n' "$TAG" > dist/alien-harness/VERSION
+          COPYFILE_DISABLE=1 tar -czf "$ARCHIVE" -C dist alien-harness
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: archive-${{ matrix.platform }}
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
+
+  publish:
+    needs: [resolve, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: archive-*
+          merge-multiple: true
+          path: dist
+      - name: Compute SHA256SUMS and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd dist
+          test "$(ls -A | LC_ALL=C sort)" = "$(printf '%s\n' alien-harness-{darwin-arm64,linux-aarch64,linux-x86_64}.tar.gz)"
+          sha256sum -- alien-harness-*.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            echo "Release $TAG already exists (refusing to clobber)" >&2
+            exit 1
+          fi
+          resolve_tag_commit() {
+            local ref_tsv obj_type obj_sha
+            ref_tsv=$(gh api "repos/$GH_REPO/git/ref/tags/$TAG" --jq '[.object.type, .object.sha] | @tsv')
+            IFS=$'\t' read -r obj_type obj_sha <<< "$ref_tsv"
+            if [[ $obj_type == "tag" ]]; then
+              gh api "repos/$GH_REPO/git/tags/$obj_sha" --jq '.object.sha'
+            else
+              printf '%s\n' "$obj_sha"
+            fi
+          }
+          expected_sha="${{ needs.resolve.outputs.sha }}"
+          [[ $(resolve_tag_commit) == "$expected_sha" ]]
+          PRE_FLAG=()
+          if [[ $TAG == *-rc.* ]]; then
+            PRE_FLAG=(--prerelease)
+          fi
+          gh release create "$TAG" alien-harness-*.tar.gz SHA256SUMS.txt \
+            --repo "$GH_REPO" \
+            --draft \
+            --target "$expected_sha" \
+            --verify-tag \
+            "${PRE_FLAG[@]}" \
+            --title "alien-harness $TAG" \
+            --notes "Pure-Alien supervised multi-agent coding harness $TAG (pinned Alien rev ${{ needs.resolve.outputs.alien_rev }})."
+          if [[ $(resolve_tag_commit) != "$expected_sha" ]]; then
+            if gh release delete "$TAG" --repo "$GH_REPO" --yes; then
+              echo "Tag $TAG moved away from $expected_sha during release creation; draft release deleted" >&2
+            else
+              echo "Tag $TAG moved away from $expected_sha during release creation; CRITICAL: draft release rollback delete FAILED" >&2
+            fi
+            exit 1
+          fi
+          gh release edit "$TAG" --repo "$GH_REPO" --draft=false
+          if [[ $(resolve_tag_commit) != "$expected_sha" ]]; then
+            if gh release delete "$TAG" --repo "$GH_REPO" --yes; then
+              echo "Tag $TAG moved away from $expected_sha during release publish; published release rolled back" >&2
+            else
+              echo "Tag $TAG moved away from $expected_sha during release publish; CRITICAL: published release rollback delete FAILED" >&2
+            fi
+            exit 1
+          fi

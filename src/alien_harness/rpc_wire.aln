@@ -11,10 +11,12 @@
     ActivityInfo make-activityinfo activityinfo-id activityinfo-seq activityinfo-label
     activityinfo-tool activityinfo-turns activityinfo-tools activityinfo-ts-ms
     RpcCmd RpcGetState RpcGetCommands RpcPrompt RpcSteer RpcFollowUp RpcAbort RpcCompact
-    RpcSetModel RpcSetThinking RpcGetEntries RpcClearQueue RpcExtUiResp RpcUnknown
-    sanitize-lane-text format-iso8601-ms parse-rpc-cmd
-    encode-get-state-resp encode-get-commands-resp encode-simple-resp
-    encode-set-model-resp encode-compact-resp encode-clear-queue-resp
+    RpcSetModel RpcSetThinking RpcGetEntries RpcClearQueue RpcSwitchSession RpcExtUiResp RpcUnknown
+    sanitize-lane-text format-iso8601-ms format-micro-usd-num parse-rpc-cmd
+    encode-get-state-resp encode-get-state-resp-ex encode-get-commands-resp encode-get-commands-resp-ex
+    encode-simple-resp encode-switch-session-resp
+    encode-set-model-resp encode-compaction-start encode-compaction-end encode-compaction-end-ex
+    encode-compact-resp encode-clear-queue-resp
     encode-prompt-resp encode-queued-resp encode-get-entries-resp encode-journal-entry
     encode-agent-start encode-turn-start encode-user-msg-start encode-user-msg-end
     encode-assistant-start encode-text-start encode-text-start-at encode-text-delta
@@ -22,8 +24,11 @@
     encode-text-end encode-text-end-at encode-tool-exec-start encode-tool-exec-end
     map-stop-reason
     encode-assistant-end encode-assistant-end-usage encode-assistant-end-full encode-assistant-end-blocks
+    encode-assistant-end-blocks-ex encode-assistant-end-blocks-cost
     encode-turn-end encode-turn-end-usage encode-turn-end-full encode-turn-end-blocks
-    encode-agent-end encode-agent-end-usage encode-agent-end-full encode-agent-end-blocks encode-agent-settled
+    encode-turn-end-blocks-ex encode-turn-end-blocks-cost
+    encode-agent-end encode-agent-end-usage encode-agent-end-full encode-agent-end-blocks
+    encode-agent-end-blocks-ex encode-agent-end-blocks-cost encode-agent-settled
     encode-lane-widget encode-activity-widget
     encode-call-report-status encode-call-send-message encode-call-ask-user)
 
@@ -73,6 +78,7 @@
     (RpcSetThinking (id str) (level str))
     (RpcGetEntries (id str) (since str))
     (RpcClearQueue (id str))
+    (RpcSwitchSession (id str) (session-path str))
     (RpcExtUiResp (id str) (value str) (cancelled bool))
     (RpcUnknown (id str) (kind str) (raw str)))
 
@@ -162,6 +168,7 @@
                 ((equal kind "set_thinking_level") (RpcSetThinking id (obj-str v "level" "medium")))
                 ((equal kind "get_entries") (RpcGetEntries id (obj-str v "since" "")))
                 ((equal kind "clear_queue") (RpcClearQueue id))
+                ((equal kind "switch_session") (RpcSwitchSession id (obj-str v "sessionPath" "")))
                 ((equal kind "extension_ui_response")
                  (RpcExtUiResp id (obj-str v "value" "") (obj-bool v "cancelled" nil)))
                 (t (RpcUnknown id kind line)))))))))
@@ -177,42 +184,62 @@
         (sb-raw ",\"input\":[\"text\"],\"contextWindow\":200000,\"maxTokens\":64000")
         (sb-raw ",\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0}}")))
 
+  ;; Encode the opening `get_state` handshake response with optional sessionFile and pending queue count.
+  (def encode-get-state-resp-ex ((id str) (session-id str) (session-file str) (provider str) (model-id str)
+                                 (thinking str) (streaming bool) (msg-count i64) (pending-cnt i64)) -> str
+    (let* (((sb0 !strbuf) (sb-> (strbuf-new 576)
+                              (sb-raw "{")
+                              (sb-field-str nil "id" id)
+                              (sb-field-str t "type" "response")
+                              (sb-field-str t "command" "get_state")
+                              (sb-field-bool t "success" t)
+                              (sb-raw ",\"data\":{\"model\":")
+                              (sb-model-obj provider model-id)
+                              (sb-field-str t "thinkingLevel" thinking)
+                              (sb-field-bool t "isStreaming" streaming)
+                              (sb-field-bool t "isCompacting" nil)
+                              (sb-field-str t "steeringMode" "one-at-a-time")
+                              (sb-field-str t "followUpMode" "one-at-a-time")))
+           ((sb1 !strbuf) (if (fx> (len session-file) 0)
+                            (sb-field-str sb0 t "sessionFile" session-file)
+                            sb0)))
+      (strbuf-to-str
+        (sb-> sb1
+            (sb-field-str t "sessionId" session-id)
+            (sb-field-bool t "autoCompactionEnabled" t)
+            (sb-field-i64 t "messageCount" msg-count)
+            (sb-field-i64 t "pendingMessageCount" pending-cnt)
+            (sb-raw "}}")))))
+
   ;; Encode the opening `get_state` handshake response with live pending queue count.
   (def encode-get-state-resp ((id str) (session-id str) (provider str) (model-id str)
                               (thinking str) (streaming bool) (msg-count i64) (pending-cnt i64)) -> str
-    (strbuf-to-str
-      (sb-> (strbuf-new 512)
-          (sb-raw "{")
-          (sb-field-str nil "id" id)
-          (sb-field-str t "type" "response")
-          (sb-field-str t "command" "get_state")
-          (sb-field-bool t "success" t)
-          (sb-raw ",\"data\":{\"model\":")
-          (sb-model-obj provider model-id)
-          (sb-field-str t "thinkingLevel" thinking)
-          (sb-field-bool t "isStreaming" streaming)
-          (sb-field-bool t "isCompacting" nil)
-          (sb-field-str t "steeringMode" "one-at-a-time")
-          (sb-field-str t "followUpMode" "one-at-a-time")
-          (sb-field-str t "sessionId" session-id)
-          (sb-field-bool t "autoCompactionEnabled" t)
-          (sb-field-i64 t "messageCount" msg-count)
-          (sb-field-i64 t "pendingMessageCount" pending-cnt)
-          (sb-raw "}}"))))
+    (encode-get-state-resp-ex id session-id "" provider model-id thinking streaming msg-count pending-cnt))
 
-  ;; Encode one command row inside `get_commands`.
-  (def- push-cmd-item ((out !strbuf) (comma bool) (name str) (desc str)) -> !strbuf
+  ;; Encode one command row inside `get_commands` with explicit source tag.
+  (def- push-cmd-item-src ((out !strbuf) (comma bool) (name str) (desc str) (src str)) -> !strbuf
     (sb-> (if comma (sb-raw out ",") out)
         (sb-raw "{")
         (sb-field-str nil "name" name)
         (sb-field-str t "description" desc)
-        (sb-field-str t "source" "extension")
+        (sb-field-str t "source" src)
         (sb-raw "}")))
 
-  ;; Encode the `get_commands` response advertising all 18 built-in harness slash commands.
-  (def encode-get-commands-resp ((id str)) -> str
+  ;; Encode one extension command row inside `get_commands`.
+  (def- push-cmd-item ((out !strbuf) (comma bool) (name str) (desc str)) -> !strbuf
+    (push-cmd-item-src out comma name desc "extension"))
+
+  ;; Append discovered SKILL.md skill entries into `get_commands` as `"source":"skill"` items.
+  (def- push-skill-cmds ((out !strbuf) (skills (list (pair str str)))) -> !strbuf
+    (if (null skills)
+      out
+      (let ((sk (car skills)))
+        (push-skill-cmds (push-cmd-item-src out t (car sk) (cdr sk) "skill") (cdr skills)))))
+
+  ;; Encode the `get_commands` response advertising built-in slash commands plus discovered skills.
+  (def encode-get-commands-resp-ex ((id str) (skills (list (pair str str)))) -> str
     (strbuf-to-str
-      (sb-> (strbuf-new 1536)
+      (sb-> (strbuf-new 2048)
           (sb-raw "{")
           (sb-field-str nil "id" id)
           (sb-field-str t "type" "response")
@@ -221,6 +248,7 @@
           (sb-raw ",\"data\":{\"commands\":[")
           (push-cmd-item nil "fleet" "Show supervised actor fleet, provider health, locks, and AlienDB WAL stats")
           (push-cmd-item t "spawn" "Spawn a supervised worker actor or streaming OS subprocess")
+          (push-cmd-item t "spawn-branch" "Fork an isolated copy-on-write AlienDB branch and run an in-process subagent")
           (push-cmd-item t "stop" "Cleanly stop a supervised worker")
           (push-cmd-item t "reset" "Reset an escalated worker or clear a post-reboot unconfirmed worker")
           (push-cmd-item t "crash" "Inject a fault into a running actor worker to test recovery or failover")
@@ -228,6 +256,9 @@
           (push-cmd-item t "note" "Save a durable blackboard note indexed live in BM25 + SIMD vector FTS")
           (push-cmd-item t "recall" "Run BM25 full-text search across the AlienDB blackboard and compaction spills")
           (push-cmd-item t "recall-hybrid" "Run Hybrid BM25 + SIMD Cosine Vector RRF search across AlienDB notes")
+          (push-cmd-item t "index" "Incrementally index workspace source files into AlienDB hybrid BM25 + vector search")
+          (push-cmd-item t "cost" "Show cumulative session token, cache hit, and micro-USD cost ledger")
+          (push-cmd-item t "skills" "List discovered project SKILL.md skills")
           (push-cmd-item t "lock" "Acquire or release an atomic fenced AlienDB lock")
           (push-cmd-item t "checkpoint" "Trigger a crash-safe AlienDB WAL checkpoint (E -> E+1) and branch commit")
           (push-cmd-item t "fork" "Create a durable copy-on-write AlienDB session branch fork")
@@ -237,7 +268,23 @@
           (push-cmd-item t "merge" "Perform a 3-way row-level merge of two branches into a target branch")
           (push-cmd-item t "rewind" "Time-travel restore a branch snapshot as of a historical LSN")
           (push-cmd-item t "mcp" "List connected MCP servers and discovered tools")
+          (push-skill-cmds skills)
           (sb-raw "]}}"))))
+
+  ;; Encode the `get_commands` response advertising built-in harness slash commands.
+  (def encode-get-commands-resp ((id str)) -> str
+    (encode-get-commands-resp-ex id nil))
+
+  ;; Encode a Pi-compatible `switch_session` response (`{"cancelled":false}` on ok, or error string).
+  (def encode-switch-session-resp ((id str) (ok bool) (err-msg str)) -> str
+    (let (((base !strbuf) (sb-> (strbuf-new 256)
+                              (sb-raw "{")
+                              (sb-field-str nil "id" id)
+                              (sb-field-str t "type" "response")
+                              (sb-field-str t "command" "switch_session")
+                              (sb-field-bool t "success" ok))))
+      (strbuf-to-str
+        (sb-raw (if ok (sb-raw base ",\"data\":{\"cancelled\":false}") (sb-field-str base t "error" err-msg)) "}"))))
 
   ;; Encode a generic command response (`abort`, `set_thinking_level`, or errors).
   (def encode-simple-resp ((id str) (cmd str) (ok bool) (err-msg str)) -> str
@@ -262,6 +309,44 @@
           (sb-raw ",\"data\":")
           (sb-model-obj provider model-id)
           (sb-raw "}"))))
+
+  ;; Encode Pi-compatible `compaction_start` event before manual/auto compaction.
+  (def encode-compaction-start ((reason str)) -> str
+    (strbuf-to-str
+      (sb-> (strbuf-new 96)
+          (sb-raw "{\"type\":\"compaction_start\"")
+          (sb-field-str t "reason" (if (fx= (len reason) 0) "manual" reason))
+          (sb-raw "}"))))
+
+  ;; Append either a Pi compaction result object or errorMessage onto !strbuf (omitting result on failure).
+  (def- sb-compaction-result ((out !strbuf) (ok bool) (summary str) (first-kept-id str)
+                              (tokens-before i64) (err-msg str)) -> !strbuf
+    (cond
+      (ok
+       (sb-> out
+           (sb-raw ",\"result\":{")
+           (sb-field-str nil "summary" summary)
+           (sb-field-str t "firstKeptEntryId" first-kept-id)
+           (sb-field-i64 t "tokensBefore" (if (fx< tokens-before 0) 0 tokens-before))
+           (sb-raw "}")))
+      ((fx> (len err-msg) 0) (sb-field-str out t "errorMessage" err-msg))
+      (t out)))
+
+  ;; Encode full Pi-compatible `compaction_end` event including firstKeptEntryId, aborted, willRetry, errorMessage.
+  (def encode-compaction-end-ex ((reason str) (ok bool) (summary str) (first-kept-id str)
+                                 (tokens-before i64) (aborted bool) (will-retry bool)) -> str
+    (strbuf-to-str
+      (sb-> (strbuf-new (fx+ (len summary) 320))
+          (sb-raw "{\"type\":\"compaction_end\"")
+          (sb-field-str t "reason" (if (fx= (len reason) 0) "manual" reason))
+          (sb-compaction-result ok summary first-kept-id tokens-before (if ok "" summary))
+          (sb-field-bool t "aborted" aborted)
+          (sb-field-bool t "willRetry" will-retry)
+          (sb-raw "}"))))
+
+  ;; Encode Pi-compatible `compaction_end` event carrying compaction summary and tokensBefore.
+  (def encode-compaction-end ((reason str) (summary str) (tokens-before i64)) -> str
+    (encode-compaction-end-ex reason t summary "" tokens-before nil nil))
 
   ;; Encode a Pi-compatible `compact` response returning the compaction summary payload.
   (def encode-compact-resp ((id str) (summary str) (tokens-before i64)) -> str
@@ -419,13 +504,42 @@
           (sb-field-i64 t "timestamp" ts-ms)
           (sb-raw "}}"))))
 
+  ;; Format integer micro-USD (millionths of a dollar) as an exact JSON decimal number string.
+  (def format-micro-usd-num ((micro i64)) -> str
+    (let* ((safe (if (fx< micro 0) 0 micro))
+           (whole (fx/ safe 1000000))
+           (frac (fxmod safe 1000000)))
+      (if (fx= frac 0)
+        (str whole)
+        (let* ((fstr (str frac))
+               (pad (fx- 6 (len fstr)))
+               (zeros (cond ((fx= pad 1) "0") ((fx= pad 2) "00") ((fx= pad 3) "000")
+                            ((fx= pad 4) "0000") ((fx= pad 5) "00000") (t ""))))
+          (cat (str whole) "." zeros fstr)))))
+
+  ;; Encode a Pi-compatible token usage object with cache counts and exact per-component micro-USD costs.
+  (def- usage-json-cost ((in-tok i64) (out-tok i64) (cache-r i64) (cache-w i64)
+                         (costs (tuple i64 i64 i64 i64 i64))) -> str
+    (let ((it (if (fx< in-tok 0) 0 in-tok))
+          (ot (if (fx< out-tok 0) 0 out-tok))
+          (cr (if (fx< cache-r 0) 0 cache-r))
+          (cw (if (fx< cache-w 0) 0 cache-w)))
+      (cat "{\"input\":" (str it) ",\"output\":" (str ot)
+           ",\"cacheRead\":" (str cr) ",\"cacheWrite\":" (str cw)
+           ",\"totalTokens\":" (str (fx+ (fx+ it ot) (fx+ cr cw)))
+           ",\"cost\":{\"input\":" (format-micro-usd-num (at costs 0))
+           ",\"output\":" (format-micro-usd-num (at costs 1))
+           ",\"cacheRead\":" (format-micro-usd-num (at costs 2))
+           ",\"cacheWrite\":" (format-micro-usd-num (at costs 3))
+           ",\"total\":" (format-micro-usd-num (at costs 4)) "}}")))
+
+  ;; Encode a Pi-compatible token usage object with cache counts and exact micro-USD total cost.
+  (def- usage-json-ex ((in-tok i64) (out-tok i64) (cache-r i64) (cache-w i64) (cost-micro i64)) -> str
+    (usage-json-cost in-tok out-tok cache-r cache-w (vec 0 0 0 0 cost-micro)))
+
   ;; Encode a Pi-compatible token usage object with real input/output/total counts.
   (def- usage-json ((in-tok i64) (out-tok i64)) -> str
-    (let ((it (if (fx< in-tok 0) 0 in-tok))
-          (ot (if (fx< out-tok 0) 0 out-tok)))
-      (cat "{\"input\":" (str it) ",\"output\":" (str ot)
-           ",\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":" (str (fx+ it ot))
-           ",\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}}")))
+    (usage-json-ex in-tok out-tok 0 0 0))
 
   ;; Zero-cost usage stub for local deterministic supervisor replies.
   (def- zero-usage-json () -> str
@@ -615,10 +729,11 @@
       (sb-raw out "[{\"type\":\"text\",\"text\":\"\"}]")
       (sb-> (sb-raw out "[") (push-ordered-blocks-loop blks t) (sb-raw "]"))))
 
-  ;; Encode assistant `message_end` from exact arrival-ordered streamed blocks (thinking/text/toolCall).
-  (def encode-assistant-end-blocks ((provider str) (model-id str)
-                                    (blocks (list (tuple sym str str str))) (ts-ms i64)
-                                    (in-tok i64) (out-tok i64) (stop-reason str)) -> str
+  ;; Encode assistant `message_end` from exact arrival-ordered blocks with per-component micro-USD costs.
+  (def encode-assistant-end-blocks-cost ((provider str) (model-id str)
+                                         (blocks (list (tuple sym str str str))) (ts-ms i64)
+                                         (in-tok i64) (out-tok i64) (cache-r i64) (cache-w i64)
+                                         (costs (tuple i64 i64 i64 i64 i64)) (stop-reason str)) -> str
     (let ((sr (map-stop-reason stop-reason)))
       (strbuf-to-str
         (sb-> (strbuf-new 512)
@@ -627,16 +742,31 @@
             (sb-field-str t "provider" provider)
             (sb-field-str t "model" model-id)
             (sb-raw ",\"usage\":")
-            (sb-raw (usage-json in-tok out-tok))
+            (sb-raw (usage-json-cost in-tok out-tok cache-r cache-w costs))
             (sb-field-str t "stopReason" sr)
             (sb-field-i64 t "timestamp" ts-ms)
             (sb-raw "}}")))))
 
-  ;; Encode `turn_end` from exact arrival-ordered streamed blocks + real toolResults.
-  (def encode-turn-end-blocks ((provider str) (model-id str)
-                               (blocks (list (tuple sym str str str)))
-                               (tool-results (list (tuple str str str bool)))
-                               (ts-ms i64) (in-tok i64) (out-tok i64) (stop-reason str)) -> str
+  ;; Encode assistant `message_end` from exact arrival-ordered blocks with cache usage and micro-USD cost.
+  (def encode-assistant-end-blocks-ex ((provider str) (model-id str)
+                                       (blocks (list (tuple sym str str str))) (ts-ms i64)
+                                       (in-tok i64) (out-tok i64) (cache-r i64) (cache-w i64)
+                                       (cost-micro i64) (stop-reason str)) -> str
+    (encode-assistant-end-blocks-cost provider model-id blocks ts-ms in-tok out-tok cache-r cache-w
+      (vec 0 0 0 0 cost-micro) stop-reason))
+
+  ;; Encode assistant `message_end` from exact arrival-ordered streamed blocks (thinking/text/toolCall).
+  (def encode-assistant-end-blocks ((provider str) (model-id str)
+                                    (blocks (list (tuple sym str str str))) (ts-ms i64)
+                                    (in-tok i64) (out-tok i64) (stop-reason str)) -> str
+    (encode-assistant-end-blocks-ex provider model-id blocks ts-ms in-tok out-tok 0 0 0 stop-reason))
+
+  ;; Encode `turn_end` from exact arrival-ordered blocks + toolResults + per-component micro-USD costs.
+  (def encode-turn-end-blocks-cost ((provider str) (model-id str)
+                                    (blocks (list (tuple sym str str str)))
+                                    (tool-results (list (tuple str str str bool)))
+                                    (ts-ms i64) (in-tok i64) (out-tok i64) (cache-r i64) (cache-w i64)
+                                    (costs (tuple i64 i64 i64 i64 i64)) (stop-reason str)) -> str
     (let ((sr (map-stop-reason stop-reason)))
       (strbuf-to-str
         (sb-> (strbuf-new 576)
@@ -645,17 +775,34 @@
             (sb-field-str t "provider" provider)
             (sb-field-str t "model" model-id)
             (sb-raw ",\"usage\":")
-            (sb-raw (usage-json in-tok out-tok))
+            (sb-raw (usage-json-cost in-tok out-tok cache-r cache-w costs))
             (sb-field-str t "stopReason" sr)
             (sb-field-i64 t "timestamp" ts-ms)
             (sb-raw "},\"toolResults\":[")
             (push-tool-results-loop tool-results t)
             (sb-raw "]}")))))
 
-  ;; Encode `agent_end` from exact arrival-ordered streamed blocks.
-  (def encode-agent-end-blocks ((provider str) (model-id str)
-                                (blocks (list (tuple sym str str str))) (ts-ms i64)
-                                (in-tok i64) (out-tok i64) (stop-reason str)) -> str
+  ;; Encode `turn_end` from exact arrival-ordered blocks + toolResults + cache usage and micro-USD cost.
+  (def encode-turn-end-blocks-ex ((provider str) (model-id str)
+                                  (blocks (list (tuple sym str str str)))
+                                  (tool-results (list (tuple str str str bool)))
+                                  (ts-ms i64) (in-tok i64) (out-tok i64) (cache-r i64) (cache-w i64)
+                                  (cost-micro i64) (stop-reason str)) -> str
+    (encode-turn-end-blocks-cost provider model-id blocks tool-results ts-ms in-tok out-tok cache-r cache-w
+      (vec 0 0 0 0 cost-micro) stop-reason))
+
+  ;; Encode `turn_end` from exact arrival-ordered streamed blocks + real toolResults.
+  (def encode-turn-end-blocks ((provider str) (model-id str)
+                               (blocks (list (tuple sym str str str)))
+                               (tool-results (list (tuple str str str bool)))
+                               (ts-ms i64) (in-tok i64) (out-tok i64) (stop-reason str)) -> str
+    (encode-turn-end-blocks-ex provider model-id blocks tool-results ts-ms in-tok out-tok 0 0 0 stop-reason))
+
+  ;; Encode `agent_end` from exact arrival-ordered blocks with per-component micro-USD costs.
+  (def encode-agent-end-blocks-cost ((provider str) (model-id str)
+                                     (blocks (list (tuple sym str str str))) (ts-ms i64)
+                                     (in-tok i64) (out-tok i64) (cache-r i64) (cache-w i64)
+                                     (costs (tuple i64 i64 i64 i64 i64)) (stop-reason str)) -> str
     (let ((sr (map-stop-reason stop-reason)))
       (strbuf-to-str
         (sb-> (strbuf-new 512)
@@ -664,10 +811,24 @@
             (sb-field-str t "provider" provider)
             (sb-field-str t "model" model-id)
             (sb-raw ",\"usage\":")
-            (sb-raw (usage-json in-tok out-tok))
+            (sb-raw (usage-json-cost in-tok out-tok cache-r cache-w costs))
             (sb-field-str t "stopReason" sr)
             (sb-field-i64 t "timestamp" ts-ms)
             (sb-raw "}],\"willRetry\":false}")))))
+
+  ;; Encode `agent_end` from exact arrival-ordered blocks with cache usage and micro-USD cost.
+  (def encode-agent-end-blocks-ex ((provider str) (model-id str)
+                                   (blocks (list (tuple sym str str str))) (ts-ms i64)
+                                   (in-tok i64) (out-tok i64) (cache-r i64) (cache-w i64)
+                                   (cost-micro i64) (stop-reason str)) -> str
+    (encode-agent-end-blocks-cost provider model-id blocks ts-ms in-tok out-tok cache-r cache-w
+      (vec 0 0 0 0 cost-micro) stop-reason))
+
+  ;; Encode `agent_end` from exact arrival-ordered streamed blocks.
+  (def encode-agent-end-blocks ((provider str) (model-id str)
+                                (blocks (list (tuple sym str str str))) (ts-ms i64)
+                                (in-tok i64) (out-tok i64) (stop-reason str)) -> str
+    (encode-agent-end-blocks-ex provider model-id blocks ts-ms in-tok out-tok 0 0 0 stop-reason))
 
   ;; Encode assistant `message_end` event with ordered thinking+text blocks, usage, and canonical stopReason.
   (def encode-assistant-end-full ((provider str) (model-id str) (thinking str) (text str) (ts-ms i64)
@@ -864,5 +1025,4 @@
                      (sb-field-str nil "label" opt2-lbl)
                      (sb-field-str t "description" opt2-desc)
                      (sb-raw "}]}]}}")))))
-      (encode-contract-input wcfg req-id pkt)))
-)
+      (encode-contract-input wcfg req-id pkt))))

@@ -1,4 +1,4 @@
-;;; src/alien_harness/selftest_ext.aln -- Live integration & adversarial test suites T11..T16
+;;; src/alien_harness/selftest_ext.aln -- Live integration & adversarial test suites T11..T20
 ;;; Exercises core coding tools (ELOOP/mode/pgrp/glob/validation), loopback HTTP/SSE streaming
 ;;; (credential-isolated AIMD failover, steer body verification, broken stream rejection, compaction),
 ;;; stdio+HTTP MCP (timeout, McpHub IDs, Mcp-Session-Id, notifications/initialized), web inspector
@@ -26,6 +26,9 @@
   (import alien_harness.mcp :as mcp)
   (import alien_harness.memory_ext :as mext)
   (import alien_harness.inspector :as insp)
+  (import alien_harness.context :as ctxmod)
+  (import alien_harness.tui :as tui)
+  (import alien_harness.session_io :as sio)
 
   ;; Helper checking whether needle appears anywhere in hay.
   (def- str-has ((hay str) (needle str)) -> bool
@@ -318,6 +321,38 @@
                (list (tools/make-toolcall (cat "c" (str i)) "read" "{\"path\":\"x\"}"))))
             (t (llm/make-chatmsg "tool" "ok" (cat "c" (str (fx- i 1))) "read" nil)))
           acc))))
+
+  ;; Tag a ChatMsg list with sequential entry IDs "e-1".."e-N".
+  (def- map-tag-hist ((ms (list llm/ChatMsg)) (i i64) (acc (list llm/ChatMsg))) -> (list llm/ChatMsg)
+    (if (null ms)
+      (reverse acc)
+      (map-tag-hist (cdr ms) (fx+ i 1)
+        (cons (llm/chatmsg-with-entry-id (car ms) (cat "e-" (str i))) acc))))
+
+  ;; Build reversed journal entry pairs "e-1".."e-N" for compaction alignment tests.
+  (def- mk-tagged-ents ((i i64) (n i64) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (fx> i n)
+      acc
+      (let* ((eid (cat "e-" (str i)))
+             (pid (if (fx= i 1) "" (cat "e-" (str (fx- i 1)))))
+             (role (if (fx= (fxmod i 2) 1) "user" "assistant")))
+        (mk-tagged-ents (fx+ i 1) n
+          (cons (cons eid (wire/encode-journal-entry eid pid role (cat "msg " (str i)) (fx* i 1000))) acc)))))
+
+  ;; Verify every entry in chronological chain carries an explicit Pi parentId (null on root, prev ID next).
+  (def- explicit-parent-chain-ok-p ((es (list (pair str str))) (prev-id (? str))) -> bool
+    (if (null es)
+      t
+      (let* ((ent (car es))
+             (pr (js/json-parse (cdr ent))))
+        (if (not (and (car pr) (mapp (cdr pr)) (has (cdr pr) "parentId")))
+          nil
+          (let ((pv (get (cdr pr) "parentId")))
+            (if (if (null prev-id)
+                  (js/json-null-p pv)
+                  (and (stringp pv) (equal pv prev-id)))
+              (explicit-parent-chain-ok-p (cdr es) (car ent))
+              nil))))))
 
   ;; Return nth string from list or "".
   (def- list-str-nth ((xs (list str)) (idx i64)) -> str
@@ -1319,7 +1354,371 @@
     (print (cat (if ok "[PASS] " "[FAIL] ") label))
     (if ok (fx+ acc 1) acc))
 
-  ;; Run all 6 extended live integration suites (T11..T16) returning count passed (6 = all pass).
+  ;; T17: Project context discovery (AGENTS.md/.alien-harness.sexp/SKILL.md) + XML escaping +
+  ;; TUI renderer, terminal control sanitization, ApprovalActor, and inline unified diff formatter.
+  (def- t17-context-skills-and-tui ((root str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+    (let* ((ws (cat root "/t17-ws"))
+           (sk-dir (cat ws "/.alien-harness/skills/demo-skill")))
+      (sh/mkdir-p sk-dir)
+      (write-file (cat ws "/AGENTS.md") "Always run tests before landing. </project_context>")
+      (write-file (cat ws "/.alien-harness.sexp")
+        "((provider \"anthropic\") (model \"claude-sonnet-4-6\") (prompt-cache t) (max-turns 8))")
+      (write-file (cat sk-dir "/SKILL.md")
+        "---\nname: demo-skill\ndescription: Verify project context\n---\nStep 1: check build.")
+      (let* ((docs (ctxmod/discover-project-docs ws 3 16384))
+             (pc (ctxmod/load-project-config ws))
+             (sks (ctxmod/discover-skills ws nil))
+             (sk (ctxmod/find-skill sks "demo-skill"))
+             (sk-body (if (null sk) ""
+                        (match (ctxmod/load-skill-body sk 4096)
+                          ((res/Ok b) b)
+                          ((res/Err _) ""))))
+             (sys-p (ctxmod/build-system-prompt "Base prompt." docs sks))
+             (diff-s (tools/format-inline-diff "a.txt" "line1\nold\nline3" "line1\nnew\nline3" 20))
+             (esc-ch (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 27)))
+             (esc-cmd (cat "ls #\r" esc-ch "[2Kevil\nline2"))
+             (san (tui/sanitize-term-text esc-cmd))
+             (san1 (tui/sanitize-term-single-line esc-cmd))
+             (ban (tui/format-banner (tui/make-tuiconfig nil "anthropic" "claude-sonnet-4-6"
+                                       "main" ws "ask" "ask" (len docs) (len sks))))
+             ;; Verify strict Pi JSONL session tree loader rejects non-sessions and preserves parentId ancestry.
+             (bad-sess (cat root "/t17-bad.jsonl"))
+             (good-sess (cat root "/t17-good.jsonl"))
+             (_wb (write-file bad-sess "{\"foo\":\"bar\"}\n"))
+             (_wg (write-file good-sess
+                    (cat "{\"type\":\"session\",\"version\":3,\"id\":\"s1\"}\n"
+                         "{\"type\":\"message\",\"id\":\"e1\",\"parentId\":null,\"message\":{\"role\":\"user\",\"content\":\"root-q\"}}\n"
+                         "{\"type\":\"message\",\"id\":\"e2a\",\"parentId\":\"e1\",\"message\":{\"role\":\"assistant\",\"content\":\"side-branch\"}}\n"
+                         "{\"type\":\"message\",\"id\":\"e2b\",\"parentId\":\"e1\",\"message\":{\"role\":\"assistant\",\"content\":\"main-branch\"}}\n")))
+             (bad-rej (match (sio/load-session-jsonl-file bad-sess) ((res/Err _) t) ((res/Ok _) nil)))
+             (tree-ok (match (sio/load-session-jsonl-file good-sess)
+                        ((res/Err _) nil)
+                        ((res/Ok ld)
+                         (let ((hs (at ld 0)))
+                           (and (fx= (len hs) 2)
+                                (equal (llm/chatmsg-content (car hs)) "root-q")
+                                (equal (llm/chatmsg-content (car (cdr hs))) "main-branch"))))))
+             (app (tui/approval-start))
+             (c0 (tui/approval-check app "write"))
+             (_gr (tui/approval-grant-always app "write"))
+             (c1 (tui/approval-check app "write"))
+             (c2 (tui/approval-check app "bash"))
+             (_st (tui/approval-stop app)))
+        (and (fx>= (len docs) 1)
+             (equal (ctxmod/projectconfig-provider pc) "anthropic")
+             (fx= (ctxmod/projectconfig-max-turns pc) 8)
+             (not (null sk))
+             (str-has sk-body "Step 1: check build.")
+             (str-has sys-p "Always run tests")
+             (str-has sys-p "&lt;/project_context&gt;")
+             (str-has sys-p "demo-skill")
+             (str-has diff-s "-old")
+             (str-has diff-s "+new")
+             (str-has san "^[")
+             (str-has san "\\x0d")
+             (not (str-has san esc-ch))
+             (str-has san1 "\\nline2")
+             (not (str-has san1 "\n"))
+             bad-rej tree-ok
+             (str-has ban "claude-sonnet-4-6")
+             (not c0) c1 (not c2)))))
+
+  ;; T18: Anthropic prompt caching, OpenAI Responses API (/v1/responses + non-reasoning guard + strict:false),
+  ;; exact micro-USD CostLedger + non-double-counted cached cost, embed HTTPS guard, and dense recall.
+  (def- t18-cache-responses-cost-and-dense ((st-pid store/StorePid) (clk i64))
+      -> bool (!io !fs-ro !actors !try)
+    (let* ((acfg (llm/make-llmconfig "anthropic" "claude-sonnet-4-6" "sk-test" "" 1024 5000 "Sys" 4))
+           (hist (list (llm/make-chatmsg "user" "hello" "" "" nil)))
+           (opts-on (llm/make-llmextopts t "" "high" 0 0))
+           (opts-off (llm/make-llmextopts nil "" "high" 0 0))
+           (body-on (llm/build-request-body-ex acfg hist (tools/core-tool-specs) opts-on))
+           (body-off (llm/build-request-body-ex acfg hist (tools/core-tool-specs) opts-off))
+           (ocfg (llm/make-llmconfig "openai" "gpt-4.1" "sk-test" "" 1024 5000 "Sys" 4))
+           (opts-resp (llm/make-llmextopts t "openai-responses" "high" 0 0))
+           (rurl (llm/resolve-endpoint-url-ex "openai" "gpt-4.1" "" opts-resp))
+           (rurl-anth (llm/resolve-endpoint-url-ex "anthropic" "claude-sonnet-4-6" "" opts-resp))
+           (rbody (llm/build-request-body-ex ocfg hist (tools/core-tool-specs) opts-resp))
+           (r5cfg (llm/make-llmconfig "openai" "o3" "sk-test" "" 1024 5000 "Sys" 4))
+           (r5body (llm/build-request-body-ex r5cfg hist (tools/core-tool-specs) opts-resp))
+           ;; Exact micro-USD: 1M uncached input ($3) + 100k output ($1.5) + 500k cache_read ($0.15) = $4.65 = 4650000
+           (cm (llm/estimate-turn-cost-micro-usd "anthropic" "claude-sonnet-4-6" 1000000 100000 500000 0))
+           (bd (llm/estimate-turn-cost-breakdown "anthropic" "claude-sonnet-4-6" opts-on 1000000 100000 500000 0))
+           (cm-unk (llm/estimate-turn-cost-micro-usd "custom-unknown" "mystery-model" 100000 100000 0 0))
+           (cl0 (llm/cost-ledger-new 10000000))
+           (cl1 (llm/cost-ledger-record-turns cl0 (llm/make-turncoststats 1000000 100000 500000 0 cm) 2))
+           ;; Exact fractional carry: gpt-4o-mini (15c in, 60c out): 4 in (0.6u) + 1 out (0.6u) = 1.2u -> 1u!
+           (carry-bd (llm/estimate-turn-cost-breakdown "openai" "gpt-4o-mini"
+                       (llm/default-llm-ext-opts) 4 1 0 0))
+           (carry-ok (and (fx= (at carry-bd 4) 1)
+                          (fx= (fx+ (fx+ (at carry-bd 0) (at carry-bd 1))
+                                    (fx+ (at carry-bd 2) (at carry-bd 3))) 1)))
+           (sp-short (equal (tui/sanitize-term-single-line "rm  a   b") "rm  a   b"))
+           (sp-pad (str-has (tui/sanitize-term-single-line "ls -la            ; touch PWN") "[12 spaces]"))
+           (sp-ok (and sp-short sp-pad))
+           (safe-https (llm/embed-url-safe-p "https://api.openai.com/v1/embeddings"))
+           (safe-loop (llm/embed-url-safe-p "http://127.0.0.1:11434/api/embed"))
+           (unsafe-localhost (llm/embed-url-safe-p "http://localhost:11434/api/embed"))
+           (unsafe-http (llm/embed-url-safe-p "http://evil.example/embed"))
+           (e-ok (match (llm/parse-embedding-json "{\"data\":[{\"embedding\":[3.0,4.0,0.0,0.0]}]}")
+                   ((res/Ok v)
+                    (let* ((ts (fl/wall-now-ms clk))
+                           (p-resp (store/store-call st-pid
+                                     (store/ReqPutNoteWithVec "dense_test" "t18" "note" "k-dense"
+                                       "quantum flux capacitor alpha" v ts) 3000))
+                           (p-ok (match p-resp ((store/RespNoteDense _ d) d) (_ nil)))
+                           (bad-resp (store/store-call st-pid
+                                       (store/ReqPutNoteWithVec "dense_test" "t18" "note" "k-dense-bad"
+                                         "mismatch dim test" (f32-vec-make 5 0.5) ts) 3000))
+                           (bad-rejected (match bad-resp ((store/RespNoteDense _ d) (not d)) (_ nil)))
+                           (has-ok (match (store/store-call st-pid
+                                            (store/ReqDenseHasPrefix "dense_test" "k-dense" 2) 3000)
+                                     ((store/RespOk b) (not b))
+                                     (_ nil)))
+                           (hs (match (store/store-call st-pid
+                                        (store/ReqSearchHybridWithVec "quantum flux" v 3) 3000)
+                                 ((store/RespHits xs) xs)
+                                 (_ nil))))
+                      (and p-ok bad-rejected has-ok (fx= (f32-vec-len v) 4) (fx> (len hs) 0))))
+                   ((res/Err _) nil))))
+      (and (str-has body-on "\"cache_control\":{\"type\":\"ephemeral\"}")
+           (not (str-has body-off "\"cache_control\""))
+           (str-has rurl "/v1/responses")
+           (str-has rurl-anth "api.anthropic.com")
+           (str-has rbody "\"instructions\"")
+           (str-has rbody "\"strict\":false")
+           (not (str-has rbody "\"reasoning\""))
+           (str-has r5body "\"reasoning\":{\"effort\":\"high\"}")
+           (fx= cm 4650000)
+           (fx= (at bd 0) 3000000)
+           (fx= (at bd 1) 1500000)
+           (fx= (at bd 2) 150000)
+           (fx= (at bd 4) 4650000)
+           (fx= cm-unk 0)
+           (fx= (llm/costledger-turns cl1) 2)
+           (not (llm/cost-ledger-over-budget-p cl1))
+           safe-https safe-loop (not unsafe-localhost) (not unsafe-http)
+           carry-ok sp-ok
+           e-ok)))
+
+  ;; T19: Parallel read-only execute-tool-batch (order + aborted-call balance), in-process CoW branch
+  ;; subagent (true ReqBranchActive + auto-drop on merge + rollback + strict merge-fork ancestry),
+  ;; and secret-excluding workspace code scanner (.env & *.pem excluded).
+  (def- t19-parallel-batch-branch-subagent-and-index ((root str) (st-pid store/StorePid) (clk i64)) -> bool (!io !fs !fs-ro !exec !actors !try)
+    (let* ((ws (cat root "/t19-ws"))
+           (_mk (sh/mkdir-p (cat ws "/config")))
+           (_w0 (write-file (cat ws "/.gitignore") "**/local*.json\n"))
+           (_w0b (write-file (cat ws "/config/.gitignore") "dev-[0-9].txt\n"))
+           (_w1 (write-file (cat ws "/mod.aln") "(def greet () \"hello world\")\n"))
+           (_w2 (write-file (cat ws "/.env") "SECRET_API_KEY=do_not_index\n"))
+           (_w3 (write-file (cat ws "/server.pem") "PRIVATE KEY\n"))
+           (_w4 (write-file (cat ws "/config/local_creds.json") "{\"k\":\"v\"}\n"))
+           (_w5 (write-file (cat ws "/config/dev-7.txt") "nested bracket ignored\n"))
+           (calls (list (tools/make-toolbatchcall "c1" "read" "{}")
+                        (tools/make-toolbatchcall "c2" "grep" "{}")
+                        (tools/make-toolbatchcall "c3" "write" "{}")))
+           (bres (tools/execute-tool-batch calls
+                   (lambda ((bc tools/ToolBatchCall)) -> tools/ToolBatchResult
+                     (tools/make-toolbatchresult (tools/toolbatchcall-call-id bc)
+                       (tools/toolbatchcall-name bc) t (cat "ok:" (tools/toolbatchcall-call-id bc))))
+                   (lambda () -> bool nil)))
+           (ord-ok (and (fx= (len bres) 3)
+                        (equal (tools/toolbatchresult-output (car bres)) "ok:c1")
+                        (equal (tools/toolbatchresult-output (car (cdr bres))) "ok:c2")
+                        (equal (tools/toolbatchresult-output (car (cdr (cdr bres)))) "ok:c3")))
+           ;; Pre-aborted batch must STILL return 3 balanced aborted results (never corrupting history)!
+           (ab-res (tools/execute-tool-batch calls
+                     (lambda ((bc tools/ToolBatchCall)) -> tools/ToolBatchResult
+                       (tools/make-toolbatchresult (tools/toolbatchcall-call-id bc)
+                         (tools/toolbatchcall-name bc) t "ran"))
+                     (lambda () -> bool t)))
+           (ab-ok (and (fx= (len ab-res) 3)
+                       (not (tools/toolbatchresult-ok (car ab-res)))
+                       (equal (tools/toolbatchresult-call-id (car (cdr (cdr ab-res)))) "c3")))
+           ;; Create lexicographically earlier branch "aaa" while keeping "main" active to verify ReqBranchActive!
+           (_fa (store/store-call st-pid (store/ReqBranchForkDetached "main" "aaa-decoy") 3000))
+           (act-nm (match (store/store-call st-pid (store/ReqBranchActive) 3000)
+                     ((store/RespBranchActive n) n)
+                     (_ "")))
+           (em (fl/emitter-start nil))
+           (wcfg (wire/default-wire-config))
+           (oc-ok (fl/fleet-run-branch-subagent st-pid em wcfg clk "ok-lane" "" t
+                    (lambda ((bn str)) -> (pair bool str) (cons t (cat "merged-finding-" bn)))
+                    (lambda () -> bool nil)))
+           (oc-bad (fl/fleet-run-branch-subagent st-pid em wcfg clk "bad-lane" "" t
+                     (lambda ((_bn str)) -> (pair bool str) (cons nil "simulated_fault"))
+                     (lambda () -> bool nil)))
+           ;; Verify fail-closed ReqBranchMergeFork on mismatched parent target!
+           (bad-merge (match (store/store-call st-pid
+                               (store/ReqBranchMergeFork "aaa-decoy" "aaa-decoy" (fl/wall-now-ms clk)) 3000)
+                        ((store/RespErr _) t)
+                        (_ nil)))
+           ;; Verify Round 6 regression invariants:
+           ;; (a) make-hybridmem preserves constructor-supplied vectors across compaction
+           ;; (b) OpenAI Responses API includes reasoning.encrypted_content & replays reasoning items
+           ;; (c) tui/escape-term-lossless preserves literal spaces verbatim
+           ;; (d) compact-history-and-entries aligns exact firstKeptEntryId even after 40-msg auto-compaction
+           (r6-ok
+             (let* ((hm0 (mext/hybrid-insert (mext/hybrid-new) 10 "alpha vector"))
+                    (hm1 (mext/make-hybridmem (mext/hybridmem-vec-idx hm0) (mext/hybridmem-live-pks hm0) 0))
+                    (hm2 (mext/hybrid-insert (mext/hybrid-insert hm1 20 "beta vector") 30 "gamma vector"))
+                    (hm3 (mext/hybrid-mark-deleted-batch hm2 (list 20 30)))
+                    (hits10 (mext/hybrid-search-vec hm3 "alpha vector" 5))
+                    (hm-ok (and (not (null hits10)) (fx= (car (car hits10)) 10)))
+                    (rm-cfg (llm/make-llmconfig "openai" "o3" "k" "" 512 5000 "" 4))
+                    (rm-cfg-other (llm/make-llmconfig "openai" "o4-mini" "k" "" 512 5000 "" 4))
+                    (rm-opts (llm/make-llmextopts t "openai-responses" "medium" 0 0))
+                    (rm-untagged (llm/make-chatmsg-ex "assistant" "" "" ""
+                                   (list (tools/make-toolcall "c1" "read" "{}")) ""
+                                   (list "{\"type\":\"reasoning\",\"id\":\"rs_1\",\"encrypted_content\":\"enc123\"}")))
+                    (rm-hist (list (llm/make-chatmsg "user" "hi" "" "" nil)
+                                   (llm/chatmsg-with-reasoning-model rm-untagged "openai/o3")
+                                   (llm/make-chatmsg "tool" "ok" "c1" "read" nil)))
+                    (rm-body (llm/build-request-body-ex rm-cfg rm-hist nil rm-opts))
+                    (rm-body-other (llm/build-request-body-ex rm-cfg-other rm-hist nil rm-opts))
+                    (rm-body-wild (llm/build-request-body-ex rm-cfg
+                                    (list (llm/make-chatmsg "user" "hi" "" "" nil) rm-untagged) nil rm-opts))
+                    (rm-ok (and (fx>= (string-find rm-body "\"include\":[\"reasoning.encrypted_content\"]" 0) 0)
+                                (fx>= (string-find rm-body "\"encrypted_content\":\"enc123\"" 0) 0)
+                                (fx< (string-find rm-body-other "\"encrypted_content\"" 0) 0)
+                                (fx< (string-find rm-body-wild "\"encrypted_content\"" 0) 0)))
+                    (esc-ok (equal (tui/escape-term-lossless "echo 'a        b'\n") "echo 'a        b'\\n"))
+                    (h44 (mk-alternating-hist 1 44 nil))
+                    (h44-tagged (map-tag-hist h44 1 nil))
+                    (e44-rev (mk-tagged-ents 1 44 nil))
+                    (h-auto (llm/compact-history h44-tagged))
+                    (cplan (sio/compact-history-and-entries h-auto e44-rev ""))
+                    (e44-stale
+                      (list (car e44-rev)
+                            (cons "e-43" (wire/encode-journal-entry "e-43" "ed-dead" "user" "msg 43" 43000))
+                            (cons "ed-dead" "{\"type\":\"context_edit\",\"id\":\"ed-dead\",\"parentId\":\"e-42\",\"targetId\":\"e-1\",\"replacement\":null}")
+                            (car (cdr (cdr e44-rev)))
+                            (car (cdr (cdr (cdr e44-rev))))))
+                    (cplan-mid (sio/compact-history-and-entries h-auto (append e44-stale (cdr (cdr (cdr (cdr e44-rev))))) ""))
+                    (e44-omit
+                      (list (car e44-rev)
+                            (cons "e-43" "{\"type\":\"message\",\"id\":\"e-43\",\"message\":{\"role\":\"user\",\"content\":\"msg 43\"}}")
+                            (car (cdr (cdr e44-rev)))
+                            (car (cdr (cdr (cdr e44-rev))))))
+                    (cplan-omit (sio/compact-history-and-entries h-auto (append e44-omit (cdr (cdr (cdr (cdr e44-rev))))) ""))
+                    (comp-ok (and (equal (at cplan 3) "e-41") (fx= (len (at cplan 1)) 4)
+                                  (explicit-parent-chain-ok-p (reverse (at cplan 1)) nil)
+                                  (fx= (len (at cplan-mid 1)) 4)
+                                  (explicit-parent-chain-ok-p (reverse (at cplan-mid 1)) nil)
+                                  (fx= (len (at cplan-omit 1)) 4)
+                                  (explicit-parent-chain-ok-p (reverse (at cplan-omit 1)) nil))))
+               (and hm-ok rm-ok esc-ok comp-ok)))
+           (_da (store/store-call st-pid (store/ReqBranchDrop "aaa-decoy") 3000))
+           (_es (fl/emitter-stop em))
+           (scan-ok (match (tools/open-anchored-tool-policy ws "deny" "deny" 65536 10 nil)
+                      ((res/Err _) nil)
+                      ((res/Ok pol)
+                       (let* ((fs (tools/scan-workspace-code-files pol 20 8192))
+                              (h1 (mext/fnv1a-64-hex "(def greet () \"hello world\")\n"))
+                              (chs (if (null fs) nil
+                                     (mext/chunk-code-text (tools/codefileentry-rel-path (car fs))
+                                       (tools/codefileentry-content (car fs)) 256))))
+                         (tools/close-tool-policy pol)
+                         (and (fx= (len fs) 1)
+                              (equal (tools/codefileentry-rel-path (car fs)) "mod.aln")
+                              (fx= (len h1) 16) (fx= (len chs) 1)))))))
+      (and ord-ok ab-ok
+           (equal act-nm "main")
+           (fl/branchsubagentoutcome-ok oc-ok)
+           (fl/branchsubagentoutcome-merged oc-ok)
+           (not (fl/branchsubagentoutcome-ok oc-bad))
+           (fl/branchsubagentoutcome-rolled-back oc-bad)
+           bad-merge
+           r6-ok
+           scan-ok)))
+
+  ;; T20: Upgraded --ui web EventBus + /api/dag (persisted ancestry) + /api/metrics + fail-closed 403
+  ;; + opt-in write CSRF Origin/Basic rejection + Bearer detached fork + rewind 409 on active turn + RPC wire.
+  (def- t20-web-v06-and-rpc-conformance ((fp fl/FleetPid) (st-pid store/StorePid) (clk i64))
+      -> bool (!io !fs-ro !actors !try)
+    (let* ((bus (insp/inspector-bus-start))
+           (_m (insp/inspector-bus-record-metric bus
+                 (insp/make-turnmetric 1 (fl/wall-now-ms clk) "anthropic" "claude-sonnet-4-6"
+                   120 500 100 200 50 2150 2 nil)))
+           (_e (insp/inspector-bus-publish-event bus "turn_complete" "t20"))
+           (ro-ok (match (insp/inspector-start-callbacks 0 "tok-ro" st-pid fp bus nil
+                           (lambda () -> bool t) (lambda ((_m str)) -> bool t))
+                    ((res/Err _) nil)
+                    ((res/Ok h)
+                     (let* ((p (insp/inspector-port h))
+                            (r-dag (loopback-http-req p
+                                     (cat "GET /api/dag HTTP/1.1\r\nHost: 127.0.0.1:" (str p)
+                                          "\r\nX-Inspector-Token: tok-ro\r\nConnection: close\r\n\r\n")))
+                            (r-met (loopback-http-req p
+                                     (cat "GET /api/metrics HTTP/1.1\r\nHost: 127.0.0.1:" (str p)
+                                          "\r\nX-Inspector-Token: tok-ro\r\nConnection: close\r\n\r\n")))
+                            (r-403 (loopback-http-req p
+                                     (cat "POST /api/turn/abort HTTP/1.1\r\nHost: 127.0.0.1:" (str p)
+                                          "\r\nX-Inspector-Token: tok-ro\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"))))
+                       (insp/inspector-stop h)
+                       (and (str-has r-dag "200 OK") (str-has r-dag "\"branches\"")
+                            (str-has r-met "200 OK") (str-has r-met "\"total_cost_micro_usd\":2150")
+                            (str-has r-403 "403"))))))
+           ;; Test opt-in write mode: CSRF Origin blocked (403), Basic blocked on POST (401),
+           ;; Bearer detached fork allowed (200), active-turn rewind blocked (409), short token rejected!
+           (short-rej (match (insp/inspector-start-callbacks-ex 0 "short" st-pid fp bus clk t
+                               (lambda () -> bool t) (lambda ((_m str)) -> bool t)
+                               (lambda ((_n str) (_l i64)) -> (pair i64 str) (cons 409 "{\"ok\":false}")))
+                        ((res/Err _) t)
+                        ((res/Ok h) (insp/inspector-stop h) nil)))
+           (rw-ok (match (insp/inspector-start-callbacks-ex 0 "tok-write-0123456789" st-pid fp bus clk t
+                           (lambda () -> bool t) (lambda ((_m str)) -> bool t)
+                           (lambda ((_n str) (_l i64)) -> (pair i64 str)
+                             (cons 409 "{\"ok\":false,\"error\":\"cannot rewind branch while a turn is active\"}")))
+                    ((res/Err _) nil)
+                    ((res/Ok h)
+                     (let* ((p (insp/inspector-port h))
+                            (r-csrf (loopback-http-req p
+                                      (cat "POST /api/turn/abort HTTP/1.1\r\nHost: 127.0.0.1:" (str p)
+                                           "\r\nOrigin: https://evil.example\r\nAuthorization: Bearer tok-write-0123456789"
+                                           "\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")))
+                            (r-415 (loopback-http-req p
+                                     (cat "POST /api/turn/abort HTTP/1.1\r\nHost: 127.0.0.1:" (str p)
+                                          "\r\nAuthorization: Bearer tok-write-0123456789"
+                                          "\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")))
+                            (fb "{\"parent\":\"main\",\"name\":\"web-det\"}")
+                            (r-fk (loopback-http-req p
+                                    (cat "POST /api/branch/fork HTTP/1.1\r\nHost: 127.0.0.1:" (str p)
+                                         "\r\nAuthorization: Bearer tok-write-0123456789"
+                                         "\r\nContent-Type: application/json ; charset=utf-8\r\nContent-Length: " (str (len fb))
+                                         "\r\nConnection: close\r\n\r\n" fb)))
+                            (r-dag2 (loopback-http-req p
+                                      (cat "GET /api/dag HTTP/1.1\r\nHost: 127.0.0.1:" (str p)
+                                           "\r\nAuthorization: Bearer tok-write-0123456789"
+                                           "\r\nConnection: close\r\n\r\n")))
+                            (rb "{\"name\":\"main\",\"lsn\":0}")
+                            (r-rw (loopback-http-req p
+                                    (cat "POST /api/branch/rewind HTTP/1.1\r\nHost: 127.0.0.1:" (str p)
+                                         "\r\nAuthorization: Bearer tok-write-0123456789"
+                                         "\r\nContent-Type: application/json\r\nContent-Length: " (str (len rb))
+                                         "\r\nConnection: close\r\n\r\n" rb)))
+                            (_dw (store/store-call st-pid (store/ReqBranchDrop "web-det") 3000)))
+                       (insp/inspector-stop h)
+                       (and (str-has r-csrf "403")
+                            (str-has r-415 "415")
+                            (str-has r-fk "200 OK") (str-has r-fk "\"detached\":true")
+                            (str-has r-dag2 "\"from\":\"main\",\"to\":\"web-det\"")
+                            (str-has r-rw "409"))))))
+           (_bs (insp/inspector-bus-stop bus))
+           (sw-cmd (wire/parse-rpc-cmd "{\"id\":\"sw1\",\"type\":\"switch_session\",\"sessionPath\":\"main\"}"))
+           (sw-ok (match sw-cmd ((wire/RpcSwitchSession id sp) (and (equal id "sw1") (equal sp "main"))) (_ nil)))
+           (cs (wire/encode-compaction-start "manual"))
+           (ce (wire/encode-compaction-end-ex "manual" t "done" "e-1" 42 nil nil))
+           (gc (wire/encode-get-commands-resp-ex "c1" (list (cons "skill:demo-skill" "Verify"))))
+           (gs (wire/encode-get-state-resp-ex "s1" "sid-1" "/tmp/s.jsonl" "anthropic" "m" "high" nil 0 0)))
+      (and ro-ok short-rej rw-ok sw-ok
+           (str-has cs "\"compaction_start\"")
+           (str-has ce "\"compaction_end\"")
+           (str-has ce "\"firstKeptEntryId\":\"e-1\"")
+           (str-has ce "\"aborted\":false")
+           (str-has gc "\"source\":\"skill\"")
+           (str-has gs "\"sessionFile\":\"/tmp/s.jsonl\""))))
+
+  ;; Run all 10 extended live integration suites (T11..T20) returning count passed (10 = all pass).
   (def run-ext-self-tests ((root str) (fp fl/FleetPid) (st-pid store/StorePid) (clk i64))
       -> i64 (!io !fs !fs-ro !exec !actors !try)
     (let* ((p0 0)
@@ -1334,5 +1733,13 @@
            (p5 (report-ext "T15: Durable isolated db.branch (auto-snap/switch/diff/live-merge/rewind/reopen)"
                  (t15-session-branching root clk) p4))
            (p6 (report-ext "T16: Hybrid BM25+SIMD vector recall (mail sync/cutoffs) + subagent lifecycle"
-                 (t16-hybrid-vector-and-subagents fp st-pid clk) p5)))
-      p6)))
+                 (t16-hybrid-vector-and-subagents fp st-pid clk) p5))
+           (p7 (report-ext "T17: Project context (AGENTS.md/.sexp/SKILL.md) + TUI renderer/ApprovalActor/diff"
+                 (t17-context-skills-and-tui root) p6))
+           (p8 (report-ext "T18: Prompt caching + OpenAI /v1/responses + micro-USD ledger + dense embeddings"
+                 (t18-cache-responses-cost-and-dense st-pid clk) p7))
+           (p9 (report-ext "T19: Parallel read-only batch + CoW branch subagent (merge/rollback) + code index"
+                 (t19-parallel-batch-branch-subagent-and-index root st-pid clk) p8))
+           (p10 (report-ext "T20: Live --ui web v0.6 (EventBus/DAG/metrics/403) + switch_session/compaction wire"
+                  (t20-web-v06-and-rpc-conformance fp st-pid clk) p9)))
+      p10)))

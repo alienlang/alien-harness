@@ -1,7 +1,8 @@
 # Architecture
 
-`alien-harness` is structured into ten Pure-Alien (`.aln`) modules under
-`src/` plus a standalone live RPC end-to-end test in `tests/rpc_e2e_test.aln`.
+`alien-harness` is structured into twelve Pure-Alien (`.aln`) modules under
+`src/` plus a standalone live RPC and TUI end-to-end test in
+`tests/rpc_e2e_test.aln`.
 
 ## Module Boundaries
 
@@ -13,28 +14,38 @@
     deduplication, reserved internal lock-namespace predicates (`aimd:*`,
     `provider:*`), and persisted AIMD streak codecs.
 - `src/alien_harness/rpc_wire.aln` (`--caps none --strict-types`):
-  - Open Pi-compatible JSONL RPC parser and serializer covering `get_state`,
-    `get_commands` (18 slash commands), `prompt`, `steer`, `follow_up`,
-    `abort`, `compact`, `set_model`, `set_thinking_level`, `get_entries`
+  - Open Pi-compatible JSONL RPC parser and serializer covering `get_state`
+    (including optional `sessionFile`), `get_commands` (22 built-in slash
+    commands plus dynamic `"source":"skill"` entries), `switch_session`,
+    `prompt`, `steer`, `follow_up`, `abort` (deferred until after
+    `agent_settled`), `compact` (with `compaction_start`/`compaction_end`
+    lifecycle frames), `set_model`, `set_thinking_level`, `get_entries`
     (with RFC 3339 / ISO 8601 UTC timestamps), `clear_queue`, and
     `extension_ui_response`.
   - Streaming assistant event frames (`thinking_start`/`thinking_delta`/
     `thinking_end` and `text_start`/`text_delta`/`text_end` on separate
     `contentIndex` blocks, structured JSON `args` and Pi `AgentToolResult`
-    in `tool_execution_start`/`tool_execution_end`, and real token usage
-    counts) plus configurable host extension frames (`lanes`, `activity`,
-    `ask_user`, `report_status`, `send_message`).
+    in `tool_execution_start`/`tool_execution_end`, and real input/output/
+    cacheRead/cacheWrite token usage + exact micro-USD cost) plus configurable
+    host extension frames (`lanes`, `activity`, `ask_user`, `report_status`,
+    `send_message`).
 - `src/alien_harness/memory_ext.aln` (`--caps none --strict-types`):
-  - Deterministic 64-dimensional trigram + word-token dense embedding using
-    Alien's SIMD `f32-vec-dot`/`f32-vec-scale` normalization, indexed into
-    AlienDB's AVX2/NEON `db.vector/FlatVecIndex` (`VecDistCosine`) and merged
-    with BM25 hits via Reciprocal Rank Fusion (RRF, `k = 60`).
+  - Deterministic 64-dimensional trigram + word-token dense embedding plus
+    dynamic-dimension `HybridMem` (`hybrid-new-dim`, `hybrid-insert-with-vec`,
+    `hybrid-search-vec-with`) over AlienDB's AVX2/NEON `db.vector/FlatVecIndex`
+    (`VecDistCosine`) merged with BM25 via Reciprocal Rank Fusion (RRF,
+    `k = 60`), alongside pure 60-bit FNV-1a (`fnv1a-64-hex`) and line-bounded
+    source chunking (`chunk-code-text`) for incremental workspace indexing.
   - Copy-on-write session branch manager (`BranchSet`) over AlienDB's
     persistent `db.branch` (O(1) structural-sharing in-memory forks and
     O(log H) in-memory `branch-as-of` lookup; durable harness `/fork`,
     `/switch`, `/merge`, and `/rewind` serialize bounded `<= 256 KiB`
     UTF-8-safe snapshot chunks in one atomic WAL-fenced transaction with
-    32-revision per-branch retention and causal LSN-ordered reopen).
+    32-revision per-branch retention and causal LSN-ordered reopen). AlienDB
+    branches isolate blackboard notes (including the workspace code index)
+    while keeping tasks, locks, mailbox, and the active in-memory conversation
+    transcript session-wide; `switch_session` with a `.jsonl` path loads a
+    saved Pi conversation transcript.
 - `src/alien_harness/store.aln` (`--acr`):
   - Single-writer durable actor owning an embedded `DurableTier2Sync`
     (`fdatasync`) AlienDB `DiskDb` handle with race-free initialization
@@ -95,26 +106,38 @@
     bounded `notifications/cancelled` on abort, incremental multi-line SSE
     matching, strict 16-page `tools/list` pagination, and globally disambiguated
     `mcp__<server>__<tool>` hub aliases).
+- `src/alien_harness/context.aln` (`--strict-types`):
+  - Bounded FD-confined project context discovery (`AGENTS.md`, `CLAUDE.md`),
+    typed `.alien-harness.sexp` workspace configuration loader, progressive-
+    disclosure `SKILL.md` YAML-frontmatter catalog scanner (`.alien-harness/skills`,
+    `.agents/skills`, `--skills-dir`) and on-demand body loader, XML skill
+    catalog renderer, and system prompt composer.
+- `src/alien_harness/tui.aln` (`--acr`):
+  - Native interactive ANSI terminal UI (`--ui tui`) with streaming
+    `TuiStreamEv` renderer actor, Markdown formatting, session-scoped
+    ref-correlated `ApprovalActor` (`[y]es / [n]o / [a]lways` with colored
+    inline unified diff previews), and turn usage/cache/cost/latency footers.
 - `src/alien_harness/inspector.aln` (`--acr`):
   - Zero-dependency embedded HTTP inspector (`web.server` + `web.types` +
-    XSS-proof `web.html` SafeHtml SSR) enforcing strictly read-only `GET`
-    (`405`), loopback `Host` validation (`403` on DNS rebinding), header-only
-    CSPRNG authentication (`Authorization: Bearer`, `Authorization: Basic`, or
-    `X-Inspector-Token`, returning `401` + `WWW-Authenticate: Basic` on missing
-    or query tokens with `Cache-Control: no-store`), full RFC 3986 `%HH`
-    decoding (`400` on malformed escapes), and strict `mode` validation at `/`,
-    `/api/health`, `/api/fleet`, `/api/events`, `/api/branches`, and
-    `/api/search?q=...&mode=hybrid|bm25`.
+    XSS-proof `web.html` SafeHtml SSR + `web.sse`) with a live `EventBus`
+    actor pushing real-time SSE updates on `GET /api/stream`, branch lineage
+    DAG (`GET /api/dag`), row diff (`GET /api/diff`), turn latency/token/cost
+    flamegraph metrics (`GET /api/metrics`), strict loopback `Host` validation
+    (`403`), CSPRNG bearer/Basic authentication (`401`), and opt-in
+    token-gated write controls (`--web-allow-write` enabling `POST
+    /api/branch/fork`, `/api/branch/rewind`, `/api/turn/abort`,
+    `/api/turn/steer`; fail-closed `403` when disabled).
 - `src/main.aln` & `src/alien_harness/selftest_ext.aln` (`--acr`):
-  - Concurrent stdin-reader + `TurnCtl` RPC coordinator supporting turn-scoped
-    live `steer`, automatic mid-turn `follow_up` execution, cooperative `abort`
-    cancellation (killing active bash PGIDs and emitting canonical Pi
-    `stopReason:"aborted"` closing frames + partial history), ordered
-    `thinking`+`text` blocks and real `toolResults` in lifecycle frames,
-    fail-closed `--live-llm` and `--web-port` checks, bash-policy gating on
-    `spawn_subagent` commands, exact provider-identity credential isolation on
-    `set_model` and failover, and 16 live adversarial integration suites
-    (`T1`..`T16`).
+  - Concurrent stdin-reader + `TurnCtl` RPC coordinator and `--ui tui` REPL
+    coordinator supporting turn-scoped live `steer`, automatic mid-turn
+    `follow_up` execution, cooperative `abort` cancellation (deferring
+    `response(abort)` until after `agent_settled`, killing active bash PGIDs,
+    and aborting live TLS sockets via `acr-tls-abort!`), parallel read-only
+    tool wave batching (`execute-tool-batch`), in-process CoW branch subagents
+    (`fleet-run-branch-subagent` with 3-way merge or fault rollback),
+    incremental workspace code indexing (`/index`), Anthropic prompt caching,
+    OpenAI Responses `/v1/responses`, exact micro-USD cost ledger (`/cost`),
+    and 20 live adversarial integration suites (`T1`..`T20`).
 
 ## Verification
 

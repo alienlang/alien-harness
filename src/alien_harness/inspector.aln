@@ -1,28 +1,322 @@
 ;;; src/alien_harness/inspector.aln -- Zero-dependency embedded --ui web HTTP live inspector
-;;; Built directly on Alien's stdlib web.server, web.types, and web.html (XSS-proof SafeHtml SSR).
-;;; Enforces read-only GET, strict loopback Host validation (defeating DNS rebinding), CSPRNG bearer
-;;; token authentication, strict RFC 3986 percent-decoding, and validated search modes.
+;;; Built directly on Alien's stdlib web.server, web.types, web.html (XSS-proof SafeHtml SSR),
+;;; and web.sse (injection-proof Server-Sent Events). Enforces strict loopback Host validation
+;;; (defeating DNS rebinding), constant-time bearer token auth, strict RFC 3986 percent-decoding,
+;;; validated search modes, live EventBus pub/sub, DAG/diff/metrics JSON APIs, and opt-in
+;;; token-gated write controls (disabled by default).
 
 (module alien_harness.inspector
   (export
-    InspectorHandle inspector-start inspector-start-with-token
-    inspector-port inspector-token inspector-stop)
+    TurnMetric make-turnmetric turnmetric-turn-id turnmetric-ts-ms turnmetric-provider
+    turnmetric-model turnmetric-latency-ms turnmetric-in-tokens turnmetric-out-tokens
+    turnmetric-cache-read turnmetric-cache-write turnmetric-cost-micro-usd
+    turnmetric-tools-count turnmetric-aborted
+    BusEvent make-busevent busevent-seq busevent-kind busevent-detail
+    InspectorBusPid inspector-bus-start inspector-bus-publish-event inspector-bus-record-metric
+    inspector-bus-list-metrics inspector-bus-wait-since inspector-bus-stop
+    InspectorActions make-inspectoractions inspectoractions-allow-write
+    inspectoractions-on-abort inspectoractions-on-steer readonly-inspector-actions
+    InspectorHandle inspector-start inspector-start-with-token inspector-start-ex
+    inspector-start-callbacks inspector-start-callbacks-ex inspector-port inspector-token inspector-stop)
 
   (import result :as res)
   (import json :as js)
   (import sh :as sh)
+  (import acr_ref :as aref)
   (import web.types :as wt)
   (import web.html :as html)
+  (import web.sse :as sse)
   (import web.server :as ws)
   (import alien_harness.schema :as sch)
   (import alien_harness.memory_ext :as mext)
   (import alien_harness.store :as store)
   (import alien_harness.fleet :as fl)
 
+  ;; Maximum retained TurnMetric records in the EventBus rolling ring.
+  (def- BUS-MAX-METRICS () -> i64 64)
+
+  ;; Maximum retained recent BusEvent records in the EventBus rolling ring.
+  (def- BUS-MAX-EVENTS () -> i64 64)
+
+  ;; Maximum concurrent long-poll waiters tracked by the EventBus.
+  (def- BUS-MAX-WAITERS () -> i64 256)
+
+  ;; Maximum wait duration (ms) permitted on EventBus long-poll and SSE stream.
+  (def- BUS-MAX-WAIT-MS () -> i64 1500)
+
+  ;; Maximum branch diff queries rendered inline on the GET / dashboard.
+  (def- MAX-INDEX-DIFFS () -> i64 16)
+
+  ;; Maximum byte length allowed for a steer message on POST /api/turn/steer.
+  (def- MAX-STEER-BYTES () -> i64 8192)
+
+  ;; Maximum byte length allowed for a branch name on write endpoints.
+  (def- MAX-BRANCH-BYTES () -> i64 128)
+
+  ;; Telemetry record for a single completed or aborted LLM turn.
+  (struct TurnMetric
+    (turn-id i64)
+    (ts-ms i64)
+    (provider str)
+    (model str)
+    (latency-ms i64)
+    (in-tokens i64)
+    (out-tokens i64)
+    (cache-read i64)
+    (cache-write i64)
+    (cost-micro-usd i64)
+    (tools-count i64)
+    (aborted bool))
+
+  ;; Monotonically sequenced event stored and broadcast by the EventBus actor.
+  (struct BusEvent
+    (seq i64)
+    (kind str)
+    (detail str))
+
+  ;; Reply messages emitted by the EventBus actor.
+  (data BusReply
+    (BusSeqReply (ref i64) (seq i64))
+    (BusMetricsReply (ref i64) (metrics (list TurnMetric)))
+    (BusWaitReply (ref i64) (seq i64) (events (list BusEvent)))
+    (BusCancelAck (ref i64) (seq i64) (events (list BusEvent)))
+    (BusStopReply (ref i64)))
+
+  ;; Mailbox protocol accepted by the EventBus green actor.
+  (data BusMsg
+    (BusPublish (kind str) (detail str) (ref i64) (reply (pid BusReply)))
+    (BusRecordMetric (metric TurnMetric) (ref i64) (reply (pid BusReply)))
+    (BusListMetrics (ref i64) (reply (pid BusReply)))
+    (BusWaitSince (last-seq i64) (register bool) (ref i64) (reply (pid BusReply)))
+    (BusCancelWait (target-ref i64) (last-seq i64) (ack-ref i64) (reply (pid BusReply)))
+    (BusStop (ref i64) (reply (pid BusReply))))
+
+  ;; Typed PID alias for the inspector pub/sub EventBus actor.
+  (type InspectorBusPid (pid BusMsg))
+
+  ;; Internal state owned exclusively by the EventBus green actor.
+  (struct BusState
+    (seq i64)
+    (events-rev (list BusEvent))
+    (metrics-rev (list TurnMetric))
+    (waiters (list (tuple i64 i64 (pid BusReply)))))
+
+  ;; Opt-in write control callbacks for the embedded web inspector (disabled by default).
+  ;; Parameterized over !e so callers pass effectful callbacks without !dyn.
+  (struct (InspectorActions !e)
+    (allow-write bool)
+    (on-abort (fn () bool !e))
+    (on-steer (fn (str) bool !e)))
+
   ;; Handle wrapping the running AlienWeb HTTP server and its required auth token.
   (struct InspectorHandle
     (srv ws/WebServer)
     (token str))
+
+  ;; Cumulative token, latency, and cost totals computed across TurnMetric records.
+  (struct MetricTotals
+    (count i64)
+    (total-latency i64)
+    (total-in i64)
+    (total-out i64)
+    (total-cache-read i64)
+    (total-cache-write i64)
+    (total-cost i64)
+    (max-latency i64)
+    (max-tokens i64))
+
+  ;; Construct default read-only InspectorActions with write controls disabled.
+  (def readonly-inspector-actions () -> (InspectorActions !pure)
+    (make-inspectoractions nil
+      (lambda () -> bool nil)
+      (lambda ((_msg str)) -> bool nil)))
+
+  ;; ================================================================
+  ;; EventBus Green Actor (Live Pub/Sub + Bounded TurnMetric Ring)
+  ;; ================================================================
+
+  ;; Allocate a process-local monotonic reference falling back to sys-time-ns.
+  (def- bus-fresh-ref () -> i64 (!io !actors)
+    (let ((r (aref/acr-make-ref)))
+      (if (null r) (sys-time-ns) r)))
+
+  ;; Keep at most n leading elements from xs in reverse accumulator order.
+  (def- (take-n a) ((xs (list a)) (n i64) (acc (list a))) -> (list a)
+    (if (or (null xs) (fx<= n 0))
+      (reverse acc)
+      (take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Prepend item onto a newest-first ring list bounded to max-n elements.
+  (def- (ring-push a) ((xs-rev (list a)) (item a) (max-n i64)) -> (list a)
+    (let ((next (cons item xs-rev)))
+      (if (fx<= (len next) max-n) next (take-n next max-n nil))))
+
+  ;; Collect events strictly newer than last-seq in ascending chronological order.
+  (def- bus-events-since ((events-rev (list BusEvent)) (last-seq i64) (acc (list BusEvent))) -> (list BusEvent)
+    (if (or (null events-rev) (fx<= (busevent-seq (car events-rev)) last-seq))
+      acc
+      (bus-events-since (cdr events-rev) last-seq (cons (car events-rev) acc))))
+
+  ;; Wake all registered subscribers immediately with events newer than their cursor.
+  (def- bus-notify-waiters ((ws (list (tuple i64 i64 (pid BusReply))))
+                            (cur-seq i64) (events-rev (list BusEvent))) -> bool !actors
+    (if (null ws)
+      t
+      (let* ((w (car ws))
+             (last-s (at w 0))
+             (wref (at w 1))
+             (wpid (at w 2)))
+        (send wpid (BusWaitReply wref cur-seq (bus-events-since events-rev last-s nil)))
+        (bus-notify-waiters (cdr ws) cur-seq events-rev))))
+
+  ;; Remove the waiter entry matching ref from the subscriber list.
+  (def- bus-cancel-waiter ((ws (list (tuple i64 i64 (pid BusReply)))) (target-ref i64)
+                           (acc (list (tuple i64 i64 (pid BusReply)))))
+      -> (list (tuple i64 i64 (pid BusReply)))
+    (cond
+      ((null ws) (reverse acc))
+      ((fx= (at (car ws) 1) target-ref) (bus-cancel-waiter (cdr ws) target-ref acc))
+      (t (bus-cancel-waiter (cdr ws) target-ref (cons (car ws) acc)))))
+
+  ;; Advance seq, append event to the ring, wake all waiters, and return the next BusState.
+  (def- bus-emit-state ((st BusState) (kind str) (detail str) (metrics-rev (list TurnMetric)))
+      -> (pair i64 BusState) !actors
+    (let* ((nseq (fx+ (busstate-seq st) 1))
+           (ev (make-busevent nseq kind detail))
+           (evs (ring-push (busstate-events-rev st) ev (BUS-MAX-EVENTS))))
+      (bus-notify-waiters (busstate-waiters st) nseq evs)
+      (cons nseq (make-busstate nseq evs metrics-rev nil))))
+
+  ;; Tail-recursive message loop serving the EventBus actor.
+  (def- bus-loop ((st BusState)) -> sym !actors
+    (recv-match
+      ((BusPublish kind detail r reply)
+       (let ((pr (bus-emit-state st kind detail (busstate-metrics-rev st))))
+         (send reply (BusSeqReply r (car pr)))
+         (bus-loop (cdr pr))))
+      ((BusRecordMetric m r reply)
+       (let* ((mrev (ring-push (busstate-metrics-rev st) m (BUS-MAX-METRICS)))
+              (detail (cat (turnmetric-provider m) "/" (turnmetric-model m)
+                        " turn=" (str (turnmetric-turn-id m))
+                        " latency_ms=" (str (turnmetric-latency-ms m))))
+              (pr (bus-emit-state st "metric" detail mrev)))
+         (send reply (BusSeqReply r (car pr)))
+         (bus-loop (cdr pr))))
+      ((BusListMetrics r reply)
+       (send reply (BusMetricsReply r (reverse (busstate-metrics-rev st))))
+       (bus-loop st))
+      ((BusWaitSince last-s reg r reply)
+       (let ((cur-s (busstate-seq st))
+             (evs-rev (busstate-events-rev st))
+             (ws (busstate-waiters st)))
+         (if (or (fx> cur-s last-s) (not reg) (fx>= (len ws) (BUS-MAX-WAITERS)))
+           (progn
+             (send reply (BusWaitReply r cur-s (bus-events-since evs-rev last-s nil)))
+             (bus-loop st))
+           (bus-loop (make-busstate cur-s evs-rev (busstate-metrics-rev st)
+                       (cons (vec last-s r reply) ws))))))
+      ((BusCancelWait target-ref last-s ack-ref reply)
+       (let* ((ws (bus-cancel-waiter (busstate-waiters st) target-ref nil))
+              (cur-s (busstate-seq st))
+              (evs-rev (busstate-events-rev st)))
+         (send reply (BusCancelAck ack-ref cur-s (bus-events-since evs-rev last-s nil)))
+         (bus-loop (make-busstate cur-s evs-rev (busstate-metrics-rev st) ws))))
+      ((BusStop r reply)
+       (bus-notify-waiters (busstate-waiters st) (busstate-seq st) (busstate-events-rev st))
+       (send reply (BusStopReply r))
+       'stopped)))
+
+  ;; Spawn a fresh inspector EventBus pub/sub green actor.
+  (def inspector-bus-start () -> InspectorBusPid (!io !actors)
+    (spawn (lambda () (bus-loop (make-busstate 0 nil nil nil))) nil))
+
+  ;; Publish a named event onto the EventBus, waking waiting subscribers and returning new seq.
+  (def inspector-bus-publish-event ((bus InspectorBusPid) (kind str) (detail str)) -> i64 (!io !actors)
+    (let (((me (pid BusReply)) (self))
+          (ref (bus-fresh-ref)))
+      (send bus (BusPublish kind detail ref me))
+      (recv-match
+        ((BusSeqReply r s) :when (fx= r ref) s)
+        ((:after 2000) -1))))
+
+  ;; Record one TurnMetric in the bounded ring, wake subscribers, and return new seq.
+  (def inspector-bus-record-metric ((bus InspectorBusPid) (m TurnMetric)) -> i64 (!io !actors)
+    (let (((me (pid BusReply)) (self))
+          (ref (bus-fresh-ref)))
+      (send bus (BusRecordMetric m ref me))
+      (recv-match
+        ((BusSeqReply r s) :when (fx= r ref) s)
+        ((:after 2000) -1))))
+
+  ;; Return recorded TurnMetric entries in chronological order (at most 64 most recent).
+  (def inspector-bus-list-metrics ((bus InspectorBusPid)) -> (list TurnMetric) (!io !actors)
+    (let (((me (pid BusReply)) (self))
+          (ref (bus-fresh-ref)))
+      (send bus (BusListMetrics ref me))
+      (recv-match
+        ((BusMetricsReply r ms) :when (fx= r ref) ms)
+        ((:after 2000) nil))))
+
+  ;; Non-blocking drain of any stale BusWaitReply/BusCancelAck messages left by an earlier timeout.
+  (def- flush-stale-bus-replies () -> bool !actors
+    (recv-match
+      ((BusWaitReply _ _ _) (flush-stale-bus-replies))
+      ((BusCancelAck _ _ _) (flush-stale-bus-replies))
+      ((:after 0) t)))
+
+  ;; Drain any racing BusWaitReply for target-ref until FIFO BusCancelAck arrives (zero stale replies).
+  (def- drain-cancel-ack ((target-ref i64) (ack-ref i64) (last-seq i64)
+                          (raced (? (pair i64 (list BusEvent))))) -> (pair i64 (list BusEvent)) (!io !actors)
+    (recv-match
+      ((BusWaitReply r s evs) :when (fx= r target-ref)
+       (drain-cancel-ack target-ref ack-ref last-seq (cons s evs)))
+      ((BusCancelAck r s evs) :when (fx= r ack-ref)
+       (if (not (null raced)) raced (cons s evs)))
+      ((:after 1500)
+       (if (not (null raced)) raced (cons last-seq nil)))))
+
+  ;; Fetch events strictly newer than last-seq, waiting up to min(wait-ms, 1500) ms for live publish.
+  (def inspector-bus-wait-since ((bus InspectorBusPid) (last-seq i64) (wait-ms i64))
+      -> (pair i64 (list BusEvent)) (!io !actors)
+    (flush-stale-bus-replies)
+    (let* ((eff-wait (cond
+                       ((fx< wait-ms 0) 0)
+                       ((fx> wait-ms (BUS-MAX-WAIT-MS)) (BUS-MAX-WAIT-MS))
+                       (t wait-ms)))
+           ((me (pid BusReply)) (self))
+           (ref (bus-fresh-ref)))
+      (send bus (BusWaitSince last-seq (fx> eff-wait 0) ref me))
+      (if (fx<= eff-wait 0)
+        (let ((ans (recv-match
+                     ((BusWaitReply r s evs) :when (fx= r ref) (cons s evs))
+                     ((:after 2000) (cons last-seq nil)))))
+          (flush-stale-bus-replies)
+          ans)
+        (let ((ans (recv-match
+                     ((BusWaitReply r s evs) :when (fx= r ref) (cons s evs))
+                     ((:after eff-wait)
+                      (let ((ack-ref (bus-fresh-ref)))
+                        (send bus (BusCancelWait ref last-seq ack-ref me))
+                        (drain-cancel-ack ref ack-ref last-seq nil))))))
+          (flush-stale-bus-replies)
+          ans))))
+
+  ;; Cleanly stop the EventBus actor and wake any blocked subscribers.
+  (def inspector-bus-stop ((bus InspectorBusPid)) -> bool (!io !actors)
+    (let (((me (pid BusReply)) (self))
+          (ref (bus-fresh-ref)))
+      (send bus (BusStop ref me))
+      (recv-match
+        ((BusStopReply r) :when (fx= r ref) t)
+        ((:after 2000) nil))))
+
+  ;; Publish an event on an optional EventBus, ignoring nil buses.
+  (def- maybe-publish ((bus (? InspectorBusPid)) (kind str) (detail str)) -> i64 (!io !actors)
+    (if (null bus) 0 (inspector-bus-publish-event bus kind detail)))
+
+  ;; ================================================================
+  ;; JSON Encoders (Workers, Events, Branches, DAG, Metrics, Hits)
+  ;; ================================================================
 
   ;; Format a list of LiveView workers as a JSON array string.
   (def- encode-fleet-json ((vs (list fl/LiveView)) (first bool) (sb !strbuf)) -> str
@@ -53,6 +347,17 @@
                      ",\"detail\":" (js/json-quote-str (sch/eventrec-detail ev)) "}")))
         (encode-events-json (cdr evs) nil (strbuf-push-str! sb item)))))
 
+  ;; Format a list of EventBus BusEvent records as a JSON array string.
+  (def- encode-bus-events-json ((evs (list BusEvent)) (first bool) (sb !strbuf)) -> str
+    (if (null evs)
+      (strbuf-to-str (strbuf-push-str! sb "]"))
+      (let* ((ev (car evs))
+             (item (cat (if first "" ",")
+                     "{\"seq\":" (str (busevent-seq ev))
+                     ",\"kind\":" (js/json-quote-str (busevent-kind ev))
+                     ",\"detail\":" (js/json-quote-str (busevent-detail ev)) "}")))
+        (encode-bus-events-json (cdr evs) nil (strbuf-push-str! sb item)))))
+
   ;; Format a list of BranchSummary records as a JSON array string.
   (def- encode-branches-json ((bs (list mext/BranchSummary)) (first bool) (sb !strbuf)) -> str
     (if (null bs)
@@ -78,6 +383,145 @@
                      ",\"content\":" (js/json-quote-str (sch/noterec-content nt))
                      ",\"score\":" (str (sch/recallhit-score h)) "}")))
         (encode-hits-json (cdr hs) nil (strbuf-push-str! sb item)))))
+
+  ;; Accumulate cumulative totals and peak values across a list of TurnMetric records.
+  (def- compute-metric-totals ((ms (list TurnMetric)) (acc MetricTotals)) -> MetricTotals
+    (if (null ms)
+      acc
+      (let* ((m (car ms))
+             (lat (if (fx> (turnmetric-latency-ms m) 0) (turnmetric-latency-ms m) 0))
+             (in-t (if (fx> (turnmetric-in-tokens m) 0) (turnmetric-in-tokens m) 0))
+             (out-t (if (fx> (turnmetric-out-tokens m) 0) (turnmetric-out-tokens m) 0))
+             (cr (if (fx> (turnmetric-cache-read m) 0) (turnmetric-cache-read m) 0))
+             (cw (if (fx> (turnmetric-cache-write m) 0) (turnmetric-cache-write m) 0))
+             (cost (if (fx> (turnmetric-cost-micro-usd m) 0) (turnmetric-cost-micro-usd m) 0))
+             (tok-sum (fx+ (fx+ in-t out-t) (fx+ cr cw)))
+             (ml (if (fx> lat (metrictotals-max-latency acc)) lat (metrictotals-max-latency acc)))
+             (mt (if (fx> tok-sum (metrictotals-max-tokens acc)) tok-sum (metrictotals-max-tokens acc))))
+        (compute-metric-totals (cdr ms)
+          (make-metrictotals
+            (fx+ (metrictotals-count acc) 1)
+            (fx+ (metrictotals-total-latency acc) lat)
+            (fx+ (metrictotals-total-in acc) in-t)
+            (fx+ (metrictotals-total-out acc) out-t)
+            (fx+ (metrictotals-total-cache-read acc) cr)
+            (fx+ (metrictotals-total-cache-write acc) cw)
+            (fx+ (metrictotals-total-cost acc) cost)
+            ml mt)))))
+
+  ;; Compute integer average latency (ms) from MetricTotals.
+  (def- avg-latency-of ((tot MetricTotals)) -> i64
+    (let ((cnt (metrictotals-count tot)))
+      (if (fx<= cnt 0) 0 (fx/ (metrictotals-total-latency tot) cnt))))
+
+  ;; Format a list of TurnMetric records as a JSON array string.
+  (def- encode-metrics-arr-json ((ms (list TurnMetric)) (first bool) (sb !strbuf)) -> str
+    (if (null ms)
+      (strbuf-to-str (strbuf-push-str! sb "]"))
+      (let* ((m (car ms))
+             (item (cat (if first "" ",")
+                     "{\"turn_id\":" (str (turnmetric-turn-id m))
+                     ",\"ts_ms\":" (str (turnmetric-ts-ms m))
+                     ",\"provider\":" (js/json-quote-str (turnmetric-provider m))
+                     ",\"model\":" (js/json-quote-str (turnmetric-model m))
+                     ",\"latency_ms\":" (str (turnmetric-latency-ms m))
+                     ",\"in_tokens\":" (str (turnmetric-in-tokens m))
+                     ",\"out_tokens\":" (str (turnmetric-out-tokens m))
+                     ",\"cache_read\":" (str (turnmetric-cache-read m))
+                     ",\"cache_write\":" (str (turnmetric-cache-write m))
+                     ",\"cost_micro_usd\":" (str (turnmetric-cost-micro-usd m))
+                     ",\"tools_count\":" (str (turnmetric-tools-count m))
+                     ",\"aborted\":" (if (turnmetric-aborted m) "true" "false") "}")))
+        (encode-metrics-arr-json (cdr ms) nil (strbuf-push-str! sb item)))))
+
+  ;; Encode metrics array plus cumulative totals as a JSON object string.
+  (def- encode-metrics-payload-json ((ms (list TurnMetric))) -> str
+    (let ((tot (compute-metric-totals ms (make-metrictotals 0 0 0 0 0 0 0 0 0))))
+      (cat "{\"metrics\":" (encode-metrics-arr-json ms t (strbuf-push-str! (strbuf-new 256) "["))
+        ",\"count\":" (str (metrictotals-count tot))
+        ",\"total_in\":" (str (metrictotals-total-in tot))
+        ",\"total_out\":" (str (metrictotals-total-out tot))
+        ",\"total_cache_read\":" (str (metrictotals-total-cache-read tot))
+        ",\"total_cache_write\":" (str (metrictotals-total-cache-write tot))
+        ",\"total_cost_micro_usd\":" (str (metrictotals-total-cost tot))
+        ",\"avg_latency_ms\":" (str (avg-latency-of tot)) "}")))
+
+  ;; Collect branch names from BranchSummary records.
+  (def- branch-names-of ((bs (list mext/BranchSummary)) (acc (list str))) -> (list str)
+    (if (null bs)
+      (reverse acc)
+      (branch-names-of (cdr bs) (cons (mext/branchsummary-name (car bs)) acc))))
+
+  ;; Return true when target appears in xs.
+  (def- str-in-list-p ((xs (list str)) (target str)) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal (car xs) target) t)
+      (t (str-in-list-p (cdr xs) target))))
+
+  ;; Query persisted branch fork ancestry from Store via shared mext/decode-ancestry-json-strict.
+  (def- fetch-branch-ancestry ((st-pid store/StorePid)) -> (map str (pair str i64)) (!io !actors)
+    (match (store/store-call st-pid (store/ReqBranchAncestry) 3000)
+      ((store/RespAncestry raw)
+       (match (mext/decode-ancestry-json-strict raw)
+         ((res/Ok m) m)
+         ((res/Err _) (map))))
+      (_ (map))))
+
+  ;; Look up recorded parent name for branch nm from persisted ancestry (empty for roots).
+  (def- ancestry-parent-of ((anc (map str (pair str i64))) (nm str)) -> str
+    (let ((ent (get anc nm)))
+      (if (null ent) "" (car ent))))
+
+  ;; Look up recorded fork LSN for branch nm from persisted ancestry (0 if absent).
+  (def- ancestry-fork-lsn-of ((anc (map str (pair str i64))) (nm str)) -> i64
+    (let ((ent (get anc nm)))
+      (if (null ent) 0 (cdr ent))))
+
+  ;; Format DAG branch node entries with real persisted parent name and fork_lsn.
+  (def- encode-dag-nodes ((bs (list mext/BranchSummary)) (anc (map str (pair str i64)))
+                          (first bool) (sb !strbuf)) -> str
+    (if (null bs)
+      (strbuf-to-str (strbuf-push-str! sb "]"))
+      (let* ((b (car bs))
+             (nm (mext/branchsummary-name b))
+             (par (ancestry-parent-of anc nm))
+             (flsn (ancestry-fork-lsn-of anc nm))
+             (item (cat (if first "" ",")
+                     "{\"name\":" (js/json-quote-str nm)
+                     ",\"head_lsn\":" (str (mext/branchsummary-head-lsn b))
+                     ",\"fork_lsn\":" (str flsn)
+                     ",\"timestamp\":" (str (mext/branchsummary-timestamp b))
+                     ",\"parent\":" (js/json-quote-str par) "}")))
+        (encode-dag-nodes (cdr bs) anc nil (strbuf-push-str! sb item)))))
+
+  ;; Format DAG edge entries connecting each persisted parent to its child branch at fork_lsn.
+  (def- encode-dag-edges ((bs (list mext/BranchSummary)) (anc (map str (pair str i64)))
+                          (first bool) (sb !strbuf)) -> str
+    (if (null bs)
+      (strbuf-to-str (strbuf-push-str! sb "]"))
+      (let* ((b (car bs))
+             (nm (mext/branchsummary-name b))
+             (par (ancestry-parent-of anc nm)))
+        (if (fx= (len par) 0)
+          (encode-dag-edges (cdr bs) anc first sb)
+          (let ((item (cat (if first "" ",")
+                        "{\"from\":" (js/json-quote-str par)
+                        ",\"to\":" (js/json-quote-str nm)
+                        ",\"lsn\":" (str (ancestry-fork-lsn-of anc nm)) "}")))
+            (encode-dag-edges (cdr bs) anc nil (strbuf-push-str! sb item)))))))
+
+  ;; Encode full branch DAG JSON object {"branches":[...],"edges":[...]} from real persisted ancestry.
+  (def- encode-dag-json ((bs (list mext/BranchSummary)) (anc (map str (pair str i64)))) -> str
+    (cat "{\"branches\":" (encode-dag-nodes bs anc t (strbuf-push-str! (strbuf-new 256) "["))
+      ",\"edges\":" (encode-dag-edges bs anc t (strbuf-push-str! (strbuf-new 256) "[")) "}"))
+
+  ;; Return the highest event primary key across evs (0 if empty).
+  (def- max-event-pk ((evs (list sch/EventRec)) (best i64)) -> i64
+    (if (null evs)
+      best
+      (let ((pk (sch/eventrec-pk (car evs))))
+        (max-event-pk (cdr evs) (if (fx> pk best) pk best)))))
 
   ;; ================================================================
   ;; Security Guards: Loopback Host, Bearer Token & Full %HH Decode
@@ -110,6 +554,18 @@
                      (res/Err "NUL byte rejected in query parameter")
                      (percent-decode-loop s (fx+ i 3) n (strbuf-push-byte! sb val))))))))
           (t (percent-decode-loop s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+
+  ;; Return true when s[i..n) contains any NUL byte.
+  (def- has-nul-byte-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((fx= (byte s i) 0) t)
+      (t (has-nul-byte-p s (fx+ i 1) n))))
+
+  ;; Return true when branch name is non-empty, <= MAX-BRANCH-BYTES, and NUL-free.
+  (def- valid-branch-name-p ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx> n 0) (fx<= n (MAX-BRANCH-BYTES)) (not (has-nul-byte-p s 0 n)))))
 
   ;; True when every byte of s[i..n) is an ASCII decimal digit.
   (def- all-digits-p ((s str) (i i64) (n i64)) -> bool
@@ -195,9 +651,8 @@
                     (pass (sub dec (fx+ col 1) (len dec))))
                 (or (ct-equal-p pass expected) (ct-equal-p user expected)))))))))
 
-  ;; Verify request carries the inspector token via X-Inspector-Token, Authorization Bearer,
-  ;; or browser-compatible Authorization Basic headers ONLY (URL query tokens are refused).
-  (def- auth-token-ok-p ((req wt/WebReq) (expected str)) -> bool
+  ;; Verify explicit non-ambient token header (X-Inspector-Token or Authorization Bearer ONLY; never Basic).
+  (def- write-token-ok-p ((req wt/WebReq) (expected str)) -> bool
     (let* ((hdr-tok (wt/req-header-get req "x-inspector-token"))
            (auth-hdr (wt/req-header-get req "authorization"))
            (bearer (if (and (not (null auth-hdr)) (fx> (len auth-hdr) 7)
@@ -205,70 +660,321 @@
                      (sub auth-hdr 7 (len auth-hdr))
                      "")))
       (or (and (not (null hdr-tok)) (ct-equal-p hdr-tok expected))
-          (and (fx> (len bearer) 0) (ct-equal-p bearer expected))
+          (and (fx> (len bearer) 0) (ct-equal-p bearer expected)))))
+
+  ;; Verify request carries the inspector token via X-Inspector-Token, Authorization Bearer,
+  ;; or browser-compatible Authorization Basic headers ONLY (URL query tokens are refused).
+  (def- auth-token-ok-p ((req wt/WebReq) (expected str)) -> bool
+    (let ((auth-hdr (wt/req-header-get req "authorization")))
+      (or (write-token-ok-p req expected)
           (and (not (null auth-hdr)) (basic-auth-ok-p auth-hdr expected)))))
 
-  ;; Attach Cache-Control: no-store to every authenticated inspector response.
+  ;; True when an Origin header (if present) exactly matches this loopback inspector origin.
+  (def- origin-loopback-ok-p ((origin str) (expected-port i64)) -> bool
+    (let ((lo (string-downcase origin)))
+      (if (fx> expected-port 0)
+        (let ((ps (str expected-port)))
+          (or (equal lo (cat "http://127.0.0.1:" ps))
+              (equal lo (cat "http://localhost:" ps))
+              (equal lo (cat "http://[::1]:" ps))))
+        (or (equal lo "http://127.0.0.1")
+            (equal lo "http://localhost")
+            (equal lo "http://[::1]")
+            (string-eq-at lo 0 "http://127.0.0.1:")
+            (string-eq-at lo 0 "http://localhost:")
+            (string-eq-at lo 0 "http://[::1]:")))))
+
+  ;; Reject cross-site POST requests via Origin and Sec-Fetch-Site headers (CSRF defense-in-depth).
+  (def- csrf-origin-ok-p ((req wt/WebReq) (expected-port i64)) -> bool
+    (let ((orig (wt/req-header-get req "origin"))
+          (sfs (wt/req-header-get req "sec-fetch-site")))
+      (and (or (null orig) (fx= (len orig) 0) (origin-loopback-ok-p orig expected-port))
+           (or (null sfs) (fx= (len sfs) 0)
+               (let ((ls (string-downcase sfs)))
+                 (or (equal ls "same-origin") (equal ls "none")))))))
+
+  ;; Find first non-OWS index >= i in s.
+  (def- media-ows-left ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (or (fx= (byte s i) 32) (fx= (byte s i) 9)))
+      (media-ows-left s (fx+ i 1) n)
+      i))
+
+  ;; Find last non-OWS end index >= l in s.
+  (def- media-ows-right ((s str) (l i64) (j i64)) -> i64
+    (if (and (fx> j l) (or (fx= (byte s (fx- j 1)) 32) (fx= (byte s (fx- j 1)) 9)))
+      (media-ows-right s l (fx- j 1))
+      j))
+
+  ;; Strip leading/trailing ASCII space (32) and tab (9) from a media-type token per RFC 9110.
+  (def- trim-media-ows ((s str)) -> str
+    (let* ((n (len s))
+           (l (media-ows-left s 0 n))
+           (r (media-ows-right s l n)))
+      (sub s l r)))
+
+  ;; True when Content-Type media type is strictly application/json (with optional OWS and "; params").
+  (def- json-content-type-p ((req wt/WebReq)) -> bool
+    (let ((ct (wt/req-header-get req "content-type")))
+      (if (null ct)
+        nil
+        (let* ((semi (string-find ct ";" 0))
+               (mt (string-downcase (trim-media-ows (if (fx< semi 0) ct (sub ct 0 semi))))))
+          (equal mt "application/json")))))
+
+  ;; Apply a list of (name . value) headers onto WebResp without duplicating keys.
+  (def- apply-headers ((r wt/WebResp) (hs (list (pair str str)))) -> wt/WebResp
+    (if (null hs)
+      r
+      (apply-headers (wt/resp-with-header r (car (car hs)) (cdr (car hs))) (cdr hs))))
+
+  ;; Attach strict browser security headers and Cache-Control: no-store to an authenticated response.
   (def- no-store-resp ((r wt/WebResp)) -> wt/WebResp
-    (wt/resp-with-header r "cache-control" "no-store"))
+    (wt/resp-with-header
+      (wt/resp-with-header
+        (wt/resp-with-header
+          (wt/resp-with-header r "cache-control" "no-store")
+          "content-security-policy" "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+        "x-content-type-options" "nosniff")
+      "x-frame-options" "DENY"))
+
+  ;; Extract request body string from WebReq (empty string for ReqEmpty).
+  (def- req-body-str ((req wt/WebReq)) -> str
+    (match (wt/webreq-body req)
+      ((wt/ReqEmpty) "")
+      ((wt/ReqBytes data) data)))
+
+  ;; True when path names one of the opt-in POST write control endpoints.
+  (def- write-path-p ((p str)) -> bool
+    (or (equal p "/api/branch/fork")
+        (equal p "/api/branch/rewind")
+        (equal p "/api/turn/abort")
+        (equal p "/api/turn/steer")))
 
   ;; ================================================================
-  ;; SafeHtml SSR & Read-Only JSON Endpoints
+  ;; SafeHtml SSR Dashboard (Fleet, Branch DAG, Flamegraph, Events)
   ;; ================================================================
 
-  ;; Build XSS-safe HTML list items for live workers.
-  (def- render-worker-items ((vs (list fl/LiveView)) (acc (list html/HtmlNode))) -> (list html/HtmlNode)
+  ;; Clamp integer v into [lo..hi].
+  (def- clamp-i64 ((v i64) (lo i64) (hi i64)) -> i64
+    (cond ((fx< v lo) lo) ((fx> v hi) hi) (t v)))
+
+  ;; Compute integer percentage width 0..100 for value out of max-val.
+  (def- pct-of ((val i64) (max-val i64)) -> i64
+    (if (or (fx<= val 0) (fx<= max-val 0))
+      0
+      (clamp-i64 (fx/ (fx* val 100) max-val) 0 100)))
+
+  ;; Round percentage 0..100 to the nearest multiple of 10 for safe CSS class buckets.
+  (def- pct-bucket ((pct i64)) -> i64
+    (fx* (fx/ (clamp-i64 pct 0 100) 10) 10))
+
+  ;; Repeat ASCII character byte ch count times into sb.
+  (def- push-repeat-byte ((sb !strbuf) (ch i64) (count i64)) -> !strbuf
+    (if (fx<= count 0) sb (push-repeat-byte (strbuf-push-byte! sb ch) ch (fx- count 1))))
+
+  ;; Build a 20-cell pure ASCII proportional bar string for pct in 0..100.
+  (def- ascii-bar ((pct i64)) -> str
+    (let* ((filled (fx/ (clamp-i64 pct 0 100) 5))
+           (empty (fx- 20 filled))
+           ((s0 !strbuf) (strbuf-push-byte! (strbuf-new 24) 91))
+           ((s1 !strbuf) (push-repeat-byte s0 35 filled))
+           ((s2 !strbuf) (push-repeat-byte s1 45 empty)))
+      (strbuf-to-str (strbuf-push-byte! s2 93))))
+
+  ;; Build XSS-safe HTML cards for live supervised workers.
+  (def- render-worker-cards ((vs (list fl/LiveView)) (acc (list html/HtmlNode))) -> (list html/HtmlNode)
     (if (null vs)
-      (if (null acc) (list (html/HElem 'li nil (list (html/HText "(no active workers)")))) (reverse acc))
+      (if (null acc)
+        (list (html/HElem 'p (list (html/AAttr 'class "empty")) (list (html/HText "(no active workers)"))))
+        (reverse acc))
       (let* ((v (car vs))
-             (line (cat (fl/liveview-name v) " [" (fl/liveview-state v) "] "
-                     (fl/liveview-provider v) "/" (fl/liveview-model v)
-                     " gen=" (str (fl/liveview-generation v))
-                     " restarts=" (str (fl/liveview-restarts v))
-                     " strategy=" (fl/liveview-strategy v))))
-        (render-worker-items (cdr vs) (cons (html/HElem 'li nil (list (html/HText line))) acc)))))
+             (title (cat (fl/liveview-name v) " [" (fl/liveview-state v) "]"))
+             (meta (cat (fl/liveview-role v) " | " (fl/liveview-provider v) "/" (fl/liveview-model v)))
+             (stats (cat "gen=" (str (fl/liveview-generation v))
+                      " restarts=" (str (fl/liveview-restarts v))
+                      " strategy=" (fl/liveview-strategy v)))
+             (card (html/HElem 'article (list (html/AAttr 'class "worker-card"))
+                     (list
+                       (html/HElem 'h3 nil (list (html/HText title)))
+                       (html/HElem 'p nil (list (html/HText meta)))
+                       (html/HElem 'small nil (list (html/HText stats)))))))
+        (render-worker-cards (cdr vs) (cons card acc)))))
 
-  ;; Build XSS-safe HTML list items for session branches.
-  (def- render-branch-items ((bs (list mext/BranchSummary)) (acc (list html/HtmlNode))) -> (list html/HtmlNode)
+  ;; Format a compact inline diff summary string for branch b against its inferred parent.
+  (def- branch-diff-label ((st-pid store/StorePid) (parent str) (name str)) -> str (!io !actors)
+    (if (fx= (len parent) 0)
+      "root"
+      (match (store/store-call st-pid (store/ReqBranchDiff parent name) 2000)
+        ((store/RespDiff df)
+         (cat "+" (str (mext/diffsummary-inserted df))
+           " ~" (str (mext/diffsummary-updated df))
+           " -" (str (mext/diffsummary-deleted df))))
+        (_ "diff unavailable"))))
+
+  ;; Build XSS-safe structured DAG branch nodes with persisted LSN lineage and diff summary.
+  (def- render-dag-items ((bs (list mext/BranchSummary)) (anc (map str (pair str i64)))
+                          (st-pid store/StorePid) (rem-diffs i64) (acc (list html/HtmlNode))) -> (list html/HtmlNode) (!io !actors)
     (if (null bs)
-      (if (null acc) (list (html/HElem 'li nil (list (html/HText "main")))) (reverse acc))
+      (if (null acc)
+        (list (html/HElem 'li nil (list (html/HText "main (lsn=0, root)"))))
+        (reverse acc))
       (let* ((b (car bs))
-             (line (cat (mext/branchsummary-name b) " (lsn=" (str (mext/branchsummary-head-lsn b)) ")")))
-        (render-branch-items (cdr bs) (cons (html/HElem 'li nil (list (html/HText line))) acc)))))
+             (nm (mext/branchsummary-name b))
+             (par (ancestry-parent-of anc nm))
+             (flsn (ancestry-fork-lsn-of anc nm))
+             (lineage (if (fx= (len par) 0) "root" (cat par "@" (str flsn) " -> " nm)))
+             (diff-txt
+               (cond
+                 ((and (fx> (len par) 0) (fx> rem-diffs 0))
+                  (branch-diff-label st-pid par nm))
+                 ((fx= (len par) 0) "root")
+                 (t "diff skipped")))
+             (line (cat nm " (lsn=" (str (mext/branchsummary-head-lsn b))
+                     ", ts=" (str (mext/branchsummary-timestamp b))
+                     ", lineage: " lineage
+                     ", diff: " diff-txt ")"))
+             (node (html/HElem 'li (list (html/AAttr 'class "dag-node") (html/AData "parent" par))
+                     (list (html/HText line))))
+             (next-rem (if (and (fx> (len par) 0) (fx> rem-diffs 0)) (fx- rem-diffs 1) rem-diffs)))
+        (render-dag-items (cdr bs) anc st-pid next-rem (cons node acc)))))
 
-  ;; Render the read-only SafeHtml live supervisor & AlienDB dashboard page for GET /.
-  (def- handle-index ((fp fl/FleetPid) (st-pid store/StorePid)) -> wt/WebResp (!io !actors)
+  ;; Build XSS-safe flamegraph bars showing latency, token breakdown, and micro-USD cost.
+  (def- render-flame-rows ((ms (list TurnMetric)) (max-lat i64) (max-tok i64)
+                           (acc (list html/HtmlNode))) -> (list html/HtmlNode)
+    (if (null ms)
+      (if (null acc)
+        (list (html/HElem 'p (list (html/AAttr 'class "empty")) (list (html/HText "(no turn metrics recorded yet)"))))
+        (reverse acc))
+      (let* ((m (car ms))
+             (lat (if (fx> (turnmetric-latency-ms m) 0) (turnmetric-latency-ms m) 0))
+             (in-t (turnmetric-in-tokens m))
+             (out-t (turnmetric-out-tokens m))
+             (cr (turnmetric-cache-read m))
+             (cw (turnmetric-cache-write m))
+             (tok-sum (fx+ (fx+ in-t out-t) (fx+ cr cw)))
+             (lat-pct (pct-of lat max-lat))
+             (tok-pct (pct-of tok-sum max-tok))
+             (hdr (cat "turn=" (str (turnmetric-turn-id m)) " "
+                    (turnmetric-provider m) "/" (turnmetric-model m)
+                    (if (turnmetric-aborted m) " [ABORTED]" "")))
+             (lat-txt (cat "latency " (str lat) "ms " (ascii-bar lat-pct) " " (str lat-pct) "%"))
+             (tok-txt (cat "tokens in=" (str in-t) " out=" (str out-t)
+                        " cache_r=" (str cr) " cache_w=" (str cw)
+                        " " (ascii-bar tok-pct) " cost=" (str (turnmetric-cost-micro-usd m)) " micro-USD"))
+             (row (html/HElem 'div
+                    (list (html/AAttr 'class "flame-row")
+                          (html/AData "latency-pct" (str lat-pct))
+                          (html/AData "tokens-pct" (str tok-pct))
+                          (html/AData "cost-micro" (str (turnmetric-cost-micro-usd m))))
+                    (list
+                      (html/HElem 'strong nil (list (html/HText hdr)))
+                      (html/HElem 'span
+                        (list (html/AAttr 'class (cat "bar-fill w-" (str (pct-bucket lat-pct))))
+                              (html/AData "width-pct" (str lat-pct))
+                              (html/AAria "valuenow" (str lat-pct)))
+                        (list (html/HText lat-txt)))
+                      (html/HElem 'code
+                        (list (html/AAttr 'class (cat "bar-tok w-" (str (pct-bucket tok-pct))))
+                              (html/AData "width-pct" (str tok-pct)))
+                        (list (html/HText tok-txt)))))))
+        (render-flame-rows (cdr ms) max-lat max-tok (cons row acc)))))
+
+  ;; Build XSS-safe HTML list items for recent audit events.
+  (def- render-event-items ((evs (list sch/EventRec)) (acc (list html/HtmlNode))) -> (list html/HtmlNode)
+    (if (null evs)
+      (if (null acc)
+        (list (html/HElem 'li nil (list (html/HText "(no recent audit events)"))))
+        (reverse acc))
+      (let* ((ev (car evs))
+             (line (cat "#" (str (sch/eventrec-pk ev)) " [" (sch/eventrec-kind ev) "] "
+                     (sch/eventrec-actor ev) ": " (sch/eventrec-detail ev))))
+        (render-event-items (cdr evs) (cons (html/HElem 'li nil (list (html/HText line))) acc)))))
+
+  ;; Build the API quick-reference list for the dashboard.
+  (def- render-api-ref-items ((allow-write bool)) -> (list html/HtmlNode)
+    (let ((base (list
+                  (html/HElem 'li nil (list (html/HText "GET /api/health")))
+                  (html/HElem 'li nil (list (html/HText "GET /api/fleet")))
+                  (html/HElem 'li nil (list (html/HText "GET /api/events")))
+                  (html/HElem 'li nil (list (html/HText "GET /api/branches")))
+                  (html/HElem 'li nil (list (html/HText "GET /api/dag")))
+                  (html/HElem 'li nil (list (html/HText "GET /api/diff?a=branchA&b=branchB")))
+                  (html/HElem 'li nil (list (html/HText "GET /api/metrics")))
+                  (html/HElem 'li nil (list (html/HText "GET /api/stream?since=0&wait_ms=1000")))
+                  (html/HElem 'li nil (list (html/HText "GET /api/search?q=query&mode=hybrid"))))))
+      (if (not allow-write)
+        base
+        (append base
+          (list
+            (html/HElem 'li nil (list (html/HText "POST /api/branch/fork {\"parent\":\"main\",\"name\":\"exp\"}")))
+            (html/HElem 'li nil (list (html/HText "POST /api/branch/rewind {\"name\":\"main\",\"lsn\":1}")))
+            (html/HElem 'li nil (list (html/HText "POST /api/turn/abort")))
+            (html/HElem 'li nil (list (html/HText "POST /api/turn/steer {\"message\":\"...\"}"))))))))
+
+  ;; Render the XSS-safe live supervisor, branch DAG, flamegraph, and audit dashboard for GET /.
+  (def- handle-index ((fp fl/FleetPid) (st-pid store/StorePid) (bus (? InspectorBusPid))
+                      (allow-write bool)) -> wt/WebResp (!io !actors)
     (let* ((vs (fl/fleet-list-live fp))
            (bs (match (store/store-call st-pid (store/ReqBranchList) 3000)
                  ((store/RespBranches xs) xs)
                  (_ nil)))
+           (evs (match (store/store-call st-pid (store/ReqTailEvents 25) 3000)
+                  ((store/RespEvents xs) xs)
+                  (_ nil)))
+           (ms (if (null bus) nil (inspector-bus-list-metrics bus)))
+           (tot (compute-metric-totals ms (make-metrictotals 0 0 0 0 0 0 0 0 0)))
+           (anc (fetch-branch-ancestry st-pid))
+           (allow-w allow-write)
+           (mode-label (if allow-w "Write Controls Enabled" "Read-Only Mode"))
+           (summary-txt (cat "Turns=" (str (metrictotals-count tot))
+                          " avg_latency=" (str (avg-latency-of tot)) "ms"
+                          " tokens_in=" (str (metrictotals-total-in tot))
+                          " tokens_out=" (str (metrictotals-total-out tot))
+                          " cost=" (str (metrictotals-total-cost tot)) " micro-USD"))
+           (dag-items (render-dag-items bs anc st-pid (MAX-INDEX-DIFFS) nil))
            (doc (html/HElem 'html nil
                   (list
                     (html/HElem 'head nil
                       (list (html/HElem 'title nil (list (html/HText "Alien Harness Live Inspector")))))
                     (html/HElem 'body nil
                       (list
-                        (html/HElem 'h1 nil (list (html/HText "Alien Harness Live Inspector")))
-                        (html/HElem 'p nil
-                          (list (html/HText "Pure-Alien supervised multi-agent harness (read-only live view).")))
-                        (html/HElem 'h2 nil (list (html/HText "Supervised Workers")))
-                        (html/HElem 'ul nil (render-worker-items vs nil))
-                        (html/HElem 'h2 nil (list (html/HText "Session Branches")))
-                        (html/HElem 'ul nil (render-branch-items bs nil))
-                        (html/HElem 'h2 nil (list (html/HText "JSON API Endpoints")))
-                        (html/HElem 'ul nil
+                        (html/HElem 'header nil
                           (list
-                            (html/HElem 'li nil (list (html/HText "/api/health")))
-                            (html/HElem 'li nil (list (html/HText "/api/fleet")))
-                            (html/HElem 'li nil (list (html/HText "/api/events")))
-                            (html/HElem 'li nil (list (html/HText "/api/branches")))
-                            (html/HElem 'li nil (list (html/HText "/api/search?q=query&mode=hybrid")))))))))))
+                            (html/HElem 'h1 nil (list (html/HText "Alien Harness Live Inspector")))
+                            (html/HElem 'p (list (html/AAttr 'class "mode-badge"))
+                              (list (html/HText (cat "Status: " mode-label))))))
+                        (html/HElem 'section (list (html/AAttr 'class "panel"))
+                          (cons (html/HElem 'h2 nil (list (html/HText "Supervised Worker Fleet")))
+                                (render-worker-cards vs nil)))
+                        (html/HElem 'section (list (html/AAttr 'class "panel"))
+                          (list
+                            (html/HElem 'h2 nil (list (html/HText "Visual Branch DAG")))
+                            (html/HElem 'ul (list (html/AAttr 'class "dag-list")) dag-items)))
+                        (html/HElem 'section (list (html/AAttr 'class "panel"))
+                          (cons (html/HElem 'h2 nil (list (html/HText "Turn Latency & Token Flamegraph")))
+                                (cons (html/HElem 'p nil (list (html/HText summary-txt)))
+                                      (render-flame-rows ms (metrictotals-max-latency tot)
+                                        (metrictotals-max-tokens tot) nil))))
+                        (html/HElem 'section (list (html/AAttr 'class "panel"))
+                          (list
+                            (html/HElem 'h2 nil (list (html/HText "Recent Audit Events")))
+                            (html/HElem 'ul (list (html/AAttr 'class "event-list"))
+                              (render-event-items evs nil))))
+                        (html/HElem 'section (list (html/AAttr 'class "panel"))
+                          (list
+                            (html/HElem 'h2 nil (list (html/HText "API Quick Reference")))
+                            (html/HElem 'ul nil (render-api-ref-items allow-w))))))))))
       (wt/resp-html-safe 200 nil (html/html-render-safe doc))))
 
-  ;; Handle GET /api/health returning minimal liveness status when unauthenticated or full counters when authenticated.
-  (def- handle-health ((st-pid store/StorePid) (clk i64) (authed bool)) -> wt/WebResp (!io !actors)
+  ;; ================================================================
+  ;; Read Endpoints (Health, Search, DAG, Diff, Metrics, SSE Stream)
+  ;; ================================================================
+
+  ;; Handle GET /api/health returning minimal status when unauthenticated or counters when authenticated.
+  (def- handle-health ((st-pid store/StorePid) (clk i64) (authed bool)
+                       (allow-write bool)) -> wt/WebResp (!io !actors)
     (if (not authed)
-      (wt/resp-json 200 "{\"ok\":true,\"version\":\"0.4.0\"}")
+      (wt/resp-json 200 "{\"ok\":true,\"version\":\"0.6.0\"}")
       (let* ((st-res (store/store-call st-pid (store/ReqStats (fl/wall-now-ms clk)) 3000))
              (br-cnt (match (store/store-call st-pid (store/ReqBranchList) 3000)
                        ((store/RespBranches xs) (len xs))
@@ -276,11 +982,12 @@
         (match st-res
           ((store/RespStats fs)
            (wt/resp-json 200
-             (cat "{\"ok\":true,\"version\":\"0.4.0\",\"workers\":" (str (sch/fleetstats-workers-running fs))
+             (cat "{\"ok\":true,\"version\":\"0.6.0\",\"workers\":" (str (sch/fleetstats-workers-running fs))
                ",\"queuedTasks\":" (str (sch/fleetstats-tasks-queued fs))
                ",\"doneTasks\":" (str (sch/fleetstats-tasks-done fs))
                ",\"notes\":" (str (sch/fleetstats-notes-total fs))
-               ",\"branches\":" (str br-cnt) "}")))
+               ",\"branches\":" (str br-cnt)
+               ",\"writeEnabled\":" (if allow-write "true" "false") "}")))
           (_ (wt/resp-json 503 "{\"ok\":false,\"error\":\"store unavailable\"}"))))))
 
   ;; Handle GET /api/search?q=...&mode=hybrid|bm25 with strict %HH decoding & mode validation.
@@ -313,53 +1020,339 @@
                        ",\"hits\":" (encode-hits-json hs t (strbuf-push-str! (strbuf-new 256) "[")) "}")))
                   (_ (wt/resp-json 503 "{\"error\":\"search failed\"}")))))))))))
 
-  ;; Dispatch read-only HTTP inspector requests enforcing loopback Host & bearer authentication.
-  (def- dispatch-request ((fp fl/FleetPid) (st-pid store/StorePid) (clk i64)
-                          (expected-port i64) (token str)
-                          (req wt/WebReq) (_env wt/ReqEnv)) -> wt/WebResp (!io !actors)
+  ;; Handle GET /api/dag returning structured branch nodes and real persisted lineage edges.
+  (def- handle-dag ((st-pid store/StorePid)) -> wt/WebResp (!io !actors)
+    (match (store/store-call st-pid (store/ReqBranchList) 3000)
+      ((store/RespBranches bs)
+       (wt/resp-json 200 (encode-dag-json bs (fetch-branch-ancestry st-pid))))
+      (_ (wt/resp-json 503 "{\"error\":\"branches unavailable\"}"))))
+
+  ;; Decode and validate a required branch query parameter strictly.
+  (def- decode-branch-param ((raw (? str)) (label str)) -> (res/Result str str)
+    (if (or (null raw) (fx= (len raw) 0))
+      (res/Err (cat "missing " label " parameter"))
+      (match (percent-decode-loop raw 0 (len raw) (strbuf-new (len raw)))
+        ((res/Err e) (res/Err e))
+        ((res/Ok decoded)
+         (if (valid-branch-name-p decoded)
+           (res/Ok decoded)
+           (res/Err (cat "invalid " label " branch name")))))))
+
+  ;; Handle GET /api/diff?a=<branchA>&b=<branchB> returning row-level diff counts.
+  (def- handle-diff ((st-pid store/StorePid) (req wt/WebReq)) -> wt/WebResp (!io !actors)
+    (match (decode-branch-param (wt/req-query-get req "a") "a")
+      ((res/Err msg) (wt/resp-json 400 (cat "{\"error\":" (js/json-quote-str msg) "}")))
+      ((res/Ok ba)
+       (match (decode-branch-param (wt/req-query-get req "b") "b")
+         ((res/Err msg) (wt/resp-json 400 (cat "{\"error\":" (js/json-quote-str msg) "}")))
+         ((res/Ok bb)
+          (match (store/store-call st-pid (store/ReqBranchDiff ba bb) 3000)
+            ((store/RespDiff df)
+             (wt/resp-json 200
+               (cat "{\"a\":" (js/json-quote-str ba)
+                 ",\"b\":" (js/json-quote-str bb)
+                 ",\"inserted\":" (str (mext/diffsummary-inserted df))
+                 ",\"updated\":" (str (mext/diffsummary-updated df))
+                 ",\"deleted\":" (str (mext/diffsummary-deleted df)) "}")))
+            ((store/RespErr msg)
+             (let ((code (if (string-eq-at msg 0 "unknown branch") 404 400)))
+               (wt/resp-json code (cat "{\"error\":" (js/json-quote-str msg) "}"))))
+            (_ (wt/resp-json 503 "{\"error\":\"diff unavailable\"}"))))))))
+
+  ;; Handle GET /api/metrics returning recorded TurnMetric array and cumulative totals.
+  (def- handle-metrics ((bus (? InspectorBusPid))) -> wt/WebResp (!io !actors)
+    (let ((ms (if (null bus) nil (inspector-bus-list-metrics bus))))
+      (wt/resp-json 200 (encode-metrics-payload-json ms))))
+
+  ;; Parse optional non-negative integer parameter, returning default when missing or empty.
+  (def- parse-opt-nonneg ((raw (? str)) (default-val i64)) -> (res/Result i64 str)
+    (if (or (null raw) (fx= (len raw) 0))
+      (res/Ok default-val)
+      (let ((v (wt/parse-nonneg-i64-strict raw)))
+        (if (null v) (res/Err "expected non-negative integer") (res/Ok v)))))
+
+  ;; Resolve SSE long-poll wait_ms from query flags (default 0, or 1000 when wait=1, capped <= 1500).
+  (def- parse-stream-wait-ms ((req wt/WebReq)) -> (res/Result i64 str)
+    (let ((w0 (wt/req-query-get req "wait_ms"))
+          (once0 (wt/req-query-get req "once"))
+          (wait0 (wt/req-query-get req "wait")))
+      (cond
+        ((and (not (null w0)) (fx> (len w0) 0))
+         (match (parse-opt-nonneg w0 0)
+           ((res/Err e) (res/Err (cat "invalid wait_ms: " e)))
+           ((res/Ok v) (res/Ok (clamp-i64 v 0 (BUS-MAX-WAIT-MS))))))
+        ((and (not (null once0)) (or (equal once0 "1") (equal once0 "true")))
+         (res/Ok 0))
+        ((and (not (null wait0)) (or (equal wait0 "1") (equal wait0 "true")))
+         (res/Ok 1000))
+        (t (res/Ok 0)))))
+
+  ;; Resolve SSE cursor from ?since=<n> or Last-Event-ID header.
+  (def- parse-stream-since ((req wt/WebReq)) -> (res/Result i64 str)
+    (let ((s0 (wt/req-query-get req "since"))
+          (lid (wt/req-header-get req "last-event-id")))
+      (let ((raw (if (and (not (null s0)) (fx> (len s0) 0)) s0 lid)))
+        (match (parse-opt-nonneg raw 0)
+          ((res/Err e) (res/Err (cat "invalid since/Last-Event-ID: " e)))
+          ((res/Ok v) (res/Ok v))))))
+
+  ;; Handle GET /api/stream emitting injection-proof SSE frames via web.sse.
+  (def- handle-stream ((fp fl/FleetPid) (st-pid store/StorePid) (bus (? InspectorBusPid))
+                       (req wt/WebReq)) -> wt/WebResp (!io !actors)
+    (match (parse-stream-since req)
+      ((res/Err msg) (wt/resp-json 400 (cat "{\"error\":" (js/json-quote-str msg) "}")))
+      ((res/Ok since)
+       (match (parse-stream-wait-ms req)
+         ((res/Err msg) (wt/resp-json 400 (cat "{\"error\":" (js/json-quote-str msg) "}")))
+         ((res/Ok wait-ms)
+          (let* ((wpr (if (null bus) (cons 0 nil) (inspector-bus-wait-since bus since wait-ms)))
+                 (cur-seq (car wpr))
+                 (bus-evs (cdr wpr))
+                 (ms (if (null bus) nil (inspector-bus-list-metrics bus)))
+                 (vs (fl/fleet-list-live fp))
+                 (evs (match (store/store-call st-pid (store/ReqTailEvents 50) 3000)
+                        ((store/RespEvents xs) xs)
+                        (_ nil)))
+                 (ev-id (str cur-seq))
+                 (gap-p (or (fx> since cur-seq)
+                            (and (fx> since 0) (fx> (fx- cur-seq since) (BUS-MAX-EVENTS)))))
+                 (payload (cat "{\"seq\":" (str cur-seq)
+                            ",\"gap\":" (if gap-p "true" "false")
+                            ",\"workers\":" (encode-fleet-json vs t (strbuf-push-str! (strbuf-new 256) "["))
+                            ",\"events\":" (encode-events-json evs t (strbuf-push-str! (strbuf-new 256) "["))
+                            ",\"busEvents\":" (encode-bus-events-json bus-evs t (strbuf-push-str! (strbuf-new 128) "["))
+                            ",\"metrics\":" (encode-metrics-payload-json ms) "}")))
+            (match (sse/sse-retry-bytes 500)
+              ((res/Err e) (wt/resp-json 500 (cat "{\"error\":" (js/json-quote-str e) "}")))
+              ((res/Ok retry-frame)
+               (match (sse/sse-event-bytes "snapshot" payload ev-id)
+                 ((res/Err e) (wt/resp-json 500 (cat "{\"error\":" (js/json-quote-str e) "}")))
+                 ((res/Ok ev-frame)
+                  (let ((base (wt/resp-bytes 200 "text/event-stream; charset=utf-8" (cat retry-frame ev-frame))))
+                    (wt/resp-with-header
+                      (wt/resp-with-header
+                        (apply-headers base (sse/sse-resp-headers))
+                        "content-security-policy" "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
+                      "x-frame-options" "DENY"))))))))))))
+
+  ;; ================================================================
+  ;; Opt-In Token-Gated Write Endpoints (POST, OFF by default)
+  ;; ================================================================
+
+  ;; Handle POST /api/branch/fork (strictly detached so live active branch is never swapped under tools).
+  (def- handle-post-fork ((st-pid store/StorePid) (bus (? InspectorBusPid))
+                          (req wt/WebReq)) -> wt/WebResp (!io !actors)
+    (let* ((body (req-body-str req))
+           (pr (js/json-parse body)))
+      (if (not (and (car pr) (mapp (cdr pr))))
+        (wt/resp-json 400 "{\"ok\":false,\"error\":\"expected JSON object body\"}")
+        (let* ((raw-par (js/json-get-str (cdr pr) "parent" ""))
+               (par (if (fx> (len raw-par) 0)
+                      raw-par
+                      (match (store/store-call st-pid (store/ReqBranchActive) 3000)
+                        ((store/RespBranchActive an) an)
+                        (_ ""))))
+               (name (js/json-get-str (cdr pr) "name" "")))
+          (cond
+            ((or (fx= (len par) 0) (not (valid-branch-name-p par)))
+             (wt/resp-json 400 "{\"ok\":false,\"error\":\"invalid or unresolvable parent branch name\"}"))
+            ((not (valid-branch-name-p name))
+             (wt/resp-json 400 "{\"ok\":false,\"error\":\"invalid target branch name\"}"))
+            (t
+             (match (store/store-call st-pid (store/ReqBranchForkDetached par name) 3000)
+               ((store/RespBranchLsn lsn)
+                (maybe-publish bus "branch.fork" (cat par " -> " name))
+                (wt/resp-json 200
+                  (cat "{\"ok\":true,\"detached\":true,\"parent\":" (js/json-quote-str par)
+                    ",\"name\":" (js/json-quote-str name)
+                    ",\"lsn\":" (str lsn) "}")))
+               ((store/RespErr msg)
+                (wt/resp-json 400 (cat "{\"ok\":false,\"error\":" (js/json-quote-str msg) "}")))
+               (_ (wt/resp-json 503 "{\"ok\":false,\"error\":\"store unavailable\"}")))))))))
+
+  ;; Handle POST /api/branch/rewind using serialized run-rewind gate (409 Conflict if a turn is active).
+  (def- (handle-post-rewind !e) ((st-pid store/StorePid) (bus (? InspectorBusPid))
+                                 (on-rewind (fn (str i64) (pair i64 str) !e)) (req wt/WebReq))
+      -> wt/WebResp (!io !actors !e)
+    (let* ((_unused-st st-pid)
+           (body (req-body-str req))
+           (pr (js/json-parse body)))
+      (if (not (and (car pr) (mapp (cdr pr))))
+        (wt/resp-json 400 "{\"ok\":false,\"error\":\"expected JSON object body\"}")
+        (let ((name (js/json-get-str (cdr pr) "name" ""))
+              (lsn (js/json-get-int (cdr pr) "lsn" -1)))
+          (cond
+            ((not (valid-branch-name-p name))
+             (wt/resp-json 400 "{\"ok\":false,\"error\":\"invalid branch name\"}"))
+            ((fx< lsn 0)
+             (wt/resp-json 400 "{\"ok\":false,\"error\":\"lsn must be a non-negative integer\"}"))
+            (t
+             (let ((res (funcall on-rewind name lsn)))
+               (if (fx= (car res) 200)
+                 (maybe-publish bus "branch.rewind" (cat name "@" (str lsn)))
+                 0)
+               (wt/resp-json (car res) (cdr res)))))))))
+
+  ;; Handle POST /api/turn/abort invoking the configured on-abort callback.
+  (def- (handle-post-abort !e) ((bus (? InspectorBusPid))
+                                (on-abort (fn () bool !e))) -> wt/WebResp (!io !actors !e)
+    (let ((aborted (funcall on-abort)))
+      (maybe-publish bus "turn.abort" (if aborted "aborted" "noop"))
+      (wt/resp-json 200 (cat "{\"ok\":true,\"aborted\":" (if aborted "true" "false") "}"))))
+
+  ;; Handle POST /api/turn/steer validating non-empty <= 8192 byte message body.
+  (def- (handle-post-steer !e) ((bus (? InspectorBusPid)) (on-steer (fn (str) bool !e))
+                                (req wt/WebReq)) -> wt/WebResp (!io !actors !e)
+    (let* ((body (req-body-str req))
+           (pr (js/json-parse body)))
+      (if (not (and (car pr) (mapp (cdr pr))))
+        (wt/resp-json 400 "{\"ok\":false,\"error\":\"expected JSON object body\"}")
+        (let ((msg (js/json-get-str (cdr pr) "message" "")))
+          (cond
+            ((fx= (len msg) 0)
+             (wt/resp-json 400 "{\"ok\":false,\"error\":\"message cannot be empty\"}"))
+            ((fx> (len msg) (MAX-STEER-BYTES))
+             (wt/resp-json 400 "{\"ok\":false,\"error\":\"message exceeds 8192 bytes\"}"))
+            ((has-nul-byte-p msg 0 (len msg))
+             (wt/resp-json 400 "{\"ok\":false,\"error\":\"NUL byte rejected in message\"}"))
+            (t
+             (let ((ok (funcall on-steer msg)))
+               (maybe-publish bus "turn.steer" (cat "len=" (str (len msg))))
+               (if ok
+                 (wt/resp-json 200 "{\"ok\":true}")
+                 (wt/resp-json 409 "{\"ok\":false,\"error\":\"steer not accepted\"}")))))))))
+
+  ;; Dispatch authenticated POST requests enforcing CSRF origin, Bearer/header token, and exact application/json.
+  (def- (dispatch-post !e) ((st-pid store/StorePid) (bus (? InspectorBusPid))
+                            (expected-port i64) (token str) (allow-write bool)
+                            (on-abort (fn () bool !e)) (on-steer (fn (str) bool !e))
+                            (on-rewind (fn (str i64) (pair i64 str) !e)) (p str) (req wt/WebReq))
+      -> wt/WebResp (!io !actors !e)
     (cond
-      ((not (equal (wt/webreq-method req) "GET"))
-       (wt/resp-text 405 "Method Not Allowed (inspector is strictly read-only)"))
-      ((not (host-loopback-ok-p req expected-port))
-       (wt/resp-json 403 "{\"error\":\"forbidden host header (loopback required)\"}"))
-      (t
-       (let ((p (wt/webreq-path req))
-             (authed (auth-token-ok-p req token)))
-         (cond
-           ((equal p "/api/health")
-            (let ((r (handle-health st-pid clk authed)))
-              (if authed (no-store-resp r) r)))
-           ((not authed)
-            (wt/resp-with-header
+      ((not (write-path-p p))
+       (wt/resp-text 405 "Method Not Allowed (inspector is strictly read-only on this endpoint)"))
+      ((not allow-write)
+       (wt/resp-json 403 "{\"error\":\"write controls disabled (pass --web-allow-write)\"}"))
+      ((not (csrf-origin-ok-p req expected-port))
+       (wt/resp-json 403 "{\"error\":\"forbidden cross-site origin\"}"))
+      ((not (write-token-ok-p req token))
+       (wt/resp-json 401 "{\"error\":\"write endpoints require Authorization: Bearer or X-Inspector-Token (Basic auth rejected)\"}"))
+      ((not (json-content-type-p req))
+       (wt/resp-json 415 "{\"ok\":false,\"error\":\"Content-Type: application/json required\"}"))
+      ((equal p "/api/branch/fork") (handle-post-fork st-pid bus req))
+      ((equal p "/api/branch/rewind") (handle-post-rewind st-pid bus on-rewind req))
+      ((equal p "/api/turn/abort") (handle-post-abort bus on-abort))
+      (t (handle-post-steer bus on-steer req))))
+
+  ;; ================================================================
+  ;; HTTP Router & Lifecycle
+  ;; ================================================================
+
+  ;; Dispatch HTTP inspector requests enforcing loopback Host, bearer auth, CSRF checks, and read-only defaults.
+  (def- (dispatch-request !e) ((fp fl/FleetPid) (st-pid store/StorePid) (clk i64)
+                               (expected-port i64) (token str) (bus (? InspectorBusPid))
+                               (allow-write bool) (on-abort (fn () bool !e))
+                               (on-steer (fn (str) bool !e))
+                               (on-rewind (fn (str i64) (pair i64 str) !e))
+                               (req wt/WebReq) (_env wt/ReqEnv))
+      -> wt/WebResp (!io !actors !e)
+    (let ((m (wt/webreq-method req))
+          (p (wt/webreq-path req)))
+      (cond
+        ((not (or (equal m "GET") (equal m "POST")))
+         (wt/resp-text 405 "Method Not Allowed (inspector supports GET and opt-in POST only)"))
+        ((not (host-loopback-ok-p req expected-port))
+         (wt/resp-json 403 "{\"error\":\"forbidden host header (loopback required)\"}"))
+        ((and (equal m "POST") (not (write-path-p p)))
+         (wt/resp-text 405 "Method Not Allowed (inspector is strictly read-only on this endpoint)"))
+        (t
+         (let ((authed (auth-token-ok-p req token)))
+           (cond
+             ((and (equal m "GET") (equal p "/api/health"))
+              (let ((r (handle-health st-pid clk authed allow-write)))
+                (if authed (no-store-resp r) r)))
+             ((not authed)
+              (wt/resp-with-header
+                (no-store-resp
+                  (wt/resp-json 401 "{\"error\":\"unauthorized: provide X-Inspector-Token, Authorization Bearer, or HTTP Basic password\"}"))
+                "www-authenticate" "Basic realm=\"alien-harness\""))
+             ((equal m "POST")
               (no-store-resp
-                (wt/resp-json 401 "{\"error\":\"unauthorized: provide X-Inspector-Token, Authorization Bearer, or HTTP Basic password\"}"))
-              "www-authenticate" "Basic realm=\"alien-harness\""))
-           ((equal p "/") (no-store-resp (handle-index fp st-pid)))
-           ((equal p "/api/fleet")
-            (no-store-resp (wt/resp-json 200 (encode-fleet-json (fl/fleet-list-live fp) t (strbuf-push-str! (strbuf-new 256) "[")))))
-           ((equal p "/api/events")
-            (no-store-resp
-              (match (store/store-call st-pid (store/ReqTailEvents 50) 3000)
-                ((store/RespEvents evs)
-                 (wt/resp-json 200 (encode-events-json evs t (strbuf-push-str! (strbuf-new 512) "["))))
-                (_ (wt/resp-json 503 "{\"error\":\"events unavailable\"}")))))
-           ((equal p "/api/branches")
-            (no-store-resp
-              (match (store/store-call st-pid (store/ReqBranchList) 3000)
-                ((store/RespBranches bs)
-                 (wt/resp-json 200 (encode-branches-json bs t (strbuf-push-str! (strbuf-new 256) "["))))
-                (_ (wt/resp-json 503 "{\"error\":\"branches unavailable\"}")))))
-           ((equal p "/api/search") (no-store-resp (handle-search st-pid req)))
-           (t (no-store-resp (wt/resp-json 404 "{\"error\":\"not found\"}"))))))))
+                (dispatch-post st-pid bus expected-port token allow-write on-abort on-steer on-rewind p req)))
+             ((equal p "/") (no-store-resp (handle-index fp st-pid bus allow-write)))
+             ((equal p "/api/fleet")
+              (no-store-resp (wt/resp-json 200 (encode-fleet-json (fl/fleet-list-live fp) t (strbuf-push-str! (strbuf-new 256) "[")))))
+             ((equal p "/api/events")
+              (no-store-resp
+                (match (store/store-call st-pid (store/ReqTailEvents 50) 3000)
+                  ((store/RespEvents evs)
+                   (wt/resp-json 200 (encode-events-json evs t (strbuf-push-str! (strbuf-new 512) "["))))
+                  (_ (wt/resp-json 503 "{\"error\":\"events unavailable\"}")))))
+             ((equal p "/api/branches")
+              (no-store-resp
+                (match (store/store-call st-pid (store/ReqBranchList) 3000)
+                  ((store/RespBranches bs)
+                   (wt/resp-json 200 (encode-branches-json bs t (strbuf-push-str! (strbuf-new 256) "["))))
+                  (_ (wt/resp-json 503 "{\"error\":\"branches unavailable\"}")))))
+             ((equal p "/api/dag") (no-store-resp (handle-dag st-pid)))
+             ((equal p "/api/diff") (no-store-resp (handle-diff st-pid req)))
+             ((equal p "/api/metrics") (no-store-resp (handle-metrics bus)))
+             ((equal p "/api/stream") (handle-stream fp st-pid bus req))
+             ((equal p "/api/search") (no-store-resp (handle-search st-pid req)))
+             (t (no-store-resp (wt/resp-json 404 "{\"error\":\"not found\"}")))))))))
+
+  ;; Default direct store rewind helper when caller passes no custom serialized rewind gate.
+  (def- default-store-rewind ((st store/StorePid) (name str) (lsn i64)) -> (pair i64 str) (!io !actors)
+    (match (store/store-call st (store/ReqBranchRewind name lsn) 3000)
+      ((store/RespRewind note-cnt rlsn)
+       (cons 200 (cat "{\"ok\":true,\"name\":" (js/json-quote-str name)
+                   ",\"lsn\":" (str rlsn) ",\"notes\":" (str note-cnt) "}")))
+      ((store/RespErr msg)
+       (cons 400 (cat "{\"ok\":false,\"error\":" (js/json-quote-str msg) "}")))
+      (_ (cons 503 "{\"ok\":false,\"error\":\"store unavailable\"}"))))
+
+  ;; Start the live HTTP inspector passing direct abort/steer/serialized-rewind callbacks and explicit clock.
+  (def (inspector-start-callbacks-ex !e) ((port i64) (token-override str) (st store/StorePid)
+                                          (flp fl/FleetPid) (bus (? InspectorBusPid))
+                                          (clk i64) (allow-write bool)
+                                          (on-abort (fn () bool !e))
+                                          (on-steer (fn (str) bool !e))
+                                          (on-rewind (fn (str i64) (pair i64 str) !e)))
+      -> (res/Result InspectorHandle str) (!io !actors !fs-ro !e)
+    (if (and allow-write (fx> (len token-override) 0) (fx< (len token-override) 16))
+      (res/Err "explicit web token must be at least 16 characters when --web-allow-write is enabled")
+      (let ((tok (if (fx> (len token-override) 0) token-override (sh/rand-hex 16))))
+        (match (ws/web-server-start port (lambda ((req wt/WebReq) (env wt/ReqEnv))
+                                           (dispatch-request flp st clk port tok bus
+                                             allow-write on-abort on-steer on-rewind req env)))
+          ((res/Err e) (res/Err e))
+          ((res/Ok srv) (res/Ok (make-inspectorhandle srv tok)))))))
+
+  ;; Start the live HTTP inspector passing direct abort/steer callbacks (avoids escaping closures in structs).
+  (def (inspector-start-callbacks !e) ((port i64) (token-override str) (st store/StorePid)
+                                       (flp fl/FleetPid) (bus (? InspectorBusPid))
+                                       (allow-write bool) (on-abort (fn () bool !e))
+                                       (on-steer (fn (str) bool !e)))
+      -> (res/Result InspectorHandle str) (!io !actors !fs-ro !e)
+    (inspector-start-callbacks-ex port token-override st flp bus (fl/init-clock-offset-ms)
+      allow-write on-abort on-steer
+      (lambda ((n str) (l i64)) -> (pair i64 str) (default-store-rewind st n l))))
+
+  ;; Start the live HTTP inspector with optional EventBus and opt-in InspectorActions.
+  (def (inspector-start-ex !e) ((port i64) (token-override str) (st store/StorePid) (flp fl/FleetPid)
+                                (bus (? InspectorBusPid)) (actions (InspectorActions !e)))
+      -> (res/Result InspectorHandle str) (!io !actors !fs-ro !e)
+    (inspector-start-callbacks port token-override st flp bus
+      (inspectoractions-allow-write actions)
+      (inspectoractions-on-abort actions)
+      (inspectoractions-on-steer actions)))
 
   ;; Start the embedded live HTTP inspector on port with an explicit non-empty bearer token.
   (def inspector-start-with-token ((port i64) (token str) (fp fl/FleetPid) (st-pid store/StorePid) (clk i64))
       -> (res/Result InspectorHandle str) (!io !fs-ro !exec !actors !try)
-    (let ((tok (if (fx> (len token) 0) token (sh/rand-hex 16))))
-      (match (ws/web-server-start port (lambda ((req wt/WebReq) (env wt/ReqEnv))
-                                         (dispatch-request fp st-pid clk port tok req env)))
-        ((res/Err e) (res/Err e))
-        ((res/Ok srv) (res/Ok (make-inspectorhandle srv tok))))))
+    (inspector-start-callbacks-ex port token st-pid fp nil clk nil
+      (lambda () -> bool nil) (lambda ((_m str)) -> bool nil)
+      (lambda ((n str) (l i64)) -> (pair i64 str) (default-store-rewind st-pid n l))))
 
   ;; Start the embedded live HTTP inspector on port generating a fresh CSPRNG bearer token.
   (def inspector-start ((port i64) (fp fl/FleetPid) (st-pid store/StorePid) (clk i64))

@@ -5,17 +5,23 @@
 (module alien_harness.memory_ext
   (export
     EMBED-DIM embed-text-64
-    HybridMem make-hybridmem hybridmem-vec-idx hybridmem-live-pks hybridmem-deleted-cnt
-    hybrid-new hybrid-insert hybrid-insert-with-vec hybrid-mark-deleted hybrid-search-vec hybrid-rrf-merge
+    HybridMem make-hybridmem hybridmem-p hybridmem-vec-idx hybridmem-live-pks hybridmem-deleted-cnt
+    hybrid-new hybrid-new-dim hybrid-dim hybrid-live-count
+    hybrid-insert hybrid-insert-with-vec hybrid-insert-checked
+    hybrid-mark-deleted hybrid-mark-deleted-batch hybrid-search-vec hybrid-search-vec-with hybrid-rrf-merge
+    fnv1a-64-hex chunk-code-text
     BranchSummary make-branchsummary branchsummary-name branchsummary-head-lsn branchsummary-timestamp
     DiffSummary make-diffsummary diffsummary-inserted diffsummary-updated diffsummary-deleted
     BranchSet make-branchset branchset-active branchset-branches branchset-next-lsn
     branchset-init branchset-empty branchset-checkpoint branchset-fork branchset-switch
     branchset-set-active branchset-set-next-lsn branchset-snap-dirty-p
-    branchset-list branchset-diff branchset-merge branchset-rewind branchset-get-head
-    branchset-restore-rev branchset-restore-fork-at branchset-prune-branch)
+    branchset-list branchset-diff branchset-merge branchset-rewind branchset-exact-rev branchset-get-head
+    branchset-restore-rev branchset-restore-fork-at branchset-prune-branch
+    encode-ancestry-json decode-ancestry-json-strict utf8-safe-cut slice-utf8-chunks
+    split-at-n build-branch-depths)
 
   (import result :as res)
+  (import json :as js)
   (import db.store :as st)
   (import db.types :as dbt)
   (import db.branch :as br)
@@ -83,56 +89,264 @@
   ;; Hybrid BM25 + SIMD Cosine Vector Memory Index
   ;; ================================================================
 
-  ;; SIMD FlatVecIndex paired with active-PK tombstone tracking for live deletions.
-  (struct HybridMem
+  ;; Internal HybridMem record pairing SIMD FlatVecIndex, live-PK map, live vectors (for physical
+  ;; tombstone compaction), tombstone count, embedding width (0 = deferred to FlatVecIndex on >64 MiB
+  ;; external indices), exact distance metric, and whether live-vecs is complete for bulk compaction.
+  (struct HybridMemCore
     (vec-idx dvec/FlatVecIndex)
     (live-pks (map i64 bool))
-    (deleted-cnt i64))
+    (live-vecs (map i64 f32-vec))
+    (deleted-cnt i64)
+    (dim i64)
+    (metric dvec/VecDist)
+    (can-compact bool))
+
+  ;; Public HybridMem type alias preserving 3-argument make-hybridmem compatibility alongside dynamic dim.
+  (type HybridMem HybridMemCore)
+
+  ;; Copy dim lanes from flat slab fl starting at off into dst.
+  (def- copy-slab-row ((fl f32-vec) (off i64) (i i64) (dim i64) (dst !f32-vec)) -> f32-vec
+    (if (fx>= i dim)
+      dst
+      (copy-slab-row fl off (fx+ i 1) dim (f32-vec-set dst i (f32-vec-ref fl (fx+ off i))))))
+
+  ;; Populate live-vecs map from an AVEC v2 encoded FlatVecIndex (preserving all constructor-supplied vectors).
+  (def- decode-avec-live-vecs ((enc str) (fl f32-vec) (io i64) (dim i64) (fw i64) (i i64) (n i64)
+                               (live (map i64 bool)) (acc (map i64 f32-vec))) -> (map i64 f32-vec)
+    (if (fx>= i n)
+      acc
+      (let* ((lo (bytes-u32-at enc (fx+ io (fx* i 8))))
+             (hi (bytes-u32-at enc (fx+ io (fx+ (fx* i 8) 4))))
+             (pk (fxor lo (fxshl hi 32))))
+        (if (has live pk)
+          (let ((row (copy-slab-row fl (fx* i fw) 0 dim (f32-vec-make dim 0.0))))
+            (decode-avec-live-vecs enc fl io dim fw (fx+ i 1) n live (put acc pk row)))
+          (decode-avec-live-vecs enc fl io dim fw (fx+ i 1) n live acc)))))
+
+  ;; Convert AVEC v2 metric code (0=L2, 1=Cosine, 2=IP) to VecDist.
+  (def- metric-from-code ((mc i64)) -> dvec/VecDist
+    (cond
+      ((fx= mc 0) (dvec/VecDistL2))
+      ((fx= mc 2) (dvec/VecDistIP))
+      (t (dvec/VecDistCosine))))
+
+  ;; Extract #(dim metric can-compact live-vecs) from any FlatVecIndex via AVEC v2 encoding.
+  ;; When vec-index-encode returns "" (e.g. >64 MiB external index), keeps dim=0 (delegated to
+  ;; FlatVecIndex natively) and can-compact=nil so constructor vectors are never lost or mis-sized.
+  (def- extract-flat-info ((idx dvec/FlatVecIndex) (live (map i64 bool)))
+      -> (tuple i64 dvec/VecDist bool (map i64 f32-vec))
+    (let ((enc (dvec/vec-index-encode idx)))
+      (if (fx< (len enc) 24)
+        (if (fx= (dvec/flat-vec-count idx) 0)
+          (vec (EMBED-DIM) (dvec/VecDistCosine) t (map))
+          (vec 0 (dvec/VecDistCosine) nil (map)))
+        (let* ((ver (bytes-u32-at enc 4))
+               (mc (bytes-u32-at enc 8))
+               (met (metric-from-code mc))
+               (d0 (bytes-u32-at enc 12))
+               (d (if (fx>= d0 1) d0 (EMBED-DIM)))
+               (n (bytes-u32-at enc 16))
+               (fw (fxand (fx+ d 8) -8))
+               (no (fx+ 20 (fx* 4 (fx* n fw))))
+               (io (fx+ no (fx* 8 n))))
+          (cond
+            ((and (fx= ver 2) (fx= n 0))
+             (vec d met t (map)))
+            ((and (fx= ver 2) (fx> n 0) (fx= (len enc) (fx+ io (fx+ (fx* 8 n) 4))))
+             (let ((fl (bytes-to-f32-vec enc 20 (fx* n fw))))
+               (vec d met t (decode-avec-live-vecs enc fl io d fw 0 n live (map)))))
+            (t
+             (vec 0 met nil (map))))))))
+
+  ;; Construct a HybridMem from (vec-idx, live-pks, deleted-cnt), preserving all live vectors, metric, and dim.
+  (def make-hybridmem ((vec-idx dvec/FlatVecIndex) (live-pks (map i64 bool)) (deleted-cnt i64)) -> HybridMem
+    (let ((info (extract-flat-info vec-idx live-pks)))
+      (make-hybridmemcore vec-idx live-pks (at info 3) deleted-cnt (at info 0) (at info 1) (at info 2))))
+
+  ;; True when x is a HybridMem value.
+  (def (hybridmem-p a) ((x a)) -> bool
+    (hybridmemcore-p x))
+
+  ;; Return the underlying SIMD FlatVecIndex of hm.
+  (def hybridmem-vec-idx ((hm HybridMem)) -> dvec/FlatVecIndex
+    (hybridmemcore-vec-idx hm))
+
+  ;; Return the active live-PK map of hm.
+  (def hybridmem-live-pks ((hm HybridMem)) -> (map i64 bool)
+    (hybridmemcore-live-pks hm))
+
+  ;; Return the accumulated tombstone count of hm.
+  (def hybridmem-deleted-cnt ((hm HybridMem)) -> i64
+    (hybridmemcore-deleted-cnt hm))
+
+  ;; Return the configured dense embedding width of hm.
+  (def hybrid-dim ((hm HybridMem)) -> i64
+    (hybridmemcore-dim hm))
+
+  ;; Create an empty cosine HybridMem index for vectors of width dim (validates dim >= 1).
+  (def hybrid-new-dim ((dim i64)) -> HybridMem
+    (let ((d (cond ((fx< dim 1) (EMBED-DIM)) ((fx> dim 33554424) 33554424) (t dim))))
+      (make-hybridmemcore (dvec/flat-vec-new (dvec/VecDistCosine) d) (map) (map) 0 d (dvec/VecDistCosine) t)))
 
   ;; Create an empty 64-dim cosine HybridMem index.
   (def hybrid-new () -> HybridMem
-    (make-hybridmem (dvec/flat-vec-new (dvec/VecDistCosine) (EMBED-DIM)) (map) 0))
+    (hybrid-new-dim (EMBED-DIM)))
+
+  ;; Fill i64-vec ids and (!vec f32-vec) rows from live-vecs map for one-shot bulk FlatVecIndex build.
+  (def- collect-bulk-vecs ((ks (list i64)) (vm (map i64 f32-vec)) (i i64)
+                           (ids !i64-vec) (vs (!vec f32-vec))) -> (pair i64-vec (vec f32-vec))
+    (if (null ks)
+      (cons ids vs)
+      (let* ((pk (car ks))
+             (v (get vm pk)))
+        (if (null v)
+          (collect-bulk-vecs (cdr ks) vm i ids vs)
+          (collect-bulk-vecs (cdr ks) vm (fx+ i 1) (i64-vec-set ids i pk) (put vs i v))))))
+
+  ;; Rebuild a fresh FlatVecIndex in one O(N) bulk call from surviving live-vecs, preserving metric.
+  (def- rebuild-flat-bulk ((vm (map i64 f32-vec)) (d i64) (metric dvec/VecDist)) -> dvec/FlatVecIndex
+    (let ((n (len vm)))
+      (if (fx= n 0)
+        (dvec/flat-vec-new metric d)
+        (let* ((ks (map-keys vm))
+               (pr (collect-bulk-vecs ks vm 0 (i64-vec-make n 0) (vec-make n (f32-vec-make d 0.0)))))
+          (dvec/flat-vec-build metric d (car pr) (cdr pr))))))
 
   ;; Insert a note PK with an explicit embedding vector (idempotent: tracks replaced PK as tombstone).
   (def hybrid-insert-with-vec ((hm HybridMem) (pk i64) (emb f32-vec)) -> HybridMem
-    (let ((was-live (has (hybridmem-live-pks hm) pk)))
-      (make-hybridmem
-        (dvec/flat-vec-insert (hybridmem-vec-idx hm) pk emb)
-        (put (hybridmem-live-pks hm) pk t)
-        (if was-live (fx+ (hybridmem-deleted-cnt hm) 1) (hybridmem-deleted-cnt hm)))))
+    (let ((d (hybridmemcore-dim hm)))
+      (if (and (fx> d 0) (not (fx= (f32-vec-len emb) d)))
+        hm
+        (let* ((idx0 (hybridmemcore-vec-idx hm))
+               (idx1 (dvec/flat-vec-insert idx0 pk emb)))
+          (if (not (fx= (dvec/flat-vec-count idx1) (fx+ (dvec/flat-vec-count idx0) 1)))
+            hm
+            (let ((was-live (has (hybridmemcore-live-pks hm) pk))
+                  (cc (hybridmemcore-can-compact hm))
+                  (d2 (if (fx> d 0) d (f32-vec-len emb))))
+              (make-hybridmemcore
+                idx1
+                (put (hybridmemcore-live-pks hm) pk t)
+                (if cc (put (hybridmemcore-live-vecs hm) pk emb) (hybridmemcore-live-vecs hm))
+                (if was-live (fx+ (hybridmemcore-deleted-cnt hm) 1) (hybridmemcore-deleted-cnt hm))
+                d2 (hybridmemcore-metric hm) cc)))))))
+
+  ;; Verify (f32-vec-len emb) matches index width before inserting; fails closed on dimension mismatch.
+  (def hybrid-insert-checked ((hm HybridMem) (pk i64) (emb f32-vec)) -> (res/Result HybridMem str)
+    (let ((expected (hybridmemcore-dim hm))
+          (actual (f32-vec-len emb)))
+      (if (and (fx> expected 0) (not (fx= actual expected)))
+        (res/Err (cat "embedding dimension mismatch: expected " (str expected) ", got " (str actual)))
+        (let* ((idx0 (hybridmemcore-vec-idx hm))
+               (hm1 (hybrid-insert-with-vec hm pk emb)))
+          (if (fx= (dvec/flat-vec-count (hybridmemcore-vec-idx hm1)) (fx+ (dvec/flat-vec-count idx0) 1))
+            (res/Ok hm1)
+            (res/Err "embedding dimension mismatch or failed FlatVecIndex insert"))))))
 
   ;; Embed text deterministically into 64 dims and insert into HybridMem.
   (def hybrid-insert ((hm HybridMem) (pk i64) (text str)) -> HybridMem
     (hybrid-insert-with-vec hm pk (embed-text-64 text)))
 
-  ;; Mark a compacted/deleted note PK inactive so vector search filters it out cleanly.
-  (def hybrid-mark-deleted ((hm HybridMem) (pk i64)) -> HybridMem
-    (if (has (hybridmem-live-pks hm) pk)
-      (make-hybridmem (hybridmem-vec-idx hm) (del (hybridmem-live-pks hm) pk)
-        (fx+ (hybridmem-deleted-cnt hm) 1))
-      hm))
+  ;; Compact FlatVecIndex once if live-vecs is complete and tombstones exceed proportional threshold.
+  (def- maybe-compact-hybrid ((idx dvec/FlatVecIndex) (live (map i64 bool))
+                              (vecs (map i64 f32-vec)) (dc i64) (d i64)
+                              (met dvec/VecDist) (cc bool)) -> HybridMem
+    (let ((lc (len live)))
+      (if (and cc (fx> d 0) (fx> dc 0)
+               (or (fx= lc 0) (fx= (len vecs) lc))
+               (or (fx= lc 0) (fx>= dc 512) (and (fx>= dc 32) (fx>= (fx* dc 2) lc))))
+        (make-hybridmemcore (rebuild-flat-bulk vecs d met) live vecs 0 d met cc)
+        (make-hybridmemcore idx live vecs dc d met cc))))
 
-  ;; Filter top-k vector results to currently live, relevant PKs (deduped, cosine distance <= 0.85).
+  ;; Mark a single note PK inactive and compact FlatVecIndex at proportional tombstone threshold.
+  (def hybrid-mark-deleted ((hm HybridMem) (pk i64)) -> HybridMem
+    (if (not (has (hybridmemcore-live-pks hm) pk))
+      hm
+      (maybe-compact-hybrid (hybridmemcore-vec-idx hm)
+        (del (hybridmemcore-live-pks hm) pk)
+        (del (hybridmemcore-live-vecs hm) pk)
+        (fx+ (hybridmemcore-deleted-cnt hm) 1)
+        (hybridmemcore-dim hm) (hybridmemcore-metric hm) (hybridmemcore-can-compact hm))))
+
+  ;; Mark a batch of note PKs inactive in O(K) without intermediate rebuilds, then bulk-compact at most ONCE.
+  (def- mark-deleted-batch-loop ((pks (list i64)) (live (map i64 bool)) (vecs (map i64 f32-vec)) (dc i64))
+      -> (tuple (map i64 bool) (map i64 f32-vec) i64)
+    (if (null pks)
+      (vec live vecs dc)
+      (let ((pk (car pks)))
+        (if (has live pk)
+          (mark-deleted-batch-loop (cdr pks) (del live pk) (del vecs pk) (fx+ dc 1))
+          (mark-deleted-batch-loop (cdr pks) live vecs dc)))))
+
+  ;; Batch-delete note PKs from HybridMem with at most one bulk FlatVecIndex rebuild per batch.
+  (def hybrid-mark-deleted-batch ((hm HybridMem) (pks (list i64))) -> HybridMem
+    (let ((st (mark-deleted-batch-loop pks (hybridmemcore-live-pks hm)
+                (hybridmemcore-live-vecs hm) (hybridmemcore-deleted-cnt hm))))
+      (maybe-compact-hybrid (hybridmemcore-vec-idx hm)
+        (at st 0) (at st 1) (at st 2)
+        (hybridmemcore-dim hm) (hybridmemcore-metric hm) (hybridmemcore-can-compact hm))))
+
+  ;; Filter top-k vector results to currently live PKs (deduped; applies <= 0.85 cutoff for cosine only).
   (def- filter-live-vec-hits ((hits (list (pair i64 f64))) (live (map i64 bool)) (seen (map i64 bool))
-                              (k i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+                              (k i64) (cosine-p bool) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
     (if (or (null hits) (fx<= k 0))
       (reverse acc)
       (let* ((h (car hits))
              (pk (car h))
              (dist (cdr h)))
-        (if (and (has live pk) (not (has seen pk)) (not (f64> dist 0.85)))
-          (filter-live-vec-hits (cdr hits) live (put seen pk t) (fx- k 1) (cons h acc))
-          (filter-live-vec-hits (cdr hits) live seen k acc)))))
+        (if (and (has live pk) (not (has seen pk)) (or (not cosine-p) (not (f64> dist 0.85))))
+          (filter-live-vec-hits (cdr hits) live (put seen pk t) (fx- k 1) cosine-p (cons h acc))
+          (filter-live-vec-hits (cdr hits) live seen k cosine-p acc)))))
+
+  ;; Return the last distance in a non-empty ascending hit list (or 0.0 if empty).
+  (def- last-hit-dist ((hits (list (pair i64 f64)))) -> f64
+    (cond
+      ((null hits) 0.0)
+      ((null (cdr hits)) (cdr (car hits)))
+      (t (last-hit-dist (cdr hits)))))
+
+  ;; Search FlatVecIndex with exponentially expanding candidate beam up to total-n so live top-k
+  ;; recall is never lost even when >512 nearest neighbors are deleted in an uncompacted index.
+  (def- search-live-expanding ((idx dvec/FlatVecIndex) (qvec f32-vec) (live (map i64 bool))
+                               (ck i64) (cos-p bool) (over i64) (total-n i64))
+      -> (list (pair i64 f64))
+    (let* ((raw (dvec/flat-vec-search idx qvec over))
+           (hits (filter-live-vec-hits raw live (map) ck cos-p nil))
+           (can-more (and (fx< (len hits) ck)
+                          (fx< over total-n)
+                          (fx>= (len raw) over)
+                          (or (not cos-p) (not (f64> (last-hit-dist raw) 0.85))))))
+      (if can-more
+        (let* ((nxt0 (fx* over 2))
+               (nxt (if (fx> nxt0 total-n) total-n nxt0)))
+          (search-live-expanding idx qvec live ck cos-p nxt total-n))
+        hits)))
+
+  ;; Run SIMD vector search over HybridMem using a pre-computed dense query vector (nil on dim mismatch).
+  ;; Applies the <= 0.85 cosine relevance cutoff ONLY when the index metric is known to be VecDistCosine
+  ;; (never guesses via heuristic probes on unencoded >64 MiB external indices).
+  (def hybrid-search-vec-with ((hm HybridMem) (qvec f32-vec) (k i64)) -> (list (pair i64 f64))
+    (let ((d (hybridmemcore-dim hm))
+          (idx (hybridmemcore-vec-idx hm))
+          (live (hybridmemcore-live-pks hm)))
+      (if (or (fx= (len live) 0) (and (fx> d 0) (not (fx= (f32-vec-len qvec) d))))
+        nil
+        (let* ((total-n (dvec/flat-vec-count idx)))
+          (if (fx<= total-n 0)
+            nil
+            (let* ((ck (cond ((fx<= k 0) 5) ((fx> k 100) 100) (t k)))
+                   (over0 (let ((b (fx+ ck 16))) (if (fx< b 64) 64 b)))
+                   (over (if (fx> over0 total-n) total-n over0))
+                   (cos-p (and (hybridmemcore-can-compact hm)
+                               (match (hybridmemcore-metric hm) ((dvec/VecDistCosine) t) (_ nil)))))
+              (search-live-expanding idx qvec live ck cos-p over total-n)))))))
 
   ;; Run SIMD cosine search over HybridMem for a non-empty text query returning live relevant (pk . dist).
   (def hybrid-search-vec ((hm HybridMem) (query str) (k i64)) -> (list (pair i64 f64))
-    (if (fx= (len query) 0)
-      nil
-      (let* ((ck (cond ((fx<= k 0) 5) ((fx> k 100) 100) (t k)))
-             (over0 (fx+ (fx+ ck (hybridmem-deleted-cnt hm)) 8))
-             (over (if (fx> over0 512) 512 over0))
-             (raw (dvec/flat-vec-search (hybridmem-vec-idx hm) (embed-text-64 query) over)))
-        (filter-live-vec-hits raw (hybridmem-live-pks hm) (map) ck nil))))
+    (let ((d (hybridmemcore-dim hm)))
+      (if (or (fx= (len query) 0) (and (fx> d 0) (not (fx= d (EMBED-DIM)))))
+        nil
+        (hybrid-search-vec-with hm (embed-text-64 query) k))))
 
   ;; Add Reciprocal Rank Fusion contributions 1 / (60 + rank) for ranked PKs into score map.
   (def- rrf-add-pks ((pks (list i64)) (rank i64) (weight f64) (scores (map i64 f64))) -> (map i64 f64)
@@ -179,6 +393,98 @@
            (s1 (rrf-add-pks bm25-pks 1 1.2 (map)))
            (s2 (rrf-add-pks (vec-hit-pks vec-hits nil) 1 1.0 s1)))
       (sort-scores-loop (map-keys s2) s2 ck nil)))
+
+  ;; ================================================================
+  ;; Pure Incremental Workspace Fingerprinting & Code Chunking
+  ;; ================================================================
+
+  ;; Maximum chunks emitted per source file so huge files never blow memory or AlienDB note caps.
+  (def- MAX-CODE-CHUNKS () -> i64 16)
+
+  ;; Return lowercase ASCII hex byte ('0'..'9', 'a'..'f') for nibble v in 0..15.
+  (def- hex-lower-byte ((v i64)) -> i64
+    (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+  ;; Render a non-negative 60-bit integer as a fixed-width 16-character lowercase hex string.
+  (def- u60-hex16-loop ((h i64) (shift i64) (sb !strbuf)) -> str
+    (if (fx< shift 0)
+      (strbuf-to-str sb)
+      (u60-hex16-loop h (fx- shift 4)
+        (strbuf-push-byte! sb (hex-lower-byte (fxand (fxshr h shift) 15))))))
+
+  ;; Multiply non-negative 60-bit x by FNV-64 prime (2^40 + 435) modulo 2^60 without 61-bit overflow.
+  (def- fnv1a-mul-u60 ((x i64)) -> i64
+    (let* ((lo30 (fxand x 1073741823))
+           (hi30 (fxshr x 30))
+           (m0 (fx* lo30 435))
+           (r-lo (fxand m0 1073741823))
+           (carry (fxshr m0 30))
+           (m1 (fx+ (fx+ carry (fx* hi30 435)) (fxshl (fxand lo30 1048575) 10)))
+           (r-hi (fxand m1 1073741823)))
+      (fxor r-lo (fxshl r-hi 30))))
+
+  ;; Fold bytes s[i..n) into 60-bit FNV-1a accumulator h.
+  (def- fnv1a-u60-loop ((s str) (i i64) (n i64) (h i64)) -> i64
+    (if (fx>= i n)
+      h
+      (fnv1a-u60-loop s (fx+ i 1) n (fnv1a-mul-u60 (fxxor h (byte s i))))))
+
+  ;; Compute a pure 60-bit FNV-1a hex digest for fast incremental workspace change detection.
+  (def fnv1a-64-hex ((s str)) -> str
+    (let ((h (fnv1a-u60-loop s 0 (len s) 860922984064492325)))
+      (u60-hex16-loop h 60 (strbuf-new 16))))
+
+  ;; Format one bounded code chunk as ("<path>#<s-ln>-<e-ln>" . "File: <path> (lines <s-ln>-<e-ln>)\n<body>").
+  (def- emit-code-chunk ((rel-path str) (start-ln i64) (end-ln i64) (lines-rev (list str))) -> (pair str str)
+    (let* ((rng (cat (str start-ln) "-" (str end-ln)))
+           (key (cat rel-path "#" rng))
+           (hdr (cat "File: " rel-path " (lines " rng ")\n"))
+           (body (string-join (reverse lines-rev) "\n")))
+      (cons key (cat hdr body))))
+
+  ;; Lazily split content[pos..n) on line boundaries into at most MAX-CODE-CHUNKS bounded chunks.
+  (def- chunk-lines-loop ((rel-path str) (s str) (pos i64) (n i64) (line-no i64) (chunk-start i64)
+                          (cur-rev (list str)) (cur-bytes i64) (body-cap i64) (line-cap i64)
+                          (chunks-rev (list (pair str str))))
+      -> (list (pair str str))
+    (cond
+      ((fx>= (len chunks-rev) (MAX-CODE-CHUNKS))
+       (reverse chunks-rev))
+      ((fx>= pos n)
+       (if (null cur-rev)
+         (reverse chunks-rev)
+         (reverse (cons (emit-code-chunk rel-path chunk-start (fx- line-no 1) cur-rev) chunks-rev))))
+      (t
+       (let* ((nl (string-find s "\n" pos))
+              (end0 (if (fx< nl 0) n nl))
+              (end1 (if (and (fx> end0 pos) (fx= (byte s (fx- end0 1)) 13)) (fx- end0 1) end0))
+              (nxt (if (fx< nl 0) n (fx+ nl 1)))
+              (raw-ln (sub s pos end1))
+              (ln (if (fx> (len raw-ln) line-cap) (sub raw-ln 0 line-cap) raw-ln))
+              (add-b (if (null cur-rev) (len ln) (fx+ (len ln) 1))))
+         (if (or (null cur-rev) (fx<= (fx+ cur-bytes add-b) body-cap))
+           (chunk-lines-loop rel-path s nxt n (fx+ line-no 1) chunk-start
+             (cons ln cur-rev) (fx+ cur-bytes add-b) body-cap line-cap chunks-rev)
+           (let ((chunks-rev1 (cons (emit-code-chunk rel-path chunk-start (fx- line-no 1) cur-rev) chunks-rev)))
+             (if (fx>= (len chunks-rev1) (MAX-CODE-CHUNKS))
+               (reverse chunks-rev1)
+               (chunk-lines-loop rel-path s nxt n (fx+ line-no 1) line-no
+                 (list ln) (len ln) body-cap line-cap chunks-rev1))))))))
+
+  ;; Split a source file on line boundaries into bounded (chunk-key . chunk-text) pairs (max 16 chunks/file).
+  (def chunk-code-text ((rel-path str) (content str) (max-chunk-bytes i64)) -> (list (pair str str))
+    (if (or (fx= (len rel-path) 0) (fx= (len content) 0))
+      nil
+      (let* ((max-b (cond ((fx<= max-chunk-bytes 0) 2048) ((fx> max-chunk-bytes 32768) 32768) (t max-chunk-bytes)))
+             (hdr-est (fx+ (len rel-path) 32))
+             (has-hdr-room (fx> max-b (fx+ hdr-est 16)))
+             (body-cap (if has-hdr-room (fx- max-b hdr-est) max-b))
+             (line-cap
+               (cond
+                 (has-hdr-room body-cap)
+                 ((fx> body-cap 4096) body-cap)
+                 (t 4096))))
+        (chunk-lines-loop rel-path content 0 (len content) 1 1 nil 0 body-cap line-cap nil))))
 
   ;; ================================================================
   ;; Copy-on-Write Session Branching Manager (db.branch)
@@ -379,6 +685,10 @@
            ((res/Err e) (res/Err (dbt/db-err-msg e)))
            ((res/Ok out) (res/Ok out)))))))
 
+  ;; Return the number of live (non-deleted) document PKs indexed in hm.
+  (def hybrid-live-count ((hm HybridMem)) -> i64
+    (len (map-keys (hybridmem-live-pks hm))))
+
   ;; Time-travel lookup returning the exact historical DbSnap of branch name as of target-lsn.
   (def branchset-rewind ((bs BranchSet) (name str) (target-lsn i64)) -> (res/Result st/DbSnap str)
     (let ((b (get (branchset-branches bs) name)))
@@ -388,6 +698,16 @@
           (if (null snap)
             (res/Err (cat "no revision at or before LSN " (str target-lsn) " on branch " name))
             (res/Ok snap))))))
+
+  ;; Strict revision lookup requiring an exact LSN match (never substituting an earlier snapshot).
+  (def branchset-exact-rev ((bs BranchSet) (name str) (target-lsn i64)) -> (res/Result st/DbSnap str)
+    (match (branchset-rewind bs name target-lsn)
+      ((res/Err e) (res/Err e))
+      ((res/Ok snap)
+       (if (fx= (st/dbsnap-lsn snap) target-lsn)
+         (res/Ok snap)
+         (res/Err (cat "exact revision LSN " (str target-lsn) " missing on branch " name
+                       " (found " (str (st/dbsnap-lsn snap)) ")"))))))
 
   ;; Build BranchSummary entries for all branches in bs.
   (def- list-branches-loop ((ks (list str)) (bm (map str br/Branch)) (acc (list BranchSummary)))
@@ -401,4 +721,102 @@
 
   ;; Return summaries for every copy-on-write session branch currently tracked.
   (def branchset-list ((bs BranchSet)) -> (list BranchSummary)
-    (list-branches-loop (map-keys (branchset-branches bs)) (branchset-branches bs) nil)))
+    (list-branches-loop (map-keys (branchset-branches bs)) (branchset-branches bs) nil))
+
+  ;; Encode branch fork ancestry map (child -> (parent . fork-lsn)) as compact JSON array.
+  (def- encode-ancestry-loop ((ks (list str)) (anc (map str (pair str i64))) (first bool) (sb !strbuf)) -> str
+    (if (null ks)
+      (strbuf-to-str (strbuf-push-byte! sb 93))
+      (let* ((ch (car ks))
+             (pr (get anc ch))
+             (pfx (if first "" ","))
+             (item (if (null pr)
+                     ""
+                     (cat pfx "{\"c\":" (js/json-quote-str ch)
+                       ",\"p\":" (js/json-quote-str (car pr))
+                       ",\"l\":" (str (cdr pr)) "}"))))
+        (encode-ancestry-loop (cdr ks) anc (if (fx= (len item) 0) first nil)
+          (if (fx= (len item) 0) sb (strbuf-push-str! sb item))))))
+
+  ;; Serialize branch fork ancestry map to canonical JSON array string.
+  (def encode-ancestry-json ((anc (map str (pair str i64)))) -> str
+    (encode-ancestry-loop (map-keys anc) anc t (strbuf-push-byte! (strbuf-new 128) 91)))
+
+  ;; Strictly parse ancestry JSON array into (map child -> (parent . fork-lsn)); fails closed on corruption.
+  (def- (decode-ancestry-arr-strict v) ((arr (vec v)) (i i64) (n i64) (acc (map str (pair str i64))))
+      -> (res/Result (map str (pair str i64)) str)
+    (if (fx>= i n)
+      (res/Ok acc)
+      (let ((el (at arr i)))
+        (if (not (mapp el))
+          (res/Err "corrupt branch ancestry: expected JSON object entry")
+          (let ((ch (js/json-get-str el "c" ""))
+                (par (js/json-get-str el "p" ""))
+                (lsn (js/json-get-int el "l" -1)))
+            (cond
+              ((or (fx= (len ch) 0) (fx= (len par) 0) (fx< lsn 0) (equal ch par))
+               (res/Err "corrupt branch ancestry: malformed child/parent/lsn"))
+              ((has acc ch)
+               (res/Err (cat "corrupt branch ancestry: duplicate entry for " ch)))
+              (t (decode-ancestry-arr-strict arr (fx+ i 1) n (put acc ch (cons par lsn))))))))))
+
+  ;; Strictly decode persisted ancestry JSON array string (fails closed on corrupt JSON).
+  (def decode-ancestry-json-strict ((raw str)) -> (res/Result (map str (pair str i64)) str)
+    (if (fx= (len raw) 0)
+      (res/Ok (map))
+      (let ((pr (js/json-parse raw)))
+        (if (and (car pr) (vecp (cdr pr)))
+          (decode-ancestry-arr-strict (cdr pr) 0 (len (cdr pr)) (map))
+          (res/Err "corrupt branch ancestry JSON in TBL-BRANCH-META")))))
+
+  ;; Step end backward at most 3 bytes while pointing at a UTF-8 continuation byte (0x80..0xBF)
+  ;; so multi-byte code points are NEVER split across two DbText chunk rows.
+  (def utf8-safe-cut ((s str) (pos i64) (end i64) (steps i64)) -> i64
+    (if (or (fx<= end pos) (fx<= steps 0) (fx>= end (len s)))
+      end
+      (let ((b (byte s end)))
+        (if (and (fx>= b 128) (fx< b 192))
+          (utf8-safe-cut s pos (fx- end 1) (fx- steps 1))
+          end))))
+
+  ;; Split string s into bounded UTF-8-safe "#C:"/"#E:" chunks of payload <= step bytes.
+  (def- slice-utf8-chunks-loop ((s str) (pos i64) (n i64) (step i64) (acc (list str))) -> (list str)
+    (let* ((raw-end (if (fx< (fx+ pos step) n) (fx+ pos step) n))
+           (end (if (fx>= raw-end n) n (utf8-safe-cut s pos raw-end 3)))
+           (end2 (if (fx<= end pos) raw-end end))
+           (last-p (fx>= end2 n))
+           (part (cat (if last-p "#E:" "#C:") (sub s pos end2))))
+      (if last-p (reverse (cons part acc)) (slice-utf8-chunks-loop s end2 n step (cons part acc)))))
+
+  ;; Split raw string into one plain entry (when <= max-bytes) or bounded UTF-8-safe "#C:"/"#E:" chunks.
+  (def slice-utf8-chunks ((raw str) (max-bytes i64) (payload-step i64)) -> (list str)
+    (if (fx<= (len raw) max-bytes)
+      (list raw)
+      (slice-utf8-chunks-loop raw 0 (len raw) payload-step nil)))
+
+  ;; Split list xs into two contiguous halves [0..n) and [n..len) for stable O(N log N) merge sort.
+  (def (split-at-n a) ((xs (list a)) (n i64) (acc (list a))) -> (pair (list a) (list a))
+    (if (or (null xs) (fx<= n 0))
+      (cons (reverse acc) xs)
+      (split-at-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Memoized topological fork depth ("main" = 0, child = parent + 1) with cycle protection.
+  (def- branch-depth-memo ((anc (map str (pair str i64))) (bn str)
+                           (seen (map str bool)) (memo (map str i64))) -> (pair i64 (map str i64))
+    (cond
+      ((has memo bn) (cons (get-or memo bn 0) memo))
+      ((get-or seen bn nil) (cons 0 memo))
+      (t
+       (let ((pr (get anc bn)))
+         (if (null pr)
+           (cons 0 (put memo bn 0))
+           (let* ((res (branch-depth-memo anc (car pr) (put seen bn t) memo))
+                  (d (fx+ 1 (car res))))
+             (cons d (put (cdr res) bn d))))))))
+
+  ;; Build a map of branch-name -> topological fork depth in O(B) total time via memoization.
+  (def build-branch-depths ((ks (list str)) (anc (map str (pair str i64))) (acc (map str i64))) -> (map str i64)
+    (if (null ks)
+      acc
+      (let ((res (branch-depth-memo anc (car ks) (map) acc)))
+        (build-branch-depths (cdr ks) anc (cdr res))))))
