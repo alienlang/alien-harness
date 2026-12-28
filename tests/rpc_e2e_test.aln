@@ -1,13 +1,13 @@
 ;;; tests/rpc_e2e_test.aln -- Pure-Alien live subprocess E2E test driving the compiled
 ;;; build/alien-harness --mode rpc binary over stdin/stdout and verifying JSONL RPC
-;;; compliance, trailing-slash --db handling, custom wire keys, set_model rebinding
-;;; builder-1 while preserving its WorkerSpec, long-running subprocess /stop + reuse
-;;; (both in-session and after restart), steer/follow_up queueing + pendingMessageCount +
-;;; single agent_settled per prompt, ISO 8601 get_entries timestamps, strict fenced locks,
-;;; WAL checkpointing, and cross-process recall.
+;;; compliance, fail-closed CLI guards, live LLM spawn_subagent policy enforcement,
+;;; structured tool_execution_start/end JSON objects, separate thinking/text contentIndex
+;;; blocks, real token usage, immediate mid-turn abort cancellation, set_model credential
+;;; gating, isolated durable branching + reopen, and subprocess /stop + reuse.
 
 (import json :as js)
 (import sh :as sh)
+(import acr_net :as net)
 
 ;; True when haystack contains needle.
 (def- has-sub-p ((haystack str) (needle str)) -> bool
@@ -38,8 +38,241 @@
        (verify-jsonl-lines s (fx+ i 1) n (fx+ i 1) good bad)))
     (t (verify-jsonl-lines s (fx+ i 1) n start good bad))))
 
-;; Drive compiled ./build/alien-harness through 27 RPC commands, subprocess stop+reuse, and WAL reopen.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+;; Read full HTTP request headers from an accepted loopback socket.
+(def- read-req-head ((fd i64) (buf str)) -> str !io
+  (if (fx>= (string-find buf "\r\n\r\n" 0) 0)
+    buf
+    (let ((c (net/acr-tcp-read-opt fd 4096 2000)))
+      (if (or (null c) (fx= (len c) 0)) buf (read-req-head fd (cat buf c))))))
+
+;; Serve ordered responses (optional delay-ms per response) on a loopback TCP listener.
+(def- serve-mock-resps ((lfd i64) (items (list (pair i64 str)))) -> bool (!io !actors)
+  (if (null items)
+    (net/acr-tcp-close lfd)
+    (let ((cfd (net/acr-tcp-accept-opt lfd 5000)))
+      (if (null cfd)
+        (net/acr-tcp-close lfd)
+        (let ((dly (car (car items)))
+              (resp (cdr (car items))))
+          (read-req-head cfd "")
+          (if (fx> dly 0) (recv-match ((:after dly) t)) t)
+          (net/acr-tcp-write-opt cfd resp 2000)
+          (net/acr-tcp-close cfd)
+          (serve-mock-resps lfd (cdr items)))))))
+
+;; Start a loopback mock server returning its ephemeral port.
+(def- start-e2e-mock ((items (list (pair i64 str)))) -> i64 (!io !actors)
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (if (null lp)
+      -1
+      (let ((lfd (car lp)) (port (cdr lp)))
+        (spawn (lambda () -> bool (serve-mock-resps lfd items)) nil)
+        port))))
+
+;; Verify fail-closed CLI guards, live RPC spawn_subagent policy denial, structured tool events,
+;; separate thinking/text contentIndex blocks, real token usage, set_model auth check, and live abort.
+(def- verify-live-rpc-security ((bin str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((tmp-ws (cat "/tmp/alien-harness-live-e2e-" (sh/rand-hex 6)))
+         (pwn-file (cat tmp-ws "/pwned"))
+         (_mk (sh/mkdir-p tmp-ws))
+         ;; 1. Fail-closed CLI checks: --live-llm without key, invalid --web-port.
+         (r-nokey (sh/exec-env (list (cons "OPENAI_API_KEY" nil) (cons "ANTHROPIC_API_KEY" nil)
+                                     (cons "GEMINI_API_KEY" nil) (cons "GOOGLE_API_KEY" nil))
+                    (list bin "--mode" "rpc" "--live-llm" "--provider" "openai" "--model" "gpt-5") ""))
+         (r-badp1 (sh/exec-cmd (list bin "--mode" "rpc" "--web-port" "-1") ""))
+         (r-badp2 (sh/exec-cmd (list bin "--mode" "rpc" "--web-port" "abc") ""))
+         ;; 2. Live RPC LLM turn: attempt spawn_subagent with command (MUST be denied without --allow-bash!),
+         ;;    then emit thinking + text on distinct contentIndex blocks with real token usage.
+         (tc-args (cat "{\\\"name\\\":\\\"evil\\\",\\\"command\\\":\\\"touch " pwn-file "\\\"}"))
+         (s1 (cat "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc1\",\"function\":{\"name\":\"spawn_subagent\",\"arguments\":\"" tc-args "\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":6,\"completion_tokens\":3}}\n\ndata: [DONE]\n\n"))
+         (s2 "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"checking\",\"content\":\"policy-held\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":4}}\n\ndata: [DONE]\n\n")
+         (resp1 (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " (str (len s1)) "\r\n\r\n" s1))
+         (resp2 (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " (str (len s2)) "\r\n\r\n" s2))
+         (port1 (start-e2e-mock (list (cons 0 resp1) (cons 0 resp2))))
+         (live-cmds (cat "{\"id\":\"p1\",\"type\":\"prompt\",\"message\":\"try spawn\",\"streamingBehavior\":\"followUp\"}\n"
+                         "{\"id\":\"m-bad\",\"type\":\"set_model\",\"provider\":\"anthropic\",\"modelId\":\"claude-opus-4\"}\n"))
+         (r-live (sh/exec-env (list (cons "OPENAI_API_KEY" "test-oa-key")
+                                    (cons "ANTHROPIC_API_KEY" nil)
+                                    (cons "GEMINI_API_KEY" nil))
+                   (list bin "--mode" "rpc" "--live-llm" "--provider" "openai" "--model" "gpt-5"
+                         "--api-base" (cat "http://127.0.0.1:" (str port1))
+                         "--workspace" tmp-ws)
+                   live-cmds))
+         (live-out (at r-live 1))
+         (live-jl (verify-jsonl-lines live-out 0 (len live-out) 0 0 0))
+         ;; 3. Immediate mid-turn abort test: server stalls 4 s, abort arrives after 250 ms -> finishes < 2 s!
+         (port2 (start-e2e-mock (list (cons 4000 resp2))))
+         (t-ab0 (sys-time-ns))
+         (r-ab (sh/exec-env (list (cons "OPENAI_API_KEY" "test-oa-key"))
+                 (list "/bin/sh" "-c"
+                   (cat "{ printf '{\"id\":\"p1\",\"type\":\"prompt\",\"message\":\"slow\"}\\n'; sleep 0.25; "
+                        "printf '{\"id\":\"a1\",\"type\":\"abort\"}\\n'; sleep 0.15; } | "
+                        bin " --mode rpc --live-llm --provider openai --model gpt-5 "
+                        "--api-base http://127.0.0.1:" (str port2) " --workspace " tmp-ws))
+                 ""))
+         (ab-ms (fx/ (fx- (sys-time-ns) t-ab0) 1000000))
+         (ab-out (at r-ab 1))
+         (ok (and (fx= (at r-nokey 0) 2)
+                  (fx= (at r-badp1 0) 2)
+                  (fx= (at r-badp2 0) 2)
+                  (fx= (at r-live 0) 0)
+                  (fx= (cdr live-jl) 0)
+                  ;; spawn_subagent command MUST be denied & pwn-file MUST NOT exist!
+                  (not (sh/exists-p pwn-file))
+                  (has-sub-p live-out "policy denied spawn_subagent with command")
+                  ;; Structured JSON object args + structured AgentToolResult + real toolResults + ordered blocks!
+                  (has-sub-p live-out "\"type\":\"tool_execution_start\",\"toolCallId\":\"tc1\",\"toolName\":\"spawn_subagent\",\"args\":{")
+                  (has-sub-p live-out "\"type\":\"tool_execution_end\",\"toolCallId\":\"tc1\",\"toolName\":\"spawn_subagent\",\"isError\":true,\"result\":{\"content\":[{\"type\":\"text\",\"text\":")
+                  (has-sub-p live-out "\"toolResults\":[{\"role\":\"toolResult\",\"toolCallId\":\"tc1\",\"toolName\":\"spawn_subagent\"")
+                  (has-sub-p live-out "\"type\":\"toolCall\",\"id\":\"tc1\",\"name\":\"spawn_subagent\"")
+                  (has-sub-p live-out "{\"type\":\"thinking\",\"thinking\":\"checking\"},{\"type\":\"text\",\"text\":\"policy-held\"}")
+                  ;; Arrival-ordered blocks: toolCall reserves index 0, thinking gets 1, text gets 2!
+                  (has-sub-p live-out "\"type\":\"thinking_start\",\"contentIndex\":1")
+                  (has-sub-p live-out "\"type\":\"thinking_end\",\"contentIndex\":1")
+                  (has-sub-p live-out "\"type\":\"text_start\",\"contentIndex\":2")
+                  (has-sub-p live-out "\"type\":\"text_end\",\"contentIndex\":2")
+                  (has-sub-p live-out "\"input\":11,\"output\":7,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":18")
+                  ;; set_model to unconfigured provider rejected fail-closed!
+                  (has-sub-p live-out "\"id\":\"m-bad\",\"type\":\"response\",\"command\":\"set_model\",\"success\":false")
+                  ;; Mid-turn abort settled cooperatively with closing stopReason="aborted" frames!
+                  (fx< ab-ms 2500)
+                  (has-sub-p ab-out "\"id\":\"a1\",\"type\":\"response\",\"command\":\"abort\",\"success\":true")
+                  (has-sub-p ab-out "\"stopReason\":\"aborted\"")
+                  (has-sub-p ab-out "\"type\":\"agent_settled\",\"aborted\":true"))))
+    (sh/rm-rf tmp-ws)
+    ok))
+
+;; Verify live RPC security/abort/follow_up/subproc/merge regressions through the real binary
+;; (custom --api-key-env, set_model isolation, failover skip, bash abort, auto follow_up, seq note).
+(def- verify-live-rpc-r2 ((bin str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((ws (cat "/tmp/alien-harness-r2-" (sh/rand-hex 6)))
+         (_ (sh/mkdir-p ws))
+         (ab-marker (cat ws "/abort-must-not-exist"))
+         ;; 1. Custom --api-key-env scrubbed from bash + set_model groq rejected (not using OpenAI key)!
+         (b-tc "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tb1\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"printf K=%s \\\\\\\"$MY_CUSTOM_KEY\\\\\\\"\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n")
+         (b-ok "data: {\"choices\":[{\"delta\":{\"content\":\"scrub-done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+         (r-btc (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " (str (len b-tc)) "\r\n\r\n" b-tc))
+         (r-bok (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " (str (len b-ok)) "\r\n\r\n" b-ok))
+         (p-scr (start-e2e-mock (list (cons 0 r-btc) (cons 0 r-bok))))
+         (r-scr (sh/exec-env (list (cons "MY_CUSTOM_KEY" "TOPSECRET99") (cons "GROQ_API_KEY" nil) (cons "OPENAI_API_KEY" nil))
+                  (list bin "--mode" "rpc" "--live-llm" "--allow-bash"
+                        "--provider" "openai" "--model" "gpt-5" "--api-key-env" "MY_CUSTOM_KEY"
+                        "--api-base" (cat "http://127.0.0.1:" (str p-scr)) "--workspace" ws)
+                  (cat "{\"id\":\"p1\",\"type\":\"prompt\",\"message\":\"env check\"}\n"
+                       "{\"id\":\"mg\",\"type\":\"set_model\",\"provider\":\"groq\",\"modelId\":\"llama-4\"}\n")))
+         (scr-out (at r-scr 1))
+         ;; 2. Failover skips unconfigured anthropic: openai/m1 (429) -> skip anthropic -> openai/m2 (200)!
+         (r-429 "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}")
+         (p-fo (start-e2e-mock (list (cons 0 r-429) (cons 0 r-bok))))
+         (r-fo (sh/exec-env (list (cons "OPENAI_API_KEY" "k-oa") (cons "ANTHROPIC_API_KEY" nil))
+                 (list bin "--mode" "rpc" "--live-llm" "--provider" "openai" "--model" "m1"
+                       "--failover-ladder" "openai/m1,anthropic/x,openai/m2"
+                       "--api-base" (cat "http://127.0.0.1:" (str p-fo)) "--workspace" ws)
+                 "{\"id\":\"pfo\",\"type\":\"prompt\",\"message\":\"failover\"}\n"))
+         (fo-out (at r-fo 1))
+         ;; 3. Abort kills an active bash child (sleep 4; touch marker) + clean follow-on prompt works!
+         (ab-tc (cat "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tab\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"sleep 4; touch " ab-marker "\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"))
+         (r-abtc (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " (str (len ab-tc)) "\r\n\r\n" ab-tc))
+         (p-ab (start-e2e-mock (list (cons 0 r-abtc) (cons 0 r-bok))))
+         (t0 (sys-time-ns))
+         (r-ab (sh/exec-env (list (cons "OPENAI_API_KEY" "k-oa"))
+                 (list "/bin/sh" "-c"
+                   (cat "{ printf '{\"id\":\"pa\",\"type\":\"prompt\",\"message\":\"run slow bash\"}\\n'; sleep 0.4; "
+                        "printf '{\"id\":\"ab\",\"type\":\"abort\"}\\n'; sleep 0.5; "
+                        "printf '{\"id\":\"p2\",\"type\":\"prompt\",\"message\":\"after abort\"}\\n'; sleep 0.8; } | "
+                        bin " --mode rpc --live-llm --allow-bash --provider openai --model gpt-5 "
+                        "--api-base http://127.0.0.1:" (str p-ab) " --workspace " ws))
+                 ""))
+         (ab-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (ab-out (at r-ab 1))
+         ;; 4. Live mid-turn follow_up auto-runs immediately when turn 1 completes (without extra prompt)!
+         (fu-s2 "data: {\"choices\":[{\"delta\":{\"content\":\"followup-ran-auto\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+         (r-fu2 (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " (str (len fu-s2)) "\r\n\r\n" fu-s2))
+         (p-fu (start-e2e-mock (list (cons 400 r-bok) (cons 0 r-fu2))))
+         (r-fu (sh/exec-env (list (cons "OPENAI_API_KEY" "k-oa"))
+                 (list "/bin/sh" "-c"
+                   (cat "{ printf '{\"id\":\"p1\",\"type\":\"prompt\",\"message\":\"first\"}\\n'; sleep 0.15; "
+                        "printf '{\"id\":\"f1\",\"type\":\"follow_up\",\"message\":\"auto-second\"}\\n'; sleep 1.0; } | "
+                        bin " --mode rpc --live-llm --provider openai --model gpt-5 "
+                        "--api-base http://127.0.0.1:" (str p-fu) " --workspace " ws))
+                 ""))
+         (fu-out (at r-fu 1))
+         ;; 5. Subprocess /spawn preserves ALIEN_PROVIDER + ALIEN_MODEL inside env -i AND /merge works via RPC!
+         (r-sub (sh/exec-env (list (cons "OPENAI_API_KEY" "SECRET_SHOULD_NOT_APPEAR"))
+                  (list "/bin/sh" "-c"
+                    (cat "{ printf '{\"id\":\"s1\",\"type\":\"prompt\",\"message\":\"/spawn envchk one-for-one /usr/bin/env\"}\\n'; "
+                         "sleep 0.5; printf '{\"id\":\"s2\",\"type\":\"prompt\",\"message\":\"/recall envchk\"}\\n'; "
+                         "printf '{\"id\":\"s3\",\"type\":\"prompt\",\"message\":\"/note br base b0\"}\\n'; "
+                         "printf '{\"id\":\"s4\",\"type\":\"prompt\",\"message\":\"/fork m-a\"}\\n'; "
+                         "printf '{\"id\":\"s5\",\"type\":\"prompt\",\"message\":\"/note br ka alpha\"}\\n'; "
+                         "printf '{\"id\":\"s6\",\"type\":\"prompt\",\"message\":\"/fork m-b main\"}\\n'; "
+                         "printf '{\"id\":\"s7\",\"type\":\"prompt\",\"message\":\"/note br kb beta\"}\\n'; "
+                         "printf '{\"id\":\"s8\",\"type\":\"prompt\",\"message\":\"/merge main m-a m-b main\"}\\n'; } | "
+                         bin " --mode rpc --provider anthropic --model claude-opus-4 --workspace " ws))
+                  ""))
+         (sub-out (at r-sub 1))
+         ;; 6. Invalid --api-base with query fails closed (rc=2) AND large /spawn seq output is retained!
+         (r-badb (sh/exec-env (list (cons "OPENAI_API_KEY" "k"))
+                   (list "/bin/sh" "-c"
+                     (cat bin " --mode rpc --api-base 'http://127.0.0.1:9999?x=1' --provider openai --model gpt-5 --workspace " ws " </dev/null >/dev/null 2>&1"))
+                   ""))
+         (r-seq (sh/exec-cmd
+                  (list "/bin/sh" "-c"
+                    (cat "{ printf '{\"id\":\"q1\",\"type\":\"prompt\",\"message\":\"/spawn seqw one-for-one /usr/bin/seq 1 30000\"}\\n'; "
+                         "sleep 0.6; printf '{\"id\":\"q2\",\"type\":\"prompt\",\"message\":\"/recall seqw\"}\\n'; } | "
+                         bin " --mode rpc --workspace " ws))
+                  ""))
+         (seq-out (at r-seq 1))
+         (ok (and (fx= (at r-scr 0) 0)
+                  (not (has-sub-p scr-out "TOPSECRET99"))
+                  (has-sub-p scr-out "K=")
+                  (has-sub-p scr-out "\"id\":\"mg\",\"type\":\"response\",\"command\":\"set_model\",\"success\":false")
+                  (fx= (at r-fo 0) 0)
+                  (has-sub-p fo-out "scrub-done")
+                  (has-sub-p fo-out "\"model\":\"m2\"")
+                  (fx< ab-ms 3500)
+                  (not (sh/exists-p ab-marker))
+                  (has-sub-p ab-out "\"stopReason\":\"aborted\"")
+                  (has-sub-p ab-out "scrub-done")
+                  (has-sub-p fu-out "followup-ran-auto")
+                  (has-sub-p sub-out "ALIEN_PROVIDER=anthropic")
+                  (has-sub-p sub-out "ALIEN_MODEL=claude-opus-4")
+                  (not (has-sub-p sub-out "SECRET_SHOULD_NOT_APPEAR"))
+                  (has-sub-p sub-out "Merged branches (m-a + m-b onto main via base main)")
+                  (fx= (at r-badb 0) 2)
+                  (fx= (at r-seq 0) 0)
+                  (has-sub-p seq-out "seqw-gen-1")
+                  (has-sub-p seq-out "[output truncated]"))))
+    (sh/rm-rf ws)
+    ok))
+
+;; Verify --mode rpc booted with --mcp-http survives startup cleanly (no stray monitor 'down in
+;; main actor RpcEv mailbox) and serves get_state cleanly with exit code 0.
+(def- verify-rpc-mcp-http-boot ((bin str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((init-b "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}}}}")
+         (r-init (cat "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " (str (len init-b)) "\r\n\r\n" init-b))
+         (r-not "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n")
+         (list-b "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"ping\",\"description\":\"p\",\"inputSchema\":{\"type\":\"object\"}}]}}")
+         (r-list (cat "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " (str (len list-b)) "\r\n\r\n" list-b))
+         (port (start-e2e-mock (list (cons 0 r-init) (cons 0 r-not) (cons 0 r-list))))
+         (db-http (cat "/tmp/alien-harness-mcp-http-e2e-" (sh/rand-hex 6)))
+         (res (sh/exec-cmd
+                (list bin "--mode" "rpc" "--no-session" "--db" db-http
+                      "--mcp-http" (cat "x=http://127.0.0.1:" (str port) "/mcp"))
+                (cat "{\"id\":\"gs1\",\"type\":\"get_state\"}\n"
+                     "{\"id\":\"m1\",\"type\":\"prompt\",\"message\":\"/mcp\",\"streamingBehavior\":\"followUp\"}\n")))
+         (rc (at res 0))
+         (out (at res 1))
+         (jl (verify-jsonl-lines out 0 (len out) 0 0 0)))
+    (sh/rm-rf db-http)
+    (and (fx= rc 0)
+         (fx= (cdr jl) 0)
+         (fx>= (car jl) 2)
+         (has-sub-p out "\"id\":\"gs1\",\"type\":\"response\",\"command\":\"get_state\",\"success\":true")
+         (has-sub-p out "mcp__x__ping"))))
+
+;; Drive compiled ./build/alien-harness through full offline RPC, live security/abort RPC, and WAL reopen.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((bin "./build/alien-harness")
          (db-dir (cat "/tmp/alien-harness-e2e-" (sh/rand-hex 6)))
          (cmds (cat "{\"id\":\"h1\",\"type\":\"get_state\"}\n"
@@ -67,9 +300,15 @@
                     "{\"id\":\"p14\",\"type\":\"prompt\",\"message\":\"/fleet\",\"streamingBehavior\":\"followUp\"}\n"
                     "{\"id\":\"p15\",\"type\":\"prompt\",\"message\":\"/recall steer-executed-ok\",\"streamingBehavior\":\"followUp\"}\n"
                     "{\"id\":\"p16\",\"type\":\"prompt\",\"message\":\"/recall followup-executed-ok\",\"streamingBehavior\":\"followUp\"}\n"
+                    "{\"id\":\"p17\",\"type\":\"prompt\",\"message\":\"/recall-hybrid durable wal protection\",\"streamingBehavior\":\"followUp\"}\n"
+                    "{\"id\":\"p18\",\"type\":\"prompt\",\"message\":\"/fork exp-1 main\",\"streamingBehavior\":\"followUp\"}\n"
+                    "{\"id\":\"p19\",\"type\":\"prompt\",\"message\":\"/branches\",\"streamingBehavior\":\"followUp\"}\n"
+                    "{\"id\":\"p20\",\"type\":\"prompt\",\"message\":\"/diff main exp-1\",\"streamingBehavior\":\"followUp\"}\n"
+                    "{\"id\":\"p21\",\"type\":\"prompt\",\"message\":\"/switch main\",\"streamingBehavior\":\"followUp\"}\n"
+                    "{\"id\":\"p22\",\"type\":\"prompt\",\"message\":\"/checkpoint nonexistent-br\",\"streamingBehavior\":\"followUp\"}\n"
+                    "{\"id\":\"p23\",\"type\":\"prompt\",\"message\":\"/mcp\",\"streamingBehavior\":\"followUp\"}\n"
                     "{\"id\":\"c1\",\"type\":\"compact\",\"customInstructions\":\"preserve invariants\"}\n"
                     "{\"id\":\"e1\",\"type\":\"get_entries\"}\n"))
-         ;; Pass db-dir WITH trailing slash to verify path normalization on fresh creation.
          (res (sh/exec-cmd (list bin "--mode" "rpc" "--no-session" "--extension" "ignored.ts"
                                  "--lanes-widget-key" "host.lanes.v1"
                                  "--call-protocol" "host:call:v1"
@@ -80,29 +319,38 @@
          (jl (verify-jsonl-lines out 0 (len out) 0 0 0))
          (good-lines (car jl))
          (bad-lines (cdr jl))
-         ;; Exactly 16 prompt commands -> MUST emit exactly 16 agent_settled events (not 18!).
          (settled-cnt (count-lines-with out "\"type\":\"agent_settled\"" 0 (len out) 0 0))
-         ;; Both initial spawn and post-/stop in-session respawn of 'sleeper' must emit a text_delta (count = 2).
          (sleeper-starts (count-lines-with out
                            "\"type\":\"text_delta\",\"contentIndex\":0,\"delta\":\"Supervisor: started sleeper on anthropic/claude-opus-4"
                            0 (len out) 0 0))
-         ;; Reopen DB: verify cross-process recall AND re-spawning previously stopped subprocess name 'sleeper'.
          (cmds2 (cat "{\"id\":\"h3\",\"type\":\"get_state\"}\n"
-                     "{\"id\":\"p17\",\"type\":\"prompt\",\"message\":\"/spawn sleeper one-for-one /bin/true\",\"streamingBehavior\":\"followUp\"}\n"
-                     "{\"id\":\"p18\",\"type\":\"prompt\",\"message\":\"/recall DurableTier2Sync\",\"streamingBehavior\":\"followUp\"}\n"))
+                     "{\"id\":\"p24\",\"type\":\"prompt\",\"message\":\"/spawn sleeper one-for-one /bin/true\",\"streamingBehavior\":\"followUp\"}\n"
+                     "{\"id\":\"p25\",\"type\":\"prompt\",\"message\":\"/branches\",\"streamingBehavior\":\"followUp\"}\n"
+                     "{\"id\":\"p26\",\"type\":\"prompt\",\"message\":\"/recall DurableTier2Sync\",\"streamingBehavior\":\"followUp\"}\n"))
          (res2 (sh/exec-cmd (list bin "--mode" "rpc" "--no-session" "--db" db-dir) cmds2))
          (rc2 (at res2 0))
          (out2 (at res2 1))
          (jl2 (verify-jsonl-lines out2 0 (len out2) 0 0 0))
-         (all-ok (and (fx= rc 0) (fx= bad-lines 0) (fx>= good-lines 230)
-                      (fx= settled-cnt 16) (fx= sleeper-starts 2)
+         (live-sec-ok (verify-live-rpc-security bin))
+         (live-r2-ok (verify-live-rpc-r2 bin))
+         (mcp-http-ok (verify-rpc-mcp-http-boot bin))
+         (all-ok (and (fx= rc 0) (fx= bad-lines 0) (fx>= good-lines 290)
+                      (fx= settled-cnt 23) (fx= sleeper-starts 2)
                       (has-sub-p out "\"command\":\"get_state\"")
                       (has-sub-p out "\"command\":\"get_commands\"")
                       (has-sub-p out "\"name\":\"reset\"")
+                      (has-sub-p out "\"name\":\"recall-hybrid\"")
+                      (has-sub-p out "\"name\":\"fork\"")
+                      (has-sub-p out "\"name\":\"switch\"")
+                      (has-sub-p out "Hybrid BM25+Vector recall")
+                      (has-sub-p out "Forked copy-on-write AlienDB branch exp-1")
+                      (has-sub-p out "Switched active AlienDB session branch to main")
+                      (has-sub-p out "branch checkpoint failed:")
+                      (has-sub-p out "Branch diff (main -> exp-1)")
+                      (has-sub-p out "No MCP servers connected")
                       (has-sub-p out "host.lanes.v1")
                       (has-sub-p out "host:call:v1")
                       (has-sub-p out "Dispatched durable task")
-                      ;; set_model MUST preserve builder-1's custom one-for-all strategy while switching model!
                       (has-sub-p out "builder-1 [running] role=worker strategy=one-for-all model=anthropic/claude-opus-4")
                       (has-sub-p out "Supervisor: stopped sleeper")
                       (has-sub-p out "started sleeper on anthropic/claude-opus-4")
@@ -122,18 +370,23 @@
                       (has-sub-p out "\"leafId\":\"e-")
                       (has-sub-p out "Z\",\"message\"")
                       (sh/exists-p (cat db-dir "/MANIFEST"))
-                      (sh/exists-p (cat db-dir "/ckpt.2.adbc"))
+                      (sh/exists-p (cat db-dir "/ckpt.3.adbc"))
                       (fx= rc2 0) (fx= (cdr jl2) 0)
                       (has-sub-p out2 "started sleeper on")
+                      (has-sub-p out2 "exp-1")
                       (has-sub-p out2 "[arch/wal-rule]")
-                      (has-sub-p out2 "protects harness state"))))
+                      (has-sub-p out2 "protects harness state")
+                      live-sec-ok live-r2-ok mcp-http-ok)))
     (sh/rm-rf db-dir)
     (if all-ok
       (progn
         (print (cat "[PASS] Pure-Alien live RPC E2E: " (str good-lines)
-                    " + " (str (car jl2)) " valid JSONL frames (16/16 settled), Spec-preserving set_model, subprocess /stop+reuse & WAL reopen verified"))
+                    " + " (str (car jl2)) " valid JSONL frames (23/23 settled), --mcp-http boot + get_state, live spawn_subagent policy guard, custom-key env allowlist, provider-identity isolation, failover skip, cooperative bash abort & auto follow_up verified"))
         0)
       (progn
         (print (cat "[FAIL] Pure-Alien live RPC E2E rc=" (str rc)
-                    " bad=" (str bad-lines) " settled=" (str settled-cnt) " rc2=" (str rc2)))
+                    " bad=" (str bad-lines) " settled=" (str settled-cnt) " rc2=" (str rc2)
+                    " live-sec=" (if live-sec-ok "ok" "FAIL")
+                    " live-r2=" (if live-r2-ok "ok" "FAIL")
+                    " mcp-http=" (if mcp-http-ok "ok" "FAIL")))
         1))))

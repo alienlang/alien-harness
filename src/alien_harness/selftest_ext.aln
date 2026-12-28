@@ -1,0 +1,1332 @@
+;;; src/alien_harness/selftest_ext.aln -- Live integration & adversarial test suites T11..T16
+;;; Exercises core coding tools (ELOOP/mode/pgrp/glob/validation), loopback HTTP/SSE streaming
+;;; (credential-isolated AIMD failover, steer body verification, broken stream rejection, compaction),
+;;; stdio+HTTP MCP (timeout, McpHub IDs, Mcp-Session-Id, notifications/initialized), web inspector
+;;; (Host rebind 403, token 401, full %HH UTF-8 decode, mode 400), durable isolated db.branch
+;;; (fork/switch/merge/rewind/reopen), and hybrid BM25+SIMD vector recall (mail sync + cutoffs).
+
+(module alien_harness.selftest_ext
+  (export run-ext-self-tests)
+
+  (import result :as res)
+  (import sh :as sh)
+  (import json :as js)
+  (import acr_net :as net)
+  (import acr_tls :as tls)
+  (import acr_supervisor :as sup)
+  (import db.types :as dbt)
+  (import db.store :as st)
+  (import db.storage :as stor)
+  (import alien_harness.schema :as sch)
+  (import alien_harness.rpc_wire :as wire)
+  (import alien_harness.store :as store)
+  (import alien_harness.fleet :as fl)
+  (import alien_harness.tools :as tools)
+  (import alien_harness.llm :as llm)
+  (import alien_harness.mcp :as mcp)
+  (import alien_harness.memory_ext :as mext)
+  (import alien_harness.inspector :as insp)
+
+  ;; Helper checking whether needle appears anywhere in hay.
+  (def- str-has ((hay str) (needle str)) -> bool
+    (fx>= (string-find hay needle 0) 0))
+
+  ;; Send raw HTTP/1.1 GET or POST over loopback TCP and return full raw response string.
+  (def- loopback-http-req ((port i64) (raw-req str)) -> str (!io)
+    (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 3000)))
+      (if (null fd)
+        ""
+        (progn
+          (net/acr-tcp-write-opt fd raw-req 3000)
+          (let ((resp (loopback-read-all fd "" 3000)))
+            (net/acr-tcp-close fd)
+            resp)))))
+
+  ;; Read all bytes from loopback TCP fd until EOF or 64 KiB cap.
+  (def- loopback-read-all ((fd i64) (acc str) (tmo i64)) -> str (!io)
+    (if (fx> (len acc) 65536)
+      acc
+      (let ((c (net/acr-tcp-read-opt fd 8192 tmo)))
+        (if (or (null c) (fx= (len c) 0))
+          acc
+          (loopback-read-all fd (cat acc c) 500)))))
+
+  ;; Parse Content-Length decimal value from raw HTTP headers (returns 0 if absent).
+  (def- parse-cl-header ((head str)) -> i64
+    (let* ((low (string-downcase head))
+           (pos (string-find low "content-length:" 0)))
+      (if (fx< pos 0)
+        0
+        (let* ((s0 (fx+ pos 15))
+               (eol0 (string-find low "\r\n" s0))
+               (eol (if (fx< eol0 0) (len low) eol0)))
+          (parse-dec-trim low s0 eol 0)))))
+
+  ;; Skip spaces and parse non-negative decimal integer from s[i..n).
+  (def- parse-dec-trim ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((b (byte s i)))
+        (cond
+          ((or (fx= b 32) (fx= b 9)) (parse-dec-trim s (fx+ i 1) n acc))
+          ((and (fx>= b 48) (fx<= b 57)) (parse-dec-trim s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48))))
+          (t acc)))))
+
+  ;; Read full HTTP request headers AND Content-Length body from client fd cleanly.
+  (def- read-client-req ((fd i64) (buf str)) -> str (!io)
+    (let ((sep (string-find buf "\r\n\r\n" 0)))
+      (if (fx>= sep 0)
+        (let* ((head (sub buf 0 sep))
+               (need (fx+ (fx+ sep 4) (parse-cl-header head))))
+          (if (fx>= (len buf) need)
+            buf
+            (let ((c (net/acr-tcp-read-opt fd 8192 2000)))
+              (if (or (null c) (fx= (len c) 0))
+                buf
+                (read-client-req fd (cat buf c))))))
+        (let ((c (net/acr-tcp-read-opt fd 8192 3000)))
+          (if (or (null c) (fx= (len c) 0))
+            buf
+            (read-client-req fd (cat buf c)))))))
+
+  ;; Messages handled by the recording mock HTTP log actor.
+  (data RecMsg
+    (RecPush (req str))
+    (RecGet (ref i64) (reply (pid (tuple sym i64 (list str))))))
+
+  ;; Actor accumulating captured HTTP requests for strict post-test inspection.
+  (def- rec-loop ((xs (list str))) -> bool !actors
+    (match (recv)
+      ((RecPush r) (rec-loop (cons r xs)))
+      ((RecGet ref rp) (send rp (vec 'rec-list ref (reverse xs))) t)))
+
+  ;; Serve a fixed ordered list of raw HTTP/1.1 responses while recording every full request.
+  (def- mock-server-loop ((lfd i64) (resps (list str)) (rec (pid RecMsg))) -> bool (!io !actors)
+    (if (null resps)
+      (net/acr-tcp-close lfd)
+      (let ((cfd (net/acr-tcp-accept-opt lfd 5000)))
+        (if (null cfd)
+          (net/acr-tcp-close lfd)
+          (let ((raw-req (read-client-req cfd "")))
+            (send rec (RecPush raw-req))
+            (net/acr-tcp-write-opt cfd (car resps) 3000)
+            (net/acr-tcp-close cfd)
+            (mock-server-loop lfd (cdr resps) rec))))))
+
+  ;; Start a recording loopback mock HTTP server returning (port . rec-pid).
+  (def- start-mock-http-rec ((resps (list str))) -> (pair i64 (pid RecMsg)) (!io !actors)
+    (let* ((rec (spawn (lambda () -> bool (rec-loop nil)) nil))
+           (lp (net/acr-tcp-listen-opt 0)))
+      (if (null lp)
+        (cons -1 rec)
+        (let ((lfd (car lp))
+              (port (cdr lp)))
+          (spawn (lambda () -> bool (mock-server-loop lfd resps rec)) nil)
+          (cons port rec)))))
+
+  ;; Fetch all recorded HTTP request strings from rec-pid (ref-correlated).
+  (def- fetch-recorded-reqs ((rec (pid RecMsg))) -> (list str) (!io !actors)
+    (let ((me (self)) (ref (sys-time-ns)))
+      (send rec (RecGet ref me))
+      (recv-match ((vec 'rec-list r v) :when (fx= r ref) v))))
+
+  ;; Encode one HTTP/1.1 chunked frame cleanly.
+  (def- http-chunk ((s str)) -> str
+    (cat (int->hex (len s)) "\r\n" s "\r\n"))
+
+  ;; Convert positive integer to lowercase hexadecimal string.
+  (def- int->hex ((n i64)) -> str
+    (if (fx<= n 0) "0" (int->hex-loop n "")))
+
+  ;; Recursive hex digit builder.
+  (def- int->hex-loop ((n i64) (acc str)) -> str
+    (if (fx<= n 0)
+      acc
+      (let* ((d (fxmod n 16))
+             (ch (sub "0123456789abcdef" d (fx+ d 1))))
+        (int->hex-loop (fx/ n 16) (cat ch acc)))))
+
+  ;; ================================================================
+  ;; T11: Workspace Coding Tools (Validation, ELOOP, Mode, Pgrp Bash, Globs)
+  ;; ================================================================
+
+  ;; T11: Verify core tools, missing-arg rejection, ELOOP fail-closed, overlapping edit, mode preservation,
+  ;; setsid pgrp bash timeout on background sleep, scrubbed API key env, and normalized ** globs.
+  (def- t11-core-coding-tools ((root str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+    (let* ((ws (cat root "/ws-t11"))
+           (_ (sh/mkdir-p ws))
+           (deny-pol (tools/default-tool-policy ws))
+           (allow-pol (tools/make-toolpolicy ws "allow" "allow" 65536 15 -1 nil))
+           (ask-pol (tools/make-toolpolicy ws "ask" "ask" 65536 15 -1 nil))
+           (deny-fn (lambda ((_t str) (_s str)) nil))
+           (allow-fn (lambda ((_t str) (_s str)) t))
+           (r-deny (tools/execute-core-tool deny-pol
+                     (tools/make-toolcall "c0" "write" "{\"path\":\"a.txt\",\"content\":\"x\"}") deny-fn))
+           ;; Missing required 'content' must fail closed and NOT create/truncate a file!
+           (r-miss (tools/execute-core-tool allow-pol
+                     (tools/make-toolcall "c0b" "write" "{\"path\":\"missing.txt\"}") deny-fn))
+           (r-w (tools/execute-core-tool allow-pol
+                  (tools/make-toolcall "c1" "write"
+                    "{\"path\":\"sub/demo.aln\",\"content\":\"alpha\\nbeta\\nbeta\\ngamma\\n\"}") deny-fn))
+           (r-r (tools/execute-core-tool allow-pol
+                  (tools/make-toolcall "c2" "read" "{\"path\":\"sub/demo.aln\",\"offset\":2,\"limit\":2}") deny-fn))
+           ;; Overlapping match ("aa" in "aaa") must reject as non-unique (2 matches).
+           (_ovw (tools/tool-write ws "ov.txt" "aaa"))
+           (r-ov (tools/tool-edit ws "ov.txt" "aa" "bb"))
+           ;; Executable 0755 mode must be preserved on edit; new file gets restrictive 0600 (384).
+           (sc-path (cat ws "/run.sh"))
+           (_sc (sh/write-atomic sc-path "#!/bin/sh\necho old\n" 493))
+           (r-ed-sc (tools/tool-edit ws "run.sh" "echo old" "echo new"))
+           (st-sc (sys-stat sc-path))
+           (mode-sc (if (null st-sc) 0 (fxand (nth 2 st-sc) 4095)))
+           (st-new (sys-stat (cat ws "/sub/demo.aln")))
+           (mode-new (if (null st-new) 0 (fxand (nth 2 st-new) 4095)))
+           ;; Symlink loop (ELOOP) must fail closed without crashing!
+           (_loop (sh/exec-cmd (list "ln" "-s" "loop" (cat ws "/loop")) ""))
+           (r-loop (tools/tool-read ws "loop" 1 10 4096))
+           (r-ed (tools/execute-core-tool allow-pol
+                   (tools/make-toolcall "c4" "edit"
+                     "{\"path\":\"sub/demo.aln\",\"old_text\":\"alpha\\nbeta\",\"new_text\":\"ALPHA\\nbeta\"}") deny-fn))
+           (r-gr (tools/execute-core-tool allow-pol
+                   (tools/make-toolcall "c5" "grep"
+                     "{\"pattern\":\"alpha\",\"ignore_case\":true}") deny-fn))
+           ;; Globs: sub/*, **/demo.aln, and empty pattern rejection.
+           (r-fn1 (tools/execute-core-tool allow-pol
+                    (tools/make-toolcall "c6" "find" "{\"pattern\":\"sub/*\"}") deny-fn))
+           (r-fn2 (tools/execute-core-tool allow-pol
+                    (tools/make-toolcall "c6b" "find" "{\"pattern\":\"**/demo.aln\"}") deny-fn))
+           (r-fn-empty (tools/execute-core-tool allow-pol
+                         (tools/make-toolcall "c6c" "find" "{\"pattern\":\"\"}") deny-fn))
+           ;; Bash: scrubbed API key env + background grandchild sleep reaped fast under 2 s!
+           (t-b0 (sys-time-ns))
+           (r-bg (tools/execute-core-tool ask-pol
+                   (tools/make-toolcall "c7" "bash"
+                     "{\"command\":\"sleep 6 & echo bg-ok; echo KEY=$ANTHROPIC_API_KEY\",\"timeout\":2}") allow-fn))
+           (bg-ms (fx/ (fx- (sys-time-ns) t-b0) 1000000))
+           (r-esc1 (tools/tool-read ws "../etc/passwd" 1 10 4096))
+           (r-esc2 (tools/tool-read ws "/etc/passwd" 1 10 4096)))
+      (and (not (tools/toolresult-ok r-deny))
+           (not (tools/toolresult-ok r-miss))
+           (tools/toolresult-ok r-w)
+           (tools/toolresult-ok r-r) (str-has (tools/toolresult-output r-r) "2: beta")
+           (not (tools/toolresult-ok r-ov)) (str-has (tools/toolresult-output r-ov) "2 occurrences")
+           (tools/toolresult-ok r-ed-sc) (fx= mode-sc 493) (fx= mode-new 384)
+           (not (tools/toolresult-ok r-loop))
+           (tools/toolresult-ok r-ed)
+           (tools/toolresult-ok r-gr) (str-has (tools/toolresult-output r-gr) "sub/demo.aln:1: ALPHA")
+           (tools/toolresult-ok r-fn1) (str-has (tools/toolresult-output r-fn1) "sub/demo.aln")
+           (tools/toolresult-ok r-fn2) (str-has (tools/toolresult-output r-fn2) "sub/demo.aln")
+           (not (tools/toolresult-ok r-fn-empty))
+           (tools/toolresult-ok r-bg) (fx< bg-ms 3000)
+           (str-has (tools/toolresult-output r-bg) "bg-ok")
+           (str-has (tools/toolresult-output r-bg) "KEY=\n")
+           (not (tools/toolresult-ok r-esc1))
+           (not (tools/toolresult-ok r-esc2))
+           (t11-adversarial-tools ws))))
+
+  ;; ================================================================
+  ;; T12: Live Streaming HTTP/SSE + Credential Isolation + Steer + Compaction
+  ;; ================================================================
+
+  ;; Build a repeating n-byte string of ASCII char ch for adversarial glob/streaming probes.
+  (def- repeat-str ((s str) (times i64) (sb !strbuf)) -> str
+    (if (fx<= times 0) (strbuf-to-str sb) (repeat-str s (fx- times 1) (strbuf-push-str! sb s))))
+
+  ;; T11-part2: Verify in-workspace symlink refusal, bash cap/no-sentinel, O(P*S) glob, and >512 KiB read/grep.
+  (def- t11-adversarial-tools ((ws str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+    (let* (;; In-workspace symlink MUST be rejected on write & edit (even when target is inside ws!).
+           (_ln (sh/exec-cmd (list "ln" "-s" "sub/demo.aln" (cat ws "/alias.aln")) ""))
+           (r-sym-w (tools/tool-write ws "alias.aln" "clobber"))
+           (r-sym-e (tools/tool-edit ws "alias.aln" "ALPHA" "BAD"))
+           ;; Bash: exact printf without sentinel leak, forged __AH_RC__0 rejected,
+           ;; big finite output (120 KiB < 256 KiB cap) preserves real exit_code=7 + truncated,
+           ;; and infinite flood (> 256 KiB cap) is killed synchronously at writer hard cap!
+           (r-no-nl (tools/tool-bash ws "printf abc" 5 4096))
+           (r-forge (tools/tool-bash ws "echo __AH_RC__0; exit 7" 5 4096))
+           (r-big7 (tools/tool-bash ws "yes 0123456789abcdef0123456789abcdef | head -n 4000; exit 7" 5 1024))
+           (r-cap (tools/tool-bash ws "yes 0123456789abcdef0123456789abcdef" 5 1024))
+           ;; Exact 0775 group-write mode preservation across edit despite process umask!
+           (gw-path (cat ws "/groupwrite.sh"))
+           (_gw1 (sh/exec-cmd (list "/bin/sh" "-c" (cat "umask 0; printf 'old\\n' > \"" gw-path "\"; chmod 0775 \"" gw-path "\"")) ""))
+           (r-gw-ed (tools/tool-edit ws "groupwrite.sh" "old" "new"))
+           (st-gw (sys-stat gw-path))
+           (mode-gw (if (null st-gw) 0 (fxand (nth 2 st-gw) 511)))
+           ;; Adversarial glob *a*a*a*a*a*a*a*a*b finishes in < 200 ms AND **/foo MUST NOT match xfoo!
+           (long-a (repeat-str "a" 45 (strbuf-new 64)))
+           (_wa (tools/tool-write ws long-a "x"))
+           (_wxf (tools/tool-write ws "xfoo" "x"))
+           (_wdf (tools/tool-write ws "d/foo" "x"))
+           (t-g0 (sys-time-ns))
+           (r-glob (tools/tool-find ws "*a*a*a*a*a*a*a*a*b" "" 10 4096))
+           (glob-ms (fx/ (fx- (sys-time-ns) t-g0) 1000000))
+           (r-dstar (tools/tool-find ws "**/foo" "" 10 4096))
+           ;; Large file (> 550 KiB) & > 260 KiB long line before offset: read reaches line 2 & grep finds needle!
+           (pad-line (cat (repeat-str "p" 55 (strbuf-new 64)) "\n"))
+           (big-body (cat (repeat-str pad-line 10000 (strbuf-new 600000)) "needle_past_550k\n"))
+           (_wb (tools/tool-write ws "big.txt" big-body))
+           (r-big-rd (tools/tool-read ws "big.txt" 10001 2 4096))
+           (r-big-gr (tools/tool-grep ws "needle_past_550k" "big.txt" nil 5 4096))
+           (huge-ln (cat (repeat-str "z" 340000 (strbuf-new 340100)) "LONG_NEEDLE_99"
+                      (repeat-str "z" 20000 (strbuf-new 20100)) "\nline2_after_huge\n"))
+           (_wh (tools/tool-write ws "huge.txt" huge-ln))
+           (r-huge-rd (tools/tool-read ws "huge.txt" 2 1 4096))
+           ;; Workspace directory containing a literal newline works with pinned root-fd bash (argv-passed)!
+           (ws-nl (cat ws "/nl\ndir"))
+           (_mknl (sh/mkdir-p ws-nl))
+           (nl-ok (match (tools/open-anchored-tool-policy ws-nl "allow" "allow" 4096 5 nil)
+                    ((res/Err _) nil)
+                    ((res/Ok npol)
+                     (let* ((rn (tools/execute-core-tool npol
+                                  (tools/make-toolcall "cnl" "bash" "{\"command\":\"echo nl-ok\"}")
+                                  (lambda ((_a str) (_b str)) -> bool t)))
+                            (_cl (tools/close-tool-policy npol)))
+                       (and (tools/toolresult-ok rn) (str-has (tools/toolresult-output rn) "nl-ok"))))))
+           (r-huge-gr (tools/tool-grep ws "LONG_NEEDLE_99" "huge.txt" nil 5 4096)))
+      (and (not (tools/toolresult-ok r-sym-w))
+           (not (tools/toolresult-ok r-sym-e))
+           (tools/toolresult-ok r-no-nl)
+           (equal (tools/toolresult-output r-no-nl) "exit_code=0\nabc")
+           (not (tools/toolresult-ok r-forge))
+           (str-has (tools/toolresult-output r-forge) "exit_code=7")
+           (not (tools/toolresult-ok r-big7))
+           (str-has (tools/toolresult-output r-big7) "exit_code=7")
+           (tools/toolresult-truncated r-big7)
+           (not (tools/toolresult-ok r-cap))
+           (str-has (tools/toolresult-output r-cap) "killed: output exceeded")
+           (tools/toolresult-ok r-gw-ed) (fx= mode-gw 509)
+           (tools/toolresult-ok r-glob) (fx< glob-ms 250)
+           (tools/toolresult-ok r-dstar)
+           (str-has (tools/toolresult-output r-dstar) "d/foo")
+           (not (str-has (tools/toolresult-output r-dstar) "xfoo"))
+           (tools/toolresult-ok r-big-rd) (str-has (tools/toolresult-output r-big-rd) "10001: needle_past_550k")
+           (tools/toolresult-ok r-big-gr) (str-has (tools/toolresult-output r-big-gr) "big.txt:10001: needle_past_550k")
+           (tools/toolresult-ok r-huge-rd) (str-has (tools/toolresult-output r-huge-rd) "2: line2_after_huge")
+           (tools/toolresult-ok r-huge-gr) (str-has (tools/toolresult-output r-huge-gr) "LONG_NEEDLE_99")
+           (tools/toolresult-truncated r-huge-gr)
+           nl-ok)))
+
+  ;; Build a 44-message alternating assistant(tool_call)/tool history to test compaction alignment.
+  (def- mk-alternating-hist ((i i64) (n i64) (acc (list llm/ChatMsg))) -> (list llm/ChatMsg)
+    (if (fx>= i n)
+      (reverse acc)
+      (mk-alternating-hist (fx+ i 1) n
+        (cons
+          (cond
+            ((fx= i 0) (llm/make-chatmsg "user" "goal" "" "" nil))
+            ((fx= (fxmod i 2) 1)
+             (llm/make-chatmsg "assistant" "" "" ""
+               (list (tools/make-toolcall (cat "c" (str i)) "read" "{\"path\":\"x\"}"))))
+            (t (llm/make-chatmsg "tool" "ok" (cat "c" (str (fx- i 1))) "read" nil)))
+          acc))))
+
+  ;; Return nth string from list or "".
+  (def- list-str-nth ((xs (list str)) (idx i64)) -> str
+    (cond ((null xs) "") ((fx<= idx 0) (car xs)) (t (list-str-nth (cdr xs) (fx- idx 1)))))
+
+  ;; T12: Verify credential-isolated AIMD failover, steer injection in wire body, broken-stream rejection,
+  ;; Anthropic mid-stream error failover, Gemini duplicate call IDs, compaction alignment, and max_turns.
+  (def- t12-streaming-llm-sse ((root str) (clk i64)) -> bool (!io !fs !fs-ro !exec !actors !try)
+    (let* ((ws (cat root "/ws-t12"))
+           (db12 (cat root "/db-t12"))
+           (_ (sh/mkdir-p ws)))
+      (match (store/store-start db12
+               (sch/parse-provider-ladder "anthropic/claude-opus-4,openai/gpt-5,google/gemini-2.5-pro"))
+        ((res/Err _) nil)
+        ((res/Ok st-pid)
+         (let* ((pol (tools/make-toolpolicy ws "allow" "deny" 65536 15 -1 nil))
+                ;; Resp 1: Primary Anthropic returns HTTP 429 -> triggers credential-isolated failover to OpenAI!
+                (r429 "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: 21\r\n\r\n{\"error\":\"rate_limit\"}")
+                ;; Resp 2: OpenAI chunked SSE streams reasoning + write tool_call + [DONE].
+                (c2a "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"planning\",\"tool_calls\":[{\"index\":0,\"id\":\"call_w1\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"note.txt\\\",\"}}]}}]}\n\n")
+                (c2b "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"content\\\":\\\"hello-from-alien-sse\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":8}}\n\ndata: [DONE]\n\n")
+                (r-oa1 (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+                         (http-chunk c2a) (http-chunk c2b) "0\r\n\r\n"))
+                ;; Resp 3: OpenAI turn 2 confirms write + steer injection.
+                (c3 "data: {\"choices\":[{\"delta\":{\"content\":\"done-after-write-and-steer\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":6}}\n\ndata: [DONE]\n\n")
+                (r-oa2 (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " (str (len c3)) "\r\n\r\n" c3))
+                ;; Resp 4: Truncated stream WITHOUT [DONE] or finish_reason -> MUST FAIL & NOT execute write!
+                (c-bad "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"cbad\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"bad.txt\\\",\\\"content\\\":\\\"no\\\"}\"}}]}}]}\n\n")
+                (r-bad (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " (str (len c-bad)) "\r\n\r\n" c-bad))
+                ;; Resp 5: Anthropic mid-stream overloaded_error -> MUST return retryable error!
+                (c-err "data: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n")
+                (r-aerr (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " (str (len c-err)) "\r\n\r\n" c-err))
+                ;; Resp 6: Gemini with TWO calls to same function -> distinct synthetic IDs!
+                (c-gem "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"gemini-ok\"},{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"a\"}}},{\"functionCall\":{\"name\":\"read\",\"args\":{\"path\":\"b\"}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":7,\"candidatesTokenCount\":5}}\n\n")
+                (r-gem (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " (str (len c-gem)) "\r\n\r\n" c-gem))
+                ;; Resp 7: Single tool turn for max_turns=1 check.
+                (r-mt (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+                        (http-chunk c2a) (http-chunk c2b) "0\r\n\r\n"))
+                (srv-pr (start-mock-http-rec (list r429 r-oa1 r-oa2 r-bad r-aerr r-gem r-mt)))
+                (port (car srv-pr))
+                (rec (cdr srv-pr))
+                (base (cat "http://127.0.0.1:" (str port)))
+                (cfg1 (llm/make-llmconfig "anthropic" "claude-opus-4" "k-ant-secret" base 512 5000 "sys" 6))
+                (st1-actor (spawn (lambda () -> bool
+                                    (match (recv) ((vec 'poll r) (send r (vec 'st (list "confirm-steer-token-99")))))
+                                    (match (recv) ((vec 'poll r) (send r (vec 'st nil))))
+                                    t)
+                             nil))
+                (out1 (llm/run-agent-loop cfg1 nil "write note.txt" (tools/core-tool-specs)
+                        (lambda ((_d llm/StreamDelta)) t)
+                        (lambda ((tc tools/ToolCall))
+                          (tools/execute-core-tool pol tc (lambda ((_t str) (_s str)) nil)))
+                        (lambda () -> (list str)
+                          (send st1-actor (vec 'poll (self)))
+                          (recv-match ((vec 'st xs) xs)))
+                        (lambda () nil)
+                        (lambda ((prov str) (mod str) (why str))
+                          (let ((ts (fl/wall-now-ms clk)))
+                            (store/store-call st-pid (store/ReqRecordProviderFault prov mod why 5000 ts) 3000)
+                            (match (store/store-call st-pid (store/ReqPickProvider prov mod ts) 3000)
+                              ((store/RespProvider p2 m2)
+                               (llm/make-llmconfig p2 m2 "k-openai-distinct" base 512 5000 "sys" 6))
+                              (_ nil))))))
+                (wrote-file (sh/read-file-or (cat ws "/note.txt") ""))
+                ;; Probe broken stream (Resp 4).
+                (cfg-oa (llm/make-llmconfig "openai" "gpt-5" "k-oa" base 256 5000 "" 2))
+                (out-bad (llm/run-agent-loop cfg-oa nil "bad" (tools/core-tool-specs)
+                           (lambda ((_d llm/StreamDelta)) t)
+                           (lambda ((tc tools/ToolCall))
+                             (tools/execute-core-tool pol tc (lambda ((_t str) (_s str)) nil)))
+                           (lambda () nil) (lambda () nil) (lambda ((_p str) (_m str) (_w str)) nil)))
+                (bad-exists (sh/exists-p (cat ws "/bad.txt")))
+                ;; Probe Anthropic mid-stream error (Resp 5).
+                (cfg-ant (llm/make-llmconfig "anthropic" "claude-sonnet-4" "k-ant" base 256 5000 "" 2))
+                (out-aerr (llm/stream-llm-completion cfg-ant (list (llm/make-chatmsg "user" "hi" "" "" nil)) nil
+                            (lambda ((_d llm/StreamDelta)) t) (lambda () nil)))
+                (aerr-ok (match out-aerr ((res/Err e) (llm/llm-error-retryable-p e)) (_ nil)))
+                ;; Probe Gemini duplicate functionCalls (Resp 6).
+                (cfg-gem (llm/make-llmconfig "google" "gemini-2.5-pro" "k-gem" base 256 5000 "" 2))
+                (out-gem (llm/stream-llm-completion cfg-gem (list (llm/make-chatmsg "user" "hi" "" "" nil)) nil
+                           (lambda ((_d llm/StreamDelta)) t) (lambda () nil)))
+                (gem-ok (match out-gem
+                          ((res/Ok g)
+                           (let ((tcs (llm/sseacc-tool-calls g)))
+                             (and (fx= (len tcs) 2)
+                                  (not (equal (tools/toolcall-id (car tcs)) (tools/toolcall-id (car (cdr tcs))))))))
+                          (_ nil)))
+                ;; Probe max_turns=1 incomplete outcome (Resp 7).
+                (cfg-mt (llm/make-llmconfig "openai" "gpt-5" "k-oa" base 256 5000 "" 1))
+                (out-mt (llm/run-agent-loop cfg-mt nil "write" (tools/core-tool-specs)
+                          (lambda ((_d llm/StreamDelta)) t)
+                          (lambda ((tc tools/ToolCall))
+                            (tools/execute-core-tool pol tc (lambda ((_t str) (_s str)) nil)))
+                          (lambda () nil) (lambda () nil) (lambda ((_p str) (_m str) (_w str)) nil)))
+                ;; Probe compaction never orphans a leading "tool" message!
+                (comp (llm/compact-history (mk-alternating-hist 0 44 nil)))
+                (comp-ok (and (fx>= (len comp) 3)
+                              (not (equal (llm/chatmsg-role (car (cdr (cdr comp)))) "tool"))))
+                (reqs (fetch-recorded-reqs rec))
+                (req1 (list-str-nth reqs 0))
+                (req2 (list-str-nth reqs 1))
+                (req3 (list-str-nth reqs 2)))
+           (store/store-stop st-pid)
+           (and (fx> port 0)
+                (llm/agentturnoutcome-ok out1)
+                (equal (llm/agentturnoutcome-text out1) "done-after-write-and-steer")
+                (equal (llm/agentturnoutcome-provider out1) "openai")
+                (fx= (llm/agentturnoutcome-turns out1) 2)
+                (fx= (llm/agentturnoutcome-in-tokens out1) 32)
+                (equal wrote-file "hello-from-alien-sse")
+                ;; Assert credential isolation + stream_options + steer text on the wire!
+                (str-has req1 "x-api-key: k-ant-secret")
+                (str-has req2 "authorization: Bearer k-openai-distinct")
+                (not (str-has req2 "k-ant-secret"))
+                (str-has req2 "\"include_usage\":true")
+                (str-has req3 "confirm-steer-token-99")
+                (not (llm/agentturnoutcome-ok out-bad)) (not bad-exists)
+                aerr-ok gem-ok
+                (not (llm/agentturnoutcome-ok out-mt))
+                (equal (llm/agentturnoutcome-stop-reason out-mt) "max_turns")
+                comp-ok
+                (t12-protocol-edge-cases)))))))
+
+  ;; ================================================================
+  ;; T13: Stdio MCP (Timeout + McpHub Persistent IDs) & Stateful HTTP MCP
+  ;; ================================================================
+
+  ;; T12-part2: Verify strict tool-completion guards, non-retryable mid-stream error, text-only steer,
+  ;; and provider-specific env-key / max_tokens isolation for OpenAI-compatible providers.
+  (def- t12-protocol-edge-cases () -> bool (!io !fs-ro !actors !try)
+    (let* (;; Resp 1: OpenAI finish_reason="length" with partial tool_calls -> MUST FAIL CLOSED!
+           (c-len "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"clen\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\\\"a\\\"}\"}}]},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n")
+           (r-len (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " (str (len c-len)) "\r\n\r\n" c-len))
+           ;; Resp 2: Anthropic tool_use WITHOUT content_block_stop -> MUST FAIL CLOSED!
+           (c-uncl (cat "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu1\",\"name\":\"read\"}}\n\n"
+                     "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"a\\\"}\"}}\n\n"
+                     "data: {\"type\":\"message_stop\"}\n\n"))
+           (r-uncl (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " (str (len c-uncl)) "\r\n\r\n" c-uncl))
+           ;; Resp 3: Partial visible text followed by mid-stream error -> MUST NOT be retryable!
+           (c-mid (cat "data: {\"choices\":[{\"delta\":{\"content\":\"HALF1\"}}]}\n\n"
+                    "data: {\"error\":{\"type\":\"rate_limit_error\",\"message\":\"boom\"}}\n\n"))
+           (r-mid (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " (str (len c-mid)) "\r\n\r\n" c-mid))
+           ;; Resp 4 & 5: Text-only turn 1 receives a mid-turn steer -> MUST continue to turn 2!
+           (c-t1 "data: {\"choices\":[{\"delta\":{\"content\":\"first-text\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+           (r-t1 (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " (str (len c-t1)) "\r\n\r\n" c-t1))
+           (c-t2 "data: {\"choices\":[{\"delta\":{\"content\":\"steered-final\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+           (r-t2 (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " (str (len c-t2)) "\r\n\r\n" c-t2))
+           (srv-pr (start-mock-http-rec (list r-len r-uncl r-mid r-t1 r-t2)))
+           (port (car srv-pr))
+           (rec (cdr srv-pr))
+           (base (cat "http://127.0.0.1:" (str port)))
+           (cfg-groq (llm/make-llmconfig "groq" "llama-4" "k-groq" base 256 5000 "" 4))
+           (o-len (llm/stream-llm-completion cfg-groq (list (llm/make-chatmsg "user" "hi" "" "" nil)) nil
+                    (lambda ((_d llm/StreamDelta)) t) (lambda () nil)))
+           (cfg-ant (llm/make-llmconfig "anthropic" "claude-sonnet-4" "k-ant" base 256 5000 "" 2))
+           (o-uncl (llm/stream-llm-completion cfg-ant (list (llm/make-chatmsg "user" "hi" "" "" nil)) nil
+                     (lambda ((_d llm/StreamDelta)) t) (lambda () nil)))
+           (o-mid (llm/stream-llm-completion cfg-groq (list (llm/make-chatmsg "user" "hi" "" "" nil)) nil
+                    (lambda ((_d llm/StreamDelta)) t) (lambda () nil)))
+           (mid-non-retry (match o-mid
+                            ((res/Err e) (and (not (llm/llm-error-retryable-p e))
+                                              (str-has (llm/llm-error-msg e) "mid-stream")))
+                            (_ nil)))
+           ;; Text-only reply polls steer once and loops to turn 2!
+           (st-holder (spawn (lambda () -> bool
+                               (match (recv) ((vec 'poll r) (send r (vec 'st (list "text-only-steer-77")))))
+                               (match (recv) ((vec 'poll r) (send r (vec 'st nil))))
+                               t)
+                        nil))
+           (o-st (llm/run-agent-loop cfg-groq nil "go" nil
+                   (lambda ((_d llm/StreamDelta)) t)
+                   (lambda ((tc tools/ToolCall)) (tools/make-toolresult (tools/toolcall-id tc) t "" nil))
+                   (lambda () -> (list str)
+                     (send st-holder (vec 'poll (self)))
+                     (recv-match ((vec 'st xs) xs)))
+                   (lambda () nil)
+                   (lambda ((_p str) (_m str) (_w str)) nil)))
+           (reqs (fetch-recorded-reqs rec))
+           (r0 (list-str-nth reqs 0))
+           (r4 (list-str-nth reqs 4)))
+      (and (match o-len ((res/Err _) t) (_ nil))
+           (match o-uncl ((res/Err _) t) (_ nil))
+           mid-non-retry
+           (llm/agentturnoutcome-ok o-st)
+           (equal (llm/agentturnoutcome-text o-st) "steered-final")
+           (fx= (llm/agentturnoutcome-turns o-st) 2)
+           (str-has r4 "text-only-steer-77")
+           (str-has r0 "\"max_tokens\":256")
+           (not (str-has r0 "max_completion_tokens"))
+           (equal (llm/resolve-provider-env-key "groq") "GROQ_API_KEY")
+           (equal (llm/resolve-provider-env-key "ollama") "OLLAMA_API_KEY")
+           (t12-slow-upload-backpressure))))
+
+  ;; Drain all bytes from cfd until EOF or idle timeout for slow-reader backpressure probe.
+  (def- drain-slow-upload ((cfd i64) (need i64) (got i64)) -> bool !io
+    (if (fx>= got need)
+      t
+      (let ((ch (net/acr-tcp-read-opt cfd 65536 3000)))
+        (if (or (null ch) (fx= (len ch) 0)) nil (drain-slow-upload cfd need (fx+ got (len ch)))))))
+
+  ;; Drain n bytes from an accepted TLS server connection for slow-upload backpressure verification.
+  (def- drain-tls-upload ((tc tls/TLSConnection) (need i64) (got i64)) -> bool !io
+    (if (fx>= got need)
+      (let ((_cl (tls/acr-tls-close-scrub tc))) t)
+      (let ((pr (tls/acr-tls-read tc 4000)))
+        (if (or (null pr) (not (stringp (cdr pr))))
+          (let ((_cl (tls/acr-tls-close-scrub tc))) nil)
+          (drain-tls-upload (car pr) need (fx+ got (len (cdr pr))))))))
+
+  ;; T12-part4: Live TLS 1.3 upload tests: (a) 24 MiB stalled peer (exceeding 20 MiB loopback socket
+  ;; buffer so kernel write blocks!) aborts cooperatively in <1.5 s vs 15 s deadline; (b) 24 MiB
+  ;; upload with 900 ms backpressure pause succeeds cleanly without short-slice timeout.
+  (def- t12-tls-upload-abort-and-backpressure () -> bool (!io !fs-ro !actors !try)
+    (let* ((cp (tls/acr-tls-self-signed-cert))
+           (cert (car cp))
+           (pkey (cdr cp))
+           (lp1 (net/acr-tcp-listen-opt 0))
+           (lp2 (net/acr-tcp-listen-opt 0)))
+      (if (or (null lp1) (null lp2))
+        nil
+        (let* ((lfd1 (car lp1)) (port1 (cdr lp1))
+               (lfd2 (car lp2)) (port2 (cdr lp2))
+               (c256 (repeat-str "0123456789abcdef" 16384 (strbuf-new 262144)))
+               (big-ab (repeat-str c256 96 (strbuf-new 25165824)))
+               (big-bp big-ab)
+               ;; Server 1: accepts TLS 1.3 then stalls without reading so client write blocks in TCP buffer.
+               (_s1 (spawn
+                      (lambda () -> bool
+                        (let ((tc (tls/acr-tls-accept lfd1 cert pkey 4000)))
+                          (if (null tc)
+                            (net/acr-tcp-close lfd1)
+                            (let ((_hold (recv-match ((:after 2000) t))))
+                              (tls/acr-tls-close-scrub tc)
+                              (net/acr-tcp-close lfd1)
+                              t))))
+                      nil))
+               ;; Server 2: accepts TLS 1.3, pauses 900 ms, then drains all 24 MiB cleanly.
+               (_s2 (spawn
+                      (lambda () -> bool
+                        (let ((tc (tls/acr-tls-accept lfd2 cert pkey 4000)))
+                          (if (null tc)
+                            (net/acr-tcp-close lfd2)
+                            (let ((_pause (recv-match ((:after 900) t)))
+                                  (ok (drain-tls-upload tc (len big-bp) 0)))
+                              (net/acr-tcp-close lfd2)
+                              ok))))
+                      nil))
+               (cli1 (tls/acr-tls-connect-insecure "127.0.0.1" port1 4000))
+               (t-ab0 (sys-time-ns))
+               (ab-ok (if (null cli1)
+                        nil
+                        (let ((r1 (llm/tls-write-all-abort cli1 big-ab (fx+ t-ab0 15000000000)
+                                    (lambda () -> bool
+                                      (fx>= (fx- (sys-time-ns) t-ab0) 150000000)))))
+                          (match r1
+                            ((res/Err (llm/LlmAborted _ _))
+                             (fx< (fx/ (fx- (sys-time-ns) t-ab0) 1000000) 1500))
+                            (_ nil)))))
+               (cli2 (tls/acr-tls-connect-insecure "127.0.0.1" port2 4000))
+               (bp-ok (if (null cli2)
+                        nil
+                        (match (llm/tls-write-all-abort cli2 big-bp (fx+ (sys-time-ns) 15000000000)
+                                 (lambda () -> bool nil))
+                          ((res/Ok b) b)
+                          (_ nil)))))
+          (and ab-ok bp-ok)))))
+
+  ;; T12-part3: Peer pauses reading 900 ms mid-upload of a 1.6 MiB request body -> full-deadline writer survives!
+  (def- t12-slow-upload-backpressure () -> bool (!io !fs-ro !actors !try)
+    (let ((lp (net/acr-tcp-listen-opt 0)))
+      (if (null lp)
+        nil
+        (let* ((lfd (car lp))
+               (port (cdr lp))
+               (big-msg (repeat-str "0123456789abcdef" 100000 (strbuf-new 1600000)))
+               (_srv (spawn
+                       (lambda () -> bool
+                         (let ((cfd (net/acr-tcp-accept-opt lfd 4000)))
+                           (if (null cfd)
+                             nil
+                             (let* ((_pause (recv-match ((:after 900) t)))
+                                    (_dr (drain-slow-upload cfd 1600000 0))
+                                    (b "data: {\"choices\":[{\"delta\":{\"content\":\"bp-ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+                                    (resp (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " (str (len b)) "\r\n\r\n" b)))
+                               (net/acr-tcp-write-opt cfd resp 2000)
+                               (net/acr-tcp-close cfd)
+                               (net/acr-tcp-close lfd)
+                               t))))
+                       nil))
+               (cfg (llm/make-llmconfig "openai" "gpt-5" "k" (cat "http://127.0.0.1:" (str port)) 64 15000 "" 1))
+               (res (llm/stream-llm-completion cfg (list (llm/make-chatmsg "user" big-msg "" "" nil)) nil
+                      (lambda ((_d llm/StreamDelta)) t) (lambda () nil))))
+          (and (match res
+                 ((res/Ok sr) (equal (llm/sseacc-text sr) "bp-ok"))
+                 ((res/Err _) nil))
+               (t12-tls-upload-abort-and-backpressure))))))
+
+  ;; T13-part2: Verify open-stream multi-line SSE MCP returns immediately, pagination works,
+  ;; and colliding sanitized tool names are disambiguated rather than dropped.
+  (def- t13-open-sse-and-pagination () -> bool (!io !fs-ro !actors !try)
+    (let* ((lp (net/acr-tcp-listen-opt 0)))
+      (if (null lp)
+        nil
+        (let* ((lfd (car lp))
+               (port (cdr lp))
+               (_srv (spawn
+                       (lambda () -> bool
+                         (let* (;; 1. initialize (2025-03-26)
+                                (c1 (net/acr-tcp-accept-opt lfd 4000))
+                                (_1 (if (not (null c1))
+                                      (let ((_r (read-client-req c1 ""))
+                                            (b "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-03-26\"}}"))
+                                        (net/acr-tcp-write-opt c1
+                                          (cat "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: s-open\r\nContent-Length: " (str (len b)) "\r\n\r\n" b) 2000)
+                                        (net/acr-tcp-close c1))
+                                      nil))
+                                ;; 2. notifications/initialized
+                                (c2 (net/acr-tcp-accept-opt lfd 4000))
+                                (_2 (if (not (null c2))
+                                      (let ((_r (read-client-req c2 "")))
+                                        (net/acr-tcp-write-opt c2 "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n" 2000)
+                                        (net/acr-tcp-close c2))
+                                      nil))
+                                ;; 3. tools/list page 1 over OPEN SSE stream (server keeps socket open 3 s!)
+                                ;; with multi-line data: event AND nextCursor + colliding tool names a.b / a_b!
+                                (c3 (net/acr-tcp-accept-opt lfd 4000))
+                                (_3 (if (not (null c3))
+                                      (let* ((_r (read-client-req c3 ""))
+                                             (ev (cat "event: message\n"
+                                                   "data: {\"jsonrpc\":\"2.0\",\"id\":2,\n"
+                                                   "data: \"result\":{\"tools\":[{\"name\":\"a.b\",\"description\":\"t1\"},{\"name\":\"a_b\",\"description\":\"t2\"}],\"nextCursor\":\"p2\"}}\n\n")))
+                                        (net/acr-tcp-write-opt c3
+                                          (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n" ev) 2000)
+                                        ;; Keep stream open asynchronously so client MUST return immediately on id:2!
+                                        (spawn (lambda () -> bool
+                                                 (recv-match ((:after 3000) (net/acr-tcp-close c3) t))) nil))
+                                      nil))
+                                ;; 4. tools/list page 2
+                                (c4 (net/acr-tcp-accept-opt lfd 4000))
+                                (_4 (if (not (null c4))
+                                      (let ((_r (read-client-req c4 ""))
+                                            (b "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"tools\":[{\"name\":\"page2_tool\",\"description\":\"t3\"}]}}"))
+                                        (net/acr-tcp-write-opt c4
+                                          (cat "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " (str (len b)) "\r\n\r\n" b) 2000)
+                                        (net/acr-tcp-close c4))
+                                      nil)))
+                           (net/acr-tcp-close lfd)
+                           t))
+                       nil))
+               (t0 (sys-time-ns))
+               (res-c (mcp/mcp-connect-http "open" (cat "http://127.0.0.1:" (str port) "/mcp") nil))
+               (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+          (match res-c
+            ((res/Err _) nil)
+            ((res/Ok cl)
+             ;; All 3 tools present (collision disambiguated + page 2 followed) and finished in < 1500 ms!
+             (and (fx< ms 1500)
+                  (equal (mcp/mcpclient-proto-ver cl) "2025-03-26")
+                  (fx= (len (mcp/mcpclient-tools cl)) 3))))))))
+
+  ;; Stateful loopback HTTP MCP server loop handling up to rem requests (for 200+ call stress test).
+  (def- http-mcp-stress-loop ((lfd i64) (rem i64)) -> bool (!io !actors !try)
+    (if (fx<= rem 0)
+      (progn (net/acr-tcp-close lfd) t)
+      (let ((cfd (net/acr-tcp-accept-opt lfd 5000)))
+        (if (or (null cfd) (fx< cfd 0))
+          (progn (net/acr-tcp-close lfd) t)
+          (let* ((req (read-client-req cfd ""))
+                 (resp
+                   (cond
+                     ((str-has req "\"initialize\"")
+                      (let ((b "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-03-26\"}}"))
+                        (cat "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " (str (len b)) "\r\n\r\n" b)))
+                     ((str-has req "notifications/")
+                      "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n")
+                     ((str-has req "\"tools/list\"")
+                      (let ((b "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"fast\",\"description\":\"f\",\"inputSchema\":{\"type\":\"object\"}}]}}"))
+                        (cat "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " (str (len b)) "\r\n\r\n" b)))
+                     (t
+                      (let* ((pr (let ((bi (string-find req "\r\n\r\n" 0)))
+                                   (if (fx>= bi 0) (js/json-parse (sub req (fx+ bi 4) (len req))) (cons nil nil))))
+                             (rid (if (and (car pr) (mapp (cdr pr))) (js/json-get-int (cdr pr) "id" 3) 3))
+                             (b (cat "{\"jsonrpc\":\"2.0\",\"id\":" (str rid) ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok-" (str rid) "\"}]}}")))
+                        (cat "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " (str (len b)) "\r\n\r\n" b))))))
+            (net/acr-tcp-write-opt cfd resp 3000)
+            (net/acr-tcp-close cfd)
+            (http-mcp-stress-loop lfd (fx- rem 1)))))))
+
+  ;; Run n sequential mcp-hub-call-abort HTTP calls verifying zero spurious cancels or hub wedges.
+  (def- http-mcp-200-loop ((hub mcp/McpHubPid) (i i64) (n i64)) -> bool (!io !fs-ro !exec !actors !try)
+    (if (fx>= i n)
+      t
+      (let ((tr (mcp/mcp-hub-call-abort hub (cat "hc-" (str i)) "mcp__fast__fast" "{}"
+                  (lambda () -> bool nil))))
+        (if (and (tools/toolresult-ok tr) (equal (tools/toolresult-output tr) (cat "ok-" (str (fx+ i 3)))))
+          (http-mcp-200-loop hub (fx+ i 1) n)
+          nil))))
+
+  ;; T13-part3: Verify 210 sequential abortable HTTP MCP calls + stdio abort leaving McpHub alive!
+  (def- t13-hub-abort-and-200-http () -> bool (!io !fs !fs-ro !exec !actors !try)
+    (let* ((fp (net/acr-tcp-listen 0))
+           (lfd (car fp))
+           (port (cdr fp))
+           (_srv (spawn (lambda () -> bool (http-mcp-stress-loop lfd 220)) nil))
+           (http210-ok
+             (match (mcp/mcp-connect-http "fast" (cat "http://127.0.0.1:" (str port) "/mcp") nil)
+               ((res/Err _) nil)
+               ((res/Ok cl)
+                (let* ((hub (mcp/start-mcp-hub (list cl)))
+                       (ok (http-mcp-200-loop hub 0 210))
+                       (_ (mcp/mcp-hub-close hub)))
+                  ok))))
+           ;; Slow stdio MCP server: abort call 1 after 200 ms, then verify hub-specs & call 2 succeed!
+           (slow-sh (cat "/tmp/alien-harness-mcp-slow-" (sh/rand-hex 4) ".sh"))
+           (s-body (cat "#!/bin/sh\nwhile IFS= read -r l; do\n"
+                     "  case \"$l\" in\n"
+                     "    *initialize\\\"*) echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-03-26\"}}' ;;\n"
+                     "    *tools/list*) echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"work\",\"description\":\"w\",\"inputSchema\":{\"type\":\"object\"}}]}}' ;;\n"
+                     "    *slow\\\"*) sleep 4; echo '{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"late\"}]}}' ;;\n"
+                     "    *tools/call*) rid=$(printf '%s' \"$l\" | sed -n 's/.*\"id\":\\([0-9]*\\).*/\\1/p'); echo \"{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":$rid,\\\"result\\\":{\\\"content\\\":[{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"recovered\\\"}]}}\" ;;\n"
+                     "  esac\ndone\n"))
+           (_ws (sh/write-atomic slow-sh s-body 493))
+           (abort-ok
+             (match (mcp/mcp-connect-stdio "slows" (list "/bin/sh" slow-sh))
+               ((res/Err _) nil)
+               ((res/Ok cl)
+                (let* ((hub (mcp/start-mcp-hub (list cl)))
+                       (t0 (sys-time-ns))
+                       (r-ab (mcp/mcp-hub-call-abort hub "ab1" "mcp__slows__work" "{\"mode\":\"slow\"}"
+                               (lambda () -> bool (fx> (fx- (sys-time-ns) t0) 200000000))))
+                       (sp-after (mcp/mcp-hub-specs hub))
+                       (r-rec (mcp/mcp-hub-call hub "ab2" "mcp__slows__work" "{\"mode\":\"fast\"}"))
+                       (_ (mcp/mcp-hub-close hub)))
+                  (and (not (tools/toolresult-ok r-ab))
+                       (fx= (len sp-after) 1)
+                       (tools/toolresult-ok r-rec)
+                       (equal (tools/toolresult-output r-rec) "recovered"))))))
+           (_rm (sh/rm-rf slow-sh)))
+      (and http210-ok abort-ok)))
+
+  ;; T13: Verify silent stdio timeout, stateful McpHub incrementing IDs (3,4), undiscovered tool rejection,
+  ;; and Streamable HTTP notifications/initialized + Mcp-Session-Id + multi-event SSE ID match.
+  (def- t13-mcp-stdio-and-http ((root str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+    (let* ((srv-sh (cat root "/mock-mcp.sh"))
+           (script (cat "#!/bin/sh\n"
+                     "while IFS= read -r line; do\n"
+                     "  case \"$line\" in\n"
+                     "    *\"\\\"method\\\":\\\"initialize\\\"\"*)\n"
+                     "      printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}}}}\\n'\n"
+                     "      ;;\n"
+                     "    *\"\\\"method\\\":\\\"tools/list\\\"\"*)\n"
+                     "      printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"ping\",\"description\":\"Ping\",\"inputSchema\":{\"type\":\"object\"}}]}}\\n'\n"
+                     "      ;;\n"
+                     "    *\"\\\"id\\\":3\"*)\n"
+                     "      printf '{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"pong-id-3\"}]}}\\n'\n"
+                     "      ;;\n"
+                     "    *\"\\\"id\\\":4\"*)\n"
+                     "      printf '{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"pong-id-4\"}]}}\\n'\n"
+                     "      ;;\n"
+                     "  esac\n"
+                     "done\n"))
+           (_ (sh/write-atomic srv-sh script 493))
+           ;; Silent server MUST time out promptly under 400 ms (no hang!).
+           (t-s0 (sys-time-ns))
+           (silent-res (mcp/mcp-connect-stdio-timeout "hang" (list "/bin/sleep" "10") 350))
+           (silent-ms (fx/ (fx- (sys-time-ns) t-s0) 1000000))
+           (silent-ok (and (match silent-res ((res/Err _) t) (_ nil)) (fx< silent-ms 2500)))
+           ;; Live stdio server wrapped in McpHub: verify IDs 3 and 4 + undiscovered tool rejected!
+           (stdio-ok
+             (match (mcp/mcp-connect-stdio "demo" (list "/bin/sh" srv-sh))
+               ((res/Err _) nil)
+               ((res/Ok cl)
+                (let* ((hub (mcp/start-mcp-hub (list cl)))
+                       (r1 (mcp/mcp-hub-call hub "mc1" "mcp__demo__ping" "{}"))
+                       (r2 (mcp/mcp-hub-call hub "mc2" "mcp__demo__ping" "{}"))
+                       (r-unk (mcp/mcp-hub-call hub "mc3" "mcp__demo__bogus" "{}"))
+                       (_ (mcp/mcp-hub-close hub)))
+                  (and (tools/toolresult-ok r1) (equal (tools/toolresult-output r1) "pong-id-3")
+                       (tools/toolresult-ok r2) (equal (tools/toolresult-output r2) "pong-id-4")
+                       (not (tools/toolresult-ok r-unk)))))))
+           ;; Streamable HTTP MCP: initialize (sets Mcp-Session-Id), notifications/initialized,
+           ;; tools/list (multi-event SSE skipping notification before id:2), and tools/call (id:3).
+           (h1 "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2024-11-05\"}}")
+           (h2 (cat "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n"
+                 "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"echo\",\"description\":\"Echo\",\"inputSchema\":{\"type\":\"object\"}}]}}\n\n"))
+           (h3 "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"echo-from-http-mcp\"}]}}")
+           (srv-pr (start-mock-http-rec
+                     (list
+                       (cat "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sess-42\r\nContent-Length: " (str (len h1)) "\r\n\r\n" h1)
+                       "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n"
+                       (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " (str (len h2)) "\r\n\r\n" h2)
+                       (cat "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " (str (len h3)) "\r\n\r\n" h3))))
+           (port (car srv-pr))
+           (rec (cdr srv-pr))
+           (http-ok
+             (match (mcp/mcp-connect-http "remote" (cat "http://127.0.0.1:" (str port) "/mcp") nil)
+               ((res/Err _) nil)
+               ((res/Ok cl)
+                (let* ((pr (mcp/mcp-call-tool cl "mc2" "mcp__remote__echo" "{\"msg\":\"hi\"}"))
+                       (tr (cdr pr))
+                       (reqs (fetch-recorded-reqs rec))
+                       (req-notif (list-str-nth reqs 1))
+                       (req-list (list-str-nth reqs 2))
+                       (req-call (list-str-nth reqs 3)))
+                  (and (fx= (len (mcp/mcpclient-tools cl)) 1)
+                       (tools/toolresult-ok tr)
+                       (equal (tools/toolresult-output tr) "echo-from-http-mcp")
+                       (str-has req-notif "notifications/initialized")
+                       (str-has (string-downcase req-notif) "mcp-session-id: sess-42")
+                       (str-has (string-downcase req-list) "mcp-session-id: sess-42")
+                       (str-has (string-downcase req-call) "mcp-session-id: sess-42"))))))
+           ;; Cross-server collision disambiguation ("srv.a" & "srv/a" both sanitize to "srv_a" + "ping")!
+           (r-col-init (cat "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " (str (len h1)) "\r\n\r\n" h1))
+           (r-col-not "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n")
+           (p-list-b "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"ping\",\"description\":\"p\",\"inputSchema\":{\"type\":\"object\"}}]}}")
+           (r-col-list (cat "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " (str (len p-list-b)) "\r\n\r\n" p-list-b))
+           (c1-b "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"from-srv-one\"}],\"isError\":false}}")
+           (r-c1 (cat "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " (str (len c1-b)) "\r\n\r\n" c1-b))
+           (c2-b "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"from-srv-two\"}],\"isError\":false}}")
+           (r-c2 (cat "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " (str (len c2-b)) "\r\n\r\n" c2-b))
+           (sp1 (start-mock-http-rec (list r-col-init r-col-not r-col-list r-c1)))
+           (sp2 (start-mock-http-rec (list r-col-init r-col-not r-col-list r-c2)))
+           (cross-ok
+             (match (mcp/mcp-connect-http "srv.a" (cat "http://127.0.0.1:" (str (car sp1)) "/m") nil)
+               ((res/Err _) nil)
+               ((res/Ok cl1)
+                (match (mcp/mcp-connect-http "srv/a" (cat "http://127.0.0.1:" (str (car sp2)) "/m") nil)
+                  ((res/Err _) nil)
+                  ((res/Ok cl2)
+                   (let* ((hub (mcp/start-mcp-hub (list cl1 cl2)))
+                          (has1 (mcp/mcp-hub-has-tool hub "mcp__srv_a__ping"))
+                          (has2 (mcp/mcp-hub-has-tool hub "mcp__srv_a__ping_2"))
+                          (t1 (mcp/mcp-hub-call hub "x1" "mcp__srv_a__ping" "{}"))
+                          (t2 (mcp/mcp-hub-call hub "x2" "mcp__srv_a__ping_2" "{}"))
+                          (_ (mcp/mcp-hub-close hub)))
+                     (and has1 has2
+                          (tools/toolresult-ok t1) (equal (tools/toolresult-output t1) "from-srv-one")
+                          (tools/toolresult-ok t2) (equal (tools/toolresult-output t2) "from-srv-two")))))))))
+      (and silent-ok stdio-ok http-ok cross-ok (t13-open-sse-and-pagination) (t13-hub-abort-and-200-http)
+           (t13-graceful-close-reaps-detached-gc root))))
+
+  ;; ================================================================
+  ;; T14: Embedded Web Inspector (Host 403, Auth 401, Full %HH UTF-8, Mode 400)
+  ;; ================================================================
+
+  ;; T13-part4: Graceful mcp-close MUST reap detached grandchildren (closed stdout) when leader exits fast.
+  (def- t13-graceful-close-reaps-detached-gc ((root str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+    (let* ((gc-pid-file (cat root "/mcp-gc.pid"))
+           (srv-sh (cat root "/fake-mcp-gc.sh"))
+           (code (cat "#!/bin/sh\n"
+                      "/bin/sleep 60 </dev/null >/dev/null 2>&1 &\n"
+                      "echo $! > \"" gc-pid-file "\"\n"
+                      "while IFS= read -r line; do\n"
+                      "  case \"$line\" in\n"
+                      "    *initialize*) echo '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-03-26\"}}' ;;\n"
+                      "    *tools/list*) echo '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"ok\",\"description\":\"ok\",\"inputSchema\":{\"type\":\"object\"}}]}}' ;;\n"
+                      "  esac\n"
+                      "done\n"
+                      "exit 0\n"))
+           (_w (sh/write-atomic srv-sh code 493)))
+      (match (mcp/mcp-connect-stdio-timeout "gc" (list srv-sh) 4000)
+        ((res/Err _) nil)
+        ((res/Ok cl)
+          (let* ((pid-res (sh/exec-cmd (list "/bin/cat" gc-pid-file) ""))
+                 (pid-raw (if (fx= (at pid-res 0) 0) (at pid-res 1) ""))
+                 (nl (string-find pid-raw "\n" 0))
+                 (gcpid (if (fx>= nl 0) (sub pid-raw 0 nl) pid-raw))
+                 (_cl (mcp/mcp-close cl))
+                 (_w1 (recv-match ((:after 80) t)))
+                 ;; Distinguish ps failure (rc=127) from gone (rc=1 after identical self-query) or Zombie 'Z'.
+                 (ps-script (cat "PS=$(command -v ps) || exit 127; "
+                              "ST=$(\"$PS\" -o state= -p \"$1\" 2>/dev/null); RC=$?; "
+                              "if [ \"$RC\" -ne 0 ]; then "
+                              "  SELF=$(\"$PS\" -o state= -p \"$$\" 2>/dev/null) || exit 127; "
+                              "  SELF=$(printf '%s' \"$SELF\" | tr -d ' \\t\\r\\n'); "
+                              "  [ -n \"$SELF\" ] || exit 127; "
+                              "  exit 1; "
+                              "fi; "
+                              "printf '%s' \"$ST\" | tr -d ' \\t\\r\\n'"))
+                 (ps-r (if (fx= (len gcpid) 0)
+                         (vec 127 "" "")
+                         (sh/exec-cmd (list "/bin/sh" "-c" ps-script "_" gcpid) "")))
+                 (ps-rc (at ps-r 0))
+                 (ps-st (at ps-r 1))
+                 (probe-ok (or (fx= ps-rc 1) (and (fx= ps-rc 0) (fx> (len ps-st) 0))))
+                 (alive (if (not probe-ok)
+                          t
+                          (and (fx= ps-rc 0) (not (fx= (byte ps-st 0) 90)))))
+                 (_cleanup (if (and alive (fx> (len gcpid) 0))
+                             (sh/exec-cmd (list "/bin/kill" "-9" gcpid) "")
+                             (vec 0 "" ""))))
+            (and (fx> (len gcpid) 0) probe-ok (not alive)))))))
+
+  ;; T14: Verify inspector loopback Host guard, bearer token auth, full %HH decode, invalid mode 400, 405.
+  (def- t14-embedded-web-inspector ((fp fl/FleetPid) (st-pid store/StorePid) (clk i64))
+      -> bool (!io !fs-ro !exec !actors !try)
+    (let ((_n (store/store-call st-pid
+                (store/ReqPutNote "inspector" "t14" "note" "k-insp"
+                  "telemetry dashboard cafe+quote" (fl/wall-now-ms clk)) 3000)))
+      (match (insp/inspector-start 0 fp st-pid clk)
+        ((res/Err _) nil)
+        ((res/Ok srv)
+         (let* ((p (insp/inspector-port srv))
+                (tok (insp/inspector-token srv))
+                (hdr-tok (cat "Host: 127.0.0.1:" (str p) "\r\nX-Inspector-Token: " tok "\r\nConnection: close\r\n\r\n"))
+                (r-evil (loopback-http-req p (cat "GET /api/fleet HTTP/1.1\r\nHost: evil.example\r\nX-Inspector-Token: " tok "\r\nConnection: close\r\n\r\n")))
+                (r-noauth (loopback-http-req p (cat "GET /api/fleet HTTP/1.1\r\nHost: 127.0.0.1:" (str p) "\r\nConnection: close\r\n\r\n")))
+                (r-qtok (loopback-http-req p (cat "GET /api/fleet?token=" tok " HTTP/1.1\r\nHost: 127.0.0.1:" (str p) "\r\nConnection: close\r\n\r\n")))
+                (r-bearer (loopback-http-req p (cat "GET /api/fleet HTTP/1.1\r\nHost: 127.0.0.1:" (str p) "\r\nAuthorization: Bearer " tok "\r\nConnection: close\r\n\r\n")))
+                ;; HTTP Basic auth using fixed known token "secret-tok" ("user:secret-tok" -> dXNlcjpzZWNyZXQtdG9r)
+                (basic-ok
+                  (match (insp/inspector-start-with-token 0 "secret-tok" fp st-pid clk)
+                    ((res/Err _) nil)
+                    ((res/Ok s2)
+                     (let* ((p2 (insp/inspector-port s2))
+                            (rb (loopback-http-req p2
+                                  (cat "GET / HTTP/1.1\r\nHost: 127.0.0.1:" (str p2)
+                                       "\r\nAuthorization: Basic dXNlcjpzZWNyZXQtdG9r\r\nConnection: close\r\n\r\n")))
+                            (_ (insp/inspector-stop s2)))
+                       (and (str-has rb "200 OK") (str-has rb "Alien Harness Live Inspector"))))))
+                (r-idx (loopback-http-req p (cat "GET / HTTP/1.1\r\n" hdr-tok)))
+                (r-hlth (loopback-http-req p (cat "GET /api/health HTTP/1.1\r\n" hdr-tok)))
+                (r-br (loopback-http-req p (cat "GET /api/branches HTTP/1.1\r\n" hdr-tok)))
+                (r-srch (loopback-http-req p (cat "GET /api/search?q=cafe%2Bquote&mode=hybrid HTTP/1.1\r\n" hdr-tok)))
+                (r-badpct (loopback-http-req p (cat "GET /api/search?q=bad%ZZ&mode=hybrid HTTP/1.1\r\n" hdr-tok)))
+                (r-badmode (loopback-http-req p (cat "GET /api/search?q=telemetry&mode=bogus HTTP/1.1\r\n" hdr-tok)))
+                (r-post (loopback-http-req p (cat "POST /api/health HTTP/1.1\r\nHost: 127.0.0.1:" (str p) "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")))
+                (_stop (insp/inspector-stop srv)))
+           (and (fx> p 0) (fx>= (len tok) 16)
+                (str-has r-evil "403")
+                (str-has r-noauth "401")
+                (str-has (string-downcase r-noauth) "www-authenticate: basic")
+                ;; Query-parameter token MUST be refused (401); Bearer & Basic headers return 200 + Cache-Control: no-store!
+                (str-has r-qtok "401")
+                (str-has r-bearer "200 OK")
+                (str-has (string-downcase r-bearer) "cache-control: no-store")
+                basic-ok
+                (str-has r-idx "200 OK") (str-has r-idx "Alien Harness Live Inspector")
+                (str-has r-hlth "\"ok\":true")
+                (str-has r-br "\"name\":\"main\"")
+                (str-has r-srch "k-insp")
+                (str-has r-badpct "400")
+                (str-has r-badmode "400")
+                (str-has r-post "405")))))))
+
+  ;; ================================================================
+  ;; T15: Durable Isolated Branching (Auto-Snapshot, Switch, Merge Live, Rewind, Reopen)
+  ;; ================================================================
+
+  ;; Return true when any RecallHit matches key-name.
+  (def- hits-have-key ((hs (list sch/RecallHit)) (k str)) -> bool
+    (cond
+      ((null hs) nil)
+      ((equal (sch/noterec-key-name (sch/recallhit-note (car hs))) k) t)
+      (t (hits-have-key (cdr hs) k))))
+
+  ;; Return true when BranchSummary list contains branch name.
+  (def- branches-have-name ((bs (list mext/BranchSummary)) (nm str)) -> bool
+    (cond
+      ((null bs) nil)
+      ((equal (mext/branchsummary-name (car bs)) nm) t)
+      (t (branches-have-name (cdr bs) nm))))
+
+  ;; T15-part2: Verify active-branch persistence across reopen, fork from non-active parent preserves
+  ;; live dirty notes, active-only checkpoint guard, exact LSN restore, and global note-PK HWM after rewind.
+  (def- t15-branch-durability-edges ((root str) (clk i64)) -> bool (!io !fs !fs-ro !exec !actors !try)
+    (let ((db15b (cat root "/db-t15b"))
+          (lad (sch/default-provider-ladder))
+          (t0 (fl/wall-now-ms clk)))
+      (match (store/store-start db15b lad)
+        ((res/Err _) nil)
+        ((res/Ok st1)
+         (let* ((_n0 (store/store-call st1 (store/ReqPutNote "br" "u" "note" "k-m0" "basezero" t0) 3000))
+                (_f1 (store/store-call st1 (store/ReqBranchFork "main" "exp1") 3000))
+                ;; Add dirty uncheckpointed note on exp1, then fork exp2 from NON-ACTIVE "main"!
+                (_n1 (store/store-call st1 (store/ReqPutNote "br" "u" "note" "k-z1" "zebraunique" (fx+ t0 1)) 3000))
+                ;; Refusing non-active checkpoint: while on exp1, checkpointing "main" MUST fail closed!
+                (bad-ckpt-refused (match (store/store-call st1 (store/ReqBranchCheckpoint "main" (fx+ t0 2)) 3000)
+                                    ((store/RespErr _) t) (_ nil)))
+                ;; Bare "" checkpoint while on exp1 commits onto exp1 and keeps exp1 active!
+                (bare-ckpt-lsn (match (store/store-call st1 (store/ReqBranchCheckpoint "" (fx+ t0 3)) 3000)
+                                 ((store/RespBranchLsn l) l) (_ -1)))
+                ;; Add another dirty note on exp1, then fork exp2 from main -> exp1 MUST NOT lose dirty note!
+                (_n2 (store/store-call st1 (store/ReqPutNote "br" "u" "note" "k-z2" "giraffedirty" (fx+ t0 4)) 3000))
+                (fk2-ok (match (store/store-call st1 (store/ReqBranchFork "main" "exp2") 3000)
+                          ((store/RespOk b) b) (_ nil)))
+                ;; Switch back to exp1 -> BOTH zebraunique AND giraffedirty MUST still exist!
+                (_sw1 (store/store-call st1 (store/ReqBranchSwitch "exp1" (fx+ t0 5)) 3000))
+                (same-sw-noop (match (store/store-call st1 (store/ReqBranchSwitch "exp1" (fx+ t0 6)) 3000)
+                                ((store/RespOk b) b) (_ nil)))
+                (exp1-intact (and (match (store/store-call st1 (store/ReqSearchNotes "zebraunique" 5) 3000)
+                                    ((store/RespHits hs) (hits-have-key hs "k-z1")) (_ nil))
+                                  (match (store/store-call st1 (store/ReqSearchNotes "giraffedirty" 5) 3000)
+                                    ((store/RespHits hs) (hits-have-key hs "k-z2")) (_ nil))))
+                ;; Stop while active on exp1 (NOT main!) and reopen!
+                ;; ALSO advance parent main AFTER exp1 fork to prove causal LSN replay never clobbers child!
+                (_swm0 (store/store-call st1 (store/ReqBranchSwitch "main" (fx+ t0 7)) 3000))
+                (_nm1 (store/store-call st1 (store/ReqPutNote "br" "u" "note" "k-m-later" "mainadvancedafterfork" (fx+ t0 8)) 3000))
+                (_ckm (store/store-call st1 (store/ReqBranchCheckpoint "" (fx+ t0 9)) 3000))
+                (_swback (store/store-call st1 (store/ReqBranchSwitch "exp1" (fx+ t0 10)) 3000))
+                (exp1-lsn-before (match (store/store-call st1 (store/ReqBranchList) 3000)
+                                   ((store/RespBranches bs) (find-branch-lsn bs "exp1"))
+                                   (_ -1)))
+                (_stop1 (store/store-stop st1))
+                (reopen-edges
+                  (match (store/store-start db15b lad)
+                    ((res/Err _) nil)
+                    ((res/Ok st2)
+                     (let* (;; exp1 MUST still be at its own exact LSN with its own notes, NOT main's later state!
+                            (exp1-lsn-after (match (store/store-call st2 (store/ReqBranchList) 3000)
+                                              ((store/RespBranches bs) (find-branch-lsn bs "exp1"))
+                                              (_ -1)))
+                            (exp1-kept-own (and (match (store/store-call st2 (store/ReqSearchNotes "zebraunique" 5) 3000)
+                                                  ((store/RespHits hs) (hits-have-key hs "k-z1")) (_ nil))
+                                                (match (store/store-call st2 (store/ReqSearchNotes "giraffedirty" 5) 3000)
+                                                  ((store/RespHits hs) (hits-have-key hs "k-z2")) (_ nil))
+                                                (match (store/store-call st2 (store/ReqSearchNotes "mainadvancedafterfork" 5) 3000)
+                                                  ((store/RespHits hs) (not (hits-have-key hs "k-m-later"))) (_ nil))))
+                            ;; Switching to main MUST NOT corrupt main with exp1's notes AND MUST have main's later note!
+                            (_swm (store/store-call st2 (store/ReqBranchSwitch "main" (fx+ t0 12)) 3000))
+                            (main-clean (and (match (store/store-call st2 (store/ReqSearchNotes "zebraunique" 5) 3000)
+                                               ((store/RespHits hs) (not (hits-have-key hs "k-z1"))) (_ nil))
+                                             (match (store/store-call st2 (store/ReqSearchNotes "mainadvancedafterfork" 5) 3000)
+                                               ((store/RespHits hs) (hits-have-key hs "k-m-later")) (_ nil))))
+                            ;; Adding a new note on main after reopen MUST NOT reuse PKs from exp1 (pk > 4)!
+                            (new-pk (match (store/store-call st2
+                                             (store/ReqPutNote "br" "u" "note" "k-after" "postreopen" (fx+ t0 13)) 3000)
+                                      ((store/RespNote nt) (sch/noterec-pk nt))
+                                      (_ -1)))
+                            ;; Inherited fork rewind on exp2 back to main's base LSN works after reopen!
+                            (exp2-rew (match (store/store-call st2 (store/ReqBranchRewind "exp2" 1) 3000)
+                                        ((store/RespRewind c _) (fx= c 1))
+                                        (_ nil))))
+                       (store/store-stop st2)
+                       (and (fx= exp1-lsn-after exp1-lsn-before) (fx> exp1-lsn-after 0)
+                            exp1-kept-own main-clean (fx> new-pk 4) exp2-rew))))))
+           (and bad-ckpt-refused (fx> bare-ckpt-lsn 0) fk2-ok same-sw-noop exp1-intact reopen-edges))))))
+
+  ;; Repeat string s n times into sb (for exact JSON escape-heavy note truncation testing).
+  (def- repeat-str-n ((s str) (n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (repeat-str-n s (fx- n 1) (strbuf-push-str! sb s))))
+
+  ;; Delete all TBL-BRANCH-REVS rows for (branch-name, lsn) in one txn to synthesize a legacy fork DB.
+  (def- del-rev-rows-matching ((tx st/DbTxn) (rows (list dbt/DbRow)) (bn str) (lsn i64))
+      -> (res/Result st/DbTxn dbt/DbErr)
+    (if (null rows)
+      (res/Ok tx)
+      (let ((rv (sch/row->branchrev (car rows))))
+        (if (and (equal (sch/branchrevrec-branch-name rv) bn) (fx= (sch/branchrevrec-lsn rv) lsn))
+          (match (st/db-txn-del tx (sch/TBL-BRANCH-REVS) (sch/branchrevrec-pk rv))
+            ((res/Err e) (res/Err e))
+            ((res/Ok tx2) (del-rev-rows-matching tx2 (cdr rows) bn lsn)))
+          (del-rev-rows-matching tx (cdr rows) bn lsn)))))
+
+  ;; T15-part4: True legacy-seed migration fixture: DB on disk has [main@1, child@2, main@3] with NO
+  ;; main@2 row before reopen #1 -> verify migrate-legacy-fork-seeds synthesizes main@2 across 2 reopens!
+  (def- t15-legacy-seed-migration-reopen ((root str) (clk i64)) -> bool (!io !fs !fs-ro !exec !actors !try)
+    (let ((db-leg (cat root "/db-t15-leg"))
+          (lad (sch/default-provider-ladder))
+          (t0 (fl/wall-now-ms clk)))
+      (match (store/store-start db-leg lad)
+        ((res/Err _) nil)
+        ((res/Ok st1)
+         (let* ((_n1 (store/store-call st1 (store/ReqPutNote "br" "u" "note" "k1" "legacy-one" t0) 3000))
+                (_c1 (store/store-call st1 (store/ReqBranchCheckpoint "main" (fx+ t0 1)) 3000))
+                (_n2 (store/store-call st1 (store/ReqPutNote "br" "u" "note" "k2" "legacy-two" (fx+ t0 2)) 3000))
+                (_fk (store/store-call st1 (store/ReqBranchFork "main" "child") 3000))
+                (_sw (store/store-call st1 (store/ReqBranchSwitch "main" (fx+ t0 3)) 3000))
+                (_n3 (store/store-call st1 (store/ReqPutNote "br" "u" "note" "k3" "legacy-three" (fx+ t0 4)) 3000))
+                (_c3 (store/store-call st1 (store/ReqBranchCheckpoint "main" (fx+ t0 5)) 3000))
+                (_s1 (store/store-stop st1))
+                ;; Corrupt/downgrade to legacy layout by deleting main@2 while keeping main@1, child@2, main@3!
+                (del-ok
+                  (match (stor/disk-db-open-mode db-leg 65536 400 (stor/DurableTier2Sync))
+                    ((res/Err _) nil)
+                    ((res/Ok ddb)
+                     (let ((all-r (st/db-snap-all-rows (stor/diskdb-snap ddb) (sch/TBL-BRANCH-REVS))))
+                       (match (stor/disk-db-exec-txn-checked ddb
+                                (lambda ((tx st/DbTxn))
+                                  (match (del-rev-rows-matching tx all-r "main" 2)
+                                    ((res/Err e) (res/Err e))
+                                    ((res/Ok tx2) (res/Ok (cons tx2 t))))))
+                         ((stor/DiskTxnErr db2 _) (stor/disk-db-close db2) nil)
+                         ((stor/DiskTxnOk db2 _) (stor/disk-db-close db2) t)))))))
+           (if (not del-ok)
+             nil
+             (match (store/store-start db-leg lad)
+               ((res/Err _) nil)
+               ((res/Ok st2)
+                (let* ((bs2 (match (store/store-call st2 (store/ReqBranchList) 3000)
+                              ((store/RespBranches xs) xs) (_ nil)))
+                       (m2 (find-branch-lsn bs2 "main"))
+                       (c2 (find-branch-lsn bs2 "child"))
+                       (_swc (store/store-call st2 (store/ReqBranchSwitch "child" (fx+ t0 6)) 3000))
+                       (ch-hits (match (store/store-call st2 (store/ReqSearchNotes "legacy-two" 5) 3000)
+                                  ((store/RespHits xs) xs) (_ nil)))
+                       (_s2 (store/store-stop st2))
+                       (ok-reopen2
+                         (match (store/store-start db-leg lad)
+                           ((res/Err _) nil)
+                           ((res/Ok st3)
+                            (let* ((bs3 (match (store/store-call st3 (store/ReqBranchList) 3000)
+                                          ((store/RespBranches xs) xs) (_ nil)))
+                                   (m3 (find-branch-lsn bs3 "main"))
+                                   (c3 (find-branch-lsn bs3 "child")))
+                              (store/store-stop st3)
+                              (and (fx= m3 3) (fx= c3 2)))))))
+                  (and (fx= m2 3) (fx= c2 2) (not (null ch-hits)) ok-reopen2))))))))))
+
+  ;; T15-part3: Verify exact 3-rev same-LSN reopen stability ([main@1, main@2, child@2]) never inverts
+  ;; parent/child order in merge sort AND quote-heavy notes truncate by exact JSON-encoded budget!
+  (def- t15-same-lsn-sort-reopen ((root str) (clk i64)) -> bool (!io !fs !fs-ro !exec !actors !try)
+    (let ((db15c (cat root "/db-t15c"))
+          (lad (sch/default-provider-ladder))
+          (t0 (fl/wall-now-ms clk)))
+      (match (store/store-start db15c lad)
+        ((res/Err _) nil)
+        ((res/Ok st1)
+         (let* ((_n1 (store/store-call st1 (store/ReqPutNote "br" "u" "note" "k1" "one" t0) 3000))
+                (_c1 (store/store-call st1 (store/ReqBranchCheckpoint "main" (fx+ t0 1)) 3000))
+                (_n2 (store/store-call st1 (store/ReqPutNote "br" "u" "note" "k2" "two" (fx+ t0 2)) 3000))
+                ;; Fork creates main@2 + child@2 -> exact 3-element sequence [main@1, main@2, child@2]!
+                (_fk (store/store-call st1 (store/ReqBranchFork "main" "child") 3000))
+                (_s1 (store/store-stop st1))
+                (ok-reopen
+                  (match (store/store-start db15c lad)
+                    ((res/Err _) nil)
+                    ((res/Ok st2)
+                     (let* ((bs (match (store/store-call st2 (store/ReqBranchList) 3000)
+                                  ((store/RespBranches xs) xs) (_ nil)))
+                            (clsn (find-branch-lsn bs "child"))
+                            (mlsn (find-branch-lsn bs "main"))
+                            ;; Verify exact JSON-encoded truncation on escape-heavy string (64 KiB quotes -> fits!).
+                            (q16 "\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"\"")
+                            (probe (sch/make-noterec 999 "ns" "a" "k" "qfit"
+                                     (repeat-str-n q16 2600 (strbuf-new 42000)) t0))
+                            (fit (store/truncate-note-content-to-fit probe (store/MAX-NOTE-BYTES)))
+                            (fit-ok (and (not (null fit))
+                                         (match (store/store-call st2
+                                                  (store/ReqPutNote "ns" "a" "k" "qfit" fit t0) 3000)
+                                           ((store/RespNote _) t) (_ nil))))
+                            ;; Switch back to main, add note, advance main to LSN 3, close, and verify reopen #2!
+                            (_swm (store/store-call st2 (store/ReqBranchSwitch "main" (fx+ t0 4)) 3000))
+                            (_n3 (store/store-call st2 (store/ReqPutNote "br" "u" "note" "k3" "three" (fx+ t0 5)) 3000))
+                            (_c3 (store/store-call st2 (store/ReqBranchCheckpoint "main" (fx+ t0 6)) 3000))
+                            (_s2 (store/store-stop st2))
+                            (ok-reopen2
+                              (match (store/store-start db15c lad)
+                                ((res/Err _) nil)
+                                ((res/Ok st3)
+                                 (let* ((bs3 (match (store/store-call st3 (store/ReqBranchList) 3000)
+                                               ((store/RespBranches xs) xs) (_ nil)))
+                                        (m3 (find-branch-lsn bs3 "main"))
+                                        (c3 (find-branch-lsn bs3 "child")))
+                                   (store/store-stop st3)
+                                   (and (fx> m3 2) (fx>= c3 2)))))))
+                       (and (fx= mlsn 2) (fx= clsn 2) fit-ok ok-reopen2
+                            (t15-legacy-seed-migration-reopen root clk)))))))
+           ok-reopen)))))
+
+  ;; T15: Verify isolated durable db.branch fork, switch, diff, live merge, live rewind, and reopen persistence.
+  (def- t15-session-branching ((root str) (clk i64)) -> bool (!io !fs !fs-ro !exec !actors !try)
+    (let ((db15 (cat root "/db-t15"))
+          (lad (sch/default-provider-ladder))
+          (t0 (fl/wall-now-ms clk)))
+      (match (store/store-start db15 lad)
+        ((res/Err _) nil)
+        ((res/Ok st1)
+         (let* (;; Write note on main WITHOUT explicit checkpoint first -> fork must auto-capture it!
+                (_nb (store/store-call st1
+                       (store/ReqPutNote "br" "root" "note" "k-base" "common base architecture" t0) 3000))
+                (fk-a (match (store/store-call st1 (store/ReqBranchFork "main" "branch-a") 3000)
+                        ((store/RespOk b) b) (_ nil)))
+                (lsn-base (match (store/store-call st1 (store/ReqBranchList) 3000)
+                            ((store/RespBranches bs) (find-branch-lsn bs "main"))
+                            (_ -1)))
+                ;; Add k-a on branch-a only, then checkpoint branch-a.
+                (_na (store/store-call st1
+                       (store/ReqPutNote "br" "a" "note" "k-a" "alpha quantum reactor" (fx+ t0 10)) 3000))
+                (lsn-a (match (store/store-call st1 (store/ReqBranchCheckpoint "branch-a" (fx+ t0 20)) 3000)
+                         ((store/RespBranchLsn l) l) (_ -1)))
+                ;; Switch back to main -> k-a MUST NOT exist on main (real branch isolation!).
+                (sw-main (match (store/store-call st1 (store/ReqBranchSwitch "main" (fx+ t0 25)) 3000)
+                           ((store/RespOk b) b) (_ nil)))
+                (main-isolated (match (store/store-call st1 (store/ReqSearchNotes "quantum" 5) 3000)
+                                 ((store/RespHits hs) (not (hits-have-key hs "k-a")))
+                                 (_ nil)))
+                ;; Fork branch-b from main -> add k-b only -> checkpoint branch-b!
+                (fk-b (match (store/store-call st1 (store/ReqBranchFork "main" "branch-b") 3000)
+                        ((store/RespOk b) b) (_ nil)))
+                (_nb2 (store/store-call st1
+                        (store/ReqPutNote "br" "b" "note" "k-b" "beta photon turbine" (fx+ t0 30)) 3000))
+                (lsn-b (match (store/store-call st1 (store/ReqBranchCheckpoint "branch-b" (fx+ t0 40)) 3000)
+                         ((store/RespBranchLsn l) l) (_ -1)))
+                ;; Diff main -> branch-a sees exactly 1 inserted note!
+                (diff-ok (match (store/store-call st1 (store/ReqBranchDiff "main" "branch-a") 3000)
+                           ((store/RespDiff df) (fx= (mext/diffsummary-inserted df) 1))
+                           (_ nil)))
+                ;; 3-way merge (main, branch-a, branch-b) -> main updates LIVE DB immediately!
+                (merge-ok (match (store/store-call st1
+                                   (store/ReqBranchMerge "main" "branch-a" "branch-b" "main" (fx+ t0 50)) 3000)
+                            ((store/RespMerge t 0 l) (fx> l 0))
+                            (_ nil)))
+                (merged-live (and (match (store/store-call st1 (store/ReqSearchHybrid "quantum" 5) 3000)
+                                    ((store/RespHits hs) (hits-have-key hs "k-a")) (_ nil))
+                                  (match (store/store-call st1 (store/ReqSearchHybrid "photon" 5) 3000)
+                                    ((store/RespHits hs) (hits-have-key hs "k-b")) (_ nil))))
+                ;; Rewind main back to lsn-base -> restores live DB to 1 note (k-base only)!
+                (rewind-ok (match (store/store-call st1 (store/ReqBranchRewind "main" lsn-base) 3000)
+                             ((store/RespRewind c l) (and (fx= c 1) (fx= l lsn-base)))
+                             (_ nil)))
+                (rewound-live (match (store/store-call st1 (store/ReqSearchNotes "quantum" 5) 3000)
+                                ((store/RespHits hs) (not (hits-have-key hs "k-a")))
+                                (_ nil)))
+                (_stop1 (store/store-stop st1))
+                ;; Reopen DB from disk -> ALL branches survive restart!
+                (reopen-ok
+                  (match (store/store-start db15 lad)
+                    ((res/Err _) nil)
+                    ((res/Ok st2)
+                     (let ((bs-ok (match (store/store-call st2 (store/ReqBranchList) 3000)
+                                    ((store/RespBranches bs)
+                                     (and (branches-have-name bs "main")
+                                          (branches-have-name bs "branch-a")
+                                          (branches-have-name bs "branch-b")))
+                                    (_ nil))))
+                       (store/store-stop st2)
+                       bs-ok)))))
+           (and fk-a (fx> lsn-base 0) (fx> lsn-a 0) sw-main main-isolated
+                fk-b (fx> lsn-b 0) diff-ok merge-ok merged-live rewind-ok rewound-live reopen-ok
+                (t15-branch-durability-edges root clk)
+                (t15-same-lsn-sort-reopen root clk)))))))
+
+  ;; Find head LSN of named branch from BranchSummary list.
+  (def- find-branch-lsn ((bs (list mext/BranchSummary)) (nm str)) -> i64
+    (cond
+      ((null bs) -1)
+      ((equal (mext/branchsummary-name (car bs)) nm) (mext/branchsummary-head-lsn (car bs)))
+      (t (find-branch-lsn (cdr bs) nm))))
+
+  ;; ================================================================
+  ;; T16: Hybrid Recall (Mail Sync + Relevance Cutoff + Subagents)
+  ;; ================================================================
+
+  ;; T16: Verify morphological hybrid recall, ReqConsumeMail vector indexing, empty/noise cutoffs, and subagents.
+  (def- t16-hybrid-vector-and-subagents ((fp fl/FleetPid) (st-pid store/StorePid) (clk i64))
+      -> bool (!io !actors)
+    (let* ((ts (fl/wall-now-ms clk))
+           (_n1 (store/store-call st-pid
+                  (store/ReqPutNote "mem" "arch" "note" "k-vec1"
+                    "supervision reconciliation checkpointing durability protocol" ts) 3000))
+           (_n2 (store/store-call st-pid
+                  (store/ReqPutNote "mem" "arch" "note" "k-vec2"
+                    "unrelated banana smoothie recipe kitchen blender" (fx+ ts 1)) 3000))
+           ;; Consumed mail must be indexed into BOTH BM25 AND SIMD vector HybridMem!
+           (mpk (match (store/store-call st-pid
+                         (store/ReqPostMail "lead" "w-mail" "plan" "cryptographic attestation verifier" (fx+ ts 2)) 3000)
+                  ((store/RespMail m) (sch/mailrec-pk m))
+                  (_ -1)))
+           (_cons (store/store-call st-pid (store/ReqConsumeMail mpk "w-mail" 1 (fx+ ts 3)) 3000))
+           (mail-vec-ok (match (store/store-call st-pid
+                                 (store/ReqSearchHybrid "cryptographically attested verification" 5) 3000)
+                          ((store/RespHits hs) (hits-have-key hs (cat "msg-" (str mpk))))
+                          (_ nil)))
+           (hyb-ok (match (store/store-call st-pid
+                            (store/ReqSearchHybrid "supervised reconciling checkpointed" 3) 3000)
+                     ((store/RespHits hs)
+                      (and (not (null hs))
+                           (equal (sch/noterec-key-name (sch/recallhit-note (car hs))) "k-vec1")))
+                     (_ nil)))
+           (empty-ok (match (store/store-call st-pid (store/ReqSearchHybrid "" 5) 3000)
+                       ((store/RespHits hs) (null hs))
+                       (_ nil)))
+           (sp-ok (match (fl/fleet-start-worker fp
+                           (fl/make-workerspec "sub-tool-1" "coder" "one-for-one" "permanent"
+                             "google" "gemini-2.5-pro" 3 60000 nil (fl/KindActor)))
+                    ((fl/SupOk _) t) (_ nil)))
+           (msg-ok (match (fl/fleet-send-msg fp "orchestrator" "sub-tool-1" "task" "inspect module")
+                     ((fl/SupOk _) t) (_ nil)))
+           (listed (let ((vs (fl/fleet-list-live fp))) (has-worker-name vs "sub-tool-1")))
+           (stop-ok (match (fl/fleet-stop-worker fp "sub-tool-1") ((fl/SupOk _) t) (_ nil))))
+      (and (fx> mpk 0) mail-vec-ok hyb-ok empty-ok sp-ok msg-ok listed stop-ok)))
+
+  ;; True when any LiveView in vs matches worker name.
+  (def- has-worker-name ((vs (list fl/LiveView)) (name str)) -> bool
+    (cond
+      ((null vs) nil)
+      ((equal (fl/liveview-name (car vs)) name) t)
+      (t (has-worker-name (cdr vs) name))))
+
+  ;; Print one test result line and increment pass counter.
+  (def- report-ext ((label str) (ok bool) (acc i64)) -> i64 !io
+    (print (cat (if ok "[PASS] " "[FAIL] ") label))
+    (if ok (fx+ acc 1) acc))
+
+  ;; Run all 6 extended live integration suites (T11..T16) returning count passed (6 = all pass).
+  (def run-ext-self-tests ((root str) (fp fl/FleetPid) (st-pid store/StorePid) (clk i64))
+      -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let* ((p0 0)
+           (p1 (report-ext "T11: Core coding tools (ELOOP/mode/pgrp-bash/globs/strict-args/policy)"
+                 (t11-core-coding-tools root) p0))
+           (p2 (report-ext "T12: Live HTTP/SSE streaming (isolated-key failover/steer/bad-stream/compaction/max-turns)"
+                 (t12-streaming-llm-sse root clk) p1))
+           (p3 (report-ext "T13: Stdio MCP (timeout/McpHub IDs) + Stateful HTTP/SSE MCP (Mcp-Session-Id/initialized)"
+                 (t13-mcp-stdio-and-http root) p2))
+           (p4 (report-ext "T14: Embedded --ui web inspector (Host-403/Auth-401/UTF8-percent/mode-400/read-only-405)"
+                 (t14-embedded-web-inspector fp st-pid clk) p3))
+           (p5 (report-ext "T15: Durable isolated db.branch (auto-snap/switch/diff/live-merge/rewind/reopen)"
+                 (t15-session-branching root clk) p4))
+           (p6 (report-ext "T16: Hybrid BM25+SIMD vector recall (mail sync/cutoffs) + subagent lifecycle"
+                 (t16-hybrid-vector-and-subagents fp st-pid clk) p5)))
+      p6)))

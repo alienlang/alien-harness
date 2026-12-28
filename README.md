@@ -1,135 +1,201 @@
 # alien-harness
 
-A 100% Pure-Alien (`.aln`) supervised multi-agent harness powered by Alien's
-native green-actor runtime (ACR) and embedded AlienDB (Tier-2 `fdatasync` WAL
-plus live BM25 full-text recall), speaking the open Pi-compatible JSONL RPC
-protocol (`--mode rpc`).
+A 100% Pure-Alien (`.aln`) supervised multi-agent coding harness backed by
+embedded AlienDB (Tier-2 `fdatasync` WAL, live BM25 full-text search, SIMD
+cosine vector recall, and copy-on-write snapshot branching), speaking the open
+Pi-compatible JSONL RPC protocol with native multi-provider HTTPS/TLS 1.3 SSE
+streaming, workspace-confined coding tools, MCP client support, and an
+authenticated read-only live web inspector.
 
 ## At a Glance
 
-Unpinned local measurements on Linux x86-64 comparing the compiled native
-`alien-harness` binary against a Node.js Pi RPC harness on `--mode rpc`:
-
-- **~170x lower live resident memory (`VmRSS`):** `2.5 MB` in a single static
-  `1.7 MB` ELF64 binary (zero libc) vs `424 MB` for a Node.js RPC runtime.
-- **~45x faster steady-state RPC handshake (`~33x` on fresh WAL DB init):**
-  `18.6 ms` reopen (`25.2 ms` fresh Tier-2 `fdatasync` DB creation with atomic
-  publish and parent-dir `fsync`) vs `842 ms` for Node.js RPC startup.
-- **Sub-1 ms live crash recovery (`~0.90 ms/cycle`):** genuine actor crash,
-  exit trapping, AlienDB Tier-2 WAL persistence, linked respawn, and live RPC
-  lane frame emission in one deterministic cycle (with non-blocking timer
-  backoff when enabled).
-- **Sub-30 us local BM25 recall (`~26 us/query`):** full-text search across
-  shared multi-agent blackboard notes and bounded compaction spills via the
-  single-writer AlienDB `Store` actor (`~363 us/op` durable WAL + FTS commit).
-
-## Core Capabilities
-
-- **Native Alien Actor Supervision (`src/alien_harness/fleet.aln`):**
-  - Linked child lifecycles (`trap-exit` + atomic `spawn-link`) with
-    `one-for-one`, `rest-for-one`, and `one-for-all` restart strategies.
-  - Per-worker restart policies (`permanent`, `transient`, `temporary`) and
-    sliding-window intensity budgets (`max_restarts` in `window_ms`) with
-    exponential backoff and host escalation on budget trip.
-  - Automatic AIMD provider cooldowns and cyclic multi-provider failover on
-    `provider_429`, `provider_500`, and `safety_block` exits.
-  - Supervises both pure-Alien green actor workers (`KindActor`) and live
-    streaming OS subprocess workers (`KindSubproc` via `proc-spawn`,
-    `proc-read-line`, and `proc-wait`).
-- **Embedded AlienDB State Engine (`src/alien_harness/store.aln`, `schema.aln`):**
-  - Single-writer stateful `Store` actor owning one `DurableTier2Sync`
-    `DiskDb` handle (`fdatasync` WAL, `flock` fencing, `E -> E+1` checkpoints).
-  - Six relational tables: `workers`, `tasks` (atomic SI lease claims with
-    zero double-claims), `mailbox` (durable cross-agent inbox replayed on
-    restart + `remote:<peer>` outbox), `locks` (monotonic fenced locks and
-    AIMD cooldowns), `blackboard` (shared findings + compaction spills indexed
-    live into `db.fts` BM25 and rebuilt on reopen), and `events` (audit log).
-- **Open JSONL RPC & Configurable Host Extensions (`src/alien_harness/rpc_wire.aln`):**
-  - Pure `--caps none --strict-types` RFC 8259 JSONL codec supporting
-    `get_state`, `get_commands`, `prompt`, `set_model`, `set_thinking_level`,
-    `compact`, `abort`, `clear_queue`, and `get_entries`.
-  - Configurable widget and host-call keys (`--lanes-widget-key`,
-    `--activity-widget-key`, `--call-protocol`, `--failover-ladder`) so any
-    host client can bind `alien-harness` without forking.
+- **~98x lower resident memory than Node.js Pi CLI:** `4.3 MB` VmRSS (`4,308 kB`)
+  vs. `424 MB` for Node.js, in a single `4.2 MB` static native x86-64 ELF64
+  binary with zero external runtime dependencies.
+- **~33x faster startup:** `25.0 ms` fresh DB startup (`25.5 ms` WAL reopen) to
+  first `get_state` JSONL response vs. `842 ms` for Node.js.
+- **Native multi-provider streaming LLM loop:** Built-in HTTPS/TLS 1.3 + SSE
+  streaming adapters for Anthropic Messages, OpenAI Chat Completions (and
+  OpenAI-compatible Ollama/vLLM servers), and Google Gemini, with real-time
+  `text_delta`/`thinking_delta`/`tool_execution_*` RPC events, `steer`
+  injection between tool rounds, automatic history compaction, and live AIMD
+  429 failover.
+- **11 built-in tools + native MCP client:** Workspace-confined `read`
+  (bounded `fd-pread`), `write` (atomic, mode-preserving, `0600` new), `edit`
+  (overlap-safe exact unique atomic replace preserving permissions), `grep`,
+  and `find` (`*` and `**` globs), plus `bash` (runs in workspace with
+  scrubbed provider API keys, native `proc-spawn-pgrp` process-group timeout/grandchild
+  reaping, and streaming byte budget; not an OS container/chroot), 5
+  first-class subagent/memory tools (`spawn_subagent` with bash-policy gating
+  on commands, `send_message`, `list_subagents`, `stop_subagent`,
+  `recall_memory`), and stateful JSON-RPC 2.0 MCP client support over both
+  bounded-deadline stdio pipes and stateful Streamable HTTP/SSE.
+- **Crash-safe supervision & time-travel AlienDB:** `one-for-one`,
+  `rest-for-one`, and `one-for-all` strategies, non-blocking timer-actor
+  exponential backoff, rolling restart budget escalation, durable isolated
+  `db.branch` session forks/switches/diffs/3-way-merges/rewinds persisted
+  across restarts in AlienDB WAL, and Hybrid BM25 + 64-dim SIMD cosine vector
+  RRF recall (`24 us/query` BM25, `414 us/op` Tier-2 WAL + FTS + vector
+  commit, `1.26 ms/cycle` live crash recovery).
+- **Zero-dependency live inspector (`--ui web` / `--web-port`):** Built-in
+  read-only HTTP server (`web.server` + XSS-safe `web.html` SSR + JSON API)
+  enforcing strict loopback `Host` validation, CSPRNG bearer token
+  authentication (`--web-token` or auto-generated `X-Inspector-Token`), and
+  RFC 3986 percent-decoding for inspecting workers, events, branches, and
+  hybrid recall.
 
 ## Quick Start
 
-Pin or check out `alienlang/alien` at the commit recorded in `ALIEN_REV` and
-build the Alien toolchain, then build and verify `alien-harness`:
+Requires an upstream [alienlang/alien](https://github.com/alienlang/alien)
+checkout built at the commit pinned in `ALIEN_REV`.
 
 ```sh
+# 1. Install immutable trusted git hooks
 make ALIEN_DIR=/path/to/alien install-hooks
+
+# 2. Build native binaries (strict-types pure checks + -O2 ACR ELF64)
 make ALIEN_DIR=/path/to/alien build
+
+# 3. Run full test suite (16/16 live self-tests on -O2 & 64 KiB GC + live RPC E2E)
 make ALIEN_DIR=/path/to/alien test
+
+# 4. Run microbenchmarks
 make ALIEN_DIR=/path/to/alien bench
 ```
 
-Run in interactive JSONL RPC mode:
+## Usage
+
+### Offline Supervised RPC Mode (Default -- Zero Outbound Network Calls)
 
 ```sh
-./build/alien-harness \
-  --mode rpc \
-  --no-session \
-  --db /tmp/my-fleet-db \
-  --failover-ladder google/gemini-2.5-pro,anthropic/claude-sonnet-4
+./build/alien-harness --mode rpc \
+  --db /tmp/my-harness-db \
+  --provider anthropic \
+  --model claude-opus-4 \
+  --failover-ladder "anthropic/claude-opus-4,openai/gpt-5,google/gemini-2.5-pro"
 ```
 
-Customize host extension keys for any RPC host:
+### Live Streaming LLM Coding Mode + Tools + MCP + Web Inspector
+
+Live LLM inference is strictly opt-in (`--live-llm`, `--api-base`, or
+`--api-key-env`) and fails closed when no API key is configured for the active
+provider. File writes and shell execution are denied by default until
+explicitly enabled (`--allow-write`, `--allow-bash`). `--web-port` validates
+`1..65535` strictly and authenticates every endpoint with a CSPRNG bearer
+token (`--web-token` or printed to stderr on startup):
 
 ```sh
-./build/alien-harness \
-  --mode rpc \
-  --lanes-widget-key my.host.lanes.v1 \
-  --activity-widget-key my.host.activity.v1 \
-  --call-protocol myhost:call:v1
+ANTHROPIC_API_KEY=... ./build/alien-harness --mode rpc \
+  --live-llm \
+  --provider anthropic \
+  --model claude-opus-4 \
+  --workspace /path/to/project \
+  --allow-write --allow-bash \
+  --mcp-stdio "tools=/path/to/mcp-server" \
+  --mcp-env CUSTOM_MCP_TOKEN \
+  --mcp-timeout-ms 15000 \
+  --web-port 8080
 ```
 
-## Built-In RPC Slash Commands
+Additional MCP options:
+- `--mcp-stdio "name=cmd arg..."` (repeatable): Connect a persistent stdio MCP
+  server under the explicit `/usr/bin/env -i` allowlist.
+- `--mcp-http "name=https://..."` (repeatable): Connect a Streamable HTTP/SSE
+  MCP server (`2025-03-26`).
+- `--mcp-env <KEY>` (repeatable): Pass the named host environment variable into
+  every stdio MCP server (note: `--mcp-env` values are shared across all
+  configured stdio MCP servers, and any variable matching `--api-key-env` is
+  always excluded).
+- `--mcp-timeout-ms <ms>` (default `15000`): Per-request timeout for MCP tool
+  discovery and execution.
 
-- `/fleet`: inspect live supervised workers, providers, restarts, AlienDB WAL
-  epoch/LSN, and recent audit events.
-- `/spawn <name> <one-for-one|rest-for-one|one-for-all> [argv...]`: start a
-  supervised green actor (or streaming OS subprocess when `argv...` is given).
-- `/stop <name>`: cleanly terminate a supervised worker (actor or OS subprocess)
-  and release its leased tasks.
-- `/reset <name>`: reset an escalated worker's rolling budget onto the next
-  healthy provider, or clear a post-reboot `stopping_unconfirmed` row after
-  confirming orphan cleanup.
-- `/crash <name> <reason>`: inject a fault (`provider_429`, `oom`,
-  `worker_crash`) to observe live recovery or failover.
-- `/msg <actor|remote:<peer>> <topic> <body...>`: post durable cross-agent
-  mail or emit a `send_message` host call to a remote peer.
-- `/note <ns> <key> <content...>`: persist a blackboard entry to AlienDB WAL
-  and index it live in BM25 FTS.
-- `/recall <query...>`: run BM25 full-text search across blackboard notes and
-  compaction spills.
-- `/lock acquire|release <name> <holder> <epoch>`: acquire or release an
-  atomic fenced lock (positive `<epoch>` required on release; reserved
-  `aimd:*` and `provider:*` namespaces rejected at the Store layer).
-- `/checkpoint`: trigger a crash-safe AlienDB epoch handover (`E -> E+1`).
+Local OpenAI-compatible servers (Ollama, vLLM, LiteLLM):
 
-Notes on current runtime semantics:
-- `/spawn` defaults subprocesses to the `transient` policy (exiting `0`
-  completes cleanly) and passes active failover `$ALIEN_PROVIDER` and
-  `$ALIEN_MODEL` environment variables via `/usr/bin/env`. Output retention
-  is capped at `64 KiB` per run (note: single-line reads use the runtime's
-  `proc-read-line` buffer ceiling before retention clamping).
+```sh
+OLLAMA_API_KEY=local ./build/alien-harness --mode rpc \
+  --api-base http://127.0.0.1:11434 \
+  --provider ollama \
+  --model qwen2.5-coder \
+  --workspace /path/to/project
+```
+
+Note on child process isolation: file tools (`read`, `write`, `edit`, `grep`,
+`find`) traverse the pinned workspace root directory descriptor strictly via
+`openat(O_DIRECTORY|O_NOFOLLOW)` (failing closed at startup if the root cannot
+be pinned) and refuse symlinks inside the workspace. Exact mode restoration for umask-masked bits runs `fd-fchmod` directly on the
+open temp descriptor (never reopening a mutable pathname, immune to pathname
+TOCTOU, restrictive umasks, and Linux Yama `ptrace_scope=1`), and `bash` verifies
+`cd -P` landed on the exact pinned workspace `(dev, ino)` before executing any
+command. `bash`, `spawn_subagent` with `command`, `/spawn` subprocesses, and
+stdio MCP servers launch under an explicit `/usr/bin/env -i` environment
+allowlist so no provider API keys (standard or custom `--api-key-env`) are
+inherited. Because `bash` runs as a same-UID child without an OS
+container/namespace, run inside a VM or container when untrusted commands must
+not inspect same-UID `/proc` entries.
+
+### Configurable Host Extension Keys
+
+Every RPC host can bind its own widget and call-protocol identifiers without
+patching the binary:
+
+- `--lanes-widget-key <key>` (default `alien.harness.lanes.v1`)
+- `--activity-widget-key <key>` (default `alien.harness.activity.v1`)
+- `--call-protocol <proto>` (default `alien:call:v1`)
+- `--source <name>` (default `alien-harness`)
+
+### Interactive Slash Commands (via `prompt` RPC)
+
+- `/fleet`: Show live supervised workers, provider health, locks, and WAL stats.
+- `/spawn <name> [strategy] [cmd ...]`: Spawn a supervised green actor or
+  streaming OS subprocess (`one-for-one`, `rest-for-one`, `one-for-all`).
+- `/stop <name>`: Stop a supervised worker cleanly and release its leased tasks.
+- `/reset <name>`: Reset an escalated worker or clear a post-reboot
+  `stopping_unconfirmed` subprocess row.
+- `/crash <name> [reason]`: Inject a fault into an actor worker (`provider_429`,
+  `oom`, etc.) to test recovery and AIMD failover.
+- `/msg <to> <topic> <body...>`: Post a durable local mailbox message or
+  `remote:<peer>` outbox message.
+- `/note <ns> <key> <text...>`: Save a durable blackboard note indexed live in
+  BM25 FTS and the 64-dim SIMD cosine vector index.
+- `/recall <query...>`: Run BM25 full-text recall over blackboard notes.
+- `/recall-hybrid <query...>`: Run Hybrid BM25 + SIMD Cosine Vector RRF recall
+  (catches morphological and fuzzy lexical variants alongside exact terms).
+- `/lock acquire <name> <holder>` / `/lock release <name> <holder> <epoch>`:
+  Acquire or release an atomic fenced AlienDB lock.
+- `/checkpoint [branch]`: Trigger an AlienDB WAL checkpoint (`E -> E+1`) and
+  commit an immutable snapshot revision onto the active branch (defaults to
+  active branch; refuses to overwrite a non-active branch).
+- `/fork <new-branch> [parent]`: Create an isolated, durable copy-on-write
+  session branch (defaults `parent` to the active branch and auto-saves any
+  dirty active notes in one atomic WAL transaction).
+- `/switch <branch>`: Checkpoint the current branch and restore `<branch>`
+  into the live blackboard and FTS/vector indexes.
+- `/branches`: List all persisted copy-on-write session branches and their head LSNs.
+- `/diff <branch-a> <branch-b>`: Show row-level inserted/updated/deleted counts.
+- `/merge <base> <ours> <theirs> [target]`: Perform a 3-way row-level merge of
+  `<ours>` and `<theirs>` via `<base>` onto `<target>` (default `<ours>`) and
+  apply atomically to the live database.
+- `/rewind <branch> <lsn>`: Restore `<branch>`'s historical blackboard snapshot
+  as of `lsn` directly into the live database and indexes.
+- `/mcp`: List connected MCP servers and discovered tool counts.
+
+## Subprocess Lifecycle Semantics
+
 - Killing a subprocess wrapper actor via `/stop` or orderly shutdown
   terminates and reaps its direct `proc-spawn` child process cleanly.
   Grandchildren spawned by wrapper shell scripts can survive unless those
-  scripts use `exec` (process-group kill requires upstream Alien runtime
+  scripts use `exec` (full process-group kill requires upstream Alien runtime
   support). After an unclean parent `SIGKILL`, boot reconciliation marks
   previously running subprocesses `stopping_unconfirmed` (blocking duplicate
   starts until the operator explicitly clears the row with `/reset <name>`).
   `/crash` and actor task dispatch explicitly reject subprocess workers.
-- Prompt turns execute synchronously on the RPC stdin loop. `steer` and
-  `follow_up` park messages in the steering and follow-up queues (reflected
-  in `get_state.pendingMessageCount`, preserved across `abort`, clearable
-  via `clear_queue`) and execute automatically around the next `prompt` turn
-  (steering before, follow-up after), emitting a single `agent_settled` event
-  once all queued turns finish.
 
-## Documentation
+## Architecture
 
-- [Architecture and Wire Protocol](docs/architecture.md)
-- [Repository Agent Instructions](AGENTS.md)
+See [docs/architecture.md](docs/architecture.md) for module boundaries,
+durability invariants, streaming wire codecs, and test coverage (`T1` through
+`T16`).
+
+## License
+
+MIT. See [LICENSE](LICENSE).

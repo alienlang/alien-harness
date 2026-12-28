@@ -5,6 +5,7 @@
 (module alien_harness.schema
   (export
     TBL-WORKERS TBL-TASKS TBL-MAILBOX TBL-LOCKS TBL-BLACKBOARD TBL-EVENTS
+    TBL-BRANCH-REVS TBL-BRANCH-META
     ProviderEntry make-providerentry providerentry-provider providerentry-model
     WorkerRec make-workerrec workerrec-pk workerrec-name workerrec-role workerrec-kind-tag
     workerrec-strategy workerrec-restart-policy workerrec-provider workerrec-model
@@ -22,6 +23,10 @@
     noterec-key-name noterec-content noterec-created-ms
     EventRec make-eventrec eventrec-pk eventrec-ts-ms eventrec-actor eventrec-kind
     eventrec-detail
+    BranchRevRec make-branchrevrec branchrevrec-pk branchrevrec-branch-name branchrevrec-lsn
+    branchrevrec-ts-ms branchrevrec-notes-json
+    BranchMetaRec make-branchmetarec branchmetarec-pk branchmetarec-active-branch
+    branchmetarec-next-note-pk branchmetarec-next-lsn branchmetarec-ancestry-json
     RecallHit make-recallhit recallhit-note recallhit-score
     FleetStats make-fleetstats fleetstats-workers-total fleetstats-workers-running
     fleetstats-workers-escalated fleetstats-tasks-queued fleetstats-tasks-running
@@ -29,9 +34,10 @@
     fleetstats-notes-total fleetstats-events-total fleetstats-db-epoch
     fleetstats-db-lsn fleetstats-db-wal-bytes
     RestartDecision RestartAllow RestartEscalate RestartNoop
-    all-table-schemas init-all-tables ensure-missing-tables
+    all-table-schemas blackboard-schema init-all-tables ensure-missing-tables
     worker->row row->worker task->row row->task mail->row row->mail
     lock->row row->lock note->row row->note event->row row->event
+    branchrev->row row->branchrev branchmeta->row row->branchmeta
     default-provider-ladder parse-provider-ladder ladder-find-entry ladder-find-by-provider
     ladder-next-entry provider-entry-lock-key reserved-lock-name-p parse-aimd-streak
     eval-restart-budget)
@@ -57,6 +63,12 @@
 
   ;; Reserved AlienDB table ID 6: bounded supervision and coordination audit log.
   (def TBL-EVENTS () -> i64 6)
+
+  ;; Reserved AlienDB table ID 7: durable copy-on-write session branch revisions.
+  (def TBL-BRANCH-REVS () -> i64 7)
+
+  ;; Reserved AlienDB table ID 8: durable active branch pointer, PK/LSN high-water marks, and fork ancestry.
+  (def TBL-BRANCH-META () -> i64 8)
 
   ;; One (provider, model) pair on the failover ladder.
   (struct ProviderEntry
@@ -134,6 +146,22 @@
     (actor str)
     (kind str)
     (detail str))
+
+  ;; Durable persisted session branch revision snapshot.
+  (struct BranchRevRec
+    (pk i64)
+    (branch-name str)
+    (lsn i64)
+    (ts-ms i64)
+    (notes-json str))
+
+  ;; Durable branch metadata singleton (pk = 1): active branch, PK/LSN HWMs, and fork ancestry JSON.
+  (struct BranchMetaRec
+    (pk i64)
+    (active-branch str)
+    (next-note-pk i64)
+    (next-lsn i64)
+    (ancestry-json str))
 
   ;; Ranked BM25 recall match pairing a NoteRec with its relevance score.
   (struct RecallHit
@@ -217,7 +245,7 @@
       nil 'off))
 
   ;; Schema for table 5: shared blackboard and bounded compaction spills.
-  (def- blackboard-schema () -> dbt/TableSchema
+  (def blackboard-schema () -> dbt/TableSchema
     (dbt/make-tableschema (TBL-BLACKBOARD) "blackboard" 1 "pk"
       (list (col "pk" 'i64) (col "ns" 'str) (col "author" 'str) (col "kind" 'str)
             (col "key_name" 'str) (col "content" 'str) (col "created_ms" 'i64))
@@ -230,10 +258,25 @@
             (col "kind" 'str) (col "detail" 'str))
       nil 'off))
 
-  ;; Ordered list of all 6 AlienDB schemas owned by alien-harness.
+  ;; Schema for table 7: durable session branch revisions (bounded <= 256 KiB chunks).
+  (def- branch-revs-schema () -> dbt/TableSchema
+    (dbt/make-tableschema (TBL-BRANCH-REVS) "branch_revs" 1 "pk"
+      (list (col "pk" 'i64) (col "branch_name" 'str) (col "lsn" 'i64)
+            (col "ts_ms" 'i64) (col "notes_json" 'str))
+      nil 'off))
+
+  ;; Schema for table 8: durable branch metadata (active branch, global note PK & LSN HWMs, fork ancestry).
+  (def- branch-meta-schema () -> dbt/TableSchema
+    (dbt/make-tableschema (TBL-BRANCH-META) "branch_meta" 1 "pk"
+      (list (col "pk" 'i64) (col "active_branch" 'str) (col "next_note_pk" 'i64)
+            (col "next_lsn" 'i64) (col "ancestry_json" 'str))
+      nil 'off))
+
+  ;; Ordered list of all 8 AlienDB schemas owned by alien-harness.
   (def all-table-schemas () -> (list dbt/TableSchema)
     (list (workers-schema) (tasks-schema) (mailbox-schema)
-          (locks-schema) (blackboard-schema) (events-schema)))
+          (locks-schema) (blackboard-schema) (events-schema)
+          (branch-revs-schema) (branch-meta-schema)))
 
   ;; Register every schema in a single pure AlienDB transaction.
   (def- init-tables-loop ((tx st/DbTxn) (schemas (list dbt/TableSchema)))
@@ -356,6 +399,32 @@
     (let ((v (dbt/dbrow-vals row)))
       (make-eventrec (dbt/dbrow-pk row) (col-i64 v 1) (col-str v 2)
         (col-str v 3) (col-str v 4))))
+
+  ;; Encode a BranchRevRec into an AlienDB row for TBL-BRANCH-REVS.
+  (def branchrev->row ((br BranchRevRec)) -> dbt/DbRow
+    (dbt/make-dbrow (branchrevrec-pk br)
+      (vec (dbt/DbInt (branchrevrec-pk br)) (dbt/DbText (branchrevrec-branch-name br))
+           (dbt/DbInt (branchrevrec-lsn br)) (dbt/DbInt (branchrevrec-ts-ms br))
+           (dbt/DbText (branchrevrec-notes-json br)))))
+
+  ;; Decode an AlienDB row into a BranchRevRec.
+  (def row->branchrev ((row dbt/DbRow)) -> BranchRevRec
+    (let ((v (dbt/dbrow-vals row)))
+      (make-branchrevrec (dbt/dbrow-pk row) (col-str v 1) (col-i64 v 2)
+        (col-i64 v 3) (col-str v 4))))
+
+  ;; Encode a BranchMetaRec into an AlienDB row for TBL-BRANCH-META.
+  (def branchmeta->row ((bm BranchMetaRec)) -> dbt/DbRow
+    (dbt/make-dbrow (branchmetarec-pk bm)
+      (vec (dbt/DbInt (branchmetarec-pk bm)) (dbt/DbText (branchmetarec-active-branch bm))
+           (dbt/DbInt (branchmetarec-next-note-pk bm)) (dbt/DbInt (branchmetarec-next-lsn bm))
+           (dbt/DbText (branchmetarec-ancestry-json bm)))))
+
+  ;; Decode an AlienDB row into a BranchMetaRec.
+  (def row->branchmeta ((row dbt/DbRow)) -> BranchMetaRec
+    (let ((v (dbt/dbrow-vals row)))
+      (make-branchmetarec (dbt/dbrow-pk row) (col-str v 1) (col-i64 v 2)
+        (col-i64 v 3) (col-str v 4))))
 
   ;; Default public multi-provider failover ladder (overridable via --failover-ladder).
   (def default-provider-ladder () -> (list ProviderEntry)
