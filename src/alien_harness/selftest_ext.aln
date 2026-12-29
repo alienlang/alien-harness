@@ -235,6 +235,36 @@
   (def- repeat-str ((s str) (times i64) (sb !strbuf)) -> str
     (if (fx<= times 0) (strbuf-to-str sb) (repeat-str s (fx- times 1) (strbuf-push-str! sb s))))
 
+  ;; T11-part3: Verify kill-pgrp-argv runs under clean `env -i /bin/sh` with `--` before negative
+  ;; PGIDs, and wrap-setsid-argv isolates Perl from poisoned caller PERL5OPT / credentials.
+  (def- t11-portability-guards () -> bool (!fs-ro !exec !try)
+    (let* ((ka-term (tools/kill-pgrp-argv "TERM" 4242))
+           (ka-kill (tools/kill-pgrp-argv "KILL" 4242))
+           (ka-ok (and (fx= (len ka-term) 7)
+                       (equal (nth 1 ka-term) "-i")
+                       (equal (nth 2 ka-term) "/bin/sh")
+                       (equal (nth 3 ka-term) "-c")
+                       (str-has (nth 4 ka-term) " -- \"-$1\"")
+                       (equal (nth 6 ka-term) "4242")
+                       (equal (nth 1 ka-kill) "-i")
+                       (str-has (nth 4 ka-kill) " -- \"-$1\"")))
+           (wa (tools/wrap-setsid-argv (list "/bin/sh" "-c" "echo ok:$ANTHROPIC_API_KEY") t))
+           (wa-clean-hdr (and (fx>= (len wa) 6)
+                              (equal (nth 1 wa) "-i")
+                              (equal (nth 2 wa) "/usr/bin/perl")
+                              (str-has (nth 5 wa) "setsid() >= 0")))
+           (wa-run-ok
+             (if (not (sh/exists-p "/usr/bin/perl"))
+               t
+               (let* ((poisoned (cons "/usr/bin/env"
+                                  (cons "PERL5OPT=-MNoSuchAlienHarnessModule"
+                                    (cons "ANTHROPIC_API_KEY=secret-leak" wa))))
+                      (ex (sh/exec-cmd poisoned "")))
+                 (and (fx= (at ex 0) 0)
+                      (str-has (at ex 1) "\nok:\n")
+                      (not (str-has (at ex 1) "secret-leak")))))))
+      (and ka-ok wa-clean-hdr wa-run-ok)))
+
   ;; T11-part2: Verify in-workspace symlink refusal, bash cap/no-sentinel, O(P*S) glob, and >512 KiB read/grep.
   (def- t11-adversarial-tools ((ws str)) -> bool (!io !fs !fs-ro !exec !actors !try)
     (let* (;; In-workspace symlink MUST be rejected on write & edit (even when target is inside ws!).
@@ -306,7 +336,8 @@
            (tools/toolresult-ok r-huge-rd) (str-has (tools/toolresult-output r-huge-rd) "2: line2_after_huge")
            (tools/toolresult-ok r-huge-gr) (str-has (tools/toolresult-output r-huge-gr) "LONG_NEEDLE_99")
            (tools/toolresult-truncated r-huge-gr)
-           nl-ok)))
+           nl-ok
+           (t11-portability-guards))))
 
   ;; Build a 44-message alternating assistant(tool_call)/tool history to test compaction alignment.
   (def- mk-alternating-hist ((i i64) (n i64) (acc (list llm/ChatMsg))) -> (list llm/ChatMsg)
@@ -928,19 +959,31 @@
                  (gcpid (if (fx>= nl 0) (sub pid-raw 0 nl) pid-raw))
                  (_cl (mcp/mcp-close cl))
                  (_w1 (recv-match ((:after 80) t)))
-                 ;; Distinguish ps failure (rc=127) from gone (rc=1 after identical self-query) or Zombie 'Z'.
-                 (ps-script (cat "PS=$(command -v ps) || exit 127; "
-                              "ST=$(\"$PS\" -o state= -p \"$1\" 2>/dev/null); RC=$?; "
-                              "if [ \"$RC\" -ne 0 ]; then "
-                              "  SELF=$(\"$PS\" -o state= -p \"$$\" 2>/dev/null) || exit 127; "
-                              "  SELF=$(printf '%s' \"$SELF\" | tr -d ' \\t\\r\\n'); "
-                              "  [ -n \"$SELF\" ] || exit 127; "
-                              "  exit 1; "
-                              "fi; "
-                              "printf '%s' \"$ST\" | tr -d ' \\t\\r\\n'"))
+                 ;; Distinguish probe failure (rc=127) from confirmed gone (rc=1) or Zombie 'Z'.
+                 ;; Falls back to pure-shell `/proc/$1/stat` on Linux without `ps`, or C-locale `kill -0`
+                 ;; returning rc=1 strictly on ESRCH ("No such process") and rc=127 otherwise (EPERM/exists).
+                 (ps-script (cat "PS=$(command -v ps 2>/dev/null); SELF=''; "
+                              "if [ -n \"$PS\" ]; then SELF=$(\"$PS\" -o state= -p \"$$\" 2>/dev/null | tr -d ' \\t\\r\\n'); fi; "
+                              "if [ -n \"$SELF\" ]; then "
+                              "  ST=$(\"$PS\" -o state= -p \"$1\" 2>/dev/null) || exit 1; "
+                              "  printf '%s' \"$ST\" | tr -d ' \\t\\r\\n'; "
+                              "elif [ -r \"/proc/$$/stat\" ]; then "
+                              "  [ -e \"/proc/$1\" ] || exit 1; "
+                              "  [ -r \"/proc/$1/stat\" ] || exit 127; "
+                              "  IFS= read -r LINE < \"/proc/$1/stat\" || exit 127; "
+                              "  REST=${LINE##*') '}; "
+                              "  [ -n \"$REST\" ] || exit 127; "
+                              "  printf '%.1s' \"$REST\"; "
+                              "else "
+                              "  kill -0 \"$$\" 2>/dev/null || exit 127; "
+                              "  MSG=$(kill -0 \"$1\" 2>&1) && exit 127; "
+                              "  case \"$MSG\" in *'No such process'*|*ESRCH*) exit 1 ;; *) exit 127 ;; esac; "
+                              "fi"))
                  (ps-r (if (fx= (len gcpid) 0)
                          (vec 127 "" "")
-                         (sh/exec-cmd (list "/bin/sh" "-c" ps-script "_" gcpid) "")))
+                         (sh/exec-cmd
+                           (list "/usr/bin/env" "-i" "PATH=/usr/bin:/bin" "LC_ALL=C"
+                             "/bin/sh" "-c" ps-script "_" gcpid) "")))
                  (ps-rc (at ps-r 0))
                  (ps-st (at ps-r 1))
                  (probe-ok (or (fx= ps-rc 1) (and (fx= ps-rc 0) (fx> (len ps-st) 0))))
@@ -948,7 +991,7 @@
                           t
                           (and (fx= ps-rc 0) (not (fx= (byte ps-st 0) 90)))))
                  (_cleanup (if (and alive (fx> (len gcpid) 0))
-                             (sh/exec-cmd (list "/bin/kill" "-9" gcpid) "")
+                             (sh/exec-cmd (list "/usr/bin/env" "-i" "/bin/sh" "-c" "kill -s KILL -- \"$1\"" "_" gcpid) "")
                              (vec 0 "" ""))))
             (and (fx> (len gcpid) 0) probe-ok (not alive)))))))
 
