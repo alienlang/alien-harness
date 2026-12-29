@@ -47,7 +47,7 @@
   (data CancelMsg
     (CancelSet)
     (CancelGet (ref i64) (reply (pid (tuple sym i64 bool))))
-    (CancelSpawnProv (argv (list str)) (ref i64) (reply (pid (tuple sym i64 (tuple sym i64)))))
+    (CancelSpawnProv (argv (list str)) (ref i64) (reply (pid (tuple sym i64 (tuple sym i64 i64)))))
     (CancelClearProv (expected-h i64))
     (CancelReapProv (ref i64) (reply (pid (tuple sym i64 bool))))
     (CancelStop))
@@ -68,6 +68,38 @@
 
   (type McpHubPid McpHubHandle)
 
+  ;; Parse strictly positive decimal PID/PGID from a trimmed line (returns 0 on non-numeric).
+  (def- parse-pos-pgid-loop ((s str) (i i64) (n i64) (acc i64) (saw bool)) -> i64
+    (if (fx>= i n)
+      (if saw acc 0)
+      (let ((c (byte s i)))
+        (cond
+          ((and (fx>= c 48) (fx<= c 57))
+           (parse-pos-pgid-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)) t))
+          ((or (fx= c 10) (fx= c 13) (fx= c 32) (fx= c 9))
+           (if saw acc (parse-pos-pgid-loop s (fx+ i 1) n acc nil)))
+          (t 0)))))
+
+  ;; Spawn a grouped stdio MCP subprocess via native proc-spawn-pgrp on Linux, falling back on
+  ;; macOS/Darwin to a clean-env `env -i /usr/bin/perl` POSIX::setsid() wrapper writing PGID on line 1.
+  (def- spawn-pgrp-portable ((argv (list str))) -> (tuple sym i64 i64) (!io !fs-ro !exec !actors !try)
+    (let ((sp (xa-try (lambda () -> i64 (proc-spawn-pgrp argv)))))
+      (cond
+        ((eq (at sp 0) 'ok) (vec 'ok (at sp 1) 0))
+        ((not (sh/exists-p "/usr/bin/perl")) (vec 'err -1 0))
+        (t
+         (let ((sp2 (xa-try (lambda () -> i64 (proc-spawn (tools/wrap-setsid-argv argv t))))))
+           (if (not (eq (at sp2 0) 'ok))
+             (vec 'err -1 0)
+             (let* ((h (at sp2 1))
+                    (lr (stdio-read-line-within h 2000))
+                    (pg (if (eq (at lr 0) 'line)
+                          (parse-pos-pgid-loop (at lr 1) 0 (len (at lr 1)) 0 nil)
+                          0)))
+               (if (fx> pg 1)
+                 (vec 'ok h pg)
+                 (progn (stdio-close-reap h 0 0) (vec 'err -1 0))))))))))
+
   ;; Cancellation + provisional-process linearizing owner actor: owns prov-h from spawn through
   ;; teardown until either cf completes stdio-close-reap OR McpHub accepts handoff via CancelClearProv.
   (def- cancel-flag-loop ((flag bool) (prov-h i64) (prov-pgid i64)) -> bool (!io !fs-ro !exec !actors !try)
@@ -77,16 +109,16 @@
       ((CancelSpawnProv argv ref r)
        (if flag
          (progn
-           (send r (vec 'mcp-spawned ref (vec 'cancelled -1)))
+           (send r (vec 'mcp-spawned ref (vec 'cancelled -1 0)))
            (cancel-flag-loop flag prov-h prov-pgid))
-         (let ((sp (xa-try (lambda () -> i64 (proc-spawn-pgrp argv)))))
+         (let ((sp (spawn-pgrp-portable argv)))
            (if (not (eq (at sp 0) 'ok))
              (progn
-               (send r (vec 'mcp-spawned ref (vec 'err -1)))
+               (send r (vec 'mcp-spawned ref (vec 'err -1 0)))
                (cancel-flag-loop flag prov-h prov-pgid))
-             (let ((h (at sp 1)))
-               (send r (vec 'mcp-spawned ref (vec 'ok h)))
-               (cancel-flag-loop flag h 0))))))
+             (let ((h (at sp 1)) (pg (at sp 2)))
+               (send r (vec 'mcp-spawned ref (vec 'ok h pg)))
+               (cancel-flag-loop flag h pg))))))
       ((CancelClearProv exp-h)
        (if (and (fx>= exp-h 0) (fx= exp-h prov-h))
          (cancel-flag-loop flag -1 0)
@@ -126,17 +158,16 @@
           ((:after 200) nil)))))
 
   ;; Spawn a grouped stdio MCP subprocess inside the unkillable cf actor itself (or directly when
-  ;; cf is nil) so prov-h is owned by cf from the exact instant proc-spawn-pgrp returns.
+  ;; cf is nil) so prov-h is owned by cf from the exact instant spawn-pgrp-portable returns.
   (def- cancel-spawn-prov ((cf (? (pid CancelMsg))) (argv (list str)))
-      -> (tuple sym i64) (!io !exec !actors !try)
+      -> (tuple sym i64 i64) (!io !fs-ro !exec !actors !try)
     (if (null cf)
-      (let ((sp (xa-try (lambda () -> i64 (proc-spawn-pgrp argv)))))
-        (if (eq (at sp 0) 'ok) (vec 'ok (at sp 1)) (vec 'err -1)))
+      (spawn-pgrp-portable argv)
       (let ((ref (sys-time-ns)))
         (send cf (CancelSpawnProv argv ref (self)))
         (recv-match
           ((vec 'mcp-spawned r ans) :when (fx= r ref) ans)
-          ((:after 5000) (vec 'cancelled -1))))))
+          ((:after 5000) (vec 'cancelled -1 0))))))
 
   ;; Clear provisional reconnect handle on cf ONLY when McpHub adopts that exact live replacement handle.
   (def- cancel-clear-prov ((cf (? (pid CancelMsg))) (expected-h i64)) -> bool !actors
@@ -313,9 +344,9 @@
 
   ;; Reap provisional handle exclusively through its linearizing owner cf (or directly when cf is nil).
   ;; Never transfers ownership on an ACK timeout so cf remains the sole reaper (zero double-reap).
-  (def- reap-stdio-via-cf ((cf (? (pid CancelMsg))) (h i64)) -> bool (!io !fs-ro !exec !actors !try)
+  (def- reap-stdio-via-cf ((cf (? (pid CancelMsg))) (h i64) (pgid i64)) -> bool (!io !fs-ro !exec !actors !try)
     (if (null cf)
-      (stdio-close-reap h 0 0)
+      (stdio-close-reap h pgid 0)
       (cancel-reap-prov cf)))
 
   ;; Wait for a stdio write worker while polling cancel-flag every 50 ms up to dl-ns.
@@ -699,27 +730,28 @@
             (res/Err (cat "failed to spawn MCP stdio server: " name)))
            (t
             (let* ((h (at sp 1))
+                   (pg (at sp 2))
                    (tmo (if (fx<= timeout-ms 0) 15000 timeout-ms))
                    (conn-dl (fx+ (sys-time-ns) (fx* tmo 1000000)))
                    (init-params "{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"alien-harness\",\"version\":\"0.6.0\"}}"))
               (if (cancel-flag-p cf)
-                (progn (reap-stdio-via-cf cf h) (res/Err "MCP stdio connect aborted"))
+                (progn (reap-stdio-via-cf cf h pg) (res/Err "MCP stdio connect aborted"))
                 (let* ((init-rem (let ((m (fx/ (fx- conn-dl (sys-time-ns)) 1000000))) (if (fx> m 0) m 1)))
                        (ist (stdio-rpc-abort-status h 1 "initialize" init-params init-rem cf)))
                   (if (not (eq (at ist 0) 'ok))
-                    (progn (reap-stdio-via-cf cf h) (res/Err (at ist 1)))
+                    (progn (reap-stdio-via-cf cf h pg) (res/Err (at ist 1)))
                     (match (validate-init-resp (at ist 1))
-                      ((res/Err e) (reap-stdio-via-cf cf h) (res/Err e))
+                      ((res/Err e) (reap-stdio-via-cf cf h pg) (res/Err e))
                       ((res/Ok pver)
                        (if (cancel-flag-p cf)
-                         (progn (reap-stdio-via-cf cf h) (res/Err "MCP stdio connect aborted"))
+                         (progn (reap-stdio-via-cf cf h pg) (res/Err "MCP stdio connect aborted"))
                          (progn
                            (stdio-notify h "notifications/initialized" "{}" 2000)
                            (match (stdio-list-tools-loop name h conn-dl 2 "" 16 nil (map) cf)
-                             ((res/Err e) (reap-stdio-via-cf cf h) (res/Err e))
+                             ((res/Err e) (reap-stdio-via-cf cf h pg) (res/Err e))
                              ((res/Ok tr)
                               ;; Keep provisional handle owned by cf until McpHub accepts handoff!
-                              (res/Ok (make-mcpclient name t h 0 nil "" nil "" pver
+                              (res/Ok (make-mcpclient name t h pg nil "" nil "" pver
                                         (at tr 2) (at tr 0) (at tr 1) argv clean-extra exclude-env tmo))))))))))))))))))
 
   ;; Connect to a persistent stdio MCP server under clean allowlist env (respecting exclude-env
@@ -859,7 +891,7 @@
                          (cons cl2 (tools/make-toolresult call-id nil (at st 1) nil))))
                       (t
                        (let* ((_kill (if (and (mcpclient-dead cl0) (not (null cf)))
-                                       (reap-stdio-via-cf cf (mcpclient-proc-h cl))
+                                       (reap-stdio-via-cf cf (mcpclient-proc-h cl) (mcpclient-pgid cl))
                                        (stdio-close-reap (mcpclient-proc-h cl) (mcpclient-pgid cl) 0)))
                               (cl2 (make-mcpclient (mcpclient-name cl) t -1 0 t "" nil
                                      (mcpclient-session-id cl) (mcpclient-proto-ver cl) (fx+ id 1)

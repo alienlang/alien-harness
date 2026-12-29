@@ -12,7 +12,7 @@
     toolpolicy-max-output-bytes toolpolicy-bash-timeout-s toolpolicy-root-fd toolpolicy-exclude-env
     default-tool-policy open-anchored-tool-policy close-tool-policy
     core-tool-specs subagent-tool-specs all-builtin-tool-specs
-    build-clean-env-argv build-clean-env-argv-ex kill-pgrp!
+    build-clean-env-argv build-clean-env-argv-ex kill-pgrp-argv kill-pgrp! wrap-setsid-argv
     resolve-safe-path read-raw-file-bounded
     tool-read tool-write tool-edit tool-bash tool-bash-ex tool-grep tool-find
     execute-core-tool execute-core-tool-ex
@@ -272,10 +272,29 @@
       (let ((r (xa-try (lambda () -> (? (list i64)) (sys-stat p)))))
         (if (eq (at r 0) 'ok) (at r 1) nil))))
 
-  ;; Fail-closed realpath-existing wrapper catching ELOOP/EACCES cleanly.
+  ;; Fail-closed realpath-existing wrapper catching ELOOP/EACCES cleanly; falls back to a clean-env
+  ;; POSIX `cd -P && pwd -P` shell on macOS/BSD where `readlink -e` is unsupported.
   (def- safe-realpath ((p str)) -> (? str) (!fs-ro !exec !try)
-    (let ((r (xa-try (lambda () -> (? str) (sh/realpath-existing p)))))
-      (if (eq (at r 0) 'ok) (at r 1) nil)))
+    (let* ((r (xa-try (lambda () -> (? str) (sh/realpath-existing p))))
+           (v (if (eq (at r 0) 'ok) (at r 1) nil)))
+      (cond
+        ((not (null v)) v)
+        ((or (fx= (len p) 0) (has-nul-loop p 0 (len p)) (not (stat-dir-p (safe-stat p))))
+         nil)
+        (t
+         (let* ((env-bin (resolve-sys-exe (list "/usr/bin/env" "/bin/env")))
+                (rel-safe (if (fx= (byte p 0) 47) p (cat "./" p)))
+                (ex (xa-try (lambda () -> (tuple i64 str str)
+                              (sh/exec-cmd
+                                (list env-bin "-i" "/bin/sh" "-c"
+                                  "cd -P -- \"$1\" >/dev/null 2>&1 && pwd -P"
+                                  "_" rel-safe) "")))))
+           (if (and (eq (at ex 0) 'ok) (fx= (at (at ex 1) 0) 0))
+             (let* ((out (at (at ex 1) 1))
+                    (n (len out))
+                    (trimmed (if (and (fx> n 0) (fx= (byte out (fx- n 1)) 10)) (sub out 0 (fx- n 1)) out)))
+               (if (and (fx> (len trimmed) 0) (fx= (byte trimmed 0) 47)) trimmed nil))
+             nil))))))
 
   ;; True when sys-stat list represents a directory (S_IFDIR = 16384).
   (def- stat-dir-p ((st (? (list i64)))) -> bool
@@ -844,24 +863,41 @@
         (let ((v (parse-dec-loop raw 0 end 0)))
           (if (fx>= v 0) v fallback)))))
 
+  ;; Build a clean-env POSIX shell builtin kill argv with explicit `--` before the negative PGID so
+  ;; inherited shell functions cannot shadow `kill` and every platform targets strictly `-pgid`.
+  (def kill-pgrp-argv ((sig str) (pgid i64)) -> (list str) (!fs-ro !try)
+    (let ((env-bin (resolve-sys-exe (list "/usr/bin/env" "/bin/env"))))
+      (list env-bin "-i" "/bin/sh" "-c" (cat "kill -s " sig " -- \"-$1\"") "_" (str pgid))))
+
+  ;; Wrap a child argv in a clean-environment `/usr/bin/env -i /usr/bin/perl -MPOSIX` setsid()
+  ;; bootstrap for platforms where native proc-spawn-pgrp is unavailable; exits 127 on setsid/write failure.
+  (def wrap-setsid-argv ((argv (list str)) (emit-pid bool)) -> (list str) (!fs-ro !try)
+    (let* ((env-bin (resolve-sys-exe (list "/usr/bin/env" "/bin/env")))
+           (code (if emit-pid
+                   "POSIX::setsid() >= 0 or exit 127; my $s = \"$$\n\"; my $w = syswrite(STDOUT, $s); (defined($w) && $w == length($s)) or exit 127; exec @ARGV or exit 127"
+                   "POSIX::setsid() >= 0 or exit 127; exec @ARGV or exit 127")))
+      (cons env-bin
+        (cons "-i"
+          (cons "/usr/bin/perl"
+            (cons "-MPOSIX"
+              (cons "-e"
+                (cons code
+                  (cons "--" argv)))))))))
+
   ;; Send SIGTERM only to an entire process group when pgid > 1 (used to release bg pipe holders while
   ;; keeping the SIGTERM-ignoring capture writer alive to finish flushing output and emit CAPEOF).
   (def- kill-pgrp-term! ((pgid i64)) -> bool (!fs-ro !exec !try)
     (if (fx<= pgid 1)
       t
-      (let* ((kill-bin (resolve-sys-exe (list "/usr/bin/kill" "/bin/kill")))
-             (neg (cat "-" (str pgid)))
-             (_1 (xa-try (lambda () -> (tuple i64 str str) (sh/exec-cmd (list kill-bin "-TERM" "--" neg) "")))))
+      (let ((_1 (xa-try (lambda () -> (tuple i64 str str) (sh/exec-cmd (kill-pgrp-argv "TERM" pgid) "")))))
         t)))
 
-  ;; Kill an entire process group cleanly (TERM then KILL) via absolute kill binary when pgid > 1.
+  ;; Kill an entire process group cleanly (TERM then KILL) via POSIX shell builtin kill when pgid > 1.
   (def kill-pgrp! ((pgid i64)) -> bool (!fs-ro !exec !try)
     (if (fx<= pgid 1)
       t
-      (let* ((kill-bin (resolve-sys-exe (list "/usr/bin/kill" "/bin/kill")))
-             (neg (cat "-" (str pgid)))
-             (_1 (xa-try (lambda () -> (tuple i64 str str) (sh/exec-cmd (list kill-bin "-TERM" "--" neg) ""))))
-             (_2 (xa-try (lambda () -> (tuple i64 str str) (sh/exec-cmd (list kill-bin "-KILL" "--" neg) "")))))
+      (let ((_1 (xa-try (lambda () -> (tuple i64 str str) (sh/exec-cmd (kill-pgrp-argv "TERM" pgid) ""))))
+            (_2 (xa-try (lambda () -> (tuple i64 str str) (sh/exec-cmd (kill-pgrp-argv "KILL" pgid) "")))))
         t)))
 
   ;; Create a private 0600 temp file under /tmp via O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW (77).
@@ -985,8 +1021,7 @@
   ;; passing dir/root-id as argv (newline-safe) and requiring confirmed capture completion & typed reap.
   (def- (tool-bash-impl !e1 !e2) ((root-fd i64) (root str) (cmd str) (timeout-s i64) (max-bytes i64)
                                   (exclude-env (list str))
-                                  (on-pgid (fn (i64) bool !e1)) (abort-check (fn () bool !e2)))
-      -> ToolResult (!io !fs !fs-ro !exec !actors !try !e1 !e2)
+                                  (on-pgid (fn (i64) bool !e1)) (abort-check (fn () bool !e2))) -> ToolResult (!io !fs !fs-ro !exec !actors !try !e1 !e2)
     (let* ((root-st (if (fx>= root-fd 0) (safe-fstat root-fd) nil))
            (root-id (if (vecp root-st) (stat-dev-ino-str root-st) "")))
       (cond
@@ -1033,7 +1068,15 @@
                               "{ " cap-cmd " -c \"$LIM\" >\"$OF\" 3>&- && echo CAPEOF >&3; }"))
                     (argv (build-clean-env-argv-ex dir nil exclude-env
                             (list "/bin/sh" "-c" script "_" cmd dir root-id stat-bin pinned-flag)))
-                    (sp (xa-try (lambda () -> i64 (proc-spawn-pgrp argv)))))
+                    (sp0 (xa-try (lambda () -> i64 (proc-spawn-pgrp argv))))
+                    ;; Native proc-spawn-pgrp on Linux; on macOS/Darwin fallback to clean-env POSIX::setsid()
+                    ;; wrapper via `env -i /usr/bin/perl` so child establishes PGID == PID atomically before exec.
+                    (sp
+                      (cond
+                        ((eq (at sp0 0) 'ok) sp0)
+                        ((sh/exists-p "/usr/bin/perl")
+                         (xa-try (lambda () -> i64 (proc-spawn (wrap-setsid-argv argv nil)))))
+                        (t sp0))))
                (if (not (eq (at sp 0) 'ok))
                  (let ((_1 (unlink-quiet out-file)) (_2 (unlink-quiet rc-file)))
                    (make-toolresult "" nil (cat "failed to spawn bash: " (str (at sp 1))) nil))
