@@ -12,6 +12,7 @@
   (import alien_harness.store :as store)
   (import alien_harness.fleet :as fl)
   (import alien_harness.selftest_ext :as stext)
+  (import alien_harness.selftest_v07 :as stv07)
 
   ;; True when haystack contains needle.
   (def- str-has-p ((haystack str) (needle str)) -> bool
@@ -467,10 +468,12 @@
            (let* ((f9 (check-case "T9: WAL reopen + reconcile (kind_tag preserved, exhausted->failed) + O(N) fts-build"
                         (t9-wal-reopen-and-fts db-dir ladder clk) f-ext))
                   (f10 (check-case "T10: RPC JSONL codec, nested widgetLines[0] & placeholder, steer/clear_queue, rolling window"
-                         (t10-rpc-wire) f9)))
+                         (t10-rpc-wire) f9))
+                  (fv07 (stv07/run-v07-self-tests))
+                  (ftot (fx+ f10 fv07)))
              (sh/rm-rf root)
-             (print (cat "Self-test summary: " (str (fx- 20 f10)) "/20 passed"))
-             (if (fx= f10 0) 0 1)))))))
+             (print (cat "Self-test summary: " (str (fx- 25 ftot)) "/25 passed"))
+             (if (fx= ftot 0) 0 1)))))))
 
   ;; Execute n durable blackboard puts against AlienDB Store actor.
   (def- bench-wal-loop ((st-pid store/StorePid) (clk i64) (i i64) (n i64)) -> i64 (!io !actors)

@@ -1,0 +1,913 @@
+;;; src/alien_harness/acp.aln -- Agent Client Protocol (ACP) JSON-RPC 2.0 stdio transport.
+;;; Implements strict JSON-RPC 2.0 framing, protocol version negotiation, sessionId validation,
+;;; monotonic mode policy ceiling, synchronous turn admission (zero cancel race), O(1) bounded
+;;; pipelining queue, crash recovery, and ref-correlated bidirectional session/request_permission
+;;; (fail-closed on timeout/cancel/EOF).
+
+(module alien_harness.acp
+  (export
+    AcpMsg AcpReq AcpResp AcpInvalid
+    AcpPermBrokerPid AcpEmitPid AcpStreamEv AcpEvDelta AcpEvTool AcpEvNote AcpEvStop
+    acp-emit-delta acp-emit-tool acp-emit-note
+    acp-parse-line acp-encode-result acp-encode-error acp-encode-notification
+    acp-encode-update-chunk acp-encode-tool-call acp-encode-permission-req
+    acp-extract-prompt-text acp-parse-permission-outcome
+    acp-request-permission acp-run-stdio)
+
+  (import json :as js)
+  (import result :as res)
+  (import sh :as sh)
+  (import acr_ref :as aref)
+
+  ;; Parsed incoming JSON-RPC 2.0 ACP message (preserving exact id presence vs notification).
+  (data AcpMsg
+    (AcpReq (id-raw str) (has-id bool) (method str) (params-json str))
+    (AcpResp (id-raw str) (result-json str) (err-msg str))
+    (AcpInvalid (id-raw str) (has-id bool) (code i64) (reason str)))
+
+  ;; Stream event messages emitted during an ACP prompt turn (ref-correlated for producer backpressure).
+  (data AcpStreamEv
+    (AcpEvDelta (rref i64) (text str) (reply (pid (tuple sym i64 bool))))
+    (AcpEvTool (rref i64) (call-id str) (name str) (status str) (detail str)
+               (reply (pid (tuple sym i64 bool))))
+    (AcpEvNote (rref i64) (text str) (reply (pid (tuple sym i64 bool))))
+    (AcpEvCancel)
+    (AcpEvStop (rref i64) (reply (pid (tuple sym i64 bool)))))
+
+  ;; Messages sent to the serialized stdout JSON-RPC line emitter actor (100% synchronous backpressure).
+  (data EmitMsg
+    (EmLineSync (rref i64) (line str) (reply (pid (tuple sym i64 bool))))
+    (EmFlush (rref i64) (reply (pid (tuple sym i64 bool))))
+    (EmStop (rref i64) (reply (pid (tuple sym i64 bool)))))
+
+  ;; Opaque handle to the serialized stdout emitter actor.
+  (type AcpEmitPid (pid EmitMsg))
+
+  ;; Messages handled by the ref-correlated bidirectional permission broker actor
+  ;; (fenced by turn generation so late in-flight requests after session/cancel deny immediately).
+  (data PbMsg
+    (PbBeginTurn (gen i64))
+    (PbCancelTurn (gen i64))
+    (PbRequest (req-ref i64) (sid str) (tool str) (summary str) (diff str)
+               (reply (pid (tuple sym i64 str))))
+    (PbCancel (req-ref i64))
+    (PbDeliver (id-raw str) (result-json str) (err-msg str))
+    (PbCloseAll)
+    (PbStop))
+
+  ;; Opaque handle to the ACP permission broker actor.
+  (type AcpPermBrokerPid (pid PbMsg))
+
+  ;; Messages handled by the main ACP stdio control loop.
+  (data AcpLoopMsg
+    (AcpInLine (line str) (ack (pid (tuple sym bool))))
+    (AcpInOversize (ack (pid (tuple sym bool))))
+    (AcpInEof)
+    (AcpOutBroken)
+    (AcpPromptDone (id-raw str) (res (res/Result (tuple str str) str))))
+
+  ;; O(1) amortized two-list FIFO queue with strict frame count & byte caps.
+  (struct AcpQueue
+    (front (list str))
+    (back (list str))
+    (count i64)
+    (bytes i64))
+
+  ;; Mutable loop state threaded through acp-loop (includes turn-gen, active stream & stdout health).
+  (struct AcpLoopSt
+    (sid str)
+    (workspace str)
+    (mode-id str)
+    (prov str)
+    (mod str)
+    (busy bool)
+    (turn-gen i64)
+    (active-sp (? (pid AcpStreamEv)))
+    (eof-seen bool)
+    (out-broken bool)
+    (pending AcpQueue))
+
+  ;; Supported ACP protocol version, pipelining queue caps, and write deadline.
+  (def- ACP-PROTOCOL-VERSION () -> i64 1)
+  (def- ACP-QUEUE-MAX-FRAMES () -> i64 64)
+  (def- ACP-QUEUE-MAX-BYTES () -> i64 524288)
+  (def- ACP-WRITE-TIMEOUT-MS () -> i64 5000)
+
+  ;; Generate a fresh monotonic positive request correlation reference.
+  (def- next-corr-ref () -> i64 (!io !actors)
+    (let ((r (aref/acr-make-ref))) (if (null r) (sys-time-ns) r)))
+
+  ;; Create an empty bounded FIFO queue.
+  (def- empty-acp-queue () -> AcpQueue (make-acpqueue nil nil 0 0))
+
+  ;; Return t iff q has zero pending lines.
+  (def- acp-queue-empty-p ((q AcpQueue)) -> bool (fx<= (acpqueue-count q) 0))
+
+  ;; Push line onto q if within frame & byte limits; returns (Ok q2) or (Err reason).
+  (def- acp-queue-push ((q AcpQueue) (line str)) -> (res/Result AcpQueue str)
+    (let ((nc (fx+ (acpqueue-count q) 1))
+          (nb (fx+ (acpqueue-bytes q) (len line))))
+      (if (or (fx> nc (ACP-QUEUE-MAX-FRAMES)) (fx> nb (ACP-QUEUE-MAX-BYTES)))
+        (res/Err "ACP request queue full (64 frames / 512 KiB limit)")
+        (res/Ok (make-acpqueue (acpqueue-front q) (cons line (acpqueue-back q)) nc nb)))))
+
+  ;; Pop the oldest line from q in amortized O(1) time.
+  (def- acp-queue-pop ((q AcpQueue)) -> (? (pair str AcpQueue))
+    (if (fx<= (acpqueue-count q) 0)
+      nil
+      (let* ((f (acpqueue-front q))
+             (b (acpqueue-back q))
+             (f1 (if (null f) (reverse b) f))
+             (b1 (if (null f) nil b)))
+        (if (null f1)
+          nil
+          (let ((hd (car f1)))
+            (cons hd (make-acpqueue (cdr f1) b1
+                       (fx- (acpqueue-count q) 1)
+                       (fx- (acpqueue-bytes q) (len hd)))))))))
+
+  ;; Encode a JSON-RPC 2.0 success response line with exact raw JSON id and result JSON fragment.
+  (def acp-encode-result ((id-raw str) (result-json str)) -> str
+    (let ((id-s (if (fx> (len id-raw) 0) id-raw "null")))
+      (cat "{\"jsonrpc\":\"2.0\",\"id\":" id-s ",\"result\":" result-json "}")))
+
+  ;; Encode a JSON-RPC 2.0 error response line with exact raw JSON id.
+  (def acp-encode-error ((id-raw str) (code i64) (msg str)) -> str
+    (let ((id-s (if (fx> (len id-raw) 0) id-raw "null")))
+      (cat "{\"jsonrpc\":\"2.0\",\"id\":" id-s
+           ",\"error\":{\"code\":" (str code) ",\"message\":" (js/json-quote-str msg) "}}")))
+
+  ;; Encode a JSON-RPC 2.0 notification line (no id field).
+  (def acp-encode-notification ((method str) (params-json str)) -> str
+    (cat "{\"jsonrpc\":\"2.0\",\"method\":" (js/json-quote-str method)
+         ",\"params\":" params-json "}"))
+
+  ;; Encode a server-to-client JSON-RPC 2.0 request line.
+  (def- acp-encode-client-req ((id-n i64) (method str) (params-json str)) -> str
+    (cat "{\"jsonrpc\":\"2.0\",\"id\":" (str id-n)
+         ",\"method\":" (js/json-quote-str method)
+         ",\"params\":" params-json "}"))
+
+  ;; Encode an ACP `session/update` message chunk notification (agent or user).
+  (def- acp-encode-msg-chunk ((sid str) (kind str) (text str)) -> str
+    (acp-encode-notification "session/update"
+      (cat "{\"sessionId\":" (js/json-quote-str sid)
+           ",\"update\":{\"sessionUpdate\":" (js/json-quote-str kind)
+           ",\"content\":{\"type\":\"text\",\"text\":" (js/json-quote-str text) "}}}")))
+
+  ;; Encode an ACP `session/update` agent_message_chunk notification.
+  (def acp-encode-update-chunk ((sid str) (text str)) -> str
+    (acp-encode-msg-chunk sid "agent_message_chunk" text))
+
+  ;; Encode an ACP `session/update` tool_call / tool_call_update notification.
+  (def acp-encode-tool-call ((sid str) (call-id str) (name str) (status str) (detail str)) -> str
+    (let ((kind (if (equal status "in_progress") "tool_call" "tool_call_update")))
+      (acp-encode-notification "session/update"
+        (cat "{\"sessionId\":" (js/json-quote-str sid)
+             ",\"update\":{\"sessionUpdate\":" (js/json-quote-str kind)
+             ",\"toolCallId\":" (js/json-quote-str call-id)
+             ",\"title\":" (js/json-quote-str name)
+             ",\"status\":" (js/json-quote-str status)
+             ",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":"
+             (js/json-quote-str detail) "}}]}}"))))
+
+  ;; Build ACP `session/request_permission` params JSON payload.
+  (def acp-encode-permission-req ((sid str) (call-id str) (tool str) (summary str) (diff str)) -> str
+    (cat "{\"sessionId\":" (js/json-quote-str sid)
+         ",\"toolCall\":{\"toolCallId\":" (js/json-quote-str call-id)
+         ",\"title\":" (js/json-quote-str (cat tool ": " summary))
+         ",\"status\":\"pending\",\"rawInput\":{\"summary\":" (js/json-quote-str summary)
+         ",\"diff\":" (js/json-quote-str diff) "}}"
+         ",\"options\":["
+         "{\"optionId\":\"allow_once\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},"
+         "{\"optionId\":\"allow_always\",\"name\":\"Allow always (session)\",\"kind\":\"allow_always\"},"
+         "{\"optionId\":\"reject_once\",\"name\":\"Reject\",\"kind\":\"reject_once\"}]}"))
+
+  ;; Encode initialize result advertising negotiated protocol version and exact supported capabilities.
+  (def- acp-initialize-result () -> str
+    (cat "{\"protocolVersion\":" (str (ACP-PROTOCOL-VERSION))
+         ",\"agentCapabilities\":{\"loadSession\":true,\"promptCapabilities\":{\"image\":false,\"embeddedContext\":false}}"
+         ",\"agentInfo\":{\"name\":\"alien-harness\",\"version\":\"0.7.0\"}"
+         ",\"authMethods\":[]}"))
+
+  ;; Encode session/new and session/load result with modes (plan / ask / auto), current model,
+  ;; and availableModels list (so clients can echo any advertised provider/model ID verbatim).
+  (def- acp-session-new-result ((sid str) (mode-id str) (prov str) (mod str)) -> str
+    (let* ((cur (cat prov "/" mod))
+           (defs (list "anthropic/claude-sonnet-4-6" "openai/gpt-5" "google/gemini-2.5-pro"
+                   "groq/llama-3.3-70b-versatile" "mistral/mistral-large-latest"
+                   "deepseek/deepseek-chat" "openrouter/anthropic/claude-sonnet-4-6"))
+           (avail (encode-avail-models (cons cur defs) nil (strbuf-new 256))))
+      (cat "{\"sessionId\":" (js/json-quote-str sid)
+           ",\"modes\":{\"currentModeId\":" (js/json-quote-str mode-id)
+           ",\"availableModes\":["
+           "{\"id\":\"plan\",\"name\":\"Plan (read-only)\",\"description\":\"Denies write and bash mutations\"},"
+           "{\"id\":\"ask\",\"name\":\"Ask\",\"description\":\"Prompts before write/bash mutations\"},"
+           "{\"id\":\"auto\",\"name\":\"Auto\",\"description\":\"Auto-approves within startup policy ceiling\"}]}"
+           ",\"models\":{\"currentModelId\":" (js/json-quote-str cur)
+           ",\"availableModels\":[" avail "]}}")))
+
+  ;; True iff s appears in list xs.
+  (def- str-in-list-p ((s str) (xs (list str))) -> bool
+    (cond ((null xs) nil) ((equal s (car xs)) t) (t (str-in-list-p s (cdr xs)))))
+
+  ;; Encode deduplicated availableModels entries for ACP session/new and session/load.
+  (def- encode-avail-models ((xs (list str)) (seen (list str)) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str sb)
+      (let ((id (car xs)))
+        (if (or (fx= (len id) 0) (str-in-list-p id seen))
+          (encode-avail-models (cdr xs) seen sb)
+          (let* ((pfx (if (null seen) "" ","))
+                 (q (js/json-quote-str id))
+                 (item (cat pfx "{\"modelId\":" q ",\"name\":" q "}")))
+            (encode-avail-models (cdr xs) (cons id seen) (strbuf-push-str! sb item)))))))
+
+  ;; Return t iff v is a valid JSON-RPC 2.0 id (string, integer, or null).
+  (def- (valid-jsonrpc-id-p a) ((v a)) -> bool
+    (or (stringp v) (fixnump v) (js/json-null-p v)))
+
+  ;; Parse one JSON-RPC 2.0 line strictly: enforces "jsonrpc":"2.0", valid id shape,
+  ;; exact notification distinction (has-id), and object params.
+  (def acp-parse-line ((line str)) -> AcpMsg
+    (let ((pr (js/parse-unique line)))
+      (if (not (car pr))
+        (AcpInvalid "null" t -32700 "Parse error")
+        (let ((v (cdr pr)))
+          (if (not (mapp v))
+            (AcpInvalid "null" t -32600 "Invalid Request: message must be a JSON object")
+            (let* ((has-id (has v "id"))
+                   (id-ok (or (not has-id) (valid-jsonrpc-id-p (get v "id"))))
+                   (id-raw (if (and has-id id-ok) (js/json-stringify (get v "id")) ""))
+                   (jrpc-ok (and (has v "jsonrpc") (stringp (get v "jsonrpc"))
+                                 (equal (js/json-get-str v "jsonrpc" "") "2.0"))))
+              (cond
+                ((not id-ok) (AcpInvalid "null" t -32600 "Invalid Request: id must be string, integer, or null"))
+                ((not jrpc-ok) (AcpInvalid (if has-id id-raw "null") t -32600 "Invalid Request: jsonrpc must be \"2.0\""))
+                ((has v "method")
+                 (if (not (stringp (get v "method")))
+                   (AcpInvalid (if has-id id-raw "null") t -32600 "Invalid Request: method must be a string")
+                   (let ((meth (js/json-get-str v "method" "")))
+                     (if (and (has v "params") (not (mapp (get v "params"))))
+                       (AcpInvalid (if has-id id-raw "null") has-id -32602 "Invalid params: params must be a JSON object")
+                       (let ((pjson (if (has v "params") (js/json-stringify (get v "params")) "{}")))
+                         (AcpReq id-raw has-id meth pjson))))))
+                ((or (has v "result") (has v "error"))
+                 (cond
+                   ((not has-id) (AcpInvalid "null" t -32600 "Invalid Response: missing id"))
+                   ((and (has v "result") (has v "error"))
+                    (AcpInvalid id-raw nil -32600 "Invalid Response: result and error are mutually exclusive"))
+                   ((and (has v "error") (not (mapp (get v "error"))))
+                    (AcpInvalid id-raw nil -32600 "Invalid Response: error must be an object"))
+                   ((has v "error")
+                    (AcpResp id-raw "" (js/json-get-str (get v "error") "message" "client error")))
+                   (t (AcpResp id-raw (js/json-stringify (get v "result")) ""))))
+                (t (AcpInvalid (if has-id id-raw "null") t -32600 "Invalid Request: missing method or result")))))))))
+
+  ;; Helper: get string field k from a JSON object string (fallback "").
+  (def- json-str-field ((raw str) (k str)) -> str
+    (let ((pr (js/parse raw)))
+      (if (and (car pr) (mapp (cdr pr))) (js/json-get-str (cdr pr) k "") "")))
+
+  ;; Concatenate text content blocks from a JSON vector into a single prompt string.
+  (def- (extract-blocks-vec a) ((v a) (i i64) (n i64) (first bool) (sb !strbuf)) -> str
+    (if (or (not (vecp v)) (fx>= i n))
+      (strbuf-to-str sb)
+      (let* ((b (at v i))
+             (tstr (if (mapp b) (js/json-get-str b "text" "") "")))
+        (if (fx> (len tstr) 0)
+          (extract-blocks-vec v (fx+ i 1) n nil
+            (if first (strbuf-push-str! sb tstr) (strbuf-push-str! (strbuf-push-byte! sb 10) tstr)))
+          (extract-blocks-vec v (fx+ i 1) n first sb)))))
+
+  ;; Extract concatenated text from ACP `session/prompt` params JSON string.
+  (def acp-extract-prompt-text ((params-json str)) -> str
+    (let ((pr (js/parse params-json)))
+      (if (or (not (car pr)) (not (mapp (cdr pr))) (not (has (cdr pr) "prompt")))
+        ""
+        (let ((pv (get (cdr pr) "prompt")))
+          (cond
+            ((stringp pv) pv)
+            ((vecp pv) (extract-blocks-vec pv 0 (len pv) t (strbuf-new 128)))
+            (t ""))))))
+
+  ;; Parse client response JSON to `session/request_permission` into "allow", "always", or "deny" (fail-closed).
+  (def acp-parse-permission-outcome ((result-json str)) -> str
+    (let ((pr (js/parse-unique result-json)))
+      (if (or (not (car pr)) (not (mapp (cdr pr))) (not (has (cdr pr) "outcome")))
+        "deny"
+        (let ((oc (get (cdr pr) "outcome")))
+          (if (not (mapp oc))
+            "deny"
+            (let ((otype (js/json-get-str oc "outcome" ""))
+                  (opt-id (js/json-get-str oc "optionId" "")))
+              (cond
+                ((equal otype "cancelled") "deny")
+                ((and (equal otype "selected") (equal opt-id "allow_once")) "allow")
+                ((and (equal otype "selected") (equal opt-id "allow_always")) "always")
+                (t "deny"))))))))
+
+  ;; Validated ACP stdout writer mode selected once at startup:
+  ;; - OutDevStdout: pipes/FIFOs/TTYs via ACR dirty-I/O OP 22 (`write-file "/dev/stdout"`), 1-CPU timer-safe.
+  ;; - OutDirectFd: regular files & libuv/Node/Neovim sockets directly through inherited fd 1 (zero pathname TOCTOU).
+  (data AcpOutTarget
+    (OutDevStdout)
+    (OutDirectFd))
+
+  ;; Probe stdout (fd 1) once at ACP startup:
+  ;; - Pipes/FIFOs/TTYs (S_IFIFO/S_IFCHR): probe `/dev/stdout` dirty-I/O writability (fails closed on EACCES/EPIPE).
+  ;; - Regular files & sockets (S_IFREG/S_IFSOCK, e.g. Node/Neovim libuv stdio): write directly on inherited fd 1
+  ;;   with zero pathname reopen, zero O_CREAT, and zero TOCTOU.
+  (def- probe-acp-stdout-target () -> (res/Result AcpOutTarget str) (!io !fs !fs-ro !try)
+    (let ((st1 (fd-fstat 1)))
+      (if (not (vecp st1))
+        (res/Err "cannot stat stdout (fd 1)")
+        (let ((ft (fxand (at st1 3) 61440)))
+          (cond
+            ((or (fx= ft 4096) (fx= ft 8192))
+             (if (eq (at (xa-try (lambda () -> bool (progn (write-file "/dev/stdout" "") t))) 0) 'ok)
+               (res/Ok (OutDevStdout))
+               (res/Err "stdout (/dev/stdout) is not writable for non-blocking ACP dirty-I/O")))
+            ((or (fx= ft 32768) (fx= ft 49152))
+             (res/Ok (OutDirectFd)))
+            (t (res/Err "unsupported stdout descriptor type for --mode acp stdio")))))))
+
+  ;; Write one newline-delimited JSON-RPC frame to stdout with real EPIPE/write-error propagation:
+  ;; pipes/FIFOs/TTYs use 1-CPU-safe ACR dirty-I/O OP 22; regular files & sockets write directly on fd 1.
+  (def- write-stdout-frame ((tgt AcpOutTarget) (line str)) -> bool (!io !fs !fs-ro !try)
+    (let ((frame (cat line "\n")))
+      (match tgt
+        ((OutDevStdout)
+         (eq (at (xa-try (lambda () -> bool (progn (write-file "/dev/stdout" frame) t))) 0) 'ok))
+        ((OutDirectFd)
+         (let ((r (xa-try (lambda () -> i64 (fd-write-append 1 frame)))))
+           (and (eq (at r 0) 'ok) (fx= (at r 1) (len frame))))))))
+
+  ;; Serialized stdout emitter actor loop ensuring atomic newline-delimited JSON-RPC frames,
+  ;; real EPIPE/write-error propagation, 1-CPU-safe dirty-I/O writes, and transport shutdown notification.
+  (def- emit-loop ((owner (pid AcpLoopMsg)) (tgt AcpOutTarget) (broken bool)) -> bool (!io !fs !fs-ro !actors !try)
+    (recv-match
+      ((EmLineSync rref line r)
+       (let ((ok (if broken nil (write-stdout-frame tgt line))))
+         (if (and (not broken) (not ok)) (send owner (AcpOutBroken)) t)
+         (send r (vec 'em-ack rref ok))
+         (emit-loop owner tgt (not ok))))
+      ((EmFlush rref r)
+       (send r (vec 'em-flushed rref (not broken)))
+       (emit-loop owner tgt broken))
+      ((EmStop rref r)
+       (send r (vec 'em-stopped rref (not broken)))
+       t)))
+
+  ;; Send one JSON-RPC line synchronously with ref-correlation and bounded write deadline (5s).
+  ;; Returns nil if stdout broke (EPIPE) or stalled past deadline on dirty-I/O.
+  (def- emit-line-sync ((em AcpEmitPid) (line str)) -> bool (!io !actors)
+    (let ((rref (next-corr-ref)))
+      (send em (EmLineSync rref line (self)))
+      (recv-match
+        ((vec 'em-ack r2 ok) :when (fx= r2 rref) ok)
+        ((:after (ACP-WRITE-TIMEOUT-MS)) nil))))
+
+  ;; Emit any control/reply JSON-RPC line through the same bounded synchronous backpressure path.
+  (def- emit-line ((em AcpEmitPid) (line str)) -> bool (!io !actors)
+    (emit-line-sync em line))
+
+  ;; Flush stdout emitter synchronously before stopping (bounded deadline).
+  (def- stop-emitter ((em AcpEmitPid)) -> bool (!io !actors)
+    (let ((rref (next-corr-ref)))
+      (send em (EmStop rref (self)))
+      (recv-match
+        ((vec 'em-stopped r2 ok) :when (fx= r2 rref) ok)
+        ((:after 2000) nil))))
+
+  ;; Reply "deny" to every pending waiter in map ws.
+  (def- deny-all-waiters ((ks (list str)) (ws (map str (pair i64 (pid (tuple sym i64 str)))))) -> bool !actors
+    (if (null ks)
+      t
+      (let ((w (get ws (car ks))))
+        (send (cdr w) (vec 'acp-perm (car w) "deny"))
+        (deny-all-waiters (cdr ks) ws))))
+
+  ;; Remove the waiter matching req-ref from map ws.
+  (def- drop-waiter-by-ref ((ks (list str)) (req-ref i64)
+                            (ws (map str (pair i64 (pid (tuple sym i64 str))))))
+      -> (map str (pair i64 (pid (tuple sym i64 str))))
+    (if (null ks)
+      ws
+      (let* ((k (car ks))
+             (w (get ws k)))
+        (if (fx= (car w) req-ref)
+          (drop-waiter-by-ref (cdr ks) req-ref (del ws k))
+          (drop-waiter-by-ref (cdr ks) req-ref ws)))))
+
+  ;; Ref-correlated, generation-fenced bidirectional permission broker actor loop.
+  ;; Notifies owner (AcpOutBroken) and denies waiters immediately if stdout breaks/stalls.
+  (def- perm-broker-loop ((owner (pid AcpLoopMsg)) (em AcpEmitPid) (next-id i64) (closed bool)
+                          (cur-gen i64) (cancel-gen i64)
+                          (waiters (map str (pair i64 (pid (tuple sym i64 str)))))) -> bool (!io !actors)
+    (recv-match
+      ((PbBeginTurn gen)
+       (perm-broker-loop owner em next-id closed gen cancel-gen waiters))
+      ((PbCancelTurn gen)
+       (deny-all-waiters (map-keys waiters) waiters)
+       (let ((cg (if (fx> gen cancel-gen) gen cancel-gen)))
+         (perm-broker-loop owner em next-id closed cur-gen cg (map))))
+      ((PbRequest rref sid tool summary diff reply)
+       (if (or closed (fx<= cur-gen cancel-gen))
+         (progn (send reply (vec 'acp-perm rref "deny"))
+                (perm-broker-loop owner em next-id closed cur-gen cancel-gen waiters))
+         (let* ((id-n next-id)
+                (id-k (str id-n))
+                (call-id (cat "perm-" id-k))
+                (params (acp-encode-permission-req sid call-id tool summary diff))
+                (frame (acp-encode-client-req id-n "session/request_permission" params)))
+           (if (emit-line-sync em frame)
+             (perm-broker-loop owner em (fx+ next-id 1) nil cur-gen cancel-gen (put waiters id-k (cons rref reply)))
+             (progn (send reply (vec 'acp-perm rref "deny"))
+                    (deny-all-waiters (map-keys waiters) waiters)
+                    (send owner (AcpOutBroken))
+                    (perm-broker-loop owner em (fx+ next-id 1) t cur-gen (fx+ cur-gen 1) (map)))))))
+      ((PbCancel rref)
+       (perm-broker-loop owner em next-id closed cur-gen cancel-gen
+         (drop-waiter-by-ref (map-keys waiters) rref waiters)))
+      ((PbDeliver id-raw rjson err-msg)
+       (if (has waiters id-raw)
+         (let* ((w (get waiters id-raw))
+                (dec (if (or (fx> (len err-msg) 0) (fx= (len rjson) 0))
+                       "deny"
+                       (acp-parse-permission-outcome rjson))))
+           (send (cdr w) (vec 'acp-perm (car w) dec))
+           (perm-broker-loop owner em next-id closed cur-gen cancel-gen (del waiters id-raw)))
+         (perm-broker-loop owner em next-id closed cur-gen cancel-gen waiters)))
+      ((PbCloseAll)
+       (deny-all-waiters (map-keys waiters) waiters)
+       (perm-broker-loop owner em next-id t cur-gen (fx+ cur-gen 1) (map)))
+      ((PbStop)
+       (deny-all-waiters (map-keys waiters) waiters)
+       t)))
+
+  ;; Request interactive tool approval from the connected ACP IDE client (fail-closed, ref-correlated).
+  (def acp-request-permission ((pb AcpPermBrokerPid) (sid str) (tool str) (summary str) (diff str))
+      -> str (!io !actors)
+    (let ((rref (next-corr-ref)))
+      (send pb (PbRequest rref sid tool summary diff (self)))
+      (recv-match
+        ((vec 'acp-perm r2 dec) :when (fx= r2 rref) dec)
+        ((:after 60000) (send pb (PbCancel rref)) "deny"))))
+
+  ;; Emit a text delta synchronously with bounded write deadline (never hangs on stalled stdout/cancel).
+  (def acp-emit-delta ((sp (pid AcpStreamEv)) (txt str)) -> bool (!io !actors)
+    (if (fx= (len txt) 0)
+      t
+      (let ((rref (next-corr-ref)))
+        (send sp (AcpEvDelta rref txt (self)))
+        (recv-match
+          ((vec 'acp-st-ack r2 ok) :when (fx= r2 rref) ok)
+          ((:after (ACP-WRITE-TIMEOUT-MS)) nil)))))
+
+  ;; Emit a tool_call / tool_call_update event synchronously with bounded write deadline.
+  (def acp-emit-tool ((sp (pid AcpStreamEv)) (cid str) (nm str) (st str) (det str)) -> bool (!io !actors)
+    (let ((rref (next-corr-ref)))
+      (send sp (AcpEvTool rref cid nm st det (self)))
+      (recv-match
+        ((vec 'acp-st-ack r2 ok) :when (fx= r2 rref) ok)
+        ((:after (ACP-WRITE-TIMEOUT-MS)) nil))))
+
+  ;; Emit a note chunk synchronously with bounded write deadline.
+  (def acp-emit-note ((sp (pid AcpStreamEv)) (txt str)) -> bool (!io !actors)
+    (if (fx= (len txt) 0)
+      t
+      (let ((rref (next-corr-ref)))
+        (send sp (AcpEvNote rref txt (self)))
+        (recv-match
+          ((vec 'acp-st-ack r2 ok) :when (fx= r2 rref) ok)
+          ((:after (ACP-WRITE-TIMEOUT-MS)) nil)))))
+
+  ;; Actor converting live AcpStreamEv events into `session/update` notifications with ref-correlated
+  ;; end-to-end backpressure; notifies owner (AcpOutBroken) immediately if stdout fails or stalls.
+  (def- acp-stream-loop ((owner (pid AcpLoopMsg)) (em AcpEmitPid) (sid str) (closed bool)) -> bool (!io !actors)
+    (recv-match
+      ((AcpEvCancel) (acp-stream-loop owner em sid t))
+      ((AcpEvDelta rref txt reply)
+       (let ((ok (if (or closed (fx= (len txt) 0)) (not closed)
+                   (emit-line-sync em (acp-encode-update-chunk sid txt)))))
+         (if (and (not closed) (not ok)) (send owner (AcpOutBroken)) t)
+         (send reply (vec 'acp-st-ack rref ok))
+         (acp-stream-loop owner em sid (not ok))))
+      ((AcpEvTool rref cid nm st det reply)
+       (let ((ok (if closed nil (emit-line-sync em (acp-encode-tool-call sid cid nm st det)))))
+         (if (and (not closed) (not ok)) (send owner (AcpOutBroken)) t)
+         (send reply (vec 'acp-st-ack rref ok))
+         (acp-stream-loop owner em sid (not ok))))
+      ((AcpEvNote rref txt reply)
+       (let ((ok (if (or closed (fx= (len txt) 0)) (not closed)
+                   (emit-line-sync em (acp-encode-update-chunk sid (cat "[note] " txt "\n"))))))
+         (if (and (not closed) (not ok)) (send owner (AcpOutBroken)) t)
+         (send reply (vec 'acp-st-ack rref ok))
+         (acp-stream-loop owner em sid (not ok))))
+      ((AcpEvStop rref reply)
+       (let ((flushed
+               (if closed
+                 nil
+                 (let ((fref (next-corr-ref)))
+                   (send em (EmFlush fref (self)))
+                   (recv-match
+                     ((vec 'em-flushed r2 ok) :when (fx= r2 fref) ok)
+                     ((:after (ACP-WRITE-TIMEOUT-MS)) nil))))))
+         (if (and (not closed) (not flushed)) (send owner (AcpOutBroken)) t)
+         (send reply (vec 'acp-stream-stopped rref flushed))
+         t))))
+
+  ;; Synchronously drain and stop the stream actor before settling session/prompt (bounded deadline).
+  (def- stop-acp-stream ((sp (pid AcpStreamEv))) -> bool (!io !actors)
+    (let ((rref (next-corr-ref)))
+      (send sp (AcpEvStop rref (self)))
+      (recv-match
+        ((vec 'acp-stream-stopped r2 ok) :when (fx= r2 rref) ok)
+        ((:after (ACP-WRITE-TIMEOUT-MS)) nil))))
+
+  ;; Deliver one bounded line (or oversize notice) to owner and await 1-frame reader credit ack.
+  (def- acp-deliver-and-ack ((owner (pid AcpLoopMsg)) (over bool) (line str)) -> bool !actors
+    (let ((me (self)))
+      (if over
+        (send owner (AcpInOversize me))
+        (send owner (AcpInLine line me)))
+      (recv-match
+        ((vec 'acp-next t) t)
+        ((vec 'acp-next nil) nil))))
+
+  ;; Non-blocking dirty-I/O stdin reader (safe on 1-CPU hosts!): uses ACR's dirty-I/O read-line
+  ;; (hard-capped at 16 MiB in the runtime) and enforces the 512 KiB JSON-RPC frame cap + 1-frame ack.
+  (def- acp-stdin-reader ((owner (pid AcpLoopMsg))) -> bool (!io !actors !try)
+    (let ((tr (xa-try (lambda () -> (? str) (read-line)))))
+      (if (not (eq (at tr 0) 'ok))
+        (progn (acp-deliver-and-ack owner t "") (send owner (AcpInEof)) t)
+        (let ((raw (at tr 1)))
+          (if (null raw)
+            (progn (send owner (AcpInEof)) t)
+            (let* ((rn (len raw))
+                   (clean (if (and (fx> rn 0) (fx= (byte raw (fx- rn 1)) 13)) (sub raw 0 (fx- rn 1)) raw))
+                   (over (fx> (len clean) (ACP-QUEUE-MAX-BYTES))))
+              (if (acp-deliver-and-ack owner over (if over "" clean))
+                (acp-stdin-reader owner)
+                t)))))))
+
+  ;; Validate optional initialize protocolVersion (must be integer >= 1 if provided).
+  (def- validate-init-params ((params-json str)) -> str
+    (let ((pr (js/parse params-json)))
+      (if (or (not (car pr)) (not (mapp (cdr pr))))
+        "params must be a JSON object"
+        (let ((m (cdr pr)))
+          (if (not (has m "protocolVersion"))
+            ""
+            (let ((pv (get m "protocolVersion")))
+              (if (and (fixnump pv) (fx>= (js/json-get-int m "protocolVersion" 0) 1))
+                ""
+                "protocolVersion must be a positive integer")))))))
+
+  ;; Normalize path trailing slash for workspace comparison.
+  (def- strip-slash ((p str)) -> str
+    (let ((n (len p)))
+      (if (and (fx> n 1) (fx= (byte p (fx- n 1)) 47)) (strip-slash (sub p 0 (fx- n 1))) p)))
+
+  ;; Canonicalize a path for cwd validation if it exists.
+  (def- canon-path ((p str)) -> str (!fs-ro !exec !try)
+    (let* ((rp (xa-try (lambda () -> (? str) (sh/realpath-existing p))))
+           (rv (if (eq (at rp 0) 'ok) (at rp 1) nil)))
+      (strip-slash (if (null rv) p rv))))
+
+  ;; Check whether optional `cwd` matches pinned workspace and optional `mcpServers` is empty.
+  (def- validate-session-new-params ((params-json str) (ws str)) -> str (!fs-ro !exec !try)
+    (let ((pr (js/parse params-json)))
+      (if (or (not (car pr)) (not (mapp (cdr pr))))
+        "params must be a JSON object"
+        (let* ((m (cdr pr))
+               (cwd-err
+                 (if (has m "cwd")
+                   (if (not (stringp (get m "cwd")))
+                     "cwd must be a string"
+                     (let ((cw (js/json-get-str m "cwd" "")))
+                       (if (or (fx= (len cw) 0) (equal (canon-path cw) (canon-path ws)))
+                         ""
+                         (cat "cwd '" cw "' does not match pinned workspace '" ws "'"))))
+                   ""))
+               (mcp-err
+                 (if (has m "mcpServers")
+                   (cond
+                     ((not (vecp (get m "mcpServers")))
+                      "mcpServers must be an array")
+                     ((fx= (len (get m "mcpServers")) 0) "")
+                     (t
+                      "dynamic per-session mcpServers unsupported; configure via --mcp-stdio/--mcp-http"))
+                   "")))
+          (if (fx> (len cwd-err) 0) cwd-err mcp-err)))))
+
+  ;; Replay stored (role . content) pairs synchronously with strict per-frame stdout backpressure.
+  ;; Stops immediately and returns nil if stdout breaks or stalls past the write deadline.
+  (def- replay-history-loop ((em AcpEmitPid) (sid str) (msgs (list (pair str str)))) -> bool (!io !actors)
+    (if (null msgs)
+      t
+      (let* ((pair0 (car msgs))
+             (role (car pair0))
+             (body (cdr pair0))
+             (kind (if (equal role "user") "user_message_chunk" "agent_message_chunk"))
+             (ok (if (fx> (len body) 0) (emit-line-sync em (acp-encode-msg-chunk sid kind body)) t)))
+        (if ok (replay-history-loop em sid (cdr msgs)) nil))))
+
+  ;; Emit error reply synchronously when request carried an id; returns nil if stdout stalled/broke.
+  (def- emit-err-if-id ((em AcpEmitPid) (has-id bool) (id-raw str) (code i64) (msg str)) -> bool (!io !actors)
+    (if has-id (emit-line-sync em (acp-encode-error id-raw code msg)) t))
+
+  ;; Emit result reply synchronously when request carried an id; returns nil if stdout stalled/broke.
+  (def- emit-res-if-id ((em AcpEmitPid) (has-id bool) (id-raw str) (rjson str)) -> bool (!io !actors)
+    (if has-id (emit-line-sync em (acp-encode-result id-raw rjson)) t))
+
+  ;; Cancel any active stream actor immediately so stalled writers unblock.
+  (def- cancel-active-sp ((sp (? (pid AcpStreamEv)))) -> bool !actors
+    (if (null sp) t (progn (send sp (AcpEvCancel)) t)))
+
+  ;; Update loop state record cleanly with updated sessionId, turn-gen, active-sp, and out-broken.
+  (def- st-with-all ((st AcpLoopSt) (sid str) (mode-id str) (prov str) (mod str) (busy bool)
+                     (tgen i64) (sp (? (pid AcpStreamEv))) (eof-seen bool) (broken bool)
+                     (pending AcpQueue)) -> AcpLoopSt
+    (make-acploopst sid (acploopst-workspace st) mode-id prov mod busy tgen sp eof-seen broken pending))
+
+  ;; Mark out-broken=t on st if write ok is nil (triggers clean transport shutdown).
+  (def- st-check-ok ((st AcpLoopSt) (ok bool)) -> AcpLoopSt
+    (if ok st (st-with-all st (acploopst-sid st) (acploopst-mode-id st) (acploopst-prov st)
+                (acploopst-mod st) (acploopst-busy st) (acploopst-turn-gen st)
+                (acploopst-active-sp st) (acploopst-eof-seen st) t (acploopst-pending st))))
+
+  ;; Update loop state record preserving current sessionId, turn-gen, active-sp, and out-broken.
+  (def- st-with ((st AcpLoopSt) (mode-id str) (prov str) (mod str) (busy bool)
+                 (eof-seen bool) (pending AcpQueue)) -> AcpLoopSt
+    (st-with-all st (acploopst-sid st) mode-id prov mod busy (acploopst-turn-gen st)
+      (if busy (acploopst-active-sp st) nil) eof-seen (acploopst-out-broken st) pending))
+
+  ;; Handle one parsed ACP line when either idle or busy (cancel & permission responses run immediately).
+  (def- (handle-acp-line !e1 !e2 !e3 !e4 !e5 !e6 !e7 !e8)
+      ((em AcpEmitPid) (pb AcpPermBrokerPid) (owner (pid AcpLoopMsg))
+       (on-begin-turn (fn () bool !e1))
+       (on-prompt (fn (str (pid AcpStreamEv) AcpPermBrokerPid) (tuple str str) !e2))
+       (on-cancel (fn () bool !e3))
+       (on-crash-reset (fn () bool !e4))
+       (on-set-mode (fn (str) (res/Result str str) !e5))
+       (on-set-model (fn (str str) (res/Result (pair str str) str) !e6))
+       (on-new (fn (str) (tuple str str str) !e7))
+       (on-load (fn (str) (? (tuple str str str (list (pair str str)))) !e8))
+       (st AcpLoopSt) (line str))
+      -> AcpLoopSt (!io !fs !fs-ro !exec !actors !try !e1 !e2 !e3 !e4 !e5 !e6 !e7 !e8)
+    (cond
+      ((or (fx= (len line) 0) (acploopst-out-broken st)) st)
+      ((fx> (len line) (ACP-QUEUE-MAX-BYTES))
+       (st-check-ok st (emit-line em (acp-encode-error "null" -32600 "Invalid Request: frame exceeds 512 KiB limit"))))
+      (t
+       (let ((sid (acploopst-sid st))
+             (mode-id (acploopst-mode-id st))
+             (prov (acploopst-prov st))
+             (mod (acploopst-mod st))
+             (busy (acploopst-busy st))
+             (tgen (acploopst-turn-gen st))
+             (sp0 (acploopst-active-sp st))
+             (eof-seen (acploopst-eof-seen st))
+             (pending (acploopst-pending st)))
+         (match (acp-parse-line line)
+           ((AcpResp id-raw rjson err-s) (send pb (PbDeliver id-raw rjson err-s)) st)
+           ((AcpInvalid id-raw has-id code why) (st-check-ok st (emit-err-if-id em has-id id-raw code why)))
+           ((AcpReq id-raw has-id meth pjson)
+            (cond
+              ((equal meth "session/cancel")
+               (let ((req-sid (json-str-field pjson "sessionId")))
+                 (if (or (fx= (len req-sid) 0) (not (equal req-sid sid)))
+                   (st-check-ok st (emit-err-if-id em has-id id-raw -32602 (cat "invalid or unknown sessionId: " req-sid)))
+                   (progn
+                     (send pb (PbCancelTurn tgen))
+                     (cancel-active-sp sp0)
+                     (on-cancel)
+                     (st-check-ok st (emit-res-if-id em has-id id-raw "{}"))))))
+              (busy
+               (match (acp-queue-push pending line)
+                 ((res/Ok q2) (st-with st mode-id prov mod busy eof-seen q2))
+                 ((res/Err e) (st-check-ok st (emit-err-if-id em has-id id-raw -32002 e)))))
+              ((equal meth "initialize")
+               (let ((ierr (validate-init-params pjson)))
+                 (st-check-ok st (if (fx> (len ierr) 0)
+                                   (emit-err-if-id em has-id id-raw -32602 ierr)
+                                   (emit-res-if-id em has-id id-raw (acp-initialize-result))))))
+              ((equal meth "authenticate") (st-check-ok st (emit-res-if-id em has-id id-raw "{}")))
+              ((equal meth "session/new")
+               (let ((verr (validate-session-new-params pjson (acploopst-workspace st))))
+                 (if (fx> (len verr) 0)
+                   (st-check-ok st (emit-err-if-id em has-id id-raw -32602 verr))
+                   (let* ((nsid (cat "acp-" (sh/rand-hex 4)))
+                          (nrec (on-new nsid))
+                          (ok (emit-res-if-id em has-id id-raw
+                                (acp-session-new-result nsid (at nrec 0) (at nrec 1) (at nrec 2)))))
+                     (st-with-all st nsid (at nrec 0) (at nrec 1) (at nrec 2) nil tgen nil eof-seen (not ok) pending)))))
+              ((equal meth "session/load")
+               (let ((verr (validate-session-new-params pjson (acploopst-workspace st)))
+                     (req-sid (json-str-field pjson "sessionId")))
+                 (cond
+                   ((fx> (len verr) 0) (st-check-ok st (emit-err-if-id em has-id id-raw -32602 verr)))
+                   ((fx= (len req-sid) 0) (st-check-ok st (emit-err-if-id em has-id id-raw -32602 "missing sessionId")))
+                   (t
+                    (let ((loaded (on-load req-sid)))
+                      (if (null loaded)
+                        (st-check-ok st (emit-err-if-id em has-id id-raw -32602 (cat "unknown sessionId: " req-sid)))
+                        (let* ((ok1 (replay-history-loop em req-sid (at loaded 3)))
+                               (ok2 (if ok1
+                                      (emit-res-if-id em has-id id-raw
+                                        (acp-session-new-result req-sid (at loaded 0) (at loaded 1) (at loaded 2)))
+                                      nil)))
+                          (st-with-all st req-sid (at loaded 0) (at loaded 1) (at loaded 2)
+                            nil tgen nil eof-seen (not ok2) pending))))))))
+              ((equal meth "session/set_mode")
+               (let ((req-sid (json-str-field pjson "sessionId")) (nm (json-str-field pjson "modeId")))
+                 (cond
+                   ((not (equal req-sid sid))
+                    (st-check-ok st (emit-err-if-id em has-id id-raw -32602 (cat "unknown sessionId: " req-sid))))
+                   ((not (or (equal nm "plan") (equal nm "ask") (equal nm "auto")))
+                    (st-check-ok st (emit-err-if-id em has-id id-raw -32602 (cat "invalid modeId (plan|ask|auto): " nm))))
+                   (t
+                    (match (on-set-mode nm)
+                      ((res/Err e) (st-check-ok st (emit-err-if-id em has-id id-raw -32003 e)))
+                      ((res/Ok eff)
+                       (let ((ok (emit-res-if-id em has-id id-raw (cat "{\"modeId\":" (js/json-quote-str eff) "}"))))
+                         (st-check-ok (st-with st eff prov mod nil eof-seen pending) ok))))))))
+              ((equal meth "session/set_model")
+               (let ((req-sid (json-str-field pjson "sessionId"))
+                     (np (json-str-field pjson "provider")) (nm (json-str-field pjson "modelId")))
+                 (if (not (equal req-sid sid))
+                   (st-check-ok st (emit-err-if-id em has-id id-raw -32602 (cat "unknown sessionId: " req-sid)))
+                   (match (on-set-model np nm)
+                     ((res/Err e) (st-check-ok st (emit-err-if-id em has-id id-raw -32602 e)))
+                     ((res/Ok eff)
+                      (let ((ok (emit-res-if-id em has-id id-raw
+                                  (cat "{\"modelId\":" (js/json-quote-str (cat (car eff) "/" (cdr eff))) "}"))))
+                        (st-check-ok (st-with st mode-id (car eff) (cdr eff) nil eof-seen pending) ok)))))))
+              ((equal meth "session/prompt")
+               (let ((req-sid (json-str-field pjson "sessionId")) (txt (acp-extract-prompt-text pjson)))
+                 (cond
+                   ((not has-id) st)
+                   ((not (equal req-sid sid))
+                    (st-check-ok st (emit-line em (acp-encode-error id-raw -32602 (cat "unknown sessionId: " req-sid)))))
+                   ((fx= (len txt) 0) (st-check-ok st (emit-line em (acp-encode-error id-raw -32602 "empty prompt"))))
+                   ((not (on-begin-turn))
+                    (st-check-ok st (emit-line em (acp-encode-error id-raw -32002 "turn admission refused (session busy)"))))
+                   (t
+                    (let* ((ngen (fx+ tgen 1))
+                           (_bg (send pb (PbBeginTurn ngen)))
+                           (sp (spawn (lambda () -> bool (acp-stream-loop owner em sid nil)) nil)))
+                      (spawn (lambda () -> bool
+                               (let* ((r (xa-try (lambda () -> (tuple str str) (on-prompt txt sp pb))))
+                                      (_s (stop-acp-stream sp)))
+                                 (if (eq (at r 0) 'ok)
+                                   (send owner (AcpPromptDone id-raw (res/Ok (at r 1))))
+                                   (progn
+                                     (let ((_cr (xa-try (lambda () -> bool (on-crash-reset))))) nil)
+                                     (send owner (AcpPromptDone id-raw
+                                                   (res/Err (cat "turn failed: " (str (at r 1))))))))
+                                 t))
+                        nil)
+                      (st-with-all st sid mode-id prov mod t ngen sp eof-seen nil pending))))))
+              (t (st-check-ok st (emit-err-if-id em has-id id-raw -32601 (cat "Method not found: " meth)))))))))))
+
+  ;; Drain queued pipelined ACP lines while idle (stops immediately on EOF or broken/stalled stdout).
+  (def- (drain-acp-pending !e1 !e2 !e3 !e4 !e5 !e6 !e7 !e8)
+      ((em AcpEmitPid) (pb AcpPermBrokerPid) (owner (pid AcpLoopMsg))
+       (on-begin-turn (fn () bool !e1))
+       (on-prompt (fn (str (pid AcpStreamEv) AcpPermBrokerPid) (tuple str str) !e2))
+       (on-cancel (fn () bool !e3))
+       (on-crash-reset (fn () bool !e4))
+       (on-set-mode (fn (str) (res/Result str str) !e5))
+       (on-set-model (fn (str str) (res/Result (pair str str) str) !e6))
+       (on-new (fn (str) (tuple str str str) !e7))
+       (on-load (fn (str) (? (tuple str str str (list (pair str str)))) !e8))
+       (st AcpLoopSt))
+      -> AcpLoopSt (!io !fs !fs-ro !exec !actors !try !e1 !e2 !e3 !e4 !e5 !e6 !e7 !e8)
+    (if (or (acploopst-eof-seen st) (acploopst-out-broken st)
+            (acploopst-busy st) (acp-queue-empty-p (acploopst-pending st)))
+      st
+      (let ((popped (acp-queue-pop (acploopst-pending st))))
+        (if (null popped)
+          st
+          (let* ((hd (car popped))
+                 (q2 (cdr popped))
+                 (st1 (st-with st (acploopst-mode-id st) (acploopst-prov st) (acploopst-mod st)
+                        (acploopst-busy st) (acploopst-eof-seen st) q2))
+                 (st2 (handle-acp-line em pb owner on-begin-turn on-prompt on-cancel
+                        on-crash-reset on-set-mode on-set-model on-new on-load st1 hd)))
+            (drain-acp-pending em pb owner on-begin-turn on-prompt on-cancel
+              on-crash-reset on-set-mode on-set-model on-new on-load st2))))))
+
+  ;; Main ACP JSON-RPC 2.0 event loop: enforces dirty-I/O 1-CPU-safe stdin + 512 KiB cap + 1-frame ack,
+  ;; 100% synchronous bounded outbound writes (terminates cleanly on stdout stall/broken pipe),
+  ;; and bounded active-turn drain on stdin EOF (never hangs on a blocked writer).
+  (def- (acp-loop !e1 !e2 !e3 !e4 !e5 !e6 !e7 !e8) ((em AcpEmitPid) (pb AcpPermBrokerPid) (owner (pid AcpLoopMsg))
+                                                    (on-begin-turn (fn () bool !e1))
+                                                    (on-prompt (fn (str (pid AcpStreamEv) AcpPermBrokerPid) (tuple str str) !e2))
+                                                    (on-cancel (fn () bool !e3))
+                                                    (on-crash-reset (fn () bool !e4))
+                                                    (on-set-mode (fn (str) (res/Result str str) !e5))
+                                                    (on-set-model (fn (str str) (res/Result (pair str str) str) !e6))
+                                                    (on-new (fn (str) (tuple str str str) !e7))
+                                                    (on-load (fn (str) (? (tuple str str str (list (pair str str)))) !e8))
+                                                    (st AcpLoopSt)) -> i64 (!io !fs !fs-ro !exec !actors !try !e1 !e2 !e3 !e4 !e5 !e6 !e7 !e8)
+    (cond
+      ((acploopst-out-broken st)
+       (send pb (PbCloseAll))
+       (cancel-active-sp (acploopst-active-sp st))
+       (if (acploopst-busy st) (on-cancel) t)
+       (send pb (PbStop))
+       (stop-emitter em)
+       1)
+      ((and (acploopst-eof-seen st) (not (acploopst-busy st)))
+       (send pb (PbStop))
+       (stop-emitter em)
+       0)
+      ((and (acploopst-eof-seen st) (acploopst-busy st))
+       (recv-match
+         ((AcpPromptDone id-raw pres)
+          (match pres
+            ((res/Ok pair0)
+             (let ((stop-r (at pair0 0)) (reply-t (at pair0 1)))
+               (if (fx> (len reply-t) 0) (emit-line-sync em (acp-encode-update-chunk (acploopst-sid st) reply-t)) t)
+               (emit-line-sync em (acp-encode-result id-raw
+                                    (cat "{\"stopReason\":"
+                                         (js/json-quote-str (if (fx> (len stop-r) 0) stop-r "end_turn")) "}")))))
+            ((res/Err emsg) (emit-line-sync em (acp-encode-error id-raw -32603 emsg))))
+          (send pb (PbStop))
+          (stop-emitter em)
+          0)
+         ((:after 3000)
+          (cancel-active-sp (acploopst-active-sp st))
+          (send pb (PbStop))
+          (stop-emitter em)
+          0)))
+      (t
+       (recv-match
+         ((AcpOutBroken)
+          (acp-loop em pb owner on-begin-turn on-prompt on-cancel
+            on-crash-reset on-set-mode on-set-model on-new on-load (st-check-ok st nil)))
+         ((AcpInEof)
+          (send pb (PbCloseAll))
+          (cancel-active-sp (acploopst-active-sp st))
+          (if (acploopst-busy st) (on-cancel) t)
+          (let ((st1 (st-with st (acploopst-mode-id st) (acploopst-prov st) (acploopst-mod st)
+                       (acploopst-busy st) t (empty-acp-queue))))
+            (acp-loop em pb owner on-begin-turn on-prompt on-cancel
+              on-crash-reset on-set-mode on-set-model on-new on-load st1)))
+         ((AcpInOversize ack)
+          (let ((ok (emit-line em (acp-encode-error "null" -32600 "Invalid Request: frame exceeds 512 KiB limit"))))
+            (send ack (vec 'acp-next ok))
+            (acp-loop em pb owner on-begin-turn on-prompt on-cancel
+              on-crash-reset on-set-mode on-set-model on-new on-load (st-check-ok st ok))))
+         ((AcpPromptDone id-raw pres)
+           (let* ((ok (match pres
+                        ((res/Ok pair0)
+                         (let* ((stop-r (at pair0 0)) (reply-t (at pair0 1))
+                                (o1 (if (fx> (len reply-t) 0)
+                                      (emit-line-sync em (acp-encode-update-chunk (acploopst-sid st) reply-t))
+                                      t)))
+                           (if o1
+                             (emit-line-sync em (acp-encode-result id-raw
+                                                  (cat "{\"stopReason\":"
+                                                       (js/json-quote-str (if (fx> (len stop-r) 0) stop-r "end_turn")) "}")))
+                             nil)))
+                        ((res/Err emsg) (emit-line-sync em (acp-encode-error id-raw -32603 emsg)))))
+                  (st1 (st-check-ok (st-with st (acploopst-mode-id st) (acploopst-prov st) (acploopst-mod st)
+                                      nil (acploopst-eof-seen st) (acploopst-pending st)) ok))
+                  (st2 (drain-acp-pending em pb owner on-begin-turn on-prompt on-cancel
+                         on-crash-reset on-set-mode on-set-model on-new on-load st1)))
+             (acp-loop em pb owner on-begin-turn on-prompt on-cancel
+               on-crash-reset on-set-mode on-set-model on-new on-load st2)))
+         ((AcpInLine line ack)
+          (let* ((st2 (handle-acp-line em pb owner on-begin-turn on-prompt on-cancel
+                        on-crash-reset on-set-mode on-set-model on-new on-load st line))
+                 (keep (not (acploopst-out-broken st2))))
+            (send ack (vec 'acp-next keep))
+            (acp-loop em pb owner on-begin-turn on-prompt on-cancel
+              on-crash-reset on-set-mode on-set-model on-new on-load st2)))))))
+
+  ;; Run the ACP JSON-RPC 2.0 stdio transport using effect-polymorphic session callbacks.
+  (def (acp-run-stdio !e1 !e2 !e3 !e4 !e5 !e6 !e7 !e8)
+      ((sid str) (workspace str) (mode-id str) (prov str) (mod str)
+       (on-begin-turn (fn () bool !e1))
+       (on-prompt (fn (str (pid AcpStreamEv) AcpPermBrokerPid) (tuple str str) !e2))
+       (on-cancel (fn () bool !e3))
+       (on-crash-reset (fn () bool !e4))
+       (on-set-mode (fn (str) (res/Result str str) !e5))
+       (on-set-model (fn (str str) (res/Result (pair str str) str) !e6))
+       (on-new (fn (str) (tuple str str str) !e7))
+       (on-load (fn (str) (? (tuple str str str (list (pair str str)))) !e8)))
+      -> i64 (!io !fs !fs-ro !exec !actors !try !e1 !e2 !e3 !e4 !e5 !e6 !e7 !e8)
+    (match (probe-acp-stdout-target)
+      ((res/Err e) (print-err (cat "alien-harness acp: " e)) 2)
+      ((res/Ok out-tgt)
+       (let* ((me (self))
+              (em (spawn (lambda () -> bool (emit-loop me out-tgt nil)) nil))
+              (pb (spawn (lambda () -> bool (perm-broker-loop me em 10000 nil 0 0 (map))) nil))
+              (_rdr (spawn (lambda () -> bool (acp-stdin-reader me)) nil)))
+         (acp-loop em pb me on-begin-turn on-prompt on-cancel
+           on-crash-reset on-set-mode on-set-model on-new on-load
+           (make-acploopst sid workspace mode-id prov mod nil 0 nil nil nil (empty-acp-queue))))))))

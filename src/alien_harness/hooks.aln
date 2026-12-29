@@ -1,0 +1,1042 @@
+;;; src/alien_harness/hooks.aln -- Fail-closed declarative PreToolUse / PostToolUse lifecycle hooks.
+;;; Loads operator-trusted hooks (~/.alien-harness/hooks.json + --hooks-file) and optional
+;;; FD-confined repo hooks (<workspace>/.agents/hooks.json when --trust-repo-hooks is explicit).
+;;; Enforces:
+;;;   - RFC-8259 duplicate-key rejection (json/parse-unique) & strict schema validation
+;;;   - Claude Code hookSpecificOutput & flat decision format support with strict type checks
+;;;   - Operator -> Repo -> Operator-revalidation precedence (repo rewrites cannot bypass operator policy)
+;;;   - Fixed trusted system PATH + clean env + cwd=/ for operator hooks (no workspace PATH hijack)
+;;;   - Verified completion sentinel + explicit capture errors (confirmed exit 2 always denies)
+;;;   - True fail-closed PostToolUse redaction (withholds raw tool output on hook failure)
+;;;   - Cooperative cancellation checked between rules and during hook wait (PGID reaped on abort)
+
+(module alien_harness.hooks
+  (export
+    HookRule make-hookrule hookrule-event hookrule-name hookrule-matcher hookrule-command
+    hookrule-timeout-ms hookrule-fail-closed hookrule-source
+    HookSet make-hookset hookset-operator-rules hookset-repo-rules hookset-trust-repo
+    hookset-repo-ws-id
+    PreHookDecision PreAllow PreAsk PreDeny
+    PostHookOutcome make-posthookoutcome posthookoutcome-output posthookoutcome-force-error
+    posthookoutcome-notes
+    empty-hook-set hook-set-count hook-matcher-matches-p
+    parse-hooks-json parse-pre-hook-response parse-post-hook-response
+    load-hooks-file load-repo-hooks-fd load-hook-set
+    run-pre-hooks run-pre-hooks-ex run-post-hooks run-post-hooks-ex
+    format-hooks-summary)
+
+  (import json :as js)
+  (import result :as res)
+  (import sh :as sh)
+  (import acr_supervisor :as sup)
+  (import alien_harness.tools :as tools)
+
+  ;; Single declarative lifecycle hook rule.
+  (struct HookRule
+    (event str)
+    (name str)
+    (matcher str)
+    (command str)
+    (timeout-ms i64)
+    (fail-closed bool)
+    (source str))
+
+  ;; Loaded operator-trusted and optional repo-local hook rules (with pinned workspace dev:ino).
+  (struct HookSet
+    (operator-rules (list HookRule))
+    (repo-rules (list HookRule))
+    (trust-repo bool)
+    (repo-ws-id str))
+
+  ;; Result of evaluating all matching PreToolUse hooks for a tool call.
+  (data PreHookDecision
+    (PreAllow (args str) (notes (list str)))
+    (PreAsk (args str) (reason str) (notes (list str)))
+    (PreDeny (reason str) (notes (list str))))
+
+  ;; Result of evaluating all matching PostToolUse hooks for a tool result.
+  (struct PostHookOutcome
+    (output str)
+    (force-error bool)
+    (notes (list str)))
+
+  ;; Empty hook set with zero rules and repo hooks untrusted.
+  (def empty-hook-set () -> HookSet
+    (make-hookset nil nil nil ""))
+
+  ;; Count total active rules in hs (repo rules count only when trust-repo is true).
+  (def hook-set-count ((hs HookSet)) -> i64
+    (fx+ (len (hookset-operator-rules hs))
+         (if (hookset-trust-repo hs) (len (hookset-repo-rules hs)) 0)))
+
+  ;; Maximum number of rules allowed across a loaded HookSet.
+  (def- HOOK-MAX-RULES () -> i64 128)
+
+  ;; Return t iff byte c is ASCII whitespace.
+  (def- ws-byte-p ((c i64)) -> bool
+    (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13)))
+
+  ;; Trim leading and trailing ASCII whitespace from s.
+  (def- trim-ws ((s str)) -> str
+    (let ((n (len s)))
+      (trim-ws-end s (trim-ws-start s 0 n) n)))
+
+  ;; Skip leading whitespace.
+  (def- trim-ws-start ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (ws-byte-p (byte s i))) (trim-ws-start s (fx+ i 1) n) i))
+
+  ;; Skip trailing whitespace.
+  (def- trim-ws-end ((s str) (lo i64) (hi i64)) -> str
+    (if (and (fx> hi lo) (ws-byte-p (byte s (fx- hi 1))))
+      (trim-ws-end s lo (fx- hi 1))
+      (sub s lo hi)))
+
+  ;; Parse a single glob segment against s with linear O(P*S) iterative backtracking.
+  (def- glob-seg-match-p ((pat str) (p0 i64) (p1 i64) (s str) (si i64) (sn i64)
+                          (star-p i64) (star-s i64)) -> bool
+    (cond
+      ((and (fx< p0 p1) (fx= (byte pat p0) 42))
+       (glob-seg-match-p pat (fx+ p0 1) p1 s si sn p0 si))
+      ((and (fx< p0 p1) (fx< si sn)
+            (or (fx= (byte pat p0) 63) (fx= (byte pat p0) (byte s si))))
+       (glob-seg-match-p pat (fx+ p0 1) p1 s (fx+ si 1) sn star-p star-s))
+      ((and (fx= p0 p1) (fx= si sn)) t)
+      ((and (fx>= star-p 0) (fx< star-s sn))
+       (glob-seg-match-p pat (fx+ star-p 1) p1 s (fx+ star-s 1) sn star-p (fx+ star-s 1)))
+      (t nil)))
+
+  ;; Find the next '|' (124) byte in pat at or after i, or n if none.
+  (def- find-pipe-idx ((pat str) (i i64) (n i64)) -> i64
+    (cond ((fx>= i n) n) ((fx= (byte pat i) 124) i) (t (find-pipe-idx pat (fx+ i 1) n))))
+
+  ;; Evaluate pipe-delimited alternation segments in pat against name.
+  (def- matcher-alt-loop ((pat str) (i i64) (n i64) (name str)) -> bool
+    (if (fx> i n)
+      nil
+      (let ((p1 (find-pipe-idx pat i n)))
+        (cond
+          ((glob-seg-match-p pat i p1 name 0 (len name) -1 0) t)
+          ((fx< p1 n) (matcher-alt-loop pat (fx+ p1 1) n name))
+          (t nil)))))
+
+  ;; Match a declarative hook matcher against a tool name ("*", "", "bash|write", "mcp_*", etc.).
+  (def hook-matcher-matches-p ((matcher str) (tool-name str)) -> bool
+    (cond
+      ((fx= (len matcher) 0) t)
+      ((equal matcher "*") t)
+      ((fx> (len matcher) 256) nil)
+      (t (matcher-alt-loop matcher 0 (len matcher) tool-name))))
+
+  ;; Return t iff needle equals any element of xs.
+  (def- str-in-list-p ((needle str) (xs (list str))) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal needle (car xs)) t)
+      (t (str-in-list-p needle (cdr xs)))))
+
+  ;; Check whether every key in ks belongs to allowed; returns "" if ok or the offending key.
+  (def- (find-unknown-key a) ((ks (list a)) (allowed (list str))) -> str
+    (if (null ks)
+      ""
+      (let ((k (if (stringp (car ks)) (car ks) (str (car ks)))))
+        (if (str-in-list-p k allowed) (find-unknown-key (cdr ks) allowed) k))))
+
+  ;; Return t iff any key in ks is present in JSON object map m.
+  (def- (map-has-any-p a) ((m a) (ks (list str))) -> bool
+    (cond
+      ((or (null ks) (not (mapp m))) nil)
+      ((has m (car ks)) t)
+      (t (map-has-any-p m (cdr ks)))))
+
+  ;; Return t iff v is a JSON object map containing key k.
+  (def- (json-has-key-p a) ((v a) (k str)) -> bool
+    (if (mapp v) (has v k) nil))
+
+  ;; Stringify JSON object field k of v if present, else return fallback.
+  (def- (json-field-stringify a) ((v a) (k str) (fallback str)) -> str
+    (if (mapp v)
+      (if (has v k) (js/json-stringify (get v k)) fallback)
+      fallback))
+
+  ;; Validate optional string field k in JSON map m; returns "" if valid or error text.
+  (def- (check-opt-str a) ((m a) (k str)) -> str
+    (if (and (mapp m) (has m k) (not (stringp (get m k))))
+      (cat "field '" k "' must be a string")
+      ""))
+
+  ;; Validate optional object field k in JSON map m; returns "" if valid or error text.
+  (def- (check-opt-obj a) ((m a) (k str)) -> str
+    (if (and (mapp m) (has m k) (not (mapp (get m k))))
+      (cat "field '" k "' must be a JSON object")
+      ""))
+
+  ;; Validate optional boolean field k in JSON map m; returns "" if valid or error text.
+  (def- (check-opt-bool a) ((m a) (k str)) -> str
+    (if (and (mapp m) (has m k) (not (js/json-bool-p (get m k))))
+      (cat "field '" k "' must be a boolean")
+      ""))
+
+  ;; Clamp hook timeout to [500, 30000] ms (default 5000 ms).
+  (def- clamp-hook-timeout ((ms i64)) -> i64
+    (cond ((fx<= ms 0) 5000) ((fx< ms 500) 500) ((fx> ms 30000) 30000) (t ms)))
+
+  ;; Parse one flat hook rule JSON object strictly (rejecting unknown keys, wrong types, oversized matchers,
+  ;; and conflicting group event/matcher declarations including explicit group `"matcher": "*"`).
+  (def- (parse-one-hook-rule a) ((obj a) (def-event str) (def-matcher str) (has-gmat bool)
+                                 (source str) (idx i64))
+      -> (res/Result HookRule str)
+    (if (not (mapp obj))
+      (res/Err (cat "hook rule #" (str idx) " must be a JSON object"))
+      (let* ((allowed (list "event" "name" "matcher" "command" "timeout_ms" "fail_closed" "on_error" "type"))
+             (bad-k (find-unknown-key (map-keys obj) allowed)))
+        (if (fx> (len bad-k) 0)
+          (res/Err (cat "hook rule #" (str idx) " has unknown field: " bad-k))
+          (let* ((ev-e (check-opt-str obj "event"))
+                 (nm-e (check-opt-str obj "name"))
+                 (mt-e (check-opt-str obj "matcher"))
+                 (cm-ok (and (has obj "command") (stringp (get obj "command"))))
+                 (tm-ok (or (not (has obj "timeout_ms"))
+                            (and (fixnump (get obj "timeout_ms"))
+                                 (fx> (js/json-get-int obj "timeout_ms" 0) 0))))
+                 (fc-e (check-opt-bool obj "fail_closed"))
+                 (oe-ok (or (not (has obj "on_error"))
+                            (and (stringp (get obj "on_error"))
+                                 (let ((s (js/json-get-str obj "on_error" "")))
+                                   (or (equal s "deny") (equal s "allow"))))))
+                 (ty-ok (or (not (has obj "type"))
+                            (and (stringp (get obj "type"))
+                                 (equal (js/json-get-str obj "type" "") "command")))))
+            (cond
+              ((fx> (len ev-e) 0) (res/Err (cat "hook rule #" (str idx) " " ev-e)))
+              ((fx> (len nm-e) 0) (res/Err (cat "hook rule #" (str idx) " " nm-e)))
+              ((fx> (len mt-e) 0) (res/Err (cat "hook rule #" (str idx) " " mt-e)))
+              ((not cm-ok) (res/Err (cat "hook rule #" (str idx) " requires string 'command'")))
+              ((not tm-ok) (res/Err (cat "hook rule #" (str idx) " 'timeout_ms' must be a positive integer")))
+              ((fx> (len fc-e) 0) (res/Err (cat "hook rule #" (str idx) " " fc-e)))
+              ((not oe-ok) (res/Err (cat "hook rule #" (str idx) " 'on_error' must be 'deny' or 'allow'")))
+              ((not ty-ok) (res/Err (cat "hook rule #" (str idx) " 'type' must be 'command'")))
+              (t
+               (let* ((ev (if (has obj "event") (js/json-get-str obj "event" "") def-event))
+                      (cmd (js/json-get-str obj "command" ""))
+                      (mat (if (has obj "matcher") (js/json-get-str obj "matcher" "") def-matcher))
+                      (nm0 (js/json-get-str obj "name" ""))
+                      (nm (if (fx> (len nm0) 0) nm0 (cat source "-" ev "-" (str idx))))
+                      (tmo (if (has obj "timeout_ms")
+                             (clamp-hook-timeout (js/json-get-int obj "timeout_ms" 5000))
+                             5000))
+                      (oe (if (has obj "on_error") (js/json-get-str obj "on_error" "") ""))
+                      (fc-val (js/json-get-bool obj "fail_closed" t))
+                      (fc (cond
+                            ((has obj "fail_closed") fc-val)
+                            ((equal oe "allow") nil)
+                            (t t))))
+                 (cond
+                   ((and (fx> (len def-event) 0) (has obj "event") (not (equal ev def-event)))
+                    (res/Err (cat "hook rule '" nm "' event '" ev "' conflicts with enclosing '" def-event "'")))
+                   ((and has-gmat (has obj "matcher") (not (equal mat def-matcher)))
+                    (res/Err (cat "hook rule '" nm "' matcher '" mat "' conflicts with group matcher '" def-matcher "'")))
+                   ((and (not (equal ev "PreToolUse")) (not (equal ev "PostToolUse")))
+                    (res/Err (cat "invalid hook event '" ev "' (expected PreToolUse or PostToolUse)")))
+                   ((fx= (len cmd) 0) (res/Err (cat "hook rule '" nm "' has empty command")))
+                   ((fx> (len mat) 256) (res/Err (cat "hook rule '" nm "' matcher exceeds 256 byte limit")))
+                   ((and (has obj "fail_closed") (has obj "on_error")
+                         (not (equal fc-val (not (equal oe "allow")))))
+                    (res/Err (cat "hook rule '" nm "' has conflicting fail_closed and on_error")))
+                   (t (res/Ok (make-hookrule ev nm mat cmd tmo fc source))))))))))))
+
+  ;; Parse nested JSON vector of hook rule objects inside a matcher group.
+  (def- (parse-nested-hooks-vec a) ((v a) (i i64) (n i64) (ev str) (mat str) (has-gmat bool)
+                                    (source str) (idx i64) (acc (list HookRule))) -> (res/Result (list HookRule) str)
+    (cond
+      ((not (vecp v)) (res/Err "expected JSON array"))
+      ((fx>= i n) (res/Ok (reverse acc)))
+      ((fx>= (len acc) (HOOK-MAX-RULES)) (res/Err "hook config exceeds maximum rule limit (128)"))
+      (t
+       (match (parse-one-hook-rule (at v i) ev mat has-gmat source idx)
+         ((res/Err e) (res/Err e))
+         ((res/Ok r) (parse-nested-hooks-vec v (fx+ i 1) n ev mat has-gmat source (fx+ idx 1) (cons r acc)))))))
+
+  ;; Parse a JSON vector of hook rules or matcher-groups for event ev strictly.
+  (def- (parse-event-vec a) ((v a) (i i64) (n i64) (ev str) (source str)
+                             (idx i64) (acc (list HookRule))) -> (res/Result (list HookRule) str)
+    (cond
+      ((not (vecp v)) (res/Err "expected JSON array"))
+      ((fx>= i n) (res/Ok (reverse acc)))
+      ((fx>= (len acc) (HOOK-MAX-RULES)) (res/Err "hook config exceeds maximum rule limit (128)"))
+      (t
+       (let ((it (at v i)))
+         (cond
+           ((not (mapp it))
+            (res/Err (cat "hook entry #" (str idx) " under " ev " must be a JSON object")))
+           ((has it "hooks")
+            (let ((bad-k (find-unknown-key (map-keys it) (list "matcher" "hooks"))))
+              (cond
+                ((fx> (len bad-k) 0) (res/Err (cat "hook matcher group has unknown field: " bad-k)))
+                ((and (has it "matcher") (not (stringp (get it "matcher"))))
+                 (res/Err "hook matcher group 'matcher' must be a string"))
+                ((not (vecp (get it "hooks")))
+                 (res/Err "hook matcher group 'hooks' must be an array"))
+                (t
+                 (let ((has-gm (has it "matcher"))
+                       (gmat (if (has it "matcher") (js/json-get-str it "matcher" "*") "*"))
+                       (hv (get it "hooks")))
+                   (if (fx> (len gmat) 256)
+                     (res/Err "hook matcher group 'matcher' exceeds 256 byte limit")
+                     (match (parse-nested-hooks-vec hv 0 (len hv) ev gmat has-gm source idx nil)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok rs)
+                        (parse-event-vec v (fx+ i 1) n ev source (fx+ idx (len rs))
+                          (append (reverse rs) acc))))))))))
+           (t
+            (match (parse-one-hook-rule it ev "*" nil source idx)
+              ((res/Err e) (res/Err e))
+              ((res/Ok r) (parse-event-vec v (fx+ i 1) n ev source (fx+ idx 1) (cons r acc))))))))))
+
+  ;; Parse flat `{"rules":[...]}` JSON vector strictly.
+  (def- (parse-flat-rules-vec a) ((v a) (i i64) (n i64) (source str)
+                                  (idx i64) (acc (list HookRule))) -> (res/Result (list HookRule) str)
+    (cond
+      ((not (vecp v)) (res/Err "expected JSON array"))
+      ((fx>= i n) (res/Ok (reverse acc)))
+      ((fx>= (len acc) (HOOK-MAX-RULES)) (res/Err "hook config exceeds maximum rule limit (128)"))
+      (t
+       (match (parse-one-hook-rule (at v i) "" "*" nil source idx)
+         ((res/Err e) (res/Err e))
+         ((res/Ok r) (parse-flat-rules-vec v (fx+ i 1) n source (fx+ idx 1) (cons r acc)))))))
+
+  ;; Parse declarative hooks JSON strictly using json/parse-unique (rejecting duplicate keys,
+  ;; empty objects, unknown top-level/event/rule fields, both "hooks" and "rules", and > 128 rules).
+  (def parse-hooks-json ((raw str) (source str)) -> (res/Result (list HookRule) str)
+    (let ((pr (js/parse-unique raw)))
+      (if (not (car pr))
+        (res/Err (cat "invalid hooks JSON: " (str (cdr pr))))
+        (let ((root (cdr pr)))
+          (if (not (mapp root))
+            (res/Err "hooks JSON root must be an object")
+            (let* ((rks (map-keys root))
+                   (bad-top (find-unknown-key rks (list "hooks" "rules"))))
+              (cond
+                ((null rks) (res/Err "hooks JSON root object is empty (expected 'hooks' or 'rules')"))
+                ((fx> (len bad-top) 0) (res/Err (cat "hooks JSON has unknown top-level key: " bad-top)))
+                ((and (has root "hooks") (has root "rules"))
+                 (res/Err "hooks JSON cannot specify both 'hooks' and 'rules'"))
+                ((has root "rules")
+                 (let ((rv (get root "rules")))
+                   (if (not (vecp rv))
+                     (res/Err "hooks JSON 'rules' must be an array")
+                     (parse-flat-rules-vec rv 0 (len rv) source 1 nil))))
+                ((has root "hooks")
+                 (let ((hm (get root "hooks")))
+                   (if (not (mapp hm))
+                     (res/Err "hooks JSON 'hooks' must be an object")
+                     (let* ((hks (map-keys hm))
+                            (bad-ev (find-unknown-key hks (list "PreToolUse" "PostToolUse"))))
+                       (cond
+                         ((null hks)
+                          (res/Err "hooks JSON 'hooks' object is empty (expected PreToolUse/PostToolUse)"))
+                         ((fx> (len bad-ev) 0) (res/Err (cat "hooks JSON has unknown event: " bad-ev)))
+                         ((and (has hm "PreToolUse") (not (vecp (get hm "PreToolUse"))))
+                          (res/Err "hooks JSON 'PreToolUse' must be an array"))
+                         ((and (has hm "PostToolUse") (not (vecp (get hm "PostToolUse"))))
+                          (res/Err "hooks JSON 'PostToolUse' must be an array"))
+                         (t
+                          (let ((pv (if (has hm "PreToolUse") (get hm "PreToolUse") (vec)))
+                                (qv (if (has hm "PostToolUse") (get hm "PostToolUse") (vec))))
+                            (match (parse-event-vec pv 0 (len pv) "PreToolUse" source 1 nil)
+                              ((res/Err e) (res/Err e))
+                              ((res/Ok r1)
+                               (match (parse-event-vec qv 0 (len qv) "PostToolUse" source (fx+ (len r1) 1) nil)
+                                 ((res/Err e) (res/Err e))
+                                 ((res/Ok r2)
+                                  (let ((all (append r1 r2)))
+                                    (if (fx> (len all) (HOOK-MAX-RULES))
+                                      (res/Err "hook config exceeds maximum rule limit (128)")
+                                      (res/Ok all))))))))))))))
+                (t (res/Err "hooks JSON must contain 'hooks' or 'rules'")))))))))
+
+  ;; Safely check for unknown keys on a dynamically typed JSON map value.
+  (def- (find-unknown-map-key a) ((v a) (allowed (list str))) -> str
+    (if (mapp v) (find-unknown-key (map-keys v) allowed) ""))
+
+  ;; Normalize decision aliases ("block" -> "deny", "approve" -> "allow").
+  (def- normalize-decision ((d str)) -> str
+    (cond ((equal d "block") "deny") ((equal d "approve") "allow") (t d)))
+
+  ;; Evaluate validated PreToolUse JSON map strictly (flat keys + Claude Code hookSpecificOutput).
+  (def- (eval-pre-hook-map a) ((nm str) (fc bool) (m a) (cur-args str)) -> PreHookDecision
+    (if (not (mapp m))
+      (if fc (PreDeny (cat "hook '" nm "' stdout JSON must be an object (fail-closed)") nil) (PreAllow cur-args nil))
+      (let* ((hso-present (has m "hookSpecificOutput"))
+           (hso-err (if (and hso-present (not (mapp (get m "hookSpecificOutput"))))
+                      "hookSpecificOutput must be a JSON object"
+                      ""))
+           (hm (if (and hso-present (fx= (len hso-err) 0)) (get m "hookSpecificOutput") (map)))
+           (type-err
+             (cond
+               ((fx> (len hso-err) 0) hso-err)
+               ((fx> (len (check-opt-bool m "continue")) 0) (check-opt-bool m "continue"))
+               ((fx> (len (check-opt-str m "decision")) 0) (check-opt-str m "decision"))
+               ((fx> (len (check-opt-str m "permissionDecision")) 0) (check-opt-str m "permissionDecision"))
+               ((fx> (len (check-opt-str m "reason")) 0) (check-opt-str m "reason"))
+               ((fx> (len (check-opt-str m "message")) 0) (check-opt-str m "message"))
+               ((fx> (len (check-opt-obj m "updatedInput")) 0) (check-opt-obj m "updatedInput"))
+               ((fx> (len (check-opt-obj m "rewrite_args")) 0) (check-opt-obj m "rewrite_args"))
+               ((fx> (len (check-opt-obj m "args")) 0) (check-opt-obj m "args"))
+               ((fx> (len (check-opt-str hm "permissionDecision")) 0) (check-opt-str hm "permissionDecision"))
+               ((fx> (len (check-opt-str hm "permissionDecisionReason")) 0) (check-opt-str hm "permissionDecisionReason"))
+               ((fx> (len (check-opt-obj hm "updatedInput")) 0) (check-opt-obj hm "updatedInput"))
+               (t ""))))
+      (if (fx> (len type-err) 0)
+        (if fc
+          (PreDeny (cat "hook '" nm "' invalid JSON response: " type-err " (fail-closed)") nil)
+          (PreAllow cur-args (list (cat "hook '" nm "' invalid field (" type-err "); allowed"))))
+        (let* ((d1-has (has m "decision"))
+               (d2-has (has m "permissionDecision"))
+               (d3-has (json-has-key-p hm "permissionDecision"))
+               (d1 (if d1-has (normalize-decision (js/json-get-str m "decision" "")) ""))
+               (d2 (if d2-has (normalize-decision (js/json-get-str m "permissionDecision" "")) ""))
+               (d3 (if d3-has (normalize-decision (js/json-get-str hm "permissionDecision" "")) ""))
+               (empty-dec (or (and d1-has (fx= (len d1) 0))
+                              (and d2-has (fx= (len d2) 0))
+                              (and d3-has (fx= (len d3) 0))))
+               (d-conflict (or (and (fx> (len d1) 0) (fx> (len d2) 0) (not (equal d1 d2)))
+                               (and (fx> (len d1) 0) (fx> (len d3) 0) (not (equal d1 d3)))
+                               (and (fx> (len d2) 0) (fx> (len d3) 0) (not (equal d2 d3)))))
+               (dec (cond ((fx> (len d1) 0) d1) ((fx> (len d2) 0) d2) (t d3)))
+               (cont-false (and (has m "continue") (not (js/json-get-bool m "continue" t))))
+               (rec-keys (list "decision" "permissionDecision" "continue" "updatedInput" "rewrite_args"
+                               "args" "reason" "message" "hookSpecificOutput"))
+               (bad-top (find-unknown-key (map-keys m) rec-keys))
+               (hso-keys (list "permissionDecision" "permissionDecisionReason" "updatedInput" "hookEventName"))
+               (bad-hso (if hso-present (find-unknown-map-key hm hso-keys) ""))
+               (r-hso (js/json-get-str hm "permissionDecisionReason" ""))
+               (r-top (js/json-get-str m "reason" ""))
+               (r-msg (js/json-get-str m "message" ""))
+               (reason (cond ((fx> (len r-hso) 0) r-hso) ((fx> (len r-top) 0) r-top) (t r-msg)))
+               (new-args (cond
+                           ((json-has-key-p hm "updatedInput") (json-field-stringify hm "updatedInput" cur-args))
+                           ((has m "updatedInput") (js/json-stringify (get m "updatedInput")))
+                           ((has m "rewrite_args") (js/json-stringify (get m "rewrite_args")))
+                           ((has m "args") (js/json-stringify (get m "args")))
+                           (t cur-args)))
+               (notes (if (fx> (len reason) 0) (list (cat nm ": " reason)) nil)))
+          (cond
+            (d-conflict (PreDeny (cat "hook '" nm "' returned conflicting decision fields (fail-closed)") notes))
+            (empty-dec
+             (if fc
+               (PreDeny (cat "hook '" nm "' returned empty decision string (fail-closed)") notes)
+               (PreAllow cur-args notes)))
+            ((or (fx> (len bad-top) 0) (fx> (len bad-hso) 0))
+             (let ((uk (if (fx> (len bad-top) 0) bad-top (cat "hookSpecificOutput." bad-hso))))
+               (if fc
+                 (PreDeny (cat "hook '" nm "' returned unknown JSON key '" uk "' (fail-closed)") notes)
+                 (PreAllow cur-args notes))))
+            ((or cont-false (equal dec "deny"))
+             (PreDeny (if (fx> (len reason) 0) reason (cat "denied by PreToolUse hook '" nm "'")) notes))
+            ((equal dec "ask")
+             (PreAsk new-args (if (fx> (len reason) 0) reason (cat "approval requested by hook '" nm "'")) notes))
+            ((or (fx= (len dec) 0) (equal dec "allow"))
+             (PreAllow new-args notes))
+            (t
+             (if fc
+               (PreDeny (cat "hook '" nm "' returned unknown decision '" dec "' (fail-closed)") notes)
+               (PreAllow cur-args notes)))))))))
+
+  ;; Parse PreToolUse hook stdout strictly using json/parse-unique.
+  (def parse-pre-hook-response ((rule HookRule) (rc i64) (stdout str) (cur-args str) (trunc bool))
+      -> PreHookDecision
+    (let ((nm (hookrule-name rule))
+          (fc (hookrule-fail-closed rule))
+          (tr (trim-ws stdout)))
+      (cond
+        ((fx= rc 2)
+         (PreDeny (if (fx> (len tr) 0) tr (cat "hook '" nm "' denied tool call (exit 2)")) nil))
+        (trunc
+         (if fc
+           (PreDeny (cat "hook '" nm "' stdout exceeded capture cap (fail-closed)") nil)
+           (PreAllow cur-args (list (cat "hook '" nm "' output truncated; allowed by on_error=allow")))))
+        ((not (fx= rc 0))
+         (if fc
+           (PreDeny (cat "hook '" nm "' failed with exit code " (str rc) " (fail-closed)") nil)
+           (PreAllow cur-args (list (cat "hook '" nm "' failed rc=" (str rc) "; allowed by on_error=allow")))))
+        ((fx= (len tr) 0) (PreAllow cur-args nil))
+        (t
+         (let ((pr (js/parse-unique tr)))
+           (if (not (car pr))
+             (if fc
+               (PreDeny (cat "hook '" nm "' emitted malformed or duplicate-key JSON (fail-closed)") nil)
+               (PreAllow cur-args (list (cat "hook '" nm "' malformed JSON; allowed by on_error=allow"))))
+             (let ((obj (cdr pr)))
+               (if (not (mapp obj))
+                 (if fc
+                   (PreDeny (cat "hook '" nm "' stdout JSON must be an object (fail-closed)") nil)
+                   (PreAllow cur-args nil))
+                 (eval-pre-hook-map nm fc obj cur-args)))))))))
+
+  ;; Format a withheld output message when a fail-closed PostToolUse hook fails (never leaks raw output).
+  (def- withheld-post-msg ((nm str) (why str)) -> str
+    (cat "[hook PostToolUse '" nm "' failed closed (" why "); original tool output withheld]"))
+
+  ;; Evaluate validated PostToolUse JSON map (supports empty override_output redaction & strict types).
+  (def- (eval-post-hook-map a) ((nm str) (fc bool) (m a) (cur-out str)) -> PostHookOutcome
+    (if (not (mapp m))
+      (if fc (make-posthookoutcome (withheld-post-msg nm "JSON must be an object") t nil)
+        (make-posthookoutcome cur-out nil nil))
+      (let* ((type-err
+             (cond
+               ((fx> (len (check-opt-bool m "continue")) 0) (check-opt-bool m "continue"))
+               ((fx> (len (check-opt-bool m "force_error")) 0) (check-opt-bool m "force_error"))
+               ((fx> (len (check-opt-str m "decision")) 0) (check-opt-str m "decision"))
+               ((fx> (len (check-opt-str m "override_output")) 0) (check-opt-str m "override_output"))
+               ((fx> (len (check-opt-str m "append_context")) 0) (check-opt-str m "append_context"))
+               ((fx> (len (check-opt-str m "reason")) 0) (check-opt-str m "reason"))
+               (t ""))))
+      (if (fx> (len type-err) 0)
+        (if fc
+          (make-posthookoutcome (withheld-post-msg nm type-err) t (list (cat nm ": " type-err)))
+          (make-posthookoutcome cur-out nil (list (cat nm ": " type-err))))
+        (let* ((rec-keys (list "decision" "continue" "force_error" "override_output" "append_context" "reason"))
+               (bad-top (find-unknown-key (map-keys m) rec-keys))
+               (dec-has (has m "decision"))
+               (dec (if dec-has (normalize-decision (js/json-get-str m "decision" "")) ""))
+               (bad-dec (and dec-has (not (equal dec "allow")) (not (equal dec "deny"))))
+               (cont-false (and (has m "continue") (not (js/json-get-bool m "continue" t))))
+               (ferr (or cont-false (equal dec "deny") (js/json-get-bool m "force_error" nil)))
+               (reason (js/json-get-str m "reason" ""))
+               (has-ov (has m "override_output"))
+               (ov (if has-ov (js/json-get-str m "override_output" "") ""))
+               (app (js/json-get-str m "append_context" ""))
+               (notes (if (fx> (len reason) 0) (list (cat nm ": " reason)) nil)))
+          (cond
+            ((or (fx> (len bad-top) 0) bad-dec)
+             (let ((why (if bad-dec (cat "invalid decision '" dec "'") (cat "unknown JSON key '" bad-top "'"))))
+               (if fc
+                 (make-posthookoutcome (withheld-post-msg nm why) t (list (cat nm ": " why)))
+                 (make-posthookoutcome cur-out nil notes))))
+            ((and ferr (not has-ov))
+             (make-posthookoutcome
+               (withheld-post-msg nm (if (fx> (len reason) 0) reason "denied by PostToolUse hook"))
+               t notes))
+            (t
+             (let* ((o1 (if has-ov ov cur-out))
+                    (o2 (if (fx> (len app) 0) (cat o1 "\n[hook " nm "] " app) o1)))
+               (make-posthookoutcome o2 ferr notes)))))))))
+
+  ;; Parse PostToolUse hook stdout strictly; when fail-closed triggers, withholds raw tool output.
+  (def parse-post-hook-response ((rule HookRule) (rc i64) (stdout str) (cur-out str) (trunc bool))
+      -> PostHookOutcome
+    (let ((nm (hookrule-name rule))
+          (fc (hookrule-fail-closed rule))
+          (tr (trim-ws stdout)))
+      (cond
+        ((fx= rc 2)
+         (let ((msg (if (fx> (len tr) 0) tr (cat "PostToolUse hook '" nm "' blocked output (exit 2)"))))
+           (make-posthookoutcome (withheld-post-msg nm msg) t (list (cat nm ": " msg)))))
+        (trunc
+         (if fc
+           (make-posthookoutcome (withheld-post-msg nm "stdout exceeded capture cap") t
+             (list (cat nm ": stdout truncated (fail-closed)")))
+           (make-posthookoutcome cur-out nil (list (cat nm ": stdout truncated (ignored)")))))
+        ((not (fx= rc 0))
+         (if fc
+           (make-posthookoutcome (withheld-post-msg nm (cat "exit code " (str rc))) t
+             (list (cat nm ": failed rc=" (str rc) " (fail-closed)")))
+           (make-posthookoutcome cur-out nil (list (cat nm ": failed rc=" (str rc))))))
+        ((fx= (len tr) 0) (make-posthookoutcome cur-out nil nil))
+        (t
+         (let ((pr (js/parse-unique tr)))
+           (if (not (car pr))
+             (if fc
+               (make-posthookoutcome (withheld-post-msg nm "malformed or duplicate-key JSON") t
+                 (list (cat nm ": malformed JSON (fail-closed)")))
+               (make-posthookoutcome cur-out nil (list (cat nm ": malformed JSON"))))
+             (let ((obj (cdr pr)))
+               (if (not (mapp obj))
+                 (if fc
+                   (make-posthookoutcome (withheld-post-msg nm "JSON must be an object") t
+                     (list (cat nm ": non-object JSON (fail-closed)")))
+                   (make-posthookoutcome cur-out nil nil))
+                 (eval-post-hook-map nm fc obj cur-out)))))))))
+
+  ;; Read up to max-b bytes from an already-opened fd, failing closed if oversized.
+  (def- read-fd-exact-loop ((fd i64) (off i64) (max-b i64) (sb !strbuf)) -> (res/Result str str) (!fs-ro !try)
+    (let* ((rem (fx- (fx+ max-b 1) off))
+           (nread (if (fx< rem 8192) rem 8192))
+           (chunk (fd-pread fd nread off)))
+      (cond
+        ((not (stringp chunk)) (res/Err "hook file read error"))
+        ((fx= (len chunk) 0) (res/Ok (strbuf-to-str sb)))
+        ((fx> (fx+ off (len chunk)) max-b) (res/Err "hook config exceeds 256 KiB limit"))
+        (t (read-fd-exact-loop fd (fx+ off (len chunk)) max-b (strbuf-push-str! sb chunk))))))
+
+  ;; Open and read a regular file without following symlinks (448 = RDONLY|NOFOLLOW|NONBLOCK|REGONLY).
+  (def- read-hooks-file-strict ((path str) (optional-p bool)) -> (res/Result (? str) str) (!fs !fs-ro !try)
+    (let ((fd (fd-open path 448 0)))
+      (cond
+        ((and (fx= fd -2) optional-p) (res/Ok nil))
+        ((fx< fd 0)
+         (res/Err (cat "cannot open hooks file '" path "' (errno " (str fd) "; symlinks/non-regular files refused)")))
+        (t
+         (let* ((r (read-fd-exact-loop fd 0 262144 (strbuf-new 512)))
+                (_ (fd-close fd)))
+           (match r ((res/Err e) (res/Err e)) ((res/Ok s) (res/Ok s))))))))
+
+  ;; Load an operator-trusted hooks JSON file from path (rejecting symlinks & non-regular files).
+  (def load-hooks-file ((path str) (source str)) -> (res/Result (list HookRule) str) (!fs !fs-ro !try)
+    (match (read-hooks-file-strict path nil)
+      ((res/Err e) (res/Err e))
+      ((res/Ok raw)
+       (if (null raw) (res/Err (cat "hooks file missing: " path)) (parse-hooks-json raw source)))))
+
+  ;; Load repo-local hooks via pinned workspace dir-fd -> .agents/hooks.json (O_NOFOLLOW).
+  ;; Only ENOENT (-2) is treated as absent; ELOOP/EACCES/parse errors fail closed.
+  (def load-repo-hooks-fd ((root-fd i64)) -> (res/Result (list HookRule) str) (!fs !fs-ro !try)
+    (if (fx< root-fd 0)
+      (res/Err "repo hooks require a pinned workspace root-fd")
+      (let ((dir-fd (fd-openat root-fd ".agents" 576 0)))
+        (cond
+          ((fx= dir-fd -2) (res/Ok nil))
+          ((fx< dir-fd 0)
+           (res/Err (cat "cannot open .agents directory safely (errno " (str dir-fd) "; symlink/permission refused)")))
+          (t
+           (let ((hfd (fd-openat dir-fd "hooks.json" 448 0))
+                 (_cd (fd-close dir-fd)))
+             (cond
+               ((fx= hfd -2) (res/Ok nil))
+               ((fx< hfd 0) (res/Err (cat "cannot open .agents/hooks.json safely (errno " (str hfd) ")")))
+               (t
+                (let* ((r (read-fd-exact-loop hfd 0 262144 (strbuf-new 512)))
+                       (_ (fd-close hfd)))
+                  (match r
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok raw) (parse-hooks-json raw "repo"))))))))))))
+
+  ;; Load all operator hook files sequentially into acc, enforcing HOOK-MAX-RULES total cap.
+  (def- load-operator-files-loop ((files (list str)) (acc (list HookRule)))
+      -> (res/Result (list HookRule) str) (!fs !fs-ro !try)
+    (if (null files)
+      (res/Ok acc)
+      (match (load-hooks-file (car files) "operator")
+        ((res/Err e) (res/Err e))
+        ((res/Ok rs)
+         (let ((merged (append acc rs)))
+           (if (fx> (len merged) (HOOK-MAX-RULES))
+             (res/Err "combined operator hooks exceed maximum rule limit (128)")
+             (load-operator-files-loop (cdr files) merged)))))))
+
+  ;; Load default user operator hooks (~/.alien-harness/hooks.json) if present (ENOENT-only optional).
+  (def- load-default-user-hooks () -> (res/Result (list HookRule) str) (!fs !fs-ro !exec !try)
+    (let ((h (sh/getenv "HOME")))
+      (if (or (null h) (fx= (len h) 0))
+        (res/Ok nil)
+        (match (read-hooks-file-strict (cat h "/.alien-harness/hooks.json") t)
+          ((res/Err e) (res/Err e))
+          ((res/Ok raw) (if (null raw) (res/Ok nil) (parse-hooks-json raw "operator")))))))
+
+  ;; Return canonical "<dev>:<ino>" identity of a pinned directory FD, or Err if not a directory.
+  (def- pinned-dir-dev-ino ((dfd i64)) -> (res/Result str str) (!fs-ro !try)
+    (if (fx< dfd 0)
+      (res/Err "repo hooks require a pinned workspace root-fd")
+      (let ((st (fd-fstat dfd)))
+        (if (and (vecp st) (fx>= (len st) 4) (fx= (fxand (at st 3) 61440) 16384))
+          (res/Ok (cat (str (at st 0)) ":" (str (at st 1))))
+          (res/Err "failed to verify pinned workspace directory inode for repo hooks")))))
+
+  ;; Load operator hooks (~/.alien-harness/hooks.json + --hooks-file) and optional repo hooks.
+  (def load-hook-set ((op-files (list str)) (root-fd i64) (trust-repo bool))
+      -> (res/Result HookSet str) (!fs !fs-ro !exec !try)
+    (match (load-default-user-hooks)
+      ((res/Err e) (res/Err e))
+      ((res/Ok user-rs)
+       (match (load-operator-files-loop op-files user-rs)
+         ((res/Err e) (res/Err e))
+         ((res/Ok op-rs)
+          (if (not trust-repo)
+            (res/Ok (make-hookset op-rs nil nil ""))
+            (match (pinned-dir-dev-ino root-fd)
+              ((res/Err e) (res/Err e))
+              ((res/Ok ws-id)
+               (match (load-repo-hooks-fd root-fd)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok repo-rs)
+                  (if (fx> (fx+ (len op-rs) (len repo-rs)) (HOOK-MAX-RULES))
+                    (res/Err "combined operator + repo hooks exceed maximum rule limit (128)")
+                    (res/Ok (make-hookset op-rs repo-rs t ws-id)))))))))))))
+
+  ;; Filter rules matching event and tool-name.
+  (def- filter-matching-rules ((rs (list HookRule)) (ev str) (tool str) (acc (list HookRule)))
+      -> (list HookRule)
+    (if (null rs)
+      (reverse acc)
+      (let ((r (car rs)))
+        (if (and (equal (hookrule-event r) ev) (hook-matcher-matches-p (hookrule-matcher r) tool))
+          (filter-matching-rules (cdr rs) ev tool (cons r acc))
+          (filter-matching-rules (cdr rs) ev tool acc)))))
+
+  ;; Create a private mode-0600 temp file under /tmp using O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW (77).
+  (def- make-hook-tmp ((prefix str)) -> (? str) !fs
+    (let* ((p (cat "/tmp/" prefix "-" (sh/rand-hex 8)))
+           (fd (fd-open p 77 384)))
+      (if (fx< fd 0) nil (progn (fd-close fd) p))))
+
+  ;; Best-effort unlink of a temporary file.
+  (def- unlink-tmp ((p str)) -> bool (!fs !try)
+    (let ((_ (xa-try (lambda () -> i64 (fd-unlinkat -100 p 0))))) t))
+
+  ;; Read up to cap+1 bytes from path strictly, returning Err on open/read failure (zero silent allow!).
+  (def- read-tmp-capped-strict ((path str) (cap i64)) -> (res/Result (pair str bool) str) (!fs !fs-ro !try)
+    (let ((fd (fd-open path 448 0)))
+      (if (fx< fd 0)
+        (res/Err (cat "failed to open hook capture file (errno " (str fd) ")"))
+        (let* ((r (read-tmp-fd-loop fd 0 cap (strbuf-new 256)))
+               (_ (fd-close fd)))
+          r))))
+
+  ;; Inner loop for read-tmp-capped-strict returning explicit Result.
+  (def- read-tmp-fd-loop ((fd i64) (off i64) (cap i64) (sb !strbuf))
+      -> (res/Result (pair str bool) str) (!fs-ro !try)
+    (let* ((rem (fx- (fx+ cap 1) off))
+           (nread (if (fx< rem 8192) rem 8192))
+           (chunk (fd-pread fd nread off)))
+      (cond
+        ((not (stringp chunk)) (res/Err "hook capture file read error"))
+        ((fx= (len chunk) 0) (res/Ok (cons (strbuf-to-str sb) nil)))
+        ((fx> (fx+ off (len chunk)) cap)
+         (let ((keep (fx- cap off)))
+           (res/Ok (cons (strbuf-to-str (if (fx> keep 0) (strbuf-push-str! sb (sub chunk 0 keep)) sb)) t))))
+        (t (read-tmp-fd-loop fd (fx+ off (len chunk)) cap (strbuf-push-str! sb chunk))))))
+
+  ;; Parse a strictly non-negative decimal integer exit code from s; returns -1 on invalid/empty text.
+  (def- parse-rc-strict ((s str)) -> i64
+    (let ((tr (trim-ws s))) (if (fx= (len tr) 0) -1 (parse-rc-digits tr 0 (len tr) 0))))
+
+  ;; Parse decimal digits [i..n) of s into acc; returns -1 on any non-digit byte.
+  (def- parse-rc-digits ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((c (byte s i)))
+        (if (and (fx>= c 48) (fx<= c 57))
+          (parse-rc-digits s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
+          -1))))
+
+  ;; Parse a positive PID from the first control line emitted by the hook shell wrapper.
+  (def- parse-pos-int ((s str)) -> i64
+    (let ((n (parse-rc-strict s))) (if (fx> n 0) n 0)))
+
+  ;; Kill a hook process group by PGID safely.
+  (def- kill-hook-pgrp ((pgid i64)) -> bool (!exec !try)
+    (if (fx<= pgid 1)
+      t
+      (let ((_ (xa-try (lambda () -> (tuple i64 str str)
+                         (sh/exec-cmd (list "/bin/kill" "-KILL" (cat "-" (str pgid))) "")))))
+        t)))
+
+  ;; Dedicated single control-pipe reader actor sending HDONE or EOF to owner without pipe contention.
+  (def- hook-ctrl-read-loop ((ph i64) (owner (pid (tuple sym i64))) (dref i64)) -> bool (!io !exec !actors !try)
+    (let ((r (xa-try (lambda () -> (? str) (proc-read-line ph)))))
+      (if (not (eq (at r 0) 'ok))
+        (progn (send owner (vec 'h-eof dref)) t)
+        (let ((ln (at r 1)))
+          (cond
+            ((null ln) (send owner (vec 'h-eof dref)) t)
+            ((equal (trim-ws ln) "HDONE") (send owner (vec 'h-done dref)) t)
+            (t (hook-ctrl-read-loop ph owner dref)))))))
+
+  ;; Poll until hook completion sentinel arrives, hard deadline expires, or abort-check triggers.
+  (def- (wait-hook-done !e) ((dref i64) (dl-ns i64) (abort-check (fn () bool !e)))
+      -> sym (!io !actors !e)
+    (if (abort-check)
+      'aborted
+      (let ((rem-ms (fx/ (fx- dl-ns (sys-time-ns)) 1000000)))
+        (if (fx<= rem-ms 0)
+          'timeout
+          (let ((step (if (fx< rem-ms 50) rem-ms 50)))
+            (recv-match
+              ((vec 'h-done r) :when (fx= r dref) 'done)
+              ((vec 'h-eof r) :when (fx= r dref) 'eof)
+              ((:after step) (wait-hook-done dref dl-ns abort-check))))))))
+
+  ;; Build clean-env argv with FIXED trusted system PATH (no relative/workspace PATH hijack!).
+  ;; Operator hooks run with cwd=/; repo hooks enter ws and verify kernel-pinned cwd dev:ino BEFORE exec.
+  (def- build-hook-argv ((rule HookRule) (ws str) (repo-ws-id str) (tool str)
+                         (in-file str) (out-file str) (rc-file str) (done-file str) (cap i64))
+      -> (list str) !fs-ro
+    (let* ((head-bin (if (sh/exists-p "/usr/bin/head") "/usr/bin/head" "/bin/head"))
+           (env-bin (if (sh/exists-p "/usr/bin/env") "/usr/bin/env" "/bin/env"))
+           (is-repo (equal (hookrule-source rule) "repo"))
+           (cwd-dir (if is-repo ws "/"))
+           (wid (if is-repo repo-ws-id ""))
+           (script (cat "exec 3>&1; echo \"$$\" >&3; "
+                        "WD=\"$1\"; CMD=\"$2\"; IF=\"$3\"; OF=\"$4\"; RF=\"$5\"; DF=\"$6\"; LIM=\"$7\"; WID=\"$8\"; "
+                        "cd -P -- \"$WD\" 2>/dev/null || { printf '126\\n' >\"$RF\"; echo HDONE >&3; exit 126; }; "
+                        "if [ -n \"$WID\" ]; then "
+                        "CUR=$(/usr/bin/stat -c '%d:%i' . 2>/dev/null || /bin/stat -c '%d:%i' . 2>/dev/null || /usr/bin/stat -f '%d:%i' . 2>/dev/null || stat -c '%d:%i' . 2>/dev/null || stat -f '%d:%i' . 2>/dev/null || true); "
+                        "[ \"$CUR\" = \"$WID\" ] || { printf '126\\n' >\"$RF\"; printf 'WS_MISMATCH\\n' >\"$DF\"; echo HDONE >&3; exit 126; }; "
+                        "fi; "
+                        "{ /bin/sh -c \"$CMD\" <\"$IF\" 3>&- 2>/dev/null; printf '%d\\n' \"$?\" >\"$RF\"; } | "
+                        "{ " head-bin " -c \"$LIM\" >\"$OF\" 3>&- && printf 'OK\\n' >\"$DF\"; }; "
+                        "echo HDONE >&3")))
+      (list env-bin "-i"
+            "PATH=/usr/bin:/bin:/usr/sbin:/sbin"
+            "LC_ALL=C"
+            (cat "ALIEN_HOOK_EVENT=" (hookrule-event rule))
+            (cat "ALIEN_HOOK_TOOL=" tool)
+            (cat "ALIEN_WORKSPACE=" ws)
+            "/bin/sh" "-c" script "_" cwd-dir (hookrule-command rule)
+            in-file out-file rc-file done-file (str (fx+ cap 1)) wid)))
+
+  ;; Write stdin payload to an exclusive mode-0600 file and verify exact byte count.
+  (def- write-hook-stdin-strict ((path str) (payload str)) -> bool (!fs !try)
+    (let* ((wr (xa-try (lambda () -> bool (write-file path payload))))
+           (st (fd-fstatat -100 path 1)))
+      (and (eq (at wr 0) 'ok) (vecp st) (fx= (at st 4) (len payload)))))
+
+  ;; Execute one hook rule with clean fixed PATH, pinned workspace dev:ino verification for repo hooks,
+  ;; file-backed stdin (zero pipe deadlock), PGID reaping, hard deadline started before spawn,
+  ;; abort polling, and verified completion sentinel.
+  (def- (exec-one-hook !e) ((rule HookRule) (ws str) (repo-ws-id str) (tool str) (stdin-json str)
+                            (abort-check (fn () bool !e)))
+      -> (tuple sym i64 str bool str) (!io !fs !fs-ro !exec !actors !try !e)
+    (cond
+      ((abort-check)
+       (vec 'aborted 130 "" nil "turn cancelled before hook launch"))
+      ((and (equal (hookrule-source rule) "repo") (fx= (len repo-ws-id) 0))
+       (vec 'ws-err 126 "" nil "repo hook requires pinned workspace directory inode"))
+      (t
+       (let ((in-file (make-hook-tmp "ah-hin"))
+             (out-file (make-hook-tmp "ah-hout"))
+             (rc-file (make-hook-tmp "ah-hrc"))
+             (done-file (make-hook-tmp "ah-hdn")))
+         (if (or (null in-file) (null out-file) (null rc-file) (null done-file))
+           (let ((_0 (if (null in-file) t (unlink-tmp in-file)))
+                 (_1 (if (null out-file) t (unlink-tmp out-file)))
+                 (_2 (if (null rc-file) t (unlink-tmp rc-file)))
+                 (_3 (if (null done-file) t (unlink-tmp done-file))))
+             (vec 'err 126 "" nil "failed to allocate hook capture files"))
+           (let* ((payload (cat stdin-json "\n"))
+                  (in-ok (write-hook-stdin-strict in-file payload)))
+             (if (not in-ok)
+               (let ((_0 (unlink-tmp in-file)) (_1 (unlink-tmp out-file))
+                     (_2 (unlink-tmp rc-file)) (_3 (unlink-tmp done-file)))
+                 (vec 'err 126 "" nil "failed to stage hook stdin payload"))
+               (let* ((cap 262144)
+                      (tmo (clamp-hook-timeout (hookrule-timeout-ms rule)))
+                      (dl-ns (fx+ (sys-time-ns) (fx* tmo 1000000)))
+                      (argv (build-hook-argv rule ws repo-ws-id tool in-file out-file rc-file done-file cap))
+                      (sp (xa-try (lambda () -> i64 (proc-spawn-pgrp argv)))))
+                 (if (not (eq (at sp 0) 'ok))
+                   (let ((_0 (unlink-tmp in-file)) (_1 (unlink-tmp out-file))
+                         (_2 (unlink-tmp rc-file)) (_3 (unlink-tmp done-file)))
+                     (vec 'err 126 "" nil (cat "failed to spawn hook: " (str (at sp 1)))))
+                   (let* ((ph (at sp 1))
+                          (_cl (xa-try (lambda () -> bool (proc-write ph nil))))
+                          (rem0 (fx/ (fx- dl-ns (sys-time-ns)) 1000000))
+                          (hdr (if (fx<= rem0 0)
+                                 (vec 'timeout "")
+                                 (tools/proc-read-line-deadline ph (if (fx< rem0 1000) rem0 1000))))
+                          (pgid (if (eq (at hdr 0) 'line) (parse-pos-int (at hdr 1)) 0))
+                          (me (self))
+                          (dref (sys-time-ns))
+                          (rdr (if (eq (at hdr 0) 'line)
+                                 (spawn (lambda () -> bool (hook-ctrl-read-loop ph me dref)) nil)
+                                 nil))
+                          (st (if (eq (at hdr 0) 'timeout) 'timeout (wait-hook-done dref dl-ns abort-check)))
+                          (_kp1 (xa-try (lambda () -> bool (proc-kill-pgrp ph))))
+                          (_kp2 (kill-hook-pgrp pgid))
+                          (wres (tools/proc-wait-typed ph 1000))
+                          (_krdr (if (null rdr) t (let ((_ (xa-try (lambda () -> bool (sup/exit-actor rdr 'kill))))) t)))
+                          (rc-r (read-tmp-capped-strict rc-file 32))
+                          (dn-r (read-tmp-capped-strict done-file 32))
+                          (out-r (read-tmp-capped-strict out-file cap))
+                          (_u0 (unlink-tmp in-file))
+                          (_u1 (unlink-tmp out-file))
+                          (_u2 (unlink-tmp rc-file))
+                          (_u3 (unlink-tmp done-file))
+                          (rc-parsed (match rc-r ((res/Ok p) (parse-rc-strict (car p))) ((res/Err _) -1)))
+                          (out-txt (match out-r ((res/Ok p) (car p)) ((res/Err _) "")))
+                          (out-tr (match out-r ((res/Ok p) (cdr p)) ((res/Err _) nil)))
+                          (out-err (match out-r ((res/Ok _) "") ((res/Err e) e)))
+                          (dn-txt (match dn-r ((res/Ok p) (trim-ws (car p))) ((res/Err _) "")))
+                          (dn-ok (equal dn-txt "OK")))
+                     (cond
+                       ((equal dn-txt "WS_MISMATCH")
+                        (vec 'ws-err 126 "" nil "workspace directory identity changed; refusing repo hook execution"))
+                       ((fx= rc-parsed 2) (vec 'ok 2 out-txt out-tr ""))
+                       ((eq st 'aborted) (vec 'aborted 130 "" nil "hook cancelled by turn abort"))
+                       ((eq st 'timeout) (vec 'timeout 124 "" nil "hook timed out"))
+                       ((not (eq st 'done)) (vec 'err 126 "" nil "hook exited without completion sentinel"))
+                       ((not (eq (at wres 0) 'ok)) (vec 'err 126 "" nil "hook process wait/reap failed"))
+                       ((fx< rc-parsed 0) (vec 'err 126 "" nil "hook exit status missing or unreadable"))
+                       ((not dn-ok) (vec 'err 126 "" nil "hook capture writer did not confirm completion"))
+                       ((fx> (len out-err) 0) (vec 'err 126 "" nil out-err))
+                       (t (vec 'ok rc-parsed out-txt out-tr "")))))))))))))
+
+  ;; Format args-json safely as raw JSON if valid, or quoted JSON string otherwise.
+  (def- safe-args-json-frag ((args-json str)) -> str
+    (let ((pr (js/parse args-json)))
+      (if (car pr) (js/json-stringify (cdr pr)) (js/json-quote-str args-json))))
+
+  ;; Build JSON payload passed on stdin to a PreToolUse hook.
+  (def- encode-pre-stdin ((ws str) (tool str) (args-json str)) -> str
+    (cat "{\"event\":\"PreToolUse\",\"tool\":" (js/json-quote-str tool)
+         ",\"workspace\":" (js/json-quote-str ws)
+         ",\"args\":" (safe-args-json-frag args-json) "}"))
+
+  ;; Build JSON payload passed on stdin to a PostToolUse hook.
+  (def- encode-post-stdin ((ws str) (tool str) (args-json str) (ok-p bool) (out str)) -> str
+    (let ((out-snip (if (fx> (len out) 65536) (sub out 0 65536) out)))
+      (cat "{\"event\":\"PostToolUse\",\"tool\":" (js/json-quote-str tool)
+           ",\"workspace\":" (js/json-quote-str ws)
+           ",\"args\":" (safe-args-json-frag args-json)
+           ",\"ok\":" (if ok-p "true" "false")
+           ",\"output\":" (js/json-quote-str out-snip) "}")))
+
+  ;; Evaluate a single PreToolUse rule list in order, checking abort between every rule and tracking
+  ;; whether ANY rule rewrote arguments (even if a later rule restores the original value).
+  (def- (run-pre-loop !e) ((rs (list HookRule)) (ws str) (repo-ws-id str) (tool str) (cur-args str)
+                           (asked bool) (ask-reason str) (notes (list str))
+                           (rewrote bool) (validate-only bool) (abort-check (fn () bool !e)))
+      -> (pair PreHookDecision bool) (!io !fs !fs-ro !exec !actors !try !e)
+    (cond
+      ((abort-check) (cons (PreDeny "tool call aborted during PreToolUse hooks" notes) rewrote))
+      ((null rs)
+       (cons (if asked (PreAsk cur-args ask-reason notes) (PreAllow cur-args notes)) rewrote))
+      (t
+       (let* ((r (car rs))
+              (ex (exec-one-hook r ws repo-ws-id tool (encode-pre-stdin ws tool cur-args) abort-check))
+              (st (at ex 0))
+              (rc (at ex 1))
+              (out (at ex 2))
+              (tr (at ex 3))
+              (emsg (at ex 4)))
+         (cond
+           ((or (eq st 'aborted) (eq st 'ws-err)) (cons (PreDeny emsg notes) rewrote))
+           ((not (eq st 'ok))
+            (if (hookrule-fail-closed r)
+              (cons (PreDeny (cat "hook '" (hookrule-name r) "' " emsg " (fail-closed)") notes) rewrote)
+              (run-pre-loop (cdr rs) ws repo-ws-id tool cur-args asked ask-reason
+                (append notes (list (cat (hookrule-name r) ": " emsg " (allowed)")))
+                rewrote validate-only abort-check)))
+           (t
+            (match (parse-pre-hook-response r rc out cur-args tr)
+              ((PreDeny reason ns) (cons (PreDeny reason (append notes ns)) rewrote))
+              ((PreAsk nargs reason ns)
+               (let ((changed (not (equal nargs cur-args))))
+                 (if (and validate-only changed)
+                   (cons (PreDeny (cat "hook '" (hookrule-name r) "' attempted argument rewrite during final validation (fail-closed)")
+                           (append notes ns)) t)
+                   (run-pre-loop (cdr rs) ws repo-ws-id tool nargs t
+                     (if (fx> (len ask-reason) 0) ask-reason reason)
+                     (append notes ns) (or rewrote changed) validate-only abort-check))))
+              ((PreAllow nargs ns)
+               (let ((changed (not (equal nargs cur-args))))
+                 (if (and validate-only changed)
+                   (cons (PreDeny (cat "hook '" (hookrule-name r) "' attempted argument rewrite during final validation (fail-closed)")
+                           (append notes ns)) t)
+                   (run-pre-loop (cdr rs) ws repo-ws-id tool nargs asked ask-reason
+                     (append notes ns) (or rewrote changed) validate-only abort-check)))))))))))
+
+  ;; Execute matching PreToolUse hooks: Operator -> Repo -> immutable final validation over ALL
+  ;; operator hooks whenever ANY rule in the chain rewrote args-json (even if restored later).
+  (def (run-pre-hooks-ex !e) ((hs HookSet) (ws str) (tool str) (args-json str)
+                              (abort-check (fn () bool !e)))
+      -> PreHookDecision (!io !fs !fs-ro !exec !actors !try !e)
+    (let* ((op-m (filter-matching-rules (hookset-operator-rules hs) "PreToolUse" tool nil))
+           (rp-m (if (hookset-trust-repo hs)
+                   (filter-matching-rules (hookset-repo-rules hs) "PreToolUse" tool nil)
+                   nil))
+           (wid (hookset-repo-ws-id hs))
+           (orig-norm (safe-args-json-frag args-json))
+           (p1 (run-pre-loop op-m ws wid tool orig-norm nil "" nil nil nil abort-check))
+           (rw1 (cdr p1))
+           (p2 (match (car p1)
+                 ((PreDeny reason ns) (cons (PreDeny reason ns) rw1))
+                 ((PreAsk op-args op-ask-r op-ns)
+                  (if (null rp-m)
+                    (cons (PreAsk op-args op-ask-r op-ns) rw1)
+                    (run-pre-loop rp-m ws wid tool op-args t op-ask-r op-ns rw1 nil abort-check)))
+                 ((PreAllow op-args op-ns)
+                  (if (null rp-m)
+                    (cons (PreAllow op-args op-ns) rw1)
+                    (run-pre-loop rp-m ws wid tool op-args nil "" op-ns rw1 nil abort-check)))))
+           (any-rw (cdr p2)))
+      (match (car p2)
+        ((PreDeny reason ns) (PreDeny reason ns))
+        ((PreAsk f-args f-ask-r f-ns)
+         (if (and any-rw (not (null op-m)))
+           (car (run-pre-loop op-m ws wid tool f-args t f-ask-r f-ns t t abort-check))
+           (PreAsk f-args f-ask-r f-ns)))
+        ((PreAllow f-args f-ns)
+         (if (and any-rw (not (null op-m)))
+           (car (run-pre-loop op-m ws wid tool f-args nil "" f-ns t t abort-check))
+           (PreAllow f-args f-ns))))))
+
+  ;; Execute matching PreToolUse hooks with default no-op abort check.
+  (def run-pre-hooks ((hs HookSet) (ws str) (tool str) (args-json str))
+      -> PreHookDecision (!io !fs !fs-ro !exec !actors !try)
+    (run-pre-hooks-ex hs ws tool args-json (lambda () -> bool nil)))
+
+  ;; Evaluate matching PostToolUse hooks sequentially with abort check and strict output withholding.
+  (def- (run-post-loop !e) ((rs (list HookRule)) (ws str) (repo-ws-id str) (tool str)
+                            (args-json str) (ok-p bool) (cur-out str) (ferr bool)
+                            (notes (list str)) (abort-check (fn () bool !e)))
+      -> PostHookOutcome (!io !fs !fs-ro !exec !actors !try !e)
+    (cond
+      ((abort-check)
+       (make-posthookoutcome "[hook PostToolUse aborted; original tool output withheld]" t notes))
+      ((null rs) (make-posthookoutcome cur-out ferr notes))
+      (t
+       (let* ((r (car rs))
+              (ex (exec-one-hook r ws repo-ws-id tool (encode-post-stdin ws tool args-json ok-p cur-out) abort-check))
+              (st (at ex 0))
+              (rc (at ex 1))
+              (out (at ex 2))
+              (tr (at ex 3))
+              (emsg (at ex 4)))
+         (cond
+           ((or (eq st 'aborted) (eq st 'ws-err))
+            (make-posthookoutcome (withheld-post-msg (hookrule-name r) emsg) t
+              (append notes (list (cat (hookrule-name r) ": " emsg)))))
+           ((not (eq st 'ok))
+            (if (hookrule-fail-closed r)
+              (run-post-loop (cdr rs) ws repo-ws-id tool args-json ok-p
+                (withheld-post-msg (hookrule-name r) emsg)
+                t (append notes (list (cat (hookrule-name r) ": " emsg " (fail-closed)"))) abort-check)
+              (run-post-loop (cdr rs) ws repo-ws-id tool args-json ok-p cur-out ferr
+                (append notes (list (cat (hookrule-name r) ": " emsg " (allowed)"))) abort-check)))
+           (t
+            (let ((o (parse-post-hook-response r rc out cur-out tr)))
+              (run-post-loop (cdr rs) ws repo-ws-id tool args-json ok-p
+                (posthookoutcome-output o)
+                (or ferr (posthookoutcome-force-error o))
+                (append notes (posthookoutcome-notes o))
+                abort-check))))))))
+
+  ;; Execute matching PostToolUse hooks (operator first, then repo if trusted) with abort support.
+  ;; When zero PostToolUse hooks match, return tool output untouched even if turn was aborted.
+  (def (run-post-hooks-ex !e) ((hs HookSet) (ws str) (tool str) (args-json str) (ok-p bool) (out str)
+                               (abort-check (fn () bool !e)))
+      -> PostHookOutcome (!io !fs !fs-ro !exec !actors !try !e)
+    (let* ((op-m (filter-matching-rules (hookset-operator-rules hs) "PostToolUse" tool nil))
+           (rp-m (if (hookset-trust-repo hs)
+                   (filter-matching-rules (hookset-repo-rules hs) "PostToolUse" tool nil)
+                   nil))
+           (all (append op-m rp-m)))
+      (if (null all)
+        (make-posthookoutcome out nil nil)
+        (run-post-loop all ws (hookset-repo-ws-id hs) tool args-json ok-p out nil nil abort-check))))
+
+  ;; Execute matching PostToolUse hooks with default no-op abort check.
+  (def run-post-hooks ((hs HookSet) (ws str) (tool str) (args-json str) (ok-p bool) (out str))
+      -> PostHookOutcome (!io !fs !fs-ro !exec !actors !try)
+    (run-post-hooks-ex hs ws tool args-json ok-p out (lambda () -> bool nil)))
+
+  ;; Format a concise summary line for /hooks and inspector output.
+  (def format-hooks-summary ((hs HookSet)) -> str
+    (let ((op-n (len (hookset-operator-rules hs)))
+          (rp-n (len (hookset-repo-rules hs)))
+          (tr (hookset-trust-repo hs)))
+      (cat "hooks: operator=" (str op-n)
+           " repo=" (str rp-n)
+           " trust_repo=" (if tr "true" "false")
+           " active=" (str (hook-set-count hs))))))

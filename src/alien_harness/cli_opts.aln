@@ -1,0 +1,837 @@
+;;; src/alien_harness/cli_opts.aln -- Typed CLI option records and parser for alien-harness v0.7.
+;;; Covers RPC, TUI, ACP, Web Inspector, Persistent Daemon, Agentview, Fail-Closed Hooks,
+;;; and OS-Native Bash Sandbox flags, plus monotonic project-config tightening.
+
+(module alien_harness.cli_opts
+  (export
+    V07Opts make-v07opts v07opts-sandbox-mode v07opts-sandbox-net-allow
+    v07opts-sandbox-rw v07opts-sandbox-ro v07opts-hooks-files v07opts-trust-repo-hooks
+    v07opts-daemon-cmd v07opts-daemon-args v07opts-daemon-port v07opts-daemon-token
+    v07opts-daemon-file v07opts-once v07opts-volatile-sessions
+    ExtOpts make-extopts extopts-ui-mode extopts-api-dialect extopts-prompt-cache
+    extopts-embed-url extopts-embed-model extopts-embed-key-env extopts-skills-dirs
+    extopts-web-allow-write extopts-session-file extopts-explicit extopts-v07
+    CliOpts make-cliopts cliopts-mode cliopts-db-dir cliopts-provider cliopts-model
+    cliopts-thinking cliopts-lanes-key cliopts-activity-key cliopts-call-proto
+    cliopts-source-name cliopts-ladder-spec cliopts-api-base cliopts-api-key-env
+    cliopts-live-llm cliopts-workspace cliopts-web-port cliopts-web-token cliopts-cli-err
+    cliopts-write-mode cliopts-bash-mode cliopts-max-turns cliopts-mcp-stdio-specs
+    cliopts-mcp-http-specs cliopts-mcp-env-keys cliopts-mcp-timeout-ms cliopts-ext
+    default-v07-opts default-ext-opts default-cli-opts parse-cli-args
+    valid-policy-mode-p policy-mode-rank tighten-policy-mode apply-project-config
+    build-sandbox-policy-from-opts parse-nonneg-strict parse-port-strict parse-i64-or-zero
+    valid-daemon-token-p)
+
+  (import alien_harness.rpc_wire :as wire)
+  (import alien_harness.context :as ctxmod)
+  (import alien_harness.sandbox :as sb)
+
+  ;; v0.7 CLI options for OS bash sandboxing, fail-closed lifecycle hooks, daemon, and agentview.
+  (struct V07Opts
+    (sandbox-mode str)
+    (sandbox-net-allow bool)
+    (sandbox-rw (list str))
+    (sandbox-ro (list str))
+    (hooks-files (list str))
+    (trust-repo-hooks bool)
+    (daemon-cmd str)
+    (daemon-args (list str))
+    (daemon-port i64)
+    (daemon-token str)
+    (daemon-file str)
+    (once bool)
+    (volatile-sessions bool))
+
+  ;; Extended v0.5..v0.7 CLI options grouped cleanly inside CliOpts.
+  (struct ExtOpts
+    (ui-mode str)
+    (api-dialect str)
+    (prompt-cache bool)
+    (embed-url str)
+    (embed-model str)
+    (embed-key-env str)
+    (skills-dirs (list str))
+    (web-allow-write bool)
+    (session-file str)
+    (explicit (map str bool))
+    (v07 V07Opts))
+
+  ;; Complete parsed CLI configuration for alien-harness.
+  (struct CliOpts
+    (mode str)
+    (db-dir str)
+    (provider str)
+    (model str)
+    (thinking str)
+    (lanes-key str)
+    (activity-key str)
+    (call-proto str)
+    (source-name str)
+    (ladder-spec str)
+    (api-base str)
+    (api-key-env str)
+    (live-llm bool)
+    (workspace str)
+    (web-port i64)
+    (web-token str)
+    (cli-err str)
+    (write-mode str)
+    (bash-mode str)
+    (max-turns i64)
+    (mcp-stdio-specs (list str))
+    (mcp-http-specs (list str))
+    (mcp-env-keys (list str))
+    (mcp-timeout-ms i64)
+    (ext ExtOpts))
+
+  ;; Parse a strict non-negative integer string, returning -1 on empty or invalid input.
+  (def- parse-nonneg-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((b (byte s i)))
+        (if (and (fx>= b 48) (fx<= b 57) (fx<= acc 100000000))
+          (parse-nonneg-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)))
+          -1))))
+
+  ;; Parse a strict non-negative integer string, returning -1 on empty or invalid input.
+  (def parse-nonneg-strict ((s str)) -> i64
+    (if (fx= (len s) 0) -1 (parse-nonneg-loop s 0 (len s) 0)))
+
+  ;; Parse an explicit TCP port flag strictly (1..65535), returning -2 on invalid input.
+  (def parse-port-strict ((s str)) -> i64
+    (let ((v (parse-nonneg-strict s)))
+      (if (and (fx>= v 1) (fx<= v 65535)) v -2)))
+
+  ;; Parse a daemon TCP port flag strictly (0..65535, where 0 selects an ephemeral port).
+  (def- parse-daemon-port-strict ((s str)) -> i64
+    (let ((v (parse-nonneg-strict s)))
+      (if (and (fx>= v 0) (fx<= v 65535)) v -2)))
+
+  ;; Parse non-negative integer argument returning 0 on invalid input.
+  (def parse-i64-or-zero ((s str)) -> i64
+    (let ((v (parse-nonneg-strict s)))
+      (if (fx< v 0) 0 v)))
+
+  ;; Validate a tool policy mode flag ("allow", "ask", or "deny").
+  (def valid-policy-mode-p ((m str)) -> bool
+    (or (equal m "allow") (equal m "ask") (equal m "deny")))
+
+  ;; Return strict rank of a tool policy mode (deny=0, ask=1, allow=2).
+  (def policy-mode-rank ((m str)) -> i64
+    (cond ((equal m "allow") 2) ((equal m "ask") 1) (t 0)))
+
+  ;; Only allow an untrusted workspace .alien-harness.sexp to tighten (never relax) tool policies.
+  (def tighten-policy-mode ((operator-mode str) (proj-mode str)) -> str
+    (if (and (valid-policy-mode-p proj-mode)
+             (fx< (policy-mode-rank proj-mode) (policy-mode-rank operator-mode)))
+      proj-mode
+      operator-mode))
+
+  ;; Default V07Opts with sandbox off, network denied when sandbox enabled, and zero hooks.
+  (def default-v07-opts () -> V07Opts
+    (make-v07opts "off" nil nil nil nil nil "" nil 7420 "" "" nil nil))
+
+  ;; Default ExtOpts with RPC mode, prompt caching enabled, and read-only web inspector.
+  (def default-ext-opts () -> ExtOpts
+    (make-extopts "rpc" "" t "" "" "" nil nil "" (map) (default-v07-opts)))
+
+  ;; Construct default CliOpts matching alien-harness baseline defaults.
+  (def default-cli-opts () -> CliOpts
+    (let ((dw (wire/default-wire-config)))
+      (make-cliopts "rpc" "" "google" "gemini-2.5-pro" "high"
+        (wire/wireconfig-lanes-widget-key dw)
+        (wire/wireconfig-activity-widget-key dw)
+        (wire/wireconfig-call-protocol dw)
+        (wire/wireconfig-source-name dw) ""
+        "" "" nil "" -1 "" "" "deny" "deny" 12 nil nil nil 15000 (default-ext-opts))))
+
+  ;; Convert parsed V07Opts into a typed SandboxPolicy for bash execution.
+  (def build-sandbox-policy-from-opts ((o CliOpts)) -> sb/SandboxPolicy
+    (let ((v (extopts-v07 (cliopts-ext o))))
+      (sb/make-sandboxpolicy (v07opts-sandbox-mode v) (v07opts-sandbox-net-allow v)
+        (v07opts-sandbox-rw v) (v07opts-sandbox-ro v) nil)))
+
+  ;; Rebuild ExtOpts updating one or more fields cleanly.
+  (def- ext-with ((e ExtOpts) (ui str) (ad str) (pc bool) (eu str) (em str) (eke str)
+                  (sd (list str)) (waw bool) (sf str) (ex (map str bool)) (v07 V07Opts)) -> ExtOpts
+    (make-extopts ui ad pc eu em eke sd waw sf ex v07))
+
+  ;; Rebuild CliOpts updating ExtOpts cleanly.
+  (def- cli-with-ext ((o CliOpts) (e ExtOpts)) -> CliOpts
+    (make-cliopts (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o) (cliopts-model o)
+      (cliopts-thinking o) (cliopts-lanes-key o) (cliopts-activity-key o) (cliopts-call-proto o)
+      (cliopts-source-name o) (cliopts-ladder-spec o) (cliopts-api-base o) (cliopts-api-key-env o)
+      (cliopts-live-llm o) (cliopts-workspace o) (cliopts-web-port o) (cliopts-web-token o)
+      (cliopts-cli-err o) (cliopts-write-mode o) (cliopts-bash-mode o) (cliopts-max-turns o)
+      (cliopts-mcp-stdio-specs o) (cliopts-mcp-http-specs o)
+      (cliopts-mcp-env-keys o) (cliopts-mcp-timeout-ms o) e))
+
+  ;; Rebuild CliOpts updating cli-err cleanly.
+  (def- cli-with-err ((o CliOpts) (ce str)) -> CliOpts
+    (make-cliopts (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o) (cliopts-model o)
+      (cliopts-thinking o) (cliopts-lanes-key o) (cliopts-activity-key o) (cliopts-call-proto o)
+      (cliopts-source-name o) (cliopts-ladder-spec o) (cliopts-api-base o) (cliopts-api-key-env o)
+      (cliopts-live-llm o) (cliopts-workspace o) (cliopts-web-port o) (cliopts-web-token o)
+      ce (cliopts-write-mode o) (cliopts-bash-mode o) (cliopts-max-turns o)
+      (cliopts-mcp-stdio-specs o) (cliopts-mcp-http-specs o)
+      (cliopts-mcp-env-keys o) (cliopts-mcp-timeout-ms o) (cliopts-ext o)))
+
+  ;; Rebuild CliOpts updating V07Opts cleanly.
+  (def- cli-with-v07 ((o CliOpts) (v V07Opts)) -> CliOpts
+    (let ((e (cliopts-ext o)))
+      (cli-with-ext o (ext-with e (extopts-ui-mode e) (extopts-api-dialect e) (extopts-prompt-cache e)
+                        (extopts-embed-url e) (extopts-embed-model e) (extopts-embed-key-env e)
+                        (extopts-skills-dirs e) (extopts-web-allow-write e) (extopts-session-file e)
+                        (extopts-explicit e) v))))
+
+  ;; Rebuild CliOpts updating core fields while preserving extended fields.
+  (def- cli-with-core ((o CliOpts) (m str) (db str) (pr str) (md str) (th str) (lk str)
+                       (ak str) (cp str) (sn str) (ls str)) -> CliOpts
+    (make-cliopts m db pr md th lk ak cp sn ls (cliopts-api-base o) (cliopts-api-key-env o)
+      (cliopts-live-llm o) (cliopts-workspace o) (cliopts-web-port o) (cliopts-web-token o)
+      (cliopts-cli-err o) (cliopts-write-mode o) (cliopts-bash-mode o) (cliopts-max-turns o)
+      (cliopts-mcp-stdio-specs o) (cliopts-mcp-http-specs o)
+      (cliopts-mcp-env-keys o) (cliopts-mcp-timeout-ms o) (cliopts-ext o)))
+
+  ;; Rebuild CliOpts updating network/tool/web/MCP fields.
+  (def- cli-with-net ((o CliOpts) (ab str) (ake str) (ll bool) (ws str) (wp i64) (wt str) (ce str)
+                      (wm str) (bm str) (mt i64) (ms (list str)) (mh (list str))) -> CliOpts
+    (make-cliopts (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o) (cliopts-model o)
+      (cliopts-thinking o) (cliopts-lanes-key o) (cliopts-activity-key o) (cliopts-call-proto o)
+      (cliopts-source-name o) (cliopts-ladder-spec o) ab ake ll ws wp wt ce wm bm mt ms mh
+      (cliopts-mcp-env-keys o) (cliopts-mcp-timeout-ms o) (cliopts-ext o)))
+
+  ;; Rebuild CliOpts updating MCP env passthrough keys and timeout.
+  (def- cli-with-mcp-opts ((o CliOpts) (env-ks (list str)) (tmo i64)) -> CliOpts
+    (make-cliopts (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o) (cliopts-model o)
+      (cliopts-thinking o) (cliopts-lanes-key o) (cliopts-activity-key o) (cliopts-call-proto o)
+      (cliopts-source-name o) (cliopts-ladder-spec o) (cliopts-api-base o) (cliopts-api-key-env o)
+      (cliopts-live-llm o) (cliopts-workspace o) (cliopts-web-port o) (cliopts-web-token o)
+      (cliopts-cli-err o) (cliopts-write-mode o) (cliopts-bash-mode o) (cliopts-max-turns o)
+      (cliopts-mcp-stdio-specs o) (cliopts-mcp-http-specs o) env-ks tmo (cliopts-ext o)))
+
+  ;; Record an explicit CLI flag key so project config never overrides explicit operator flags.
+  (def- cli-mark-explicit ((o CliOpts) (k str)) -> CliOpts
+    (let ((e (cliopts-ext o)))
+      (cli-with-ext o (ext-with e (extopts-ui-mode e) (extopts-api-dialect e) (extopts-prompt-cache e)
+                        (extopts-embed-url e) (extopts-embed-model e) (extopts-embed-key-env e)
+                        (extopts-skills-dirs e) (extopts-web-allow-write e) (extopts-session-file e)
+                        (put (extopts-explicit e) k t) (extopts-v07 e)))))
+
+  ;; Handle v0.7 sandbox, hooks, daemon, and agentview flags returning (remaining-args . updated-opts).
+  ;; Return t iff s is a valid absolute path with no control bytes (NUL/CR/LF).
+  (def- valid-cli-abs-path-p ((s str)) -> bool
+    (if (or (fx= (len s) 0) (not (fx= (byte s 0) 47)))
+      nil
+      (valid-cli-path-bytes-p s 0 (len s))))
+
+  ;; Check bytes [i..n) of s contain no control chars (< 32 or 127).
+  (def- valid-cli-path-bytes-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((c (byte s i)))
+        (if (or (fx< c 32) (fx= c 127)) nil (valid-cli-path-bytes-p s (fx+ i 1) n)))))
+
+  ;; Return t iff tok is a safe daemon bearer token (>= 16 printable non-whitespace ASCII bytes).
+  (def valid-daemon-token-p ((tok str)) -> bool
+    (if (fx< (len tok) 16)
+      nil
+      (valid-token-bytes-p tok 0 (len tok))))
+
+  ;; Check bytes [i..n) of tok are strictly printable non-whitespace ASCII (33..126).
+  (def- valid-token-bytes-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((c (byte s i)))
+        (if (or (fx< c 33) (fx> c 126)) nil (valid-token-bytes-p s (fx+ i 1) n)))))
+
+  ;; Return t iff s looks like another CLI flag ("--...").
+  (def- looks-like-flag-p ((s str)) -> bool
+    (and (fx>= (len s) 2) (fx= (byte s 0) 45) (fx= (byte s 1) 45)))
+
+  ;; Find the first '=' byte in s >= i, or -1 if absent.
+  (def- find-eq-byte ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      ((fx= (byte s i) 61) i)
+      (t (find-eq-byte s (fx+ i 1) n))))
+
+  ;; Push every remaining positional argument in xs into daemon-args (after "--").
+  (def- push-all-daemon-args ((o CliOpts) (xs (list str))) -> CliOpts
+    (if (null xs) o (push-all-daemon-args (push-daemon-arg o (car xs)) (cdr xs))))
+
+  ;; Handle sandbox and hook CLI flags (strictly rejecting missing or malformed security option values).
+  (def- parse-cli-v07-sec-flag ((a str) (rest (list str)) (o CliOpts) (v V07Opts))
+      -> (? (pair (list str) CliOpts))
+    (cond
+      ((equal a "--sandbox")
+       (if (and (not (null rest)) (not (looks-like-flag-p (car rest))))
+         (let* ((m (car rest))
+                (ok (sb/valid-sandbox-mode-p m))
+                (o1 (if ok
+                      (cli-mark-explicit
+                        (cli-with-v07 o (make-v07opts m (v07opts-sandbox-net-allow v)
+                                          (v07opts-sandbox-rw v) (v07opts-sandbox-ro v)
+                                          (v07opts-hooks-files v) (v07opts-trust-repo-hooks v)
+                                          (v07opts-daemon-cmd v) (v07opts-daemon-args v)
+                                          (v07opts-daemon-port v) (v07opts-daemon-token v)
+                                          (v07opts-daemon-file v) (v07opts-once v) (v07opts-volatile-sessions v)))
+                        "sandbox")
+                      (cli-with-err o (cat "invalid --sandbox mode (off|auto|strict): " m)))))
+           (cons (cdr rest) o1))
+         (cons rest
+           (cli-mark-explicit
+             (cli-with-v07 o (make-v07opts "auto" (v07opts-sandbox-net-allow v)
+                               (v07opts-sandbox-rw v) (v07opts-sandbox-ro v)
+                               (v07opts-hooks-files v) (v07opts-trust-repo-hooks v)
+                               (v07opts-daemon-cmd v) (v07opts-daemon-args v)
+                               (v07opts-daemon-port v) (v07opts-daemon-token v)
+                               (v07opts-daemon-file v) (v07opts-once v) (v07opts-volatile-sessions v)))
+             "sandbox"))))
+      ((equal a "--sandbox-net")
+       (if (or (null rest) (looks-like-flag-p (car rest)))
+         (cons rest (cli-with-err o "--sandbox-net requires a value (deny|allow)"))
+         (let* ((m (car rest))
+                (ok (sb/valid-sandbox-net-p m))
+                (o1 (if ok
+                      (cli-with-v07 o (make-v07opts (v07opts-sandbox-mode v) (equal m "allow")
+                                        (v07opts-sandbox-rw v) (v07opts-sandbox-ro v)
+                                        (v07opts-hooks-files v) (v07opts-trust-repo-hooks v)
+                                        (v07opts-daemon-cmd v) (v07opts-daemon-args v)
+                                        (v07opts-daemon-port v) (v07opts-daemon-token v)
+                                        (v07opts-daemon-file v) (v07opts-once v) (v07opts-volatile-sessions v)))
+                      (cli-with-err o (cat "invalid --sandbox-net (deny|allow): " m)))))
+           (cons (cdr rest) o1))))
+      ((equal a "--sandbox-rw")
+       (if (or (null rest) (looks-like-flag-p (car rest)))
+         (cons rest (cli-with-err o "--sandbox-rw requires an absolute path"))
+         (let ((p (car rest)))
+           (cons (cdr rest)
+             (if (valid-cli-abs-path-p p)
+               (cli-with-v07 o (make-v07opts (v07opts-sandbox-mode v) (v07opts-sandbox-net-allow v)
+                                 (append (v07opts-sandbox-rw v) (list p)) (v07opts-sandbox-ro v)
+                                 (v07opts-hooks-files v) (v07opts-trust-repo-hooks v)
+                                 (v07opts-daemon-cmd v) (v07opts-daemon-args v)
+                                 (v07opts-daemon-port v) (v07opts-daemon-token v)
+                                 (v07opts-daemon-file v) (v07opts-once v) (v07opts-volatile-sessions v)))
+               (cli-with-err o (cat "invalid --sandbox-rw path (must be absolute without control bytes): " p)))))))
+      ((equal a "--sandbox-ro")
+       (if (or (null rest) (looks-like-flag-p (car rest)))
+         (cons rest (cli-with-err o "--sandbox-ro requires an absolute path"))
+         (let ((p (car rest)))
+           (cons (cdr rest)
+             (if (valid-cli-abs-path-p p)
+               (cli-with-v07 o (make-v07opts (v07opts-sandbox-mode v) (v07opts-sandbox-net-allow v)
+                                 (v07opts-sandbox-rw v) (append (v07opts-sandbox-ro v) (list p))
+                                 (v07opts-hooks-files v) (v07opts-trust-repo-hooks v)
+                                 (v07opts-daemon-cmd v) (v07opts-daemon-args v)
+                                 (v07opts-daemon-port v) (v07opts-daemon-token v)
+                                 (v07opts-daemon-file v) (v07opts-once v) (v07opts-volatile-sessions v)))
+               (cli-with-err o (cat "invalid --sandbox-ro path (must be absolute without control bytes): " p)))))))
+      ((equal a "--hooks-file")
+       (if (or (null rest) (looks-like-flag-p (car rest)))
+         (cons rest (cli-with-err o "--hooks-file requires a file path"))
+         (cons (cdr rest)
+           (cli-with-v07 o (make-v07opts (v07opts-sandbox-mode v) (v07opts-sandbox-net-allow v)
+                             (v07opts-sandbox-rw v) (v07opts-sandbox-ro v)
+                             (append (v07opts-hooks-files v) (list (car rest))) (v07opts-trust-repo-hooks v)
+                             (v07opts-daemon-cmd v) (v07opts-daemon-args v)
+                             (v07opts-daemon-port v) (v07opts-daemon-token v)
+                             (v07opts-daemon-file v) (v07opts-once v) (v07opts-volatile-sessions v))))))
+      ((equal a "--trust-repo-hooks")
+       (cons rest
+         (cli-with-v07 o (make-v07opts (v07opts-sandbox-mode v) (v07opts-sandbox-net-allow v)
+                           (v07opts-sandbox-rw v) (v07opts-sandbox-ro v)
+                           (v07opts-hooks-files v) t
+                           (v07opts-daemon-cmd v) (v07opts-daemon-args v)
+                           (v07opts-daemon-port v) (v07opts-daemon-token v)
+                           (v07opts-daemon-file v) (v07opts-once v) (v07opts-volatile-sessions v)))))
+      (t nil)))
+
+  ;; Handle one v0.7 CLI flag (delegating sandbox/hook security options to parse-cli-v07-sec-flag).
+  (def- parse-cli-v07-flag ((a str) (rest (list str)) (o CliOpts)) -> (? (pair (list str) CliOpts))
+    (let* ((e (cliopts-ext o))
+           (v (extopts-v07 e))
+           (sec (parse-cli-v07-sec-flag a rest o v)))
+      (cond
+        ((not (null sec)) sec)
+        ((equal a "--daemon-port")
+       (if (or (null rest) (looks-like-flag-p (car rest)))
+         (cons rest (cli-with-err o "--daemon-port requires a port number (0..65535)"))
+         (let* ((p (parse-daemon-port-strict (car rest)))
+                (o1 (if (fx>= p 0)
+                      (cli-mark-explicit
+                        (cli-with-v07 o (make-v07opts (v07opts-sandbox-mode v) (v07opts-sandbox-net-allow v)
+                                          (v07opts-sandbox-rw v) (v07opts-sandbox-ro v)
+                                          (v07opts-hooks-files v) (v07opts-trust-repo-hooks v)
+                                          (v07opts-daemon-cmd v) (v07opts-daemon-args v)
+                                          p (v07opts-daemon-token v)
+                                          (v07opts-daemon-file v) (v07opts-once v) (v07opts-volatile-sessions v)))
+                        "daemon-port")
+                      (cli-with-err o (cat "invalid --daemon-port (0..65535): " (car rest))))))
+           (cons (cdr rest) o1))))
+        ((equal a "--daemon-token")
+         (if (or (null rest) (looks-like-flag-p (car rest)))
+           (cons rest (cli-with-err o "--daemon-token requires a token (>= 16 printable ASCII chars)"))
+           (let ((tok (car rest)))
+             (cons (cdr rest)
+               (if (valid-daemon-token-p tok)
+                 (cli-with-v07 o (make-v07opts (v07opts-sandbox-mode v) (v07opts-sandbox-net-allow v)
+                                   (v07opts-sandbox-rw v) (v07opts-sandbox-ro v)
+                                   (v07opts-hooks-files v) (v07opts-trust-repo-hooks v)
+                                   (v07opts-daemon-cmd v) (v07opts-daemon-args v)
+                                   (v07opts-daemon-port v) tok
+                                   (v07opts-daemon-file v) (v07opts-once v) (v07opts-volatile-sessions v)))
+                 (cli-with-err o "invalid --daemon-token (must be >= 16 printable non-whitespace ASCII chars)"))))))
+        ((equal a "--daemon-file")
+         (if (or (null rest) (looks-like-flag-p (car rest)))
+           (cons rest (cli-with-err o "--daemon-file requires a path"))
+           (cons (cdr rest)
+             (cli-with-v07 o (make-v07opts (v07opts-sandbox-mode v) (v07opts-sandbox-net-allow v)
+                               (v07opts-sandbox-rw v) (v07opts-sandbox-ro v)
+                               (v07opts-hooks-files v) (v07opts-trust-repo-hooks v)
+                               (v07opts-daemon-cmd v) (v07opts-daemon-args v)
+                               (v07opts-daemon-port v) (v07opts-daemon-token v)
+                               (car rest) (v07opts-once v) (v07opts-volatile-sessions v))))))
+        ((equal a "--once")
+         (cons rest
+           (cli-with-v07 o (make-v07opts (v07opts-sandbox-mode v) (v07opts-sandbox-net-allow v)
+                             (v07opts-sandbox-rw v) (v07opts-sandbox-ro v)
+                             (v07opts-hooks-files v) (v07opts-trust-repo-hooks v)
+                             (v07opts-daemon-cmd v) (v07opts-daemon-args v)
+                             (v07opts-daemon-port v) (v07opts-daemon-token v)
+                             (v07opts-daemon-file v) t (v07opts-volatile-sessions v)))))
+        ((equal a "--volatile-sessions")
+         (cons rest
+           (cli-with-v07 o (make-v07opts (v07opts-sandbox-mode v) (v07opts-sandbox-net-allow v)
+                             (v07opts-sandbox-rw v) (v07opts-sandbox-ro v)
+                             (v07opts-hooks-files v) (v07opts-trust-repo-hooks v)
+                             (v07opts-daemon-cmd v) (v07opts-daemon-args v)
+                             (v07opts-daemon-port v) (v07opts-daemon-token v)
+                             (v07opts-daemon-file v) (v07opts-once v) t))))
+        ((and (equal a "--ui") (not (null rest)) (equal (car rest) "agentview"))
+         (let ((o1 (cli-with-core o "agentview" (cliopts-db-dir o) (cliopts-provider o)
+                     (cliopts-model o) (cliopts-thinking o) (cliopts-lanes-key o)
+                     (cliopts-activity-key o) (cliopts-call-proto o)
+                     (cliopts-source-name o) (cliopts-ladder-spec o))))
+           (cons (cdr rest)
+             (cli-with-ext o1 (ext-with e "agentview" (extopts-api-dialect e) (extopts-prompt-cache e)
+                                (extopts-embed-url e) (extopts-embed-model e) (extopts-embed-key-env e)
+                                (extopts-skills-dirs e) (extopts-web-allow-write e) (extopts-session-file e)
+                                (extopts-explicit e) v)))))
+        ((equal a "agentview")
+         (let ((o1 (cli-with-core o "agentview" (cliopts-db-dir o) (cliopts-provider o)
+                     (cliopts-model o) (cliopts-thinking o) (cliopts-lanes-key o)
+                     (cliopts-activity-key o) (cliopts-call-proto o)
+                     (cliopts-source-name o) (cliopts-ladder-spec o))))
+           (cons rest
+             (cli-with-ext o1 (ext-with e "agentview" (extopts-api-dialect e) (extopts-prompt-cache e)
+                                (extopts-embed-url e) (extopts-embed-model e) (extopts-embed-key-env e)
+                                (extopts-skills-dirs e) (extopts-web-allow-write e) (extopts-session-file e)
+                                (extopts-explicit e) v)))))
+        ((and (equal a "daemon") (not (null rest)))
+         (let* ((subcmd (car rest))
+                (o1 (cli-with-core o "daemon" (cliopts-db-dir o) (cliopts-provider o)
+                      (cliopts-model o) (cliopts-thinking o) (cliopts-lanes-key o)
+                      (cliopts-activity-key o) (cliopts-call-proto o)
+                      (cliopts-source-name o) (cliopts-ladder-spec o))))
+           (cons (cdr rest)
+             (cli-with-v07 o1 (make-v07opts (v07opts-sandbox-mode v) (v07opts-sandbox-net-allow v)
+                                (v07opts-sandbox-rw v) (v07opts-sandbox-ro v)
+                                (v07opts-hooks-files v) (v07opts-trust-repo-hooks v)
+                                subcmd (v07opts-daemon-args v)
+                                (v07opts-daemon-port v) (v07opts-daemon-token v)
+                                (v07opts-daemon-file v) (v07opts-once v) (v07opts-volatile-sessions v))))))
+        (t nil))))
+
+  ;; Handle v0.5/v0.6 extended CLI flags (--ui tui, --api-dialect, --no-prompt-cache, embeddings,
+  ;; skills, write/bash policies, --web-allow-write, --session-file) cleanly.
+  (def- parse-cli-ext-flag ((a str) (rest (list str)) (o CliOpts)) -> (? (pair (list str) CliOpts))
+    (let ((e (cliopts-ext o)))
+      (cond
+        ((and (equal a "--ui") (not (null rest)) (equal (car rest) "tui"))
+         (cons (cdr rest)
+           (cli-with-ext o (ext-with e "tui" (extopts-api-dialect e) (extopts-prompt-cache e)
+                             (extopts-embed-url e) (extopts-embed-model e) (extopts-embed-key-env e)
+                             (extopts-skills-dirs e) (extopts-web-allow-write e) (extopts-session-file e)
+                             (extopts-explicit e) (extopts-v07 e)))))
+        ((and (equal a "--api-dialect") (not (null rest)) (not (looks-like-flag-p (car rest))))
+         (cons (cdr rest)
+           (cli-with-ext o (ext-with e (extopts-ui-mode e) (car rest) (extopts-prompt-cache e)
+                             (extopts-embed-url e) (extopts-embed-model e) (extopts-embed-key-env e)
+                             (extopts-skills-dirs e) (extopts-web-allow-write e) (extopts-session-file e)
+                             (put (extopts-explicit e) "api-dialect" t) (extopts-v07 e)))))
+        ((equal a "--no-prompt-cache")
+         (cons rest
+           (cli-with-ext o (ext-with e (extopts-ui-mode e) (extopts-api-dialect e) nil
+                             (extopts-embed-url e) (extopts-embed-model e) (extopts-embed-key-env e)
+                             (extopts-skills-dirs e) (extopts-web-allow-write e) (extopts-session-file e)
+                             (put (extopts-explicit e) "prompt-cache" t) (extopts-v07 e)))))
+        ((and (equal a "--embed-url") (not (null rest)) (not (looks-like-flag-p (car rest))))
+         (cons (cdr rest)
+           (cli-with-ext o (ext-with e (extopts-ui-mode e) (extopts-api-dialect e) (extopts-prompt-cache e)
+                             (car rest) (extopts-embed-model e) (extopts-embed-key-env e)
+                             (extopts-skills-dirs e) (extopts-web-allow-write e) (extopts-session-file e)
+                             (put (extopts-explicit e) "embed-url" t) (extopts-v07 e)))))
+        ((and (equal a "--embed-model") (not (null rest)) (not (looks-like-flag-p (car rest))))
+         (cons (cdr rest)
+           (cli-with-ext o (ext-with e (extopts-ui-mode e) (extopts-api-dialect e) (extopts-prompt-cache e)
+                             (extopts-embed-url e) (car rest) (extopts-embed-key-env e)
+                             (extopts-skills-dirs e) (extopts-web-allow-write e) (extopts-session-file e)
+                             (put (extopts-explicit e) "embed-model" t) (extopts-v07 e)))))
+        ((and (equal a "--embed-api-key-env") (not (null rest)) (not (looks-like-flag-p (car rest))))
+         (cons (cdr rest)
+           (cli-with-ext o (ext-with e (extopts-ui-mode e) (extopts-api-dialect e) (extopts-prompt-cache e)
+                             (extopts-embed-url e) (extopts-embed-model e) (car rest)
+                             (extopts-skills-dirs e) (extopts-web-allow-write e) (extopts-session-file e)
+                             (put (extopts-explicit e) "embed-key-env" t) (extopts-v07 e)))))
+        ((and (equal a "--skills-dir") (not (null rest)) (not (looks-like-flag-p (car rest))))
+         (cons (cdr rest)
+           (cli-with-ext o (ext-with e (extopts-ui-mode e) (extopts-api-dialect e) (extopts-prompt-cache e)
+                             (extopts-embed-url e) (extopts-embed-model e) (extopts-embed-key-env e)
+                             (append (extopts-skills-dirs e) (list (car rest)))
+                             (extopts-web-allow-write e) (extopts-session-file e)
+                             (extopts-explicit e) (extopts-v07 e)))))
+        ((equal a "--web-allow-write")
+         (cons rest
+           (cli-with-ext o (ext-with e (extopts-ui-mode e) (extopts-api-dialect e) (extopts-prompt-cache e)
+                             (extopts-embed-url e) (extopts-embed-model e) (extopts-embed-key-env e)
+                             (extopts-skills-dirs e) t (extopts-session-file e)
+                             (extopts-explicit e) (extopts-v07 e)))))
+        ((and (or (equal a "--session-file") (equal a "--session")) (not (null rest)) (not (looks-like-flag-p (car rest))))
+         (cons (cdr rest)
+           (cli-with-ext o (ext-with e (extopts-ui-mode e) (extopts-api-dialect e) (extopts-prompt-cache e)
+                             (extopts-embed-url e) (extopts-embed-model e) (extopts-embed-key-env e)
+                             (extopts-skills-dirs e) (extopts-web-allow-write e) (car rest)
+                             (extopts-explicit e) (extopts-v07 e)))))
+        ((equal a "--write-policy")
+         (if (or (null rest) (looks-like-flag-p (car rest)))
+           (cons rest (cli-with-err o "--write-policy requires a value (allow|ask|deny)"))
+           (let* ((m (car rest))
+                  (ok (valid-policy-mode-p m))
+                  (err (if ok (cliopts-cli-err o) (cat "invalid --write-policy (allow|ask|deny): " m))))
+             (cons (cdr rest)
+               (cli-mark-explicit
+                 (cli-with-net o (cliopts-api-base o) (cliopts-api-key-env o) (cliopts-live-llm o)
+                   (cliopts-workspace o) (cliopts-web-port o) (cliopts-web-token o) err
+                   (if ok m (cliopts-write-mode o)) (cliopts-bash-mode o)
+                   (cliopts-max-turns o) (cliopts-mcp-stdio-specs o) (cliopts-mcp-http-specs o))
+                 "write-policy")))))
+        ((equal a "--bash-policy")
+         (if (or (null rest) (looks-like-flag-p (car rest)))
+           (cons rest (cli-with-err o "--bash-policy requires a value (allow|ask|deny)"))
+           (let* ((m (car rest))
+                  (ok (valid-policy-mode-p m))
+                  (err (if ok (cliopts-cli-err o) (cat "invalid --bash-policy (allow|ask|deny): " m))))
+             (cons (cdr rest)
+               (cli-mark-explicit
+                 (cli-with-net o (cliopts-api-base o) (cliopts-api-key-env o) (cliopts-live-llm o)
+                   (cliopts-workspace o) (cliopts-web-port o) (cliopts-web-token o) err
+                   (cliopts-write-mode o) (if ok m (cliopts-bash-mode o))
+                   (cliopts-max-turns o) (cliopts-mcp-stdio-specs o) (cliopts-mcp-http-specs o))
+                 "bash-policy")))))
+        (t nil))))
+
+  ;; Handle network, tool-policy, web-inspector, and MCP CLI flags returning (remaining-args . updated-opts).
+  (def- parse-cli-net-flag ((a str) (rest (list str)) (o CliOpts)) -> (? (pair (list str) CliOpts))
+    (cond
+      ((equal a "--live-llm")
+       (cons rest (cli-with-net o (cliopts-api-base o) (cliopts-api-key-env o) t
+                    (cliopts-workspace o) (cliopts-web-port o) (cliopts-web-token o)
+                    (cliopts-cli-err o) (cliopts-write-mode o) (cliopts-bash-mode o)
+                    (cliopts-max-turns o) (cliopts-mcp-stdio-specs o) (cliopts-mcp-http-specs o))))
+      ((and (equal a "--api-base") (not (null rest)) (not (looks-like-flag-p (car rest))))
+       (cons (cdr rest) (cli-with-net o (car rest) (cliopts-api-key-env o) t (cliopts-workspace o)
+                          (cliopts-web-port o) (cliopts-web-token o) (cliopts-cli-err o)
+                          (cliopts-write-mode o) (cliopts-bash-mode o)
+                          (cliopts-max-turns o) (cliopts-mcp-stdio-specs o) (cliopts-mcp-http-specs o))))
+      ((and (equal a "--api-key-env") (not (null rest)) (not (looks-like-flag-p (car rest))))
+       (cons (cdr rest) (cli-with-net o (cliopts-api-base o) (car rest) t (cliopts-workspace o)
+                          (cliopts-web-port o) (cliopts-web-token o) (cliopts-cli-err o)
+                          (cliopts-write-mode o) (cliopts-bash-mode o)
+                          (cliopts-max-turns o) (cliopts-mcp-stdio-specs o) (cliopts-mcp-http-specs o))))
+      ((and (equal a "--workspace") (not (null rest)) (not (looks-like-flag-p (car rest))))
+       (cons (cdr rest) (cli-with-net o (cliopts-api-base o) (cliopts-api-key-env o)
+                          (cliopts-live-llm o) (car rest)
+                          (cliopts-web-port o) (cliopts-web-token o) (cliopts-cli-err o)
+                          (cliopts-write-mode o) (cliopts-bash-mode o)
+                          (cliopts-max-turns o) (cliopts-mcp-stdio-specs o) (cliopts-mcp-http-specs o))))
+      ((and (equal a "--web-port") (not (null rest)) (not (looks-like-flag-p (car rest))))
+       (let* ((raw-p (car rest))
+              (p (parse-port-strict raw-p))
+              (err (if (fx< p 1) (cat "invalid --web-port (expected 1..65535): " raw-p) (cliopts-cli-err o))))
+         (cons (cdr rest) (cli-with-net o (cliopts-api-base o) (cliopts-api-key-env o)
+                            (cliopts-live-llm o) (cliopts-workspace o)
+                            (if (fx>= p 1) p -1) (cliopts-web-token o) err
+                            (cliopts-write-mode o) (cliopts-bash-mode o)
+                            (cliopts-max-turns o) (cliopts-mcp-stdio-specs o) (cliopts-mcp-http-specs o)))))
+      ((and (equal a "--web-token") (not (null rest)) (not (looks-like-flag-p (car rest))))
+       (cons (cdr rest) (cli-with-net o (cliopts-api-base o) (cliopts-api-key-env o)
+                          (cliopts-live-llm o) (cliopts-workspace o)
+                          (cliopts-web-port o) (car rest) (cliopts-cli-err o)
+                          (cliopts-write-mode o) (cliopts-bash-mode o)
+                          (cliopts-max-turns o) (cliopts-mcp-stdio-specs o) (cliopts-mcp-http-specs o))))
+      ((and (equal a "--ui") (not (null rest)) (equal (car rest) "web"))
+       (let ((wp (if (fx>= (cliopts-web-port o) 1) (cliopts-web-port o) 8080)))
+         (cons (cdr rest) (cli-with-net o (cliopts-api-base o) (cliopts-api-key-env o)
+                            (cliopts-live-llm o) (cliopts-workspace o) wp
+                            (cliopts-web-token o) (cliopts-cli-err o)
+                            (cliopts-write-mode o) (cliopts-bash-mode o)
+                            (cliopts-max-turns o) (cliopts-mcp-stdio-specs o) (cliopts-mcp-http-specs o)))))
+      ((equal a "--allow-write")
+       (cons rest (cli-mark-explicit
+                    (cli-with-net o (cliopts-api-base o) (cliopts-api-key-env o)
+                      (cliopts-live-llm o) (cliopts-workspace o)
+                      (cliopts-web-port o) (cliopts-web-token o) (cliopts-cli-err o)
+                      "allow" (cliopts-bash-mode o)
+                      (cliopts-max-turns o) (cliopts-mcp-stdio-specs o) (cliopts-mcp-http-specs o))
+                    "write-policy")))
+      ((equal a "--allow-bash")
+       (cons rest (cli-mark-explicit
+                    (cli-with-net o (cliopts-api-base o) (cliopts-api-key-env o)
+                      (cliopts-live-llm o) (cliopts-workspace o)
+                      (cliopts-web-port o) (cliopts-web-token o) (cliopts-cli-err o)
+                      (cliopts-write-mode o) "allow"
+                      (cliopts-max-turns o) (cliopts-mcp-stdio-specs o) (cliopts-mcp-http-specs o))
+                    "bash-policy")))
+      ((and (equal a "--max-turns") (not (null rest)) (not (looks-like-flag-p (car rest))))
+       (cons (cdr rest) (cli-mark-explicit
+                          (cli-with-net o (cliopts-api-base o) (cliopts-api-key-env o)
+                            (cliopts-live-llm o) (cliopts-workspace o)
+                            (cliopts-web-port o) (cliopts-web-token o) (cliopts-cli-err o)
+                            (cliopts-write-mode o) (cliopts-bash-mode o)
+                            (parse-i64-or-zero (car rest)) (cliopts-mcp-stdio-specs o)
+                            (cliopts-mcp-http-specs o))
+                          "max-turns")))
+      ((and (equal a "--mcp-stdio") (not (null rest)) (not (looks-like-flag-p (car rest))))
+       (cons (cdr rest) (cli-with-net o (cliopts-api-base o) (cliopts-api-key-env o)
+                          (cliopts-live-llm o) (cliopts-workspace o)
+                          (cliopts-web-port o) (cliopts-web-token o) (cliopts-cli-err o)
+                          (cliopts-write-mode o) (cliopts-bash-mode o)
+                          (cliopts-max-turns o) (append (cliopts-mcp-stdio-specs o) (list (car rest)))
+                          (cliopts-mcp-http-specs o))))
+      ((and (equal a "--mcp-http") (not (null rest)) (not (looks-like-flag-p (car rest))))
+       (cons (cdr rest) (cli-with-net o (cliopts-api-base o) (cliopts-api-key-env o)
+                          (cliopts-live-llm o) (cliopts-workspace o)
+                          (cliopts-web-port o) (cliopts-web-token o) (cliopts-cli-err o)
+                          (cliopts-write-mode o) (cliopts-bash-mode o)
+                          (cliopts-max-turns o) (cliopts-mcp-stdio-specs o)
+                          (append (cliopts-mcp-http-specs o) (list (car rest))))))
+      ((and (equal a "--mcp-env") (not (null rest)) (not (looks-like-flag-p (car rest))))
+       (cons (cdr rest) (cli-with-mcp-opts o (append (cliopts-mcp-env-keys o) (list (car rest)))
+                          (cliopts-mcp-timeout-ms o))))
+      ((and (equal a "--mcp-timeout-ms") (not (null rest)) (not (looks-like-flag-p (car rest))))
+       (let ((tmo (parse-i64-or-zero (car rest))))
+         (cons (cdr rest) (cli-with-mcp-opts o (cliopts-mcp-env-keys o) (if (fx> tmo 0) tmo 15000)))))
+      (t nil)))
+
+  ;; Append a positional daemon argument when parsing `alien-harness daemon <subcmd> ...`.
+  (def- push-daemon-arg ((o CliOpts) (arg str)) -> CliOpts
+    (let ((v (extopts-v07 (cliopts-ext o))))
+      (cli-with-v07 o (make-v07opts (v07opts-sandbox-mode v) (v07opts-sandbox-net-allow v)
+                        (v07opts-sandbox-rw v) (v07opts-sandbox-ro v)
+                        (v07opts-hooks-files v) (v07opts-trust-repo-hooks v)
+                        (v07opts-daemon-cmd v) (append (v07opts-daemon-args v) (list arg))
+                        (v07opts-daemon-port v) (v07opts-daemon-token v)
+                        (v07opts-daemon-file v) (v07opts-once v) (v07opts-volatile-sessions v)))))
+
+  ;; Parse argv flags cleanly, supporting --flag=val, -- end-of-options, and fail-closed security flag errors.
+  (def- parse-cli-loop ((args (list str)) (o CliOpts)) -> CliOpts
+    (if (null args)
+      o
+      (let* ((raw-a (car args))
+             (raw-rest (cdr args)))
+        (if (equal raw-a "--")
+          (if (equal (cliopts-mode o) "daemon")
+            (push-all-daemon-args o raw-rest)
+            o)
+          (let* ((norm (normalize-eq-arg raw-a raw-rest))
+                 (a (car norm))
+                 (rest (cdr norm)))
+            (cond
+              ((or (equal a "--version") (equal a "-V"))
+               (parse-cli-loop rest (cli-with-core o "version" (cliopts-db-dir o) (cliopts-provider o)
+                                      (cliopts-model o) (cliopts-thinking o) (cliopts-lanes-key o)
+                                      (cliopts-activity-key o) (cliopts-call-proto o)
+                                      (cliopts-source-name o) (cliopts-ladder-spec o))))
+              ((equal a "--self-test")
+               (parse-cli-loop rest (cli-with-core o "self-test" (cliopts-db-dir o) (cliopts-provider o)
+                                      (cliopts-model o) (cliopts-thinking o) (cliopts-lanes-key o)
+                                      (cliopts-activity-key o) (cliopts-call-proto o)
+                                      (cliopts-source-name o) (cliopts-ladder-spec o))))
+              ((equal a "--bench")
+               (parse-cli-loop rest (cli-with-core o "bench" (cliopts-db-dir o) (cliopts-provider o)
+                                      (cliopts-model o) (cliopts-thinking o) (cliopts-lanes-key o)
+                                      (cliopts-activity-key o) (cliopts-call-proto o)
+                                      (cliopts-source-name o) (cliopts-ladder-spec o))))
+              ((equal a "--mode")
+               (if (or (null rest) (looks-like-flag-p (car rest)))
+                 (parse-cli-loop rest (cli-with-err o "--mode requires a value (rpc|tui|acp)"))
+                 (parse-cli-loop (cdr rest) (cli-with-core o (car rest) (cliopts-db-dir o) (cliopts-provider o)
+                                              (cliopts-model o) (cliopts-thinking o) (cliopts-lanes-key o)
+                                              (cliopts-activity-key o) (cliopts-call-proto o)
+                                              (cliopts-source-name o) (cliopts-ladder-spec o)))))
+              ((equal a "--db")
+               (if (or (null rest) (looks-like-flag-p (car rest)))
+                 (parse-cli-loop rest (cli-with-err o "--db requires a directory path"))
+                 (parse-cli-loop (cdr rest) (cli-with-core o (cliopts-mode o) (car rest) (cliopts-provider o)
+                                              (cliopts-model o) (cliopts-thinking o) (cliopts-lanes-key o)
+                                              (cliopts-activity-key o) (cliopts-call-proto o)
+                                              (cliopts-source-name o) (cliopts-ladder-spec o)))))
+              ((equal a "--provider")
+               (if (or (null rest) (looks-like-flag-p (car rest)))
+                 (parse-cli-loop rest (cli-with-err o "--provider requires a provider name"))
+                 (parse-cli-loop (cdr rest)
+                   (cli-mark-explicit
+                     (cli-with-core o (cliopts-mode o) (cliopts-db-dir o) (car rest)
+                       (cliopts-model o) (cliopts-thinking o) (cliopts-lanes-key o)
+                       (cliopts-activity-key o) (cliopts-call-proto o)
+                       (cliopts-source-name o) (cliopts-ladder-spec o))
+                     "provider"))))
+              ((equal a "--model")
+               (if (or (null rest) (looks-like-flag-p (car rest)))
+                 (parse-cli-loop rest (cli-with-err o "--model requires a model name"))
+                 (parse-cli-loop (cdr rest)
+                   (cli-mark-explicit
+                     (cli-with-core o (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o)
+                       (car rest) (cliopts-thinking o) (cliopts-lanes-key o)
+                       (cliopts-activity-key o) (cliopts-call-proto o)
+                       (cliopts-source-name o) (cliopts-ladder-spec o))
+                     "model"))))
+              ((and (equal a "--thinking") (not (null rest)))
+               (parse-cli-loop (cdr rest) (cli-with-core o (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o)
+                                            (cliopts-model o) (car rest) (cliopts-lanes-key o)
+                                            (cliopts-activity-key o) (cliopts-call-proto o)
+                                            (cliopts-source-name o) (cliopts-ladder-spec o))))
+              ((and (equal a "--lanes-widget-key") (not (null rest)))
+               (parse-cli-loop (cdr rest) (cli-with-core o (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o)
+                                            (cliopts-model o) (cliopts-thinking o) (car rest)
+                                            (cliopts-activity-key o) (cliopts-call-proto o)
+                                            (cliopts-source-name o) (cliopts-ladder-spec o))))
+              ((and (equal a "--activity-widget-key") (not (null rest)))
+               (parse-cli-loop (cdr rest) (cli-with-core o (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o)
+                                            (cliopts-model o) (cliopts-thinking o) (cliopts-lanes-key o)
+                                            (car rest) (cliopts-call-proto o)
+                                            (cliopts-source-name o) (cliopts-ladder-spec o))))
+              ((and (equal a "--call-protocol") (not (null rest)))
+               (parse-cli-loop (cdr rest) (cli-with-core o (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o)
+                                            (cliopts-model o) (cliopts-thinking o) (cliopts-lanes-key o)
+                                            (cliopts-activity-key o) (car rest)
+                                            (cliopts-source-name o) (cliopts-ladder-spec o))))
+              ((and (equal a "--source") (not (null rest)))
+               (parse-cli-loop (cdr rest) (cli-with-core o (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o)
+                                            (cliopts-model o) (cliopts-thinking o) (cliopts-lanes-key o)
+                                            (cliopts-activity-key o) (cliopts-call-proto o)
+                                            (car rest) (cliopts-ladder-spec o))))
+              ((and (equal a "--failover-ladder") (not (null rest)))
+               (parse-cli-loop (cdr rest) (cli-with-core o (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o)
+                                            (cliopts-model o) (cliopts-thinking o) (cliopts-lanes-key o)
+                                            (cliopts-activity-key o) (cliopts-call-proto o)
+                                            (cliopts-source-name o) (car rest))))
+              ((and (or (equal a "--extension") (equal a "--tools") (equal a "--session-dir"))
+                    (not (null rest)))
+               (parse-cli-loop (cdr rest) o))
+              (t
+               (let ((vr (parse-cli-v07-flag a rest o)))
+                 (if (not (null vr))
+                   (parse-cli-loop (car vr) (cdr vr))
+                   (let ((er (parse-cli-ext-flag a rest o)))
+                     (if (not (null er))
+                       (parse-cli-loop (car er) (cdr er))
+                       (let ((nr (parse-cli-net-flag a rest o)))
+                         (cond
+                           ((not (null nr)) (parse-cli-loop (car nr) (cdr nr)))
+                           ((bool-flag-with-eq-p a)
+                            (parse-cli-loop rest (cli-with-err o (cat "boolean flag does not accept '=value': " a))))
+                           ((recognized-val-flag-p a)
+                            (parse-cli-loop rest (cli-with-err o (cat "missing or invalid value for option: " a))))
+                           ((security-flag-prefix-p a)
+                            (parse-cli-loop rest (cli-with-err o (cat "invalid or malformed option: " a))))
+                           ((and (equal (cliopts-mode o) "daemon")
+                                 (not (and (fx> (len a) 0) (fx= (byte a 0) 45))))
+                            (parse-cli-loop rest (push-daemon-arg o a)))
+                           (t (parse-cli-loop rest o)))))))))))))))
+
+  ;; Return t iff flag is any boolean flag that strictly forbids "=value".
+  (def- all-bool-flag-p ((k str)) -> bool
+    (or (equal k "--trust-repo-hooks") (equal k "--once") (equal k "--volatile-sessions")
+        (equal k "--allow-bash") (equal k "--allow-write")
+        (equal k "--web-allow-write") (equal k "--live-llm")
+        (equal k "--no-prompt-cache") (equal k "--no-session")
+        (equal k "--self-test") (equal k "--bench")
+        (equal k "--version") (equal k "-V") (equal k "--help") (equal k "-h")))
+
+  ;; Return t iff raw arg is a boolean flag carrying an illegal "=value" suffix.
+  (def- bool-flag-with-eq-p ((a str)) -> bool
+    (let ((eqi (find-eq-byte a 2 (len a))))
+      (and (fx> eqi 2) (all-bool-flag-p (sub a 0 eqi)))))
+
+  ;; Return t iff flag is a recognized value-taking option whose value was missing or malformed.
+  (def- recognized-val-flag-p ((k str)) -> bool
+    (or (equal k "--ui") (equal k "--api-base") (equal k "--api-key-env") (equal k "--api-dialect")
+        (equal k "--workspace") (equal k "--web-port") (equal k "--web-token")
+        (equal k "--max-turns") (equal k "--mcp-stdio") (equal k "--mcp-http")
+        (equal k "--mcp-env") (equal k "--mcp-timeout-ms") (equal k "--thinking")
+        (equal k "--lanes-widget-key") (equal k "--activity-widget-key")
+        (equal k "--call-protocol") (equal k "--source") (equal k "--failover-ladder")
+        (equal k "--embed-url") (equal k "--embed-model") (equal k "--embed-api-key-env")
+        (equal k "--skills-dir") (equal k "--session-file") (equal k "--session")))
+
+  ;; Normalize "--flag=val" forms into separate flag + value tokens before dispatch (refusing boolean "=val").
+  (def- normalize-eq-arg ((a str) (rest (list str))) -> (pair str (list str))
+    (if (looks-like-flag-p a)
+      (let ((eqi (find-eq-byte a 2 (len a))))
+        (if (fx> eqi 2)
+          (let ((k (sub a 0 eqi))
+                (v (sub a (fx+ eqi 1) (len a))))
+            (if (all-bool-flag-p k)
+              (cons a rest)
+              (cons k (cons v rest))))
+          (cons a rest)))
+      (cons a rest)))
+
+  ;; Return t iff arg starts with a known security flag prefix ("--sandbox", "--hooks", "--trust-repo-hooks", "--daemon-").
+  (def- security-flag-prefix-p ((a str)) -> bool
+    (or (and (fx>= (len a) 9) (equal (sub a 0 9) "--sandbox"))
+        (and (fx>= (len a) 7) (equal (sub a 0 7) "--hooks"))
+        (and (fx>= (len a) 18) (equal (sub a 0 18) "--trust-repo-hooks"))
+        (and (fx>= (len a) 9) (equal (sub a 0 9) "--daemon-"))))
+
+  ;; Parse CLI argv list into CliOpts starting from default-cli-opts.
+  (def parse-cli-args ((args (list str))) -> CliOpts
+    (parse-cli-loop args (default-cli-opts)))
+
+  ;; Safely merge untrusted .alien-harness.sexp defaults into CliOpts:
+  ;; NEVER escalates bash/write/sandbox policies and NEVER redirects provider, api-dialect, or embed-url.
+  (def apply-project-config ((opts CliOpts) (pc ctxmod/ProjectConfig)) -> CliOpts
+    (let* ((e (cliopts-ext opts))
+           (ex (extopts-explicit e))
+           (mod (if (and (not (has ex "model")) (fx> (len (ctxmod/projectconfig-model pc)) 0))
+                  (ctxmod/projectconfig-model pc) (cliopts-model opts)))
+           (wm (if (has ex "write-policy")
+                 (cliopts-write-mode opts)
+                 (tighten-policy-mode (cliopts-write-mode opts) (ctxmod/projectconfig-write-policy pc))))
+           (bm (if (has ex "bash-policy")
+                 (cliopts-bash-mode opts)
+                 (tighten-policy-mode (cliopts-bash-mode opts) (ctxmod/projectconfig-bash-policy pc))))
+           (pmt (ctxmod/projectconfig-max-turns pc))
+           (mt (if (and (not (has ex "max-turns")) (fx> pmt 0) (fx< pmt (cliopts-max-turns opts)))
+                 pmt (cliopts-max-turns opts)))
+           (pc-on (if (has ex "prompt-cache")
+                    (extopts-prompt-cache e)
+                    (ctxmod/projectconfig-prompt-cache pc)))
+           (em (if (and (not (has ex "embed-model")) (fx> (len (ctxmod/projectconfig-embed-model pc)) 0))
+                 (ctxmod/projectconfig-embed-model pc) (extopts-embed-model e)))
+           (e2 (ext-with e (extopts-ui-mode e) (extopts-api-dialect e) pc-on
+                 (extopts-embed-url e) em (extopts-embed-key-env e)
+                 (extopts-skills-dirs e) (extopts-web-allow-write e) (extopts-session-file e)
+                 ex (extopts-v07 e))))
+      (cli-with-ext
+        (cli-with-net
+          (cli-with-core opts (cliopts-mode opts) (cliopts-db-dir opts) (cliopts-provider opts) mod
+            (cliopts-thinking opts) (cliopts-lanes-key opts) (cliopts-activity-key opts)
+            (cliopts-call-proto opts) (cliopts-source-name opts) (cliopts-ladder-spec opts))
+          (cliopts-api-base opts) (cliopts-api-key-env opts) (cliopts-live-llm opts)
+          (cliopts-workspace opts) (cliopts-web-port opts) (cliopts-web-token opts)
+          (cliopts-cli-err opts) wm bm mt (cliopts-mcp-stdio-specs opts) (cliopts-mcp-http-specs opts))
+        e2))))

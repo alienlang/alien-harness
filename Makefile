@@ -192,11 +192,13 @@ build:
 	"$(ALIEN)" --acr $$TARGET_ARGS --strict-types -O2 --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/main.aln $$OUT_FLAG build/alien-harness; \
 	"$(ALIEN)" --acr $$TARGET_ARGS --strict-types -O2 --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file tests/rpc_e2e_test.aln $$OUT_FLAG build/rpc-e2e-test
 
-# Full test suite: template gate + strict pure checks + 20-suite self-test + GC 64 KiB stress + live RPC E2E.
+# Full test suite: template gate + strict pure checks + 25-suite self-test + GC 64 KiB stress + live RPC E2E.
 test: check build
 	@set -eu; \
 	./build/alien-harness --self-test; \
-	./build/alien-harness --gc-size 65536 -- --self-test; \
+	gc_out="$$(./build/alien-harness --gc-size 65536 --self-test)"; \
+	printf '%s\n' "$$gc_out"; \
+	printf '%s\n' "$$gc_out" | grep -q "Self-test summary: 25/25 passed"; \
 	./build/rpc-e2e-test
 
 # Run measured AlienDB WAL, BM25 recall, and live actor crash-recovery microbenchmarks.

@@ -1,0 +1,861 @@
+;;; src/alien_harness/sandbox.aln -- OS-native kernel bash sandboxing for alien-harness v0.7.
+;;; Confines subprocess execution using kernel primitives with fail-closed enforcement:
+;;;   - macOS: Seatbelt (/usr/bin/sandbox-exec) deny-default SBPL v1 profile
+;;;   - Linux: bubblewrap (bwrap) with pid/ipc/uts/mount/net namespaces + --new-session
+;;;   - Linux: unprivileged unshare (--user --mount --pid --fork --ipc --uts [--net])
+;;;            + private /proc + verified recursive RO mounts + pivot_root
+;;;            + mandatory setpriv (--no-new-privs --bounding-set=-all --inh-caps=-all)
+;;;   - Linux: Landlock LSM (ABI v3+) when network allow is requested and paths do not conflict
+;;; Fails closed whenever sandbox mode != "off" and no qualifying backend can enforce policy.
+
+(module alien_harness.sandbox
+  (export
+    SandboxPolicy make-sandboxpolicy sandboxpolicy-mode sandboxpolicy-net-allow
+    sandboxpolicy-extra-rw sandboxpolicy-extra-ro sandboxpolicy-deny-paths
+    SandboxProbe make-sandboxprobe sandboxprobe-os sandboxprobe-backend
+    sandboxprobe-available sandboxprobe-net-enforced sandboxprobe-detail
+    SandboxPlan make-sandboxplan sandboxplan-backend sandboxplan-argv
+    sandboxplan-temp-dir sandboxplan-net-enforced
+    default-sandbox-policy default-sensitive-deny-paths
+    valid-sandbox-mode-p valid-sandbox-net-p
+    build-seatbelt-profile build-seatbelt-profile-full
+    probe-sandbox-backend prepare-sandbox-plan prepare-sandbox-plan-pinned
+    cleanup-sandbox-plan sandbox-summary-line)
+
+  (import sh :as sh)
+  (import result :as res)
+
+  ;; Declarative OS sandbox policy for bash and subprocess tool execution.
+  (struct SandboxPolicy
+    (mode str)
+    (net-allow bool)
+    (extra-rw (list str))
+    (extra-ro (list str))
+    (deny-paths (list str)))
+
+  ;; Result of probing the host kernel for available OS sandboxing backends.
+  (struct SandboxProbe
+    (os str)
+    (backend str)
+    (available bool)
+    (net-enforced bool)
+    (detail str))
+
+  ;; Prepared execution plan returned by prepare-sandbox-plan.
+  (struct SandboxPlan
+    (backend str)
+    (argv (list str))
+    (temp-dir str)
+    (net-enforced bool))
+
+  ;; Return default disabled sandbox policy (opt-in via --sandbox auto|strict).
+  (def default-sandbox-policy () -> SandboxPolicy
+    (make-sandboxpolicy "off" nil nil nil nil))
+
+  ;; Return t iff mode is a valid --sandbox mode ("off", "auto", "strict").
+  (def valid-sandbox-mode-p ((m str)) -> bool
+    (or (equal m "off") (equal m "auto") (equal m "strict")))
+
+  ;; Return t iff s is a valid --sandbox-net value ("deny", "allow").
+  (def valid-sandbox-net-p ((s str)) -> bool
+    (or (equal s "deny") (equal s "allow")))
+
+  ;; Return default sensitive credential and daemon state paths denied inside the sandbox.
+  (def default-sensitive-deny-paths ((home str)) -> (list str)
+    (if (fx= (len home) 0)
+      nil
+      (list (cat home "/.ssh")
+            (cat home "/.aws")
+            (cat home "/.gnupg")
+            (cat home "/.kube")
+            (cat home "/.config/gh")
+            (cat home "/.netrc")
+            (cat home "/.alien-harness"))))
+
+  ;; Return the first executable path in cands that exists on disk, or "".
+  (def- find-exe ((cands (list str))) -> str !fs-ro
+    (cond
+      ((null cands) "")
+      ((sh/exists-p (car cands)) (car cands))
+      (t (find-exe (cdr cands)))))
+
+  ;; Strip trailing '/' bytes except for root "/".
+  (def- strip-trail-slash ((p str)) -> str
+    (let ((n (len p)))
+      (if (and (fx> n 1) (fx= (byte p (fx- n 1)) 47))
+        (strip-trail-slash (sub p 0 (fx- n 1)))
+        p)))
+
+  ;; Return t iff p is a non-empty absolute path free of control bytes (< 32 or 127).
+  (def- valid-abs-path-p ((p str)) -> bool
+    (if (or (fx= (len p) 0) (not (fx= (byte p 0) 47)))
+      nil
+      (valid-path-bytes-p p 0 (len p))))
+
+  ;; Check bytes [i..n) of p contain no control characters.
+  (def- valid-path-bytes-p ((p str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((c (byte p i)))
+        (if (or (fx< c 32) (fx= c 127)) nil (valid-path-bytes-p p (fx+ i 1) n)))))
+
+  ;; Validate every path in ps is a valid absolute path; return "" when valid or the offending path.
+  (def- find-invalid-path ((ps (list str))) -> str
+    (cond
+      ((null ps) "")
+      ((valid-abs-path-p (car ps)) (find-invalid-path (cdr ps)))
+      (t (car ps))))
+
+  ;; Return t iff child equals parent or lies strictly beneath parent.
+  (def- path-under-or-eq-p ((child str) (parent str)) -> bool
+    (let* ((c (strip-trail-slash child))
+           (p (strip-trail-slash parent))
+           (cn (len c))
+           (pn (len p)))
+      (cond
+        ((equal c p) t)
+        ((equal p "/") (and (fx> cn 0) (fx= (byte c 0) 47)))
+        ((and (fx> cn pn) (equal (sub c 0 pn) p) (fx= (byte c pn) 47)) t)
+        (t nil))))
+
+  ;; Return t iff any path in needles equals or lies inside any path in roots.
+  (def- any-path-under-any-p ((needles (list str)) (roots (list str))) -> bool
+    (cond
+      ((null needles) nil)
+      ((path-under-any-p (car needles) roots) t)
+      (t (any-path-under-any-p (cdr needles) roots))))
+
+  ;; Return t iff needle equals or lies inside any root in roots.
+  (def- path-under-any-p ((needle str) (roots (list str))) -> bool
+    (cond
+      ((null roots) nil)
+      ((path-under-or-eq-p needle (car roots)) t)
+      (t (path-under-any-p needle (cdr roots)))))
+
+  ;; Return t iff a and b overlap in either direction (a inside b OR b inside a OR equal).
+  (def- path-overlaps-p ((a str) (b str)) -> bool
+    (or (path-under-or-eq-p a b) (path-under-or-eq-p b a)))
+
+  ;; Return t iff any path in xs overlaps any path in ys in either direction.
+  (def- any-path-overlaps-any-p ((xs (list str)) (ys (list str))) -> bool
+    (cond
+      ((null xs) nil)
+      ((path-overlaps-any-p (car xs) ys) t)
+      (t (any-path-overlaps-any-p (cdr xs) ys))))
+
+  ;; Return t iff x overlaps any path in ys in either direction.
+  (def- path-overlaps-any-p ((x str) (ys (list str))) -> bool
+    (cond
+      ((null ys) nil)
+      ((path-overlaps-p x (car ys)) t)
+      (t (path-overlaps-any-p x (cdr ys)))))
+
+  ;; Filter deny paths down to those nested inside any mounted tree (every returned path MUST be masked).
+  (def- filter-nested-denies ((denies (list str)) (mounted (list str)) (acc (list str))) -> (list str)
+    (if (null denies)
+      (reverse acc)
+      (let ((d (strip-trail-slash (car denies))))
+        (if (and (valid-abs-path-p d) (path-under-any-p d mounted))
+          (filter-nested-denies (cdr denies) mounted (cons d acc))
+          (filter-nested-denies (cdr denies) mounted acc)))))
+
+  ;; Find any deny-path that is nested inside a granted/mounted tree yet absent on host (cannot be masked safely).
+  (def- find-absent-nested-deny ((denies (list str)) (granted (list str))) -> str !fs-ro
+    (if (null denies)
+      ""
+      (let ((d (strip-trail-slash (car denies))))
+        (if (and (valid-abs-path-p d) (path-under-any-p d granted) (not (sh/exists-p d)))
+          d
+          (find-absent-nested-deny (cdr denies) granted)))))
+
+  ;; Find any granted path equal to or nested inside a deny-path (would expose denied tree).
+  (def- find-granted-inside-deny ((granted (list str)) (denies (list str))) -> str
+    (if (null granted)
+      ""
+      (let ((g (strip-trail-slash (car granted))))
+        (if (path-under-any-p g denies)
+          g
+          (find-granted-inside-deny (cdr granted) denies)))))
+
+  ;; Collect strict ancestors between writable root r and nested deny-path d (for Seatbelt rename-deny).
+  (def- collect-ancestors-between ((d str) (r str) (acc (list str))) -> (list str)
+    (let ((p (strip-trail-slash (sh/dirname d))))
+      (if (or (fx<= (len p) 1) (equal p d) (equal p r) (not (path-under-or-eq-p p r)))
+        acc
+        (collect-ancestors-between p r (cons p acc)))))
+
+  ;; Collect strict ancestors for one deny-path across all writable roots.
+  (def- collect-deny-ancestors-for ((d str) (roots (list str)) (acc (list str))) -> (list str)
+    (if (null roots)
+      acc
+      (let ((r (strip-trail-slash (car roots))))
+        (if (and (path-under-or-eq-p d r) (not (equal d r)))
+          (collect-deny-ancestors-for d (cdr roots) (collect-ancestors-between d r acc))
+          (collect-deny-ancestors-for d (cdr roots) acc)))))
+
+  ;; Collect all ancestor directories of nested deny-paths inside writable roots (prevents mv ~/.config x).
+  (def- collect-all-deny-ancestors ((denies (list str)) (roots (list str)) (acc (list str))) -> (list str)
+    (if (null denies)
+      acc
+      (collect-all-deny-ancestors (cdr denies) roots
+        (collect-deny-ancestors-for (strip-trail-slash (car denies)) roots acc))))
+
+  ;; Pick an existing staging mountpoint for unshare that does not overlap any workspace/extra path.
+  (def- pick-unshare-stage-root ((cands (list str)) (used (list str))) -> str !fs-ro
+    (if (null cands)
+      ""
+      (let ((c (car cands)))
+        (if (and (sh/dir-p c) (not (path-overlaps-any-p c used)))
+          c
+          (pick-unshare-stage-root (cdr cands) used)))))
+
+  ;; Escape a string for SBPL double-quoted string literals.
+  (def- sbpl-escape-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((c (byte s i)))
+        (cond
+          ((or (fx< c 32) (fx= c 127)) (sbpl-escape-loop s (fx+ i 1) n sb))
+          ((or (fx= c 34) (fx= c 92))
+           (sbpl-escape-loop s (fx+ i 1) n (strbuf-push-byte! (strbuf-push-byte! sb 92) c)))
+          (t (sbpl-escape-loop s (fx+ i 1) n (strbuf-push-byte! sb c)))))))
+
+  ;; Format a double-quoted SBPL string literal after escaping quotes and backslashes.
+  (def- sbpl-quote ((s str)) -> str
+    (cat "\"" (sbpl-escape-loop s 0 (len s) (strbuf-new (len s))) "\""))
+
+  ;; Append `(subpath "<p>")` clauses for valid paths in ps into sb.
+  (def- push-sbpl-subpaths ((ps (list str)) (sb !strbuf)) -> !strbuf
+    (if (null ps)
+      sb
+      (let ((p (strip-trail-slash (car ps))))
+        (if (valid-abs-path-p p)
+          (push-sbpl-subpaths (cdr ps)
+            (strbuf-push-str! sb (cat " (subpath " (sbpl-quote p) ")")))
+          (push-sbpl-subpaths (cdr ps) sb)))))
+
+  ;; Append `(literal "<p>")` clauses for valid paths in ps into sb.
+  (def- push-sbpl-literals ((ps (list str)) (sb !strbuf)) -> !strbuf
+    (if (null ps)
+      sb
+      (let ((p (strip-trail-slash (car ps))))
+        (if (valid-abs-path-p p)
+          (push-sbpl-literals (cdr ps)
+            (strbuf-push-str! sb (cat " (literal " (sbpl-quote p) ")")))
+          (push-sbpl-literals (cdr ps) sb)))))
+
+  ;; Canonicalize an existing path (resolving macOS /tmp -> /private/tmp symlinks) cleanly.
+  (def- canonicalize-path ((p str)) -> str (!fs-ro !exec !try)
+    (let* ((clean (strip-trail-slash p))
+           (rp (xa-try (lambda () -> (? str) (sh/realpath-existing clean))))
+           (rv (if (eq (at rp 0) 'ok) (at rp 1) nil)))
+      (cond
+        ((not (null rv)) (strip-trail-slash rv))
+        ((and (fx> (len clean) 0) (sh/exists-p clean))
+         (let* ((env-bin (find-exe (list "/usr/bin/env" "/bin/env")))
+                (is-d (sh/dir-p clean))
+                (cmd (if is-d
+                       "cd -P -- \"$1\" 2>/dev/null && pwd -P"
+                       "d=$(dirname -- \"$1\"); b=$(basename -- \"$1\"); cd -P -- \"$d\" 2>/dev/null && printf '%s/%s' \"$(pwd -P)\" \"$b\""))
+                (ex (xa-try (lambda () -> (tuple i64 str str)
+                              (sh/exec-cmd (list env-bin "-i" "/bin/sh" "-c" cmd "_" clean) "")))))
+           (if (and (eq (at ex 0) 'ok) (fx= (at (at ex 1) 0) 0))
+             (let* ((o (at (at ex 1) 1))
+                    (n (len o))
+                    (tr (if (and (fx> n 0) (fx= (byte o (fx- n 1)) 10)) (sub o 0 (fx- n 1)) o)))
+               (if (valid-abs-path-p tr) (strip-trail-slash tr) clean))
+             clean)))
+        (t clean))))
+
+  ;; Canonicalize every path in ps so macOS /tmp and /var symlinks match Seatbelt realpaths.
+  (def- canonicalize-paths ((ps (list str)) (acc (list str))) -> (list str) (!fs-ro !exec !try)
+    (if (null ps)
+      (reverse acc)
+      (canonicalize-paths (cdr ps) (cons (canonicalize-path (car ps)) acc))))
+
+  ;; Build a deny-default, least-privilege macOS Seatbelt SBPL v1 profile:
+  ;; - reads restricted strictly to macOS system roots + ws + priv-tmp + extra-rw + extra-ro (never broad $HOME),
+  ;; - writes restricted strictly to ws + priv-tmp + extra-rw,
+  ;; - denies both file-read* and file-write* on deny-paths AFTER allow rules,
+  ;; - denies file-write-unlink on ws and every ancestor between ws/extra-rw and nested deny-paths
+  ;;   (prevents `mv ~/.config x` / workspace self-rename bypasses),
+  ;; - blocks LaunchServices/broad Mach IPC and /dev/tty, and blocks network when net-allow is nil.
+  (def build-seatbelt-profile-full ((ws str) (priv-tmp str) (net-allow bool)
+                                    (extra-rw (list str)) (extra-ro (list str))
+                                    (deny-paths (list str))) -> str
+    (let* ((cws (strip-trail-slash ws))
+           (sys-ro (list "/System" "/usr" "/bin" "/sbin" "/Library" "/opt"
+                     "/private/etc" "/private/var/db/timezone" "/private/var/db/dyld" "/dev/fd"))
+           (sys-lits (list "/" "/etc" "/var" "/tmp" "/private" "/private/tmp" "/private/var"
+                       "/private/var/db" "/dev" "/dev/null" "/dev/zero" "/dev/random"
+                       "/dev/urandom" "/dev/fd" "/dev/stdin" "/dev/stdout" "/dev/stderr"))
+           (rw0 (if (fx> (len priv-tmp) 0) (cons cws (cons priv-tmp extra-rw)) (cons cws extra-rw)))
+           (rd-sub (append sys-ro (append rw0 extra-ro)))
+           (rd-clauses (strbuf-to-str (push-sbpl-literals sys-lits (push-sbpl-subpaths rd-sub (strbuf-new 384)))))
+           (rw-clauses (strbuf-to-str (push-sbpl-subpaths rw0 (strbuf-new 256))))
+           (ro-clauses (strbuf-to-str (push-sbpl-subpaths extra-ro (strbuf-new 128))))
+           (deny-clauses (strbuf-to-str (push-sbpl-subpaths deny-paths (strbuf-new 256))))
+           (prot-ancs (cons cws (collect-all-deny-ancestors deny-paths rw0 nil)))
+           (unlink-clauses (strbuf-to-str (push-sbpl-literals prot-ancs (strbuf-new 128))))
+           (ro-stmt (if (fx> (len ro-clauses) 0)
+                      (cat "(deny file-write*" ro-clauses ")\n")
+                      ""))
+           (deny-read-stmt (if (fx> (len deny-clauses) 0)
+                             (cat "(deny file-read*" deny-clauses ")\n")
+                             ""))
+           (deny-write-stmt (if (fx> (len deny-clauses) 0)
+                              (cat "(deny file-write*" deny-clauses ")\n")
+                              ""))
+           (deny-unlink-stmt (if (fx> (len unlink-clauses) 0)
+                               (cat "(deny file-write-unlink" unlink-clauses ")\n")
+                               ""))
+           (net-stmt (if net-allow "(allow network*)\n" "(deny network*)\n")))
+      (cat "(version 1)\n"
+           "(deny default)\n"
+           "(allow process-fork)\n"
+           "(allow process-exec*)\n"
+           "(allow signal (target self))\n"
+           "(allow sysctl-read)\n"
+           "(allow file-read-metadata)\n"
+           "(allow file-map-executable)\n"
+           "(allow mach-lookup"
+           " (global-name \"com.apple.system.logger\")"
+           " (global-name \"com.apple.cfprefsd.daemon\")"
+           " (global-name \"com.apple.cfprefsd.agent\"))\n"
+           "(allow file-read*" rd-clauses ")\n"
+           deny-read-stmt
+           "(allow file-write*" rw-clauses
+           " (literal \"/dev/null\") (literal \"/dev/zero\") (literal \"/dev/urandom\"))\n"
+           ro-stmt
+           deny-write-stmt
+           deny-unlink-stmt
+           net-stmt)))
+
+  ;; Build a deny-default macOS Seatbelt SBPL v1 profile (5-argument helper delegating to full builder).
+  (def build-seatbelt-profile ((ws str) (priv-tmp str) (net-allow bool)
+                               (extra-rw (list str)) (deny-paths (list str))) -> str
+    (build-seatbelt-profile-full ws priv-tmp net-allow extra-rw nil deny-paths))
+
+  ;; Detect host OS name ("darwin" or "linux" or "other") without spawning a shell.
+  (def- detect-host-os () -> str !fs-ro
+    (cond
+      ((sh/exists-p "/usr/bin/sandbox-exec") "darwin")
+      ((sh/exists-p "/proc/self/status") "linux")
+      (t "other")))
+
+  ;; Probe whether unprivileged bubblewrap works on this Linux host.
+  (def- probe-bwrap-works ((bwrap str) (net-allow bool)) -> bool (!fs-ro !exec !try)
+    (if (fx= (len bwrap) 0)
+      nil
+      (let* ((net-args (if net-allow nil (list "--unshare-net")))
+             (argv (append (list bwrap "--new-session" "--unshare-user" "--unshare-pid"
+                             "--unshare-ipc" "--unshare-uts" "--die-with-parent"
+                             "--ro-bind" "/" "/" "--proc" "/proc" "--dev" "/dev")
+                     (append net-args (list "--" "/bin/sh" "-c" "exit 0"))))
+             (ex (xa-try (lambda () -> (tuple i64 str str) (sh/exec-cmd argv "")))))
+        (and (eq (at ex 0) 'ok) (fx= (at (at ex 1) 0) 0)))))
+
+  ;; Probe whether unprivileged unshare (--user --mount --pid --fork --ipc --uts [--net]) + setpriv works.
+  (def- probe-unshare-works ((unsh str) (setpriv str) (net-allow bool)) -> bool (!fs-ro !exec !try)
+    (if (or (fx= (len unsh) 0) (fx= (len setpriv) 0))
+      nil
+      (let* ((base (list unsh "--user" "--map-root-user" "--mount" "--pid" "--fork" "--ipc" "--uts"))
+             (args (if net-allow base (append base (list "--net"))))
+             (argv (append args (list "--" setpriv "--no-new-privs" "--bounding-set=-all"
+                                  "--inh-caps=-all" "/bin/sh" "-c" "exit 0")))
+             (ex (xa-try (lambda () -> (tuple i64 str str) (sh/exec-cmd argv "")))))
+        (and (eq (at ex 0) 'ok) (fx= (at (at ex 1) 0) 0)))))
+
+  ;; Probe whether unshare supports --kill-child=SIGKILL (atomically SIGKILLs PID-1 namespace on parent exit).
+  (def- probe-unshare-kill-child ((unsh str)) -> bool (!fs-ro !exec !try)
+    (if (fx= (len unsh) 0)
+      nil
+      (let ((ex (xa-try (lambda () -> (tuple i64 str str)
+                          (sh/exec-cmd (list unsh "--user" "--map-root-user" "--pid" "--fork"
+                                         "--kill-child=SIGKILL" "--" "/bin/sh" "-c" "exit 0") "")))))
+        (and (eq (at ex 0) 'ok) (fx= (at (at ex 1) 0) 0)))))
+
+  ;; Return Python seccomp-BPF exec wrapper blocking:
+  ;; - non-native audit architectures (compat 32-bit),
+  ;; - x86_64 x32 ABI syscalls (nr & 0x40000000),
+  ;; - io_uring_setup (425), io_uring_enter (426), io_uring_register (427) (blocks IORING_OP_SOCKET),
+  ;; - ALL socket() families except AF_INET (2) and AF_INET6 (10) (blocks AF_UNIX, AF_VSOCK, AF_NETLINK, etc.).
+  (def- seccomp-afunix-py-src () -> str
+    (cat "import ctypes,os,struct,sys\n"
+         "m=os.uname().machine\n"
+         "if m=='x86_64':\n"
+         "  insns=[(0x20,0,0,4),(0x15,0,12,0xc000003e),(0x20,0,0,0),(0x54,0,0,0x40000000),"
+         "(0x15,0,9,0),(0x20,0,0,0),(0x15,7,0,425),(0x15,6,0,426),(0x15,5,0,427),"
+         "(0x15,0,3,41),(0x20,0,0,16),(0x15,1,0,2),(0x15,0,1,10),"
+         "(0x06,0,0,0x7fff0000),(0x06,0,0,0x00050001)]\n"
+         "elif m in ('aarch64','arm64'):\n"
+         "  insns=[(0x20,0,0,4),(0x15,0,9,0xc00000b7),(0x20,0,0,0),(0x15,7,0,425),"
+         "(0x15,6,0,426),(0x15,5,0,427),(0x15,0,3,198),(0x20,0,0,16),(0x15,1,0,2),(0x15,0,1,10),"
+         "(0x06,0,0,0x7fff0000),(0x06,0,0,0x00050001)]\n"
+         "else: sys.exit(126)\n"
+         "bpf=b''.join(struct.pack('HBBI',c,jt,jf,k) for c,jt,jf,k in insns)\n"
+         "buf=ctypes.create_string_buffer(bpf)\n"
+         "prog=struct.pack('HP',len(insns),ctypes.addressof(buf))\n"
+         "libc=ctypes.CDLL('libc.so.6',use_errno=True)\n"
+         "if libc.prctl(38,1,0,0,0)!=0: sys.exit(126)\n"
+         "if libc.prctl(22,2,ctypes.c_char_p(prog),0,0)!=0: sys.exit(126)\n"
+         "os.execv('/bin/sh',['/bin/sh','-c',sys.argv[1]])\n"))
+
+  ;; Probe that Python seccomp-BPF blocks socket(AF_UNIX), socket(AF_VSOCK), AND io_uring_setup with EPERM.
+  (def- probe-seccomp-afunix-works ((py str)) -> bool (!fs-ro !exec !try)
+    (if (fx= (len py) 0)
+      nil
+      (let* ((chk (cat "\"" py "\" -I -S -c \""
+                       "import ctypes,errno,socket,sys; "
+                       "ok1=False; ok3=False\n"
+                       "try: socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)\n"
+                       "except OSError as e: ok1=(e.errno==errno.EPERM)\n"
+                       "try: socket.socket(40,socket.SOCK_STREAM)\n"
+                       "except OSError as e: ok3=(e.errno==errno.EPERM)\n"
+                       "libc=ctypes.CDLL('libc.so.6',use_errno=True); r=libc.syscall(425,1,0); "
+                       "ok2=(r<0 and ctypes.get_errno()==errno.EPERM); "
+                       "sys.exit(0 if (ok1 and ok2 and ok3) else 7)\""))
+             (ex (xa-try (lambda () -> (tuple i64 str str)
+                           (sh/exec-cmd (list py "-I" "-S" "-c" (seccomp-afunix-py-src) chk) "")))))
+        (and (eq (at ex 0) 'ok) (fx= (at (at ex 1) 0) 0)))))
+
+  ;; Probe Linux Landlock ABI version (returns ABI >= 1, or 0 if unavailable/ENOSYS).
+  (def- probe-landlock-abi () -> i64 (!fs-ro !exec !try)
+    (let ((py (find-exe (list "/usr/bin/python3" "/usr/local/bin/python3" "/bin/python3"))))
+      (if (fx= (len py) 0)
+        0
+        (let* ((code "import ctypes,sys; libc=ctypes.CDLL('libc.so.6',use_errno=True); r=libc.syscall(444,0,0,1); sys.stdout.write(str(r if r>0 else 0))")
+               (ex (xa-try (lambda () -> (tuple i64 str str) (sh/exec-cmd (list py "-I" "-S" "-c" code) "")))))
+          (if (and (eq (at ex 0) 'ok) (fx= (at (at ex 1) 0) 0))
+            (parse-small-pos-int (at (at ex 1) 1) 0 0)
+            0)))))
+
+  ;; Parse a small non-negative decimal integer from s (0 on invalid input).
+  (def- parse-small-pos-int ((s str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len s))
+      acc
+      (let ((c (byte s i)))
+        (if (and (fx>= c 48) (fx<= c 57))
+          (parse-small-pos-int s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)))
+          acc))))
+
+  ;; Probe the host kernel and pick the strongest enforcing sandbox backend.
+  ;; Landlock requires ABI >= 3 and NEVER claims full network enforcement (TCP-only, no UDP/Unix isolation).
+  (def probe-sandbox-backend ((mode str) (net-allow bool)) -> SandboxProbe (!fs-ro !exec !try)
+    (let ((os (detect-host-os)))
+      (cond
+        ((equal mode "off")
+         (make-sandboxprobe os "off" t nil "sandbox disabled (--sandbox off)"))
+        ((equal os "darwin")
+         (if (equal mode "strict")
+           (make-sandboxprobe os "seatbelt" nil nil
+             "macOS Seatbelt SBPL is pathname-based (not inode-pinned); use --sandbox auto on macOS")
+           (make-sandboxprobe os "seatbelt" t (not net-allow)
+             "macOS Seatbelt (/usr/bin/sandbox-exec) deny-default least-privilege SBPL v1")))
+        ((equal os "linux")
+         (let* ((bwrap (find-exe (list "/usr/bin/bwrap" "/usr/local/bin/bwrap" "/bin/bwrap")))
+                (unsh (find-exe (list "/usr/bin/unshare" "/bin/unshare")))
+                (setpriv (find-exe (list "/usr/bin/setpriv" "/bin/setpriv")))
+                (py (find-exe (list "/usr/bin/python3" "/usr/local/bin/python3" "/bin/python3")))
+                (sc-ok (or net-allow (probe-seccomp-afunix-works py))))
+           (cond
+             ((probe-bwrap-works bwrap net-allow)
+              (make-sandboxprobe os "bwrap" t (and (not net-allow) sc-ok)
+                (cat "Linux bubblewrap (" bwrap ") with pid/ipc/uts/mount/net + --new-session"
+                     (if (and (not net-allow) sc-ok) " + seccomp AF_UNIX deny" ""))))
+             ((probe-unshare-works unsh setpriv net-allow)
+              (make-sandboxprobe os "unshare" t (and (not net-allow) sc-ok)
+                (cat "Linux unprivileged unshare (" unsh ") + pid/ipc/uts/mount/net + pivot_root + cap-drop"
+                     (if (and (not net-allow) sc-ok) " + seccomp AF_UNIX deny" ""))))
+             (t
+              (let ((abi (probe-landlock-abi)))
+                (if (fx>= abi 3)
+                  (if (and net-allow (not (equal mode "strict")))
+                    (make-sandboxprobe os "landlock" t nil
+                      (cat "Linux Landlock LSM ABI v" (str abi) " (filesystem-only; --sandbox-net allow)"))
+                    (make-sandboxprobe os "none" nil nil
+                      (cat "Landlock ABI v" (str abi)
+                           " lacks UDP/Unix network isolation; require bwrap/unshare for --sandbox-net deny or strict")))
+                  (make-sandboxprobe os "none" nil nil
+                    "no Linux kernel sandbox backend available (need bwrap, unshare+setpriv, or Landlock ABI >= 3)")))))))
+        (t
+         (make-sandboxprobe os "none" nil nil (cat "unsupported OS for kernel sandbox: " os))))))
+
+  ;; Create a fresh exclusive mode-0700 private temp directory via fd-mkdirat (zero symlink/reuse race).
+  (def- make-priv-dir ((prefix str)) -> (? str) (!fs !fs-ro)
+    (let* ((p (cat "/tmp/" prefix "-" (sh/rand-hex 8)))
+           (rc (fd-mkdirat -100 p 448)))
+      (if (not (fx= rc 0))
+        nil
+        (let ((dfd (fd-open p 576 0)))
+          (if (fx< dfd 0)
+            nil
+            (let* ((cf (fd-fchmod dfd 448))
+                   (st (fd-fstat dfd))
+                   (_ (fd-close dfd)))
+              (if (and (fx= cf 0) (vecp st) (fx= (fxand (at st 3) 511) 448))
+                p
+                nil)))))))
+
+  ;; Safely delete a sandbox private temp directory after command completion.
+  (def cleanup-sandbox-plan ((plan SandboxPlan)) -> bool (!fs !fs-ro !exec !try)
+    (let ((td (sandboxplan-temp-dir plan)))
+      (if (fx= (len td) 0)
+        t
+        (let ((_ (xa-try (lambda () -> bool (sh/rm-rf td))))) t))))
+
+  ;; Append --bind <p> <p> flags for each existing valid path in ps.
+  (def- push-bwrap-binds ((flag str) (ps (list str)) (acc (list str))) -> (list str) !fs-ro
+    (if (null ps)
+      acc
+      (let ((p (strip-trail-slash (car ps))))
+        (if (and (valid-abs-path-p p) (sh/exists-p p))
+          (push-bwrap-binds flag (cdr ps) (append acc (list flag p p)))
+          (push-bwrap-binds flag (cdr ps) acc)))))
+
+  ;; True iff path p exists as a real directory or regular file (following symlinks via fd-fstatat).
+  (def- supported-ro-target-p ((p str)) -> bool !fs-ro
+    (let ((st (fd-fstatat -100 p 0)))
+      (if (vecp st)
+        (let ((ft (fxand (at st 3) 61440)))
+          (or (fx= ft 16384) (fx= ft 32768)))
+        nil)))
+
+  ;; Return first explicit --sandbox-ro path that is missing or neither a directory nor regular file.
+  (def- find-bad-ro-target ((ps (list str))) -> str !fs-ro
+    (if (null ps)
+      ""
+      (let ((p (strip-trail-slash (car ps))))
+        (if (supported-ro-target-p p) (find-bad-ro-target (cdr ps)) p))))
+
+  ;; Append --ro-bind <p> <p> flags strictly (fail-closed if any explicit RO target is missing/unsupported).
+  (def- push-bwrap-ro-strict ((ps (list str)) (acc (list str))) -> (res/Result (list str) str) !fs-ro
+    (if (null ps)
+      (res/Ok acc)
+      (let ((p (strip-trail-slash (car ps))))
+        (if (and (valid-abs-path-p p) (supported-ro-target-p p))
+          (push-bwrap-ro-strict (cdr ps) (append acc (list "--ro-bind" p p)))
+          (res/Err (cat "sandbox bwrap: explicit --sandbox-ro path missing or unsupported: " p))))))
+
+  ;; Append deny-path mask binds strictly (fail-closed if any required deny target vanished).
+  (def- push-bwrap-denies-strict ((empty-dir str) (ps (list str)) (acc (list str)))
+      -> (res/Result (list str) str) !fs-ro
+    (if (null ps)
+      (res/Ok acc)
+      (let ((p (strip-trail-slash (car ps))))
+        (if (and (valid-abs-path-p p) (sh/exists-p p))
+          (let ((src (if (sh/dir-p p) empty-dir "/dev/null")))
+            (push-bwrap-denies-strict empty-dir (cdr ps) (append acc (list "--ro-bind" src p))))
+          (res/Err (cat "sandbox bwrap: required deny target missing before mount: " p))))))
+
+  ;; Build bubblewrap argv confining writes to ws + priv-tmp + extra-rw, masking required deny-paths
+  ;; strictly, mounting extra-ro strictly (fail-closed), verifying pinned workspace (dev, ino), and
+  ;; installing kernel seccomp-BPF socket-allowlist + io_uring blocking when net-allow is nil.
+  (def- build-bwrap-argv ((bwrap str) (py str) (ws str) (ws-id str) (empty-dir str) (net-allow bool)
+                          (extra-rw (list str)) (extra-ro (list str))
+                          (active-denies (list str)) (cmd str)) -> (res/Result (list str) str) !fs-ro
+    (let* ((a0 (list bwrap "--new-session" "--unshare-user" "--unshare-pid"
+                 "--unshare-ipc" "--unshare-uts" "--die-with-parent"
+                 "--proc" "/proc" "--dev" "/dev" "--tmpfs" "/tmp"))
+           (a1 (if net-allow a0 (append a0 (list "--unshare-net"))))
+           (sys-ro (list "/bin" "/sbin" "/lib" "/lib64" "/usr" "/etc" "/opt"))
+           (a2 (push-bwrap-binds "--ro-bind" sys-ro a1))
+           (a3 (append a2 (list "--bind" ws ws)))
+           (a4 (push-bwrap-binds "--bind" extra-rw a3)))
+      (match (push-bwrap-ro-strict extra-ro a4)
+        ((res/Err e) (res/Err e))
+        ((res/Ok a5)
+         (match (push-bwrap-denies-strict empty-dir active-denies a5)
+           ((res/Err e) (res/Err e))
+           ((res/Ok a6)
+            (let* ((verify-sh (if (and (not net-allow) (fx> (len py) 0))
+                                "WS=\"$1\"; WID=\"$2\"; PY=\"$3\"; SC=\"$4\"; CMD=\"$5\"; cd -- \"$WS\" || exit 126; [ -z \"$WID\" ] || [ \"$(stat -c '%d:%i' .)\" = \"$WID\" ] || exit 126; exec \"$PY\" -I -S -c \"$SC\" \"$CMD\""
+                                "WS=\"$1\"; WID=\"$2\"; CMD=\"$3\"; cd -- \"$WS\" || exit 126; [ -z \"$WID\" ] || [ \"$(stat -c '%d:%i' .)\" = \"$WID\" ] || exit 126; exec /bin/sh -c \"$CMD\""))
+                   (tail (if (and (not net-allow) (fx> (len py) 0))
+                           (list "--chdir" ws "--setenv" "TMPDIR" "/tmp" "--setenv" "HOME" ws
+                             "--" "/bin/sh" "-c" verify-sh "_" ws ws-id py (seccomp-afunix-py-src) cmd)
+                           (list "--chdir" ws "--setenv" "TMPDIR" "/tmp" "--setenv" "HOME" ws
+                             "--" "/bin/sh" "-c" verify-sh "_" ws ws-id cmd))))
+              (res/Ok (append a6 tail)))))))))
+
+  ;; Build unprivileged Linux unshare argv with pid/ipc/uts/mount/[net] namespaces, --kill-child when
+  ;; supported, mount-namespace-only tmpfs staging (zero host temp dir), private /proc, space-safe
+  ;; mountinfo RO verification, non-truncating file binds, post-overlay (dev, ino) verification,
+  ;; pivot_root, setpriv CapEff=0, and kernel seccomp-BPF AF_UNIX blocking when net-allow is nil.
+  (def- build-unshare-argv ((unsh str) (setpriv str) (py str) (kill-child bool)
+                            (stage-root str) (ws str) (ws-id str) (net-allow bool)
+                            (extra-rw (list str)) (extra-ro (list str))
+                            (deny-paths (list str)) (cmd str)) -> (list str)
+    (let* ((b0 (list unsh "--user" "--map-root-user" "--mount" "--pid" "--fork" "--ipc" "--uts"))
+           (b1 (if kill-child (append b0 (list "--kill-child=SIGKILL")) b0))
+           (uargs (if net-allow b1 (append b1 (list "--net"))))
+           (use-sc (and (not net-allow) (fx> (len py) 0)))
+           (ro-awk
+             (cat "function unesc(s){gsub(/\\\\040/,\" \",s);gsub(/\\\\011/,\"\\t\",s);gsub(/\\\\134/,\"\\\\\\\\\",s);return s} "
+                  "{u=unesc($5); if(u==p || index(u,p\"/\")==1) print u}"))
+           (chk-awk
+             (cat "function unesc(s){gsub(/\\\\040/,\" \",s);gsub(/\\\\011/,\"\\t\",s);gsub(/\\\\134/,\"\\\\\\\\\",s);return s} "
+                  "BEGIN{ok=0} {u=unesc($5); if(u==p || index(u,p\"/\")==1){vis[u]=$6; ok++}} END{if(ok==0) exit 8; for(k in vis) if((\",\" vis[k] \",\") !~ /,ro,/) exit 7}"))
+           (setup
+             (cat "set -e; ROOT=\"$1\"; WS=\"$2\"; SP=\"$3\"; WID=\"$4\"; PY=\"$5\"; SC=\"$6\"; "
+                  "NRW=\"$7\"; NRO=\"$8\"; NDENY=\"$9\"; shift 9; "
+                  "export PATH=\"/usr/sbin:/sbin:/usr/bin:/bin\"; "
+                  "mount --make-rprivate /; "
+                  "mount -t tmpfs -o size=8m,mode=0755,nosuid,nodev tmpfs \"$ROOT\"; "
+                  "mkdir -p \"$ROOT/.oldroot\" \"$ROOT/tmp\" \"$ROOT/proc\" \"$ROOT/dev\" \"$ROOT/var\"; "
+                  "mount -t tmpfs -o size=64m,mode=1777,nosuid,nodev tmpfs \"$ROOT/tmp\"; "
+                  "mount -t proc -o nosuid,nodev,noexec proc \"$ROOT/proc\"; "
+                  "ro_remount() { "
+                  "  awk -v p=\"$1\" '" ro-awk "' /proc/self/mountinfo | "
+                  "    while IFS= read -r mp; do mount -o remount,ro,bind \"$mp\" || exit 126; done; "
+                  "  awk -v p=\"$1\" '" chk-awk "' /proc/self/mountinfo || exit 126; "
+                  "}; "
+                  "for d in bin sbin lib lib64 usr etc opt; do "
+                  "  if [ -L \"/$d\" ]; then ln -s \"$(readlink \"/$d\")\" \"$ROOT/$d\"; "
+                  "  elif [ -d \"/$d\" ]; then "
+                  "    mkdir -p \"$ROOT/$d\"; mount --rbind \"/$d\" \"$ROOT/$d\"; ro_remount \"$ROOT/$d\"; "
+                  "  fi; "
+                  "done; "
+                  "for dv in null zero urandom random; do "
+                  "  if [ -e \"/dev/$dv\" ]; then (set -C; : > \"$ROOT/dev/$dv\"); mount --bind \"/dev/$dv\" \"$ROOT/dev/$dv\"; fi; "
+                  "done; "
+                  "mkdir -p \"$ROOT$WS\"; mount --bind \"$WS\" \"$ROOT$WS\"; "
+                  "if [ -n \"$WID\" ]; then [ \"$(stat -c '%d:%i' \"$ROOT$WS\")\" = \"$WID\" ] || exit 126; fi; "
+                  "prep_file_mp() { "
+                  "  fp=\"$1\"; "
+                  "  if [ -e \"$ROOT$fp\" ] || [ -L \"$ROOT$fp\" ]; then "
+                  "    [ -f \"$ROOT$fp\" ] && [ ! -L \"$ROOT$fp\" ] || exit 126; "
+                  "  else "
+                  "    case \"$fp\" in "
+                  "      \"$WS\"|\"$WS\"/*) exit 126 ;; "
+                  "      *) mkdir -p \"$ROOT$(dirname \"$fp\")\"; "
+                  "         (set -C; : > \"$ROOT$fp\") 2>/dev/null || true; "
+                  "         [ -f \"$ROOT$fp\" ] && [ ! -L \"$ROOT$fp\" ] || exit 126 ;; "
+                  "    esac; "
+                  "  fi; "
+                  "}; "
+                  "i=0; while [ \"$i\" -lt \"$NRW\" ]; do "
+                  "  p=\"$1\"; shift; i=$((i+1)); "
+                  "  if [ -d \"$p\" ]; then mkdir -p \"$ROOT$p\"; mount --bind \"$p\" \"$ROOT$p\"; "
+                  "  elif [ -f \"$p\" ]; then prep_file_mp \"$p\"; mount --bind \"$p\" \"$ROOT$p\"; fi; "
+                  "done; "
+                  "i=0; while [ \"$i\" -lt \"$NRO\" ]; do "
+                  "  p=\"$1\"; shift; i=$((i+1)); "
+                  "  if [ -d \"$p\" ]; then "
+                  "    mkdir -p \"$ROOT$p\"; mount --rbind \"$p\" \"$ROOT$p\"; ro_remount \"$ROOT$p\"; "
+                  "  elif [ -f \"$p\" ]; then "
+                  "    prep_file_mp \"$p\"; mount --bind \"$p\" \"$ROOT$p\"; mount -o remount,ro,bind \"$ROOT$p\"; "
+                  "    awk -v p=\"$ROOT$p\" '" chk-awk "' /proc/self/mountinfo || exit 126; "
+                  "  else echo \"sandbox: explicit --sandbox-ro path missing or unsupported: $p\" >&2; exit 126; fi; "
+                  "done; "
+                  "i=0; while [ \"$i\" -lt \"$NDENY\" ]; do "
+                  "  p=\"$1\"; shift; i=$((i+1)); "
+                  "  if [ -d \"$ROOT$p\" ]; then mount -t tmpfs -o size=4k,mode=0000,ro,nosuid,nodev,noexec tmpfs \"$ROOT$p\" || exit 126; "
+                  "  elif [ -e \"$ROOT$p\" ] || [ -L \"$ROOT$p\" ]; then mount --bind /dev/null \"$ROOT$p\" || exit 126; mount -o remount,ro,bind \"$ROOT$p\" || exit 126; "
+                  "  else echo \"sandbox: required deny path missing before mask: $p\" >&2; exit 126; fi; "
+                  "done; "
+                  "CMD=\"$1\"; "
+                  "cd \"$ROOT\"; pivot_root . .oldroot; umount -l /.oldroot; rmdir /.oldroot 2>/dev/null || true; "
+                  "cd \"$WS\" || exit 126; "
+                  "if [ -n \"$WID\" ]; then [ \"$(stat -c '%d:%i' .)\" = \"$WID\" ] || exit 126; fi; "
+                  "export TMPDIR=\"/tmp\" HOME=\"$WS\"; "
+                  "if [ -n \"$PY\" ] && [ -n \"$SC\" ]; then "
+                  "  exec \"$SP\" --no-new-privs --bounding-set=-all --inh-caps=-all \"$PY\" -I -S -c \"$SC\" \"$CMD\"; "
+                  "else "
+                  "  exec \"$SP\" --no-new-privs --bounding-set=-all --inh-caps=-all /bin/sh -c \"$CMD\"; "
+                  "fi"))
+           (head (append uargs (list "--" "/bin/sh" "-c" setup "_" stage-root ws setpriv ws-id
+                                 (if use-sc py "") (if use-sc (seccomp-afunix-py-src) "")
+                                 (str (len extra-rw)) (str (len extra-ro)) (str (len deny-paths)))))
+           (tail (append extra-rw (append extra-ro (append deny-paths (list cmd))))))
+      (append head tail)))
+
+  ;; Build Linux Landlock LSM ABI v3+ Python trampoline argv (filesystem-only; NO /proc, NO broad /dev,
+  ;; single pinned ws_fd used for fstat identity check, landlock_add_rule, AND fchdir).
+  (def- build-landlock-argv ((py str) (ws str) (ws-id str) (ptmp str)
+                             (extra-rw (list str)) (extra-ro (list str)) (cmd str)) -> (list str)
+    (let* ((tramp
+             (cat "import ctypes,os,struct,sys\n"
+                  "ws,wid,ptmp,nro,nrw=sys.argv[1],sys.argv[2],sys.argv[3],int(sys.argv[4]),int(sys.argv[5])\n"
+                  "ros=sys.argv[6:6+nro]; rws=sys.argv[6+nro:6+nro+nrw]; cmd=sys.argv[6+nro+nrw]\n"
+                  "libc=ctypes.CDLL('libc.so.6',use_errno=True)\n"
+                  "abi=libc.syscall(444,0,0,1)\n"
+                  "if abi<3: sys.exit(126)\n"
+                  "if libc.prctl(38,1,0,0,0)!=0: sys.exit(126)\n"
+                  "file_ro=(1<<0)|(1<<2)\n"
+                  "dir_ro=file_ro|(1<<3)\n"
+                  "file_rw=file_ro|(1<<1)|(1<<14)\n"
+                  "dir_rw=dir_ro|(1<<1)|(1<<4)|(1<<5)|(1<<6)|(1<<7)|(1<<8)|(1<<9)|(1<<10)|(1<<11)|(1<<12)|(1<<13)|(1<<14)\n"
+                  "attr=struct.pack('=Q',dir_rw)\n"
+                  "rfd=libc.syscall(444,ctypes.c_char_p(attr),len(attr),0)\n"
+                  "if rfd<0: sys.exit(126)\n"
+                  "O_PATH=getattr(os,'O_PATH',0x200000); O_CLOEXEC=getattr(os,'O_CLOEXEC',0x80000)\n"
+                  "O_DIR=getattr(os,'O_DIRECTORY',0x10000); O_NOF=getattr(os,'O_NOFOLLOW',0x20000)\n"
+                  "def add_fd(fd,acc):\n"
+                  "  ra=struct.pack('=Qi',acc,fd)\n"
+                  "  if libc.syscall(445,rfd,1,ctypes.c_char_p(ra),0)!=0: sys.exit(126)\n"
+                  "def add(p,d_acc,f_acc):\n"
+                  "  if not p or not os.path.exists(p): return\n"
+                  "  acc=d_acc if os.path.isdir(p) else f_acc\n"
+                  "  fd=os.open(p,O_PATH|O_CLOEXEC)\n"
+                  "  try: add_fd(fd,acc)\n"
+                  "  finally: os.close(fd)\n"
+                  "ws_fd=os.open(ws,os.O_RDONLY|O_DIR|O_NOF|O_CLOEXEC)\n"
+                  "if wid:\n"
+                  "  st=os.fstat(ws_fd)\n"
+                  "  if f'{st.st_dev}:{st.st_ino}'!=wid: sys.exit(126)\n"
+                  "for d in ['/bin','/sbin','/lib','/lib64','/usr','/etc','/opt']:\n"
+                  "  add(d,dir_ro,file_ro)\n"
+                  "for dv in ['/dev/null','/dev/zero']:\n"
+                  "  add(dv,dir_ro,file_rw)\n"
+                  "for dv in ['/dev/urandom','/dev/random']:\n"
+                  "  add(dv,dir_ro,file_ro)\n"
+                  "for p in ros: add(p,dir_ro,file_ro)\n"
+                  "add_fd(ws_fd,dir_rw); add(ptmp,dir_rw,file_rw)\n"
+                  "for p in rws: add(p,dir_rw,file_rw)\n"
+                  "if libc.syscall(446,rfd,0)!=0: sys.exit(126)\n"
+                  "os.close(rfd)\n"
+                  "os.fchdir(ws_fd); os.close(ws_fd)\n"
+                  "os.environ['TMPDIR']=ptmp; os.environ['HOME']=ws\n"
+                  "os.execv('/bin/sh',['/bin/sh','-c',cmd])\n"))
+           (head (list py "-I" "-S" "-c" tramp ws ws-id ptmp (str (len extra-ro)) (str (len extra-rw)))))
+      (append head (append extra-ro (append extra-rw (list cmd))))))
+
+  ;; Resolve effective deny-paths (policy explicit deny-paths or default HOME credential + daemon paths).
+  (def- effective-deny-paths ((pol SandboxPolicy)) -> (list str) !exec
+    (if (null (sandboxpolicy-deny-paths pol))
+      (let ((h (sh/getenv "HOME")))
+        (if (null h) nil (default-sensitive-deny-paths h)))
+      (sandboxpolicy-deny-paths pol)))
+
+  ;; Prepare a kernel-enforced execution plan for cmd inside pinned workspace (ws, ws-dev, ws-ino).
+  ;; Fails closed on invalid paths, unavailable backend, or backend inability to enforce requested policy.
+  (def prepare-sandbox-plan-pinned ((pol SandboxPolicy) (ws str) (ws-dev i64) (ws-ino i64) (cmd str))
+    -> (res/Result SandboxPlan str) (!fs !fs-ro !exec !try)
+    (let ((mode (sandboxpolicy-mode pol)))
+      (if (equal mode "off")
+        (res/Ok (make-sandboxplan "off" (list "/bin/sh" "-c" cmd) "" nil))
+        (let* ((bad-rw (find-invalid-path (sandboxpolicy-extra-rw pol)))
+               (bad-ro (find-invalid-path (sandboxpolicy-extra-ro pol)))
+               (bad-dn (find-invalid-path (sandboxpolicy-deny-paths pol))))
+          (cond
+            ((not (valid-abs-path-p ws)) (res/Err (cat "sandbox: invalid workspace path: " ws)))
+            ((fx> (len bad-rw) 0) (res/Err (cat "sandbox: invalid --sandbox-rw path: " bad-rw)))
+            ((fx> (len bad-ro) 0) (res/Err (cat "sandbox: invalid --sandbox-ro path: " bad-ro)))
+            ((fx> (len bad-dn) 0) (res/Err (cat "sandbox: invalid deny-path: " bad-dn)))
+            (t
+             (let* ((pr (probe-sandbox-backend mode (sandboxpolicy-net-allow pol)))
+                    (bk (sandboxprobe-backend pr))
+                    (ws-id (if (and (fx>= ws-dev 0) (fx>= ws-ino 0))
+                             (cat (str ws-dev) ":" (str ws-ino))
+                             ""))
+                    (cws (canonicalize-path ws))
+                    (crw (canonicalize-paths (sandboxpolicy-extra-rw pol) nil))
+                    (cro (canonicalize-paths (sandboxpolicy-extra-ro pol) nil))
+                    (denies (canonicalize-paths (effective-deny-paths pol) nil))
+                    (user-granted (cons cws (append crw cro)))
+                    (sys-ro-can (canonicalize-paths (list "/bin" "/sbin" "/lib" "/lib64" "/usr" "/etc" "/opt") nil))
+                    (all-mounted (append user-granted sys-ro-can))
+                    (in-deny (find-granted-inside-deny user-granted denies))
+                    (bad-ro-tgt (if (or (equal bk "bwrap") (equal bk "unshare"))
+                                  (find-bad-ro-target cro)
+                                  ""))
+                    (abs-deny (find-absent-nested-deny denies all-mounted))
+                    (active-denies (filter-nested-denies denies all-mounted nil)))
+               (cond
+                 ((not (sandboxprobe-available pr))
+                  (res/Err (cat "sandbox (" mode ") failed closed: " (sandboxprobe-detail pr))))
+                 ((and (not (sandboxpolicy-net-allow pol)) (not (sandboxprobe-net-enforced pr)))
+                  (res/Err (cat "sandbox (" mode ") cannot enforce --sandbox-net deny with backend '"
+                                bk "' (kernel netns + seccomp socket-allowlist/io_uring filter required)")))
+                 ((fx> (len in-deny) 0)
+                  (res/Err (cat "sandbox refuses grant inside denied credential/state path: " in-deny)))
+                 ((fx> (len bad-ro-tgt) 0)
+                  (res/Err (cat "sandbox: explicit --sandbox-ro path missing or unsupported: " bad-ro-tgt)))
+                 ((equal bk "seatbelt")
+                  (if (equal mode "strict")
+                    (res/Err "sandbox strict requires a kernel inode-pinned workspace view (Linux bwrap/unshare); macOS Seatbelt SBPL rules are pathname-based (use --sandbox auto on macOS)")
+                    (let ((ptmp (make-priv-dir "ah-sbtmp")))
+                      (if (null ptmp)
+                        (res/Err "failed to allocate exclusive 0700 sandbox tmpdir")
+                        (let* ((cptmp (canonicalize-path ptmp))
+                               (prof (build-seatbelt-profile-full cws cptmp (sandboxpolicy-net-allow pol)
+                                       crw cro denies))
+                               (sb-sh "TD=\"$1\"; WS=\"$2\"; WID=\"$3\"; CMD=\"$4\"; cd -- \"$WS\" || exit 126; [ -z \"$WID\" ] || [ \"$(stat -f '%d:%i' .)\" = \"$WID\" ] || exit 126; TMPDIR=\"$TD\" HOME=\"$WS\" exec /bin/sh -c \"$CMD\""))
+                          (res/Ok (make-sandboxplan "seatbelt"
+                                    (list "/usr/bin/sandbox-exec" "-p" prof "/bin/sh" "-c"
+                                      sb-sh "_" cptmp cws ws-id cmd)
+                                    ptmp (not (sandboxpolicy-net-allow pol)))))))))
+                 ((equal bk "bwrap")
+                  (if (fx> (len abs-deny) 0)
+                    (res/Err (cat "sandbox bwrap refuses mounted grant overlapping absent deny path: " abs-deny))
+                    (let ((empty-dir (make-priv-dir "ah-bwempty"))
+                          (py (find-exe (list "/usr/bin/python3" "/usr/local/bin/python3" "/bin/python3"))))
+                      (if (null empty-dir)
+                        (res/Err "failed to allocate exclusive 0700 sandbox mask dir")
+                        (let ((bwrap (find-exe (list "/usr/bin/bwrap" "/usr/local/bin/bwrap" "/bin/bwrap"))))
+                          (match (build-bwrap-argv bwrap py cws ws-id empty-dir
+                                   (sandboxpolicy-net-allow pol) crw cro active-denies cmd)
+                            ((res/Err e) (let ((_ (xa-try (lambda () -> bool (sh/rm-rf empty-dir))))) (res/Err e)))
+                            ((res/Ok bw-av)
+                             (res/Ok (make-sandboxplan "bwrap" bw-av empty-dir (sandboxprobe-net-enforced pr))))))))))
+                 ((equal bk "unshare")
+                  (let ((unsh (find-exe (list "/usr/bin/unshare" "/bin/unshare")))
+                        (setpriv (find-exe (list "/usr/bin/setpriv" "/bin/setpriv")))
+                        (py (find-exe (list "/usr/bin/python3" "/usr/local/bin/python3" "/bin/python3")))
+                        (st-root (pick-unshare-stage-root (list "/mnt" "/run" "/media" "/var/tmp") user-granted)))
+                    (cond
+                      ((fx> (len abs-deny) 0)
+                       (res/Err (cat "sandbox unshare refuses mounted grant overlapping absent deny path: " abs-deny)))
+                      ((fx= (len setpriv) 0)
+                       (res/Err "sandbox unshare requires setpriv for capability drop"))
+                      ((fx= (len st-root) 0)
+                       (res/Err "sandbox unshare found no disjoint staging mountpoint (/mnt, /run, /media, /var/tmp)"))
+                      (t
+                       (let ((kc (probe-unshare-kill-child unsh)))
+                         (res/Ok (make-sandboxplan "unshare"
+                                   (build-unshare-argv unsh setpriv py kc st-root cws ws-id
+                                     (sandboxpolicy-net-allow pol) crw cro active-denies cmd)
+                                   "" (sandboxprobe-net-enforced pr))))))))
+                 ((equal bk "landlock")
+                  (let* ((rw-roots (cons cws crw))
+                         (sys-roots (list "/bin" "/sbin" "/lib" "/lib64" "/usr" "/etc" "/opt"))
+                         (all-granted (append rw-roots (append cro sys-roots))))
+                    (cond
+                      ((not (sandboxpolicy-net-allow pol))
+                       (res/Err "sandbox landlock cannot enforce --sandbox-net deny (UDP/Unix sockets)"))
+                      ((any-path-overlaps-any-p denies all-granted)
+                       (res/Err "sandbox landlock cannot enforce deny-paths overlapping granted trees"))
+                      ((any-path-under-any-p cro rw-roots)
+                       (res/Err "sandbox landlock cannot enforce --sandbox-ro nested inside writable workspace/extra-rw"))
+                      (t
+                       (let ((ptmp (make-priv-dir "ah-lltmp"))
+                             (py (find-exe (list "/usr/bin/python3" "/usr/local/bin/python3" "/bin/python3"))))
+                         (if (or (null ptmp) (fx= (len py) 0))
+                           (res/Err "failed to initialize exclusive 0700 landlock sandbox tmpdir")
+                           (res/Ok (make-sandboxplan "landlock"
+                                     (build-landlock-argv py cws ws-id ptmp crw cro cmd)
+                                     ptmp nil))))))))
+                 (t (res/Err (cat "unknown sandbox backend: " bk)))))))))))
+
+  ;; Prepare a kernel-enforced execution plan by snapshotting workspace (dev, ino) upfront.
+  (def prepare-sandbox-plan ((pol SandboxPolicy) (ws str) (cmd str))
+    -> (res/Result SandboxPlan str) (!fs !fs-ro !exec !try)
+    (let* ((st (fd-fstatat -100 ws 0))
+           (dev (if (vecp st) (at st 0) -1))
+           (ino (if (vecp st) (at st 1) -1)))
+      (prepare-sandbox-plan-pinned pol ws dev ino cmd)))
+
+  ;; Format a concise one-line status string for /sandbox and agentview headers.
+  (def sandbox-summary-line ((pol SandboxPolicy)) -> str (!fs-ro !exec !try)
+    (let* ((mode (sandboxpolicy-mode pol))
+           (net-s (if (sandboxpolicy-net-allow pol) "allow" "deny"))
+           (pr (probe-sandbox-backend mode (sandboxpolicy-net-allow pol))))
+      (cat "sandbox mode=" mode
+           " backend=" (sandboxprobe-backend pr)
+           " available=" (if (sandboxprobe-available pr) "true" "false")
+           " net=" net-s
+           " net_enforced=" (if (sandboxprobe-net-enforced pr) "true" "false")
+           " rw_extra=" (str (len (sandboxpolicy-extra-rw pol)))
+           " ro_extra=" (str (len (sandboxpolicy-extra-ro pol)))
+           " (" (sandboxprobe-detail pr) ")"))))

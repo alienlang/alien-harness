@@ -48,6 +48,66 @@ MCP client support, and a live SSE web inspector (`--ui web`).
   copy-on-write AlienDB branches per green-actor subagent with automatic 3-way
   merge on clean completion or atomic rollback/drop on fault/abort, plus
   Hybrid BM25 + SIMD cosine vector RRF recall.
+- **OS-native kernel `bash` and subprocess sandboxing (`--sandbox`):**
+  Defense-in-depth fail-closed kernel confinement around `bash` and
+  `spawn_subagent` / `/spawn` subprocess commands on both Linux (`bwrap` with
+  `--new-session`, unprivileged `unshare` user/mount/pid/ipc/uts/net namespaces
+  with private `/proc`, verified recursive read-only mounts, `pivot_root`, and
+  mandatory `setpriv --no-new-privs --bounding-set=-all --inh-caps=-all`, plus
+  Linux Landlock LSM ABI v3+ for filesystem-only confinement under
+  `--sandbox-net allow`) and macOS (`sandbox-exec` deny-default Seatbelt SBPL
+  v1 profiles under `--sandbox auto`). On Linux (`bwrap`/`unshare`, supported
+  in both `auto` and `strict`), confines writes strictly to the kernel
+  inode-pinned workspace `(dev, ino)` and mount-namespace-only scratch temp
+  dirs, fails closed if any mounted deny target is absent or vanishes before
+  masking, and denies IP + non-IP sockets (`AF_UNIX`, `AF_VSOCK`, `AF_NETLINK`,
+  etc.) + `io_uring` egress by default (`--sandbox-net deny` via netns +
+  seccomp-BPF socket-family allowlist). On macOS (`--sandbox auto`; `--sandbox
+  strict` refuses because SBPL is pathname-based rather than kernel
+  inode-pinned), checks workspace `(dev, ino)` at launch, restricts reads to
+  standard macOS system roots (including `/System`, `/usr`, `/bin`, `/sbin`,
+  `/Library`, `/opt`, and `/private/etc` for toolchain compatibility; `$HOME`
+  is not broadly readable, though files under those system roots remain
+  readable), denies credential reads/writes and self-unlinks of workspace and
+  credential ancestors, and notes that external concurrent parent-directory
+  renames are outside SBPL's pathname enforcement. Both platforms detach
+  controlling terminals (`setsid`, no `/dev/tty`), enforce `--sandbox-ro`
+  read-only overlays (including paths with spaces and non-truncating
+  `O_CREAT|O_EXCL` file binds), and fail closed whenever a requested backend
+  cannot enforce the policy.
+- **Fail-closed declarative `PreToolUse` / `PostToolUse` lifecycle hooks:**
+  Loads operator-trusted hooks (`~/.alien-harness/hooks.json` plus explicit
+  `--hooks-file PATH`) and opt-in FD-confined repository hooks
+  (`.agents/hooks.json` via `--trust-repo-hooks`). Rejects malformed schemas,
+  unknown response keys, and duplicate JSON keys upfront, supports both flat
+  decisions and Claude Code `hookSpecificOutput`, re-validates all operator
+  rules against the final immutable arguments whenever any rule rewrites tool
+  input, delivers stdin via a private mode-`0600` file under the hard deadline,
+  executes under a fixed system `PATH` and clean-env process group (`PGID`
+  cleanup on timeout/abort) with verified completion sentinels, withholds raw
+  tool output whenever a fail-closed `PostToolUse` hook fails, and treats exit
+  code `2` as an unconditional deny.
+- **Persistent multi-session daemon, `--ui agentview` split TUI, and `--mode acp`:**
+  Run `alien-harness daemon start` for an exclusively bound (`bind(2)` without
+  `SO_REUSEPORT`, plus `fd-flock`) persistent loopback daemon with an
+  ancestor-verified mode-`0600` UID-verified discovery file
+  (`~/.alien-harness/daemon.json`), mode-`0700` per-session AlienDB directories
+  and FD-pinned `ToolPolicy` instances, constant-time bearer authentication,
+  CSRF protection, draining turn cancellation (`PGID` kill on abort/delete/stop
+  without prematurely closing active stores/FDs), non-blocking serialized CoW
+  branch operations, `approval_id`-correlated approvals, policy-enforced
+  hooked/sandboxed `/exec` turns, provider-scoped live LLM turns with compacted
+  multi-turn conversation history when `--live-llm` or `--api-base` is
+  configured (failing explicitly when disabled), a shared warm MCP server pool,
+  a renewable-lease global AIMD `cwnd` coordinator, and reactive long-poll SSE
+  snapshots (`GET /v1/stream?since=<seq>&wait_ms=<ms>`). Triage live sessions
+  from any terminal with `alien-harness --ui agentview` (`Pinned / Needs You /
+  Working / Unread / Idle` buckets, correlated approvals with `I` full preview +
+  inline diffs, CoW branch ops, UTF-8-safe ESC/C0/C1 sanitization), or plug
+  directly into ACP-capable IDEs (Zed, JetBrains, Neovim) via `alien-harness
+  --mode acp` (strict JSON-RPC 2.0 with streaming 512 KiB input cap, isolated
+  per-session mode/policy/history/consent on `session/new` and `session/load`,
+  startup policy ceiling, generation-fenced `session/request_permission`).
 - **Live SSE web inspector (`--ui web` / `--web-port`):**
   Built-in HTTP server (`web.server` + XSS-proof `web.html` SafeHtml SSR +
   `web.sse` live `GET /api/stream`) with branch DAG (`/api/dag`), row diff
@@ -75,7 +135,7 @@ make ALIEN_DIR=/path/to/alien install-hooks
 # 2. Build native binaries (strict-types pure checks + -O2 ACR ELF64)
 make ALIEN_DIR=/path/to/alien build
 
-# 3. Run full test suite (20/20 live self-tests on -O2 & 64 KiB GC + live RPC/TUI E2E)
+# 3. Run full test suite (25/25 live self-tests on -O2 & 64 KiB GC + live RPC/TUI/ACP/daemon E2E)
 make ALIEN_DIR=/path/to/alien test
 
 # 4. Run microbenchmarks
@@ -116,6 +176,65 @@ set non-security defaults (`model`, `prompt-cache`, `embed-model`, and
 workspace-confined relative `skills-dirs`) and may tighten tool policies
 (`allow` -> `ask` -> `deny`), but can never escalate `write-policy` or
 `bash-policy`, override `provider`/`api-dialect`, or redirect `embed-url`.
+
+### OS-Native Kernel `bash` Sandboxing & Fail-Closed Lifecycle Hooks
+
+```sh
+ANTHROPIC_API_KEY=... ./build/alien-harness --ui tui \
+  --live-llm --provider anthropic --model claude-sonnet-4-6 \
+  --workspace /path/to/project \
+  --allow-write --allow-bash \
+  --sandbox auto --sandbox-net deny \
+  --hooks-file ~/.alien-harness/hooks.json
+```
+
+Sandbox and hook flags:
+- `--sandbox <off|auto|strict>` (also `--sandbox=...`): Select kernel
+  confinement for `bash` and subprocess workers (`--sandbox` alone defaults to
+  `auto`; any mode other than `off` fails closed if no verified kernel backend
+  can enforce the policy; `--sandbox-net deny` requires full kernel netns +
+  seccomp-BPF socket-family allowlist/`io_uring` isolation on Linux (`auto` and
+  `strict`) or Seatbelt on macOS (`auto` only; `strict` is Linux-only and
+  requires a kernel inode-pinned workspace view via `bwrap`/`unshare`, while
+  macOS Seatbelt under `--sandbox auto` uses pathname-based SBPL rules and
+  permits reads from standard system roots such as `/Library` and `/opt` for
+  toolchain compatibility without inode-level protection against external parent
+  renames).
+- `--sandbox-net <deny|allow>` (default `deny`): Control network egress inside
+  sandboxed commands.
+- `--sandbox-rw <path>` / `--sandbox-ro <path>` (repeatable): Grant additional
+  explicit absolute read-write or read-only paths inside the sandbox (invalid
+  paths fail closed upfront).
+- `--hooks-file <path>` (repeatable): Load operator-trusted `PreToolUse` /
+  `PostToolUse` JSON hook rules in addition to `~/.alien-harness/hooks.json`
+  (fail-closed by default unless opted out with `"on_error": "allow"`, while
+  exit code `2` always denies).
+- `--trust-repo-hooks`: Opt in to executing workspace-confined
+  `.agents/hooks.json` hooks via pinned workspace FD (`O_NOFOLLOW`, with
+  kernel-pinned `cwd` `(dev, ino)` verification before command exec; skipped by
+  default when inspecting untrusted repositories; operator rules always
+  re-validate any repo hook argument rewrite).
+
+### Persistent Daemon, `--ui agentview` Split TUI, and `--mode acp`
+
+```sh
+# Start persistent background daemon (shared warm MCP pool + global AIMD cwnd)
+# On macOS or Linux hosts without /proc/self/fd, pass --volatile-sessions explicitly
+./build/alien-harness daemon start --daemon-port 7420 --sandbox auto
+
+# Create detached sessions and send async prompts (use -- before flag-like text)
+./build/alien-harness daemon new build-lane /path/to/project
+./build/alien-harness daemon prompt <session-id> -- "/note release v0.7 ready"
+./build/alien-harness daemon approve <session-id> <approval-id> allow
+
+# Open multi-session inbox split TUI (detaches cleanly on 'q')
+./build/alien-harness --ui agentview
+
+# Plug directly into ACP-compatible IDEs (Zed, JetBrains, Neovim, Node.js/libuv clients)
+./build/alien-harness --mode acp --workspace /path/to/project --sandbox auto
+```
+
+Daemon sessions default to FD-anchored on-disk AlienDB (`"storage":"durable-fd"`, `DurableTier2Sync` via `/proc/self/fd/<fd>`) on Linux and fail closed when `/proc/self/fd` is unavailable unless `--volatile-sessions` is passed (`"storage":"volatile-memory"`, `DurableMemory`). ACP writes through non-blocking ACR dirty-I/O on pipes/FIFOs/TTYs and directly through inherited fd 1 on regular files and libuv/Node sockets (zero pathname reopen).
 
 ### Offline Supervised RPC Mode (Default -- Zero Outbound Network Calls)
 
@@ -243,6 +362,8 @@ patching the binary:
   micro-USD spend.
 - `/skills` / `/skill:<name> [args]`: List discovered `SKILL.md` skills or
   load and apply a skill on demand.
+- `/hooks` / `/sandbox`: Inspect active fail-closed hooks and kernel sandbox
+  backend status.
 - `/mcp`: List connected MCP servers and discovered tool counts.
 
 ## Workspace Configuration (`.alien-harness.sexp`)

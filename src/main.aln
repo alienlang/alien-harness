@@ -13,6 +13,7 @@
 (import result :as res)
 (import json :as js)
 (import sh :as sh)
+(import acr_net :as net)
 (import acr_supervisor :as sup)
 (import alien_harness.schema :as sch)
 (import alien_harness.rpc_wire :as wire)
@@ -26,37 +27,24 @@
 (import alien_harness.context :as ctxmod)
 (import alien_harness.tui :as tui)
 (import alien_harness.session_io :as sio)
+(import alien_harness.hooks :as hooks)
+(import alien_harness.sandbox :as sb)
+(import alien_harness.daemon :as dm)
+(import alien_harness.acp :as acp)
+(import alien_harness.agentview :as av)
+(import alien_harness.cli_opts :as co)
 (import alien_harness.selftest_core :as stcore)
 
 ;; Current alien-harness release version string.
-(def- HARNESS-VERSION () -> str "0.6.0")
+(def- HARNESS-VERSION () -> str "0.7.0")
 
 ;; Yield briefly to let green actors process exits and restarts deterministically.
 (def- wait-ms ((ms i64)) -> bool !actors
   (recv-match ((:after ms) t)))
 
-;; Parse a strict non-negative integer string, returning -1 on empty or invalid input.
-(def- parse-nonneg-strict-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
-  (if (fx>= i n)
-    acc
-    (let ((b (byte s i)))
-      (if (and (fx>= b 48) (fx<= b 57) (fx<= acc 100000000))
-        (parse-nonneg-strict-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)))
-        -1))))
-
-;; Parse an explicit TCP port flag strictly (1..65535), returning -2 on invalid input.
-(def- parse-port-strict ((s str)) -> i64
-  (if (fx= (len s) 0)
-    -2
-    (let ((v (parse-nonneg-strict-loop s 0 (len s) 0)))
-      (if (and (fx>= v 1) (fx<= v 65535)) v -2))))
-
 ;; Parse positive integer argument from CLI slash command tokens.
 (def- parse-i64-or-zero ((s str)) -> i64
-  (if (fx= (len s) 0)
-    0
-    (let ((v (parse-nonneg-strict-loop s 0 (len s) 0)))
-      (if (fx< v 0) 0 v))))
+  (co/parse-i64-or-zero s))
 
 ;; Split string s on ASCII whitespace into non-empty tokens.
 (def- split-words-loop ((s str) (i i64) (n i64) (start i64) (acc (list str))) -> (list str)
@@ -101,376 +89,10 @@
   (fx>= (string-find haystack needle 0) 0))
 
 ;; ================================================================
-;; CLI Options Parsing
+;; Interactive Formatting & RPC / TUI / ACP Turn Execution
 ;; ================================================================
 
-;; Extended v0.5/v0.6 CLI options grouped cleanly inside CliOpts.
-(struct ExtOpts
-  (ui-mode str)
-  (api-dialect str)
-  (prompt-cache bool)
-  (embed-url str)
-  (embed-model str)
-  (embed-key-env str)
-  (skills-dirs (list str))
-  (web-allow-write bool)
-  (session-file str)
-  (explicit (map str bool)))
-
-;; Default ExtOpts with RPC mode, prompt caching enabled, and read-only web inspector.
-(def- default-ext-opts () -> ExtOpts
-  (make-extopts "rpc" "" t "" "" "" nil nil "" (map)))
-
-;; Rebuild ExtOpts updating one or more fields cleanly.
-(def- ext-with ((e ExtOpts) (ui str) (ad str) (pc bool) (eu str) (em str) (eke str)
-                (sd (list str)) (waw bool) (sf str) (ex (map str bool))) -> ExtOpts
-  (make-extopts ui ad pc eu em eke sd waw sf ex))
-
-;; Validate a tool policy mode flag ("allow", "ask", or "deny").
-(def- valid-policy-mode-p ((m str)) -> bool
-  (or (equal m "allow") (equal m "ask") (equal m "deny")))
-
-;; Parsed CLI configuration for alien-harness.
-(struct CliOpts
-  (mode str)
-  (db-dir str)
-  (provider str)
-  (model str)
-  (thinking str)
-  (lanes-key str)
-  (activity-key str)
-  (call-proto str)
-  (source-name str)
-  (ladder-spec str)
-  (api-base str)
-  (api-key-env str)
-  (live-llm bool)
-  (workspace str)
-  (web-port i64)
-  (web-token str)
-  (cli-err str)
-  (write-mode str)
-  (bash-mode str)
-  (max-turns i64)
-  (mcp-stdio-specs (list str))
-  (mcp-http-specs (list str))
-  (mcp-env-keys (list str))
-  (mcp-timeout-ms i64)
-  (ext ExtOpts))
-
-;; Helper cloning CliOpts with updated extended network/tool/MCP fields cleanly.
-(def- cli-with-net ((o CliOpts) (ab str) (ake str) (ll bool) (ws str) (wp i64) (wt str) (ce str)
-                    (wm str) (bm str) (mt i64) (ms (list str)) (mh (list str))) -> CliOpts
-  (make-cliopts (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o) (cliopts-model o)
-    (cliopts-thinking o) (cliopts-lanes-key o) (cliopts-activity-key o) (cliopts-call-proto o)
-    (cliopts-source-name o) (cliopts-ladder-spec o) ab ake ll ws wp wt ce wm bm mt ms mh
-    (cliopts-mcp-env-keys o) (cliopts-mcp-timeout-ms o) (cliopts-ext o)))
-
-;; Helper cloning CliOpts updating MCP env passthrough keys and timeout.
-(def- cli-with-mcp-opts ((o CliOpts) (env-ks (list str)) (tmo i64)) -> CliOpts
-  (make-cliopts (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o) (cliopts-model o)
-    (cliopts-thinking o) (cliopts-lanes-key o) (cliopts-activity-key o) (cliopts-call-proto o)
-    (cliopts-source-name o) (cliopts-ladder-spec o) (cliopts-api-base o) (cliopts-api-key-env o)
-    (cliopts-live-llm o) (cliopts-workspace o) (cliopts-web-port o) (cliopts-web-token o)
-    (cliopts-cli-err o) (cliopts-write-mode o) (cliopts-bash-mode o) (cliopts-max-turns o)
-    (cliopts-mcp-stdio-specs o) (cliopts-mcp-http-specs o) env-ks tmo (cliopts-ext o)))
-
-;; Helper cloning CliOpts updating ExtOpts cleanly.
-(def- cli-with-ext ((o CliOpts) (e ExtOpts)) -> CliOpts
-  (make-cliopts (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o) (cliopts-model o)
-    (cliopts-thinking o) (cliopts-lanes-key o) (cliopts-activity-key o) (cliopts-call-proto o)
-    (cliopts-source-name o) (cliopts-ladder-spec o) (cliopts-api-base o) (cliopts-api-key-env o)
-    (cliopts-live-llm o) (cliopts-workspace o) (cliopts-web-port o) (cliopts-web-token o)
-    (cliopts-cli-err o) (cliopts-write-mode o) (cliopts-bash-mode o) (cliopts-max-turns o)
-    (cliopts-mcp-stdio-specs o) (cliopts-mcp-http-specs o)
-    (cliopts-mcp-env-keys o) (cliopts-mcp-timeout-ms o) e))
-
-;; Record an explicit CLI flag key on CliOpts so project config never overrides explicit flags.
-(def- cli-mark-explicit ((o CliOpts) (k str)) -> CliOpts
-  (let ((e (cliopts-ext o)))
-    (cli-with-ext o (ext-with e (extopts-ui-mode e) (extopts-api-dialect e) (extopts-prompt-cache e)
-                      (extopts-embed-url e) (extopts-embed-model e) (extopts-embed-key-env e)
-                      (extopts-skills-dirs e) (extopts-web-allow-write e) (extopts-session-file e)
-                      (put (extopts-explicit e) k t)))))
-
-;; Helper cloning CliOpts updating core wire/mode/db fields while preserving extended fields.
-(def- cli-with-core ((o CliOpts) (m str) (db str) (pr str) (md str) (th str) (lk str)
-                     (ak str) (cp str) (sn str) (ls str)) -> CliOpts
-  (make-cliopts m db pr md th lk ak cp sn ls (cliopts-api-base o) (cliopts-api-key-env o)
-    (cliopts-live-llm o) (cliopts-workspace o) (cliopts-web-port o) (cliopts-web-token o)
-    (cliopts-cli-err o) (cliopts-write-mode o) (cliopts-bash-mode o) (cliopts-max-turns o)
-    (cliopts-mcp-stdio-specs o) (cliopts-mcp-http-specs o)
-    (cliopts-mcp-env-keys o) (cliopts-mcp-timeout-ms o) (cliopts-ext o)))
-
-;; Handle v0.5/v0.6 extended CLI flags (--ui tui, --api-dialect, --no-prompt-cache, embeddings,
-;; skills, write/bash policies, --web-allow-write, --session-file) cleanly.
-(def- parse-cli-ext-flag ((a str) (rest (list str)) (o CliOpts)) -> (? (pair (list str) CliOpts))
-  (let ((e (cliopts-ext o)))
-    (cond
-      ((and (equal a "--ui") (not (null rest)) (equal (car rest) "tui"))
-       (cons (cdr rest)
-         (cli-with-ext o (ext-with e "tui" (extopts-api-dialect e) (extopts-prompt-cache e)
-                           (extopts-embed-url e) (extopts-embed-model e) (extopts-embed-key-env e)
-                           (extopts-skills-dirs e) (extopts-web-allow-write e) (extopts-session-file e)
-                           (extopts-explicit e)))))
-      ((and (equal a "--api-dialect") (not (null rest)))
-       (cons (cdr rest)
-         (cli-with-ext o (ext-with e (extopts-ui-mode e) (car rest) (extopts-prompt-cache e)
-                           (extopts-embed-url e) (extopts-embed-model e) (extopts-embed-key-env e)
-                           (extopts-skills-dirs e) (extopts-web-allow-write e) (extopts-session-file e)
-                           (put (extopts-explicit e) "api-dialect" t)))))
-      ((equal a "--no-prompt-cache")
-       (cons rest
-         (cli-with-ext o (ext-with e (extopts-ui-mode e) (extopts-api-dialect e) nil
-                           (extopts-embed-url e) (extopts-embed-model e) (extopts-embed-key-env e)
-                           (extopts-skills-dirs e) (extopts-web-allow-write e) (extopts-session-file e)
-                           (put (extopts-explicit e) "prompt-cache" t)))))
-      ((and (equal a "--embed-url") (not (null rest)))
-       (cons (cdr rest)
-         (cli-with-ext o (ext-with e (extopts-ui-mode e) (extopts-api-dialect e) (extopts-prompt-cache e)
-                           (car rest) (extopts-embed-model e) (extopts-embed-key-env e)
-                           (extopts-skills-dirs e) (extopts-web-allow-write e) (extopts-session-file e)
-                           (put (extopts-explicit e) "embed-url" t)))))
-      ((and (equal a "--embed-model") (not (null rest)))
-       (cons (cdr rest)
-         (cli-with-ext o (ext-with e (extopts-ui-mode e) (extopts-api-dialect e) (extopts-prompt-cache e)
-                           (extopts-embed-url e) (car rest) (extopts-embed-key-env e)
-                           (extopts-skills-dirs e) (extopts-web-allow-write e) (extopts-session-file e)
-                           (put (extopts-explicit e) "embed-model" t)))))
-      ((and (equal a "--embed-api-key-env") (not (null rest)))
-       (cons (cdr rest)
-         (cli-with-ext o (ext-with e (extopts-ui-mode e) (extopts-api-dialect e) (extopts-prompt-cache e)
-                           (extopts-embed-url e) (extopts-embed-model e) (car rest)
-                           (extopts-skills-dirs e) (extopts-web-allow-write e) (extopts-session-file e)
-                           (put (extopts-explicit e) "embed-key-env" t)))))
-      ((and (equal a "--skills-dir") (not (null rest)))
-       (cons (cdr rest)
-         (cli-with-ext o (ext-with e (extopts-ui-mode e) (extopts-api-dialect e) (extopts-prompt-cache e)
-                           (extopts-embed-url e) (extopts-embed-model e) (extopts-embed-key-env e)
-                           (append (extopts-skills-dirs e) (list (car rest)))
-                           (extopts-web-allow-write e) (extopts-session-file e) (extopts-explicit e)))))
-      ((equal a "--web-allow-write")
-       (cons rest
-         (cli-with-ext o (ext-with e (extopts-ui-mode e) (extopts-api-dialect e) (extopts-prompt-cache e)
-                           (extopts-embed-url e) (extopts-embed-model e) (extopts-embed-key-env e)
-                           (extopts-skills-dirs e) t (extopts-session-file e) (extopts-explicit e)))))
-      ((and (or (equal a "--session-file") (equal a "--session")) (not (null rest)))
-       (cons (cdr rest)
-         (cli-with-ext o (ext-with e (extopts-ui-mode e) (extopts-api-dialect e) (extopts-prompt-cache e)
-                           (extopts-embed-url e) (extopts-embed-model e) (extopts-embed-key-env e)
-                           (extopts-skills-dirs e) (extopts-web-allow-write e) (car rest)
-                           (extopts-explicit e)))))
-      ((and (equal a "--write-policy") (not (null rest)))
-       (let* ((m (car rest))
-              (ok (valid-policy-mode-p m))
-              (err (if ok (cliopts-cli-err o) (cat "invalid --write-policy (allow|ask|deny): " m))))
-         (cons (cdr rest)
-           (cli-mark-explicit
-             (cli-with-net o (cliopts-api-base o) (cliopts-api-key-env o) (cliopts-live-llm o)
-               (cliopts-workspace o) (cliopts-web-port o) (cliopts-web-token o) err
-               (if ok m (cliopts-write-mode o)) (cliopts-bash-mode o)
-               (cliopts-max-turns o) (cliopts-mcp-stdio-specs o) (cliopts-mcp-http-specs o))
-             "write-policy"))))
-      ((and (equal a "--bash-policy") (not (null rest)))
-       (let* ((m (car rest))
-              (ok (valid-policy-mode-p m))
-              (err (if ok (cliopts-cli-err o) (cat "invalid --bash-policy (allow|ask|deny): " m))))
-         (cons (cdr rest)
-           (cli-mark-explicit
-             (cli-with-net o (cliopts-api-base o) (cliopts-api-key-env o) (cliopts-live-llm o)
-               (cliopts-workspace o) (cliopts-web-port o) (cliopts-web-token o) err
-               (cliopts-write-mode o) (if ok m (cliopts-bash-mode o))
-               (cliopts-max-turns o) (cliopts-mcp-stdio-specs o) (cliopts-mcp-http-specs o))
-             "bash-policy"))))
-      (t nil))))
-
-;; Handle network, tool-policy, web-inspector, and MCP CLI flags returning (remaining-args . updated-opts).
-(def- parse-cli-net-flag ((a str) (rest (list str)) (o CliOpts)) -> (? (pair (list str) CliOpts))
-  (cond
-    ((equal a "--live-llm")
-     (cons rest (cli-with-net o (cliopts-api-base o) (cliopts-api-key-env o) t
-                  (cliopts-workspace o) (cliopts-web-port o) (cliopts-web-token o)
-                  (cliopts-cli-err o) (cliopts-write-mode o) (cliopts-bash-mode o)
-                  (cliopts-max-turns o) (cliopts-mcp-stdio-specs o) (cliopts-mcp-http-specs o))))
-    ((and (equal a "--api-base") (not (null rest)))
-     (cons (cdr rest) (cli-with-net o (car rest) (cliopts-api-key-env o) t (cliopts-workspace o)
-                        (cliopts-web-port o) (cliopts-web-token o) (cliopts-cli-err o)
-                        (cliopts-write-mode o) (cliopts-bash-mode o)
-                        (cliopts-max-turns o) (cliopts-mcp-stdio-specs o) (cliopts-mcp-http-specs o))))
-    ((and (equal a "--api-key-env") (not (null rest)))
-     (cons (cdr rest) (cli-with-net o (cliopts-api-base o) (car rest) t (cliopts-workspace o)
-                        (cliopts-web-port o) (cliopts-web-token o) (cliopts-cli-err o)
-                        (cliopts-write-mode o) (cliopts-bash-mode o)
-                        (cliopts-max-turns o) (cliopts-mcp-stdio-specs o) (cliopts-mcp-http-specs o))))
-    ((and (equal a "--workspace") (not (null rest)))
-     (cons (cdr rest) (cli-with-net o (cliopts-api-base o) (cliopts-api-key-env o)
-                        (cliopts-live-llm o) (car rest)
-                        (cliopts-web-port o) (cliopts-web-token o) (cliopts-cli-err o)
-                        (cliopts-write-mode o) (cliopts-bash-mode o)
-                        (cliopts-max-turns o) (cliopts-mcp-stdio-specs o) (cliopts-mcp-http-specs o))))
-    ((and (equal a "--web-port") (not (null rest)))
-     (let* ((raw-p (car rest))
-            (p (parse-port-strict raw-p))
-            (err (if (fx< p 1) (cat "invalid --web-port (expected 1..65535): " raw-p) (cliopts-cli-err o))))
-       (cons (cdr rest) (cli-with-net o (cliopts-api-base o) (cliopts-api-key-env o)
-                          (cliopts-live-llm o) (cliopts-workspace o)
-                          (if (fx>= p 1) p -1) (cliopts-web-token o) err
-                          (cliopts-write-mode o) (cliopts-bash-mode o)
-                          (cliopts-max-turns o) (cliopts-mcp-stdio-specs o) (cliopts-mcp-http-specs o)))))
-    ((and (equal a "--web-token") (not (null rest)))
-     (cons (cdr rest) (cli-with-net o (cliopts-api-base o) (cliopts-api-key-env o)
-                        (cliopts-live-llm o) (cliopts-workspace o)
-                        (cliopts-web-port o) (car rest) (cliopts-cli-err o)
-                        (cliopts-write-mode o) (cliopts-bash-mode o)
-                        (cliopts-max-turns o) (cliopts-mcp-stdio-specs o) (cliopts-mcp-http-specs o))))
-    ((and (equal a "--ui") (not (null rest)) (equal (car rest) "web"))
-     (let ((wp (if (fx>= (cliopts-web-port o) 1) (cliopts-web-port o) 8080)))
-       (cons (cdr rest) (cli-with-net o (cliopts-api-base o) (cliopts-api-key-env o)
-                          (cliopts-live-llm o) (cliopts-workspace o) wp
-                          (cliopts-web-token o) (cliopts-cli-err o)
-                          (cliopts-write-mode o) (cliopts-bash-mode o)
-                          (cliopts-max-turns o) (cliopts-mcp-stdio-specs o) (cliopts-mcp-http-specs o)))))
-    ((equal a "--allow-write")
-     (cons rest (cli-mark-explicit
-                  (cli-with-net o (cliopts-api-base o) (cliopts-api-key-env o)
-                    (cliopts-live-llm o) (cliopts-workspace o)
-                    (cliopts-web-port o) (cliopts-web-token o) (cliopts-cli-err o)
-                    "allow" (cliopts-bash-mode o)
-                    (cliopts-max-turns o) (cliopts-mcp-stdio-specs o) (cliopts-mcp-http-specs o))
-                  "write-policy")))
-    ((equal a "--allow-bash")
-     (cons rest (cli-mark-explicit
-                  (cli-with-net o (cliopts-api-base o) (cliopts-api-key-env o)
-                    (cliopts-live-llm o) (cliopts-workspace o)
-                    (cliopts-web-port o) (cliopts-web-token o) (cliopts-cli-err o)
-                    (cliopts-write-mode o) "allow"
-                    (cliopts-max-turns o) (cliopts-mcp-stdio-specs o) (cliopts-mcp-http-specs o))
-                  "bash-policy")))
-    ((and (equal a "--max-turns") (not (null rest)))
-     (cons (cdr rest) (cli-mark-explicit
-                        (cli-with-net o (cliopts-api-base o) (cliopts-api-key-env o)
-                          (cliopts-live-llm o) (cliopts-workspace o)
-                          (cliopts-web-port o) (cliopts-web-token o) (cliopts-cli-err o)
-                          (cliopts-write-mode o) (cliopts-bash-mode o)
-                          (parse-i64-or-zero (car rest)) (cliopts-mcp-stdio-specs o)
-                          (cliopts-mcp-http-specs o))
-                        "max-turns")))
-    ((and (equal a "--mcp-stdio") (not (null rest)))
-     (cons (cdr rest) (cli-with-net o (cliopts-api-base o) (cliopts-api-key-env o)
-                        (cliopts-live-llm o) (cliopts-workspace o)
-                        (cliopts-web-port o) (cliopts-web-token o) (cliopts-cli-err o)
-                        (cliopts-write-mode o) (cliopts-bash-mode o)
-                        (cliopts-max-turns o) (append (cliopts-mcp-stdio-specs o) (list (car rest)))
-                        (cliopts-mcp-http-specs o))))
-    ((and (equal a "--mcp-http") (not (null rest)))
-     (cons (cdr rest) (cli-with-net o (cliopts-api-base o) (cliopts-api-key-env o)
-                        (cliopts-live-llm o) (cliopts-workspace o)
-                        (cliopts-web-port o) (cliopts-web-token o) (cliopts-cli-err o)
-                        (cliopts-write-mode o) (cliopts-bash-mode o)
-                        (cliopts-max-turns o) (cliopts-mcp-stdio-specs o)
-                        (append (cliopts-mcp-http-specs o) (list (car rest))))))
-    ((and (equal a "--mcp-env") (not (null rest)))
-     (cons (cdr rest) (cli-with-mcp-opts o (append (cliopts-mcp-env-keys o) (list (car rest)))
-                        (cliopts-mcp-timeout-ms o))))
-    ((and (equal a "--mcp-timeout-ms") (not (null rest)))
-     (let ((tmo (parse-i64-or-zero (car rest))))
-       (cons (cdr rest) (cli-with-mcp-opts o (cliopts-mcp-env-keys o) (if (fx> tmo 0) tmo 15000)))))
-    (t nil)))
-
-;; Parse argv flags cleanly, ignoring host-specific flags like --extension or --tools.
-(def- parse-cli-loop ((args (list str)) (o CliOpts)) -> CliOpts
-  (if (null args)
-    o
-    (let ((a (car args)) (rest (cdr args)))
-      (cond
-        ((or (equal a "--version") (equal a "-V"))
-         (parse-cli-loop rest (cli-with-core o "version" (cliopts-db-dir o) (cliopts-provider o)
-                                (cliopts-model o) (cliopts-thinking o) (cliopts-lanes-key o)
-                                (cliopts-activity-key o) (cliopts-call-proto o)
-                                (cliopts-source-name o) (cliopts-ladder-spec o))))
-        ((equal a "--self-test")
-         (parse-cli-loop rest (cli-with-core o "self-test" (cliopts-db-dir o) (cliopts-provider o)
-                                (cliopts-model o) (cliopts-thinking o) (cliopts-lanes-key o)
-                                (cliopts-activity-key o) (cliopts-call-proto o)
-                                (cliopts-source-name o) (cliopts-ladder-spec o))))
-        ((equal a "--bench")
-         (parse-cli-loop rest (cli-with-core o "bench" (cliopts-db-dir o) (cliopts-provider o)
-                                (cliopts-model o) (cliopts-thinking o) (cliopts-lanes-key o)
-                                (cliopts-activity-key o) (cliopts-call-proto o)
-                                (cliopts-source-name o) (cliopts-ladder-spec o))))
-        ((and (equal a "--mode") (not (null rest)))
-         (parse-cli-loop (cdr rest) (cli-with-core o (car rest) (cliopts-db-dir o) (cliopts-provider o)
-                                      (cliopts-model o) (cliopts-thinking o) (cliopts-lanes-key o)
-                                      (cliopts-activity-key o) (cliopts-call-proto o)
-                                      (cliopts-source-name o) (cliopts-ladder-spec o))))
-        ((and (equal a "--db") (not (null rest)))
-         (parse-cli-loop (cdr rest) (cli-with-core o (cliopts-mode o) (car rest) (cliopts-provider o)
-                                      (cliopts-model o) (cliopts-thinking o) (cliopts-lanes-key o)
-                                      (cliopts-activity-key o) (cliopts-call-proto o)
-                                      (cliopts-source-name o) (cliopts-ladder-spec o))))
-        ((and (equal a "--provider") (not (null rest)))
-         (parse-cli-loop (cdr rest)
-           (cli-mark-explicit
-             (cli-with-core o (cliopts-mode o) (cliopts-db-dir o) (car rest)
-               (cliopts-model o) (cliopts-thinking o) (cliopts-lanes-key o)
-               (cliopts-activity-key o) (cliopts-call-proto o)
-               (cliopts-source-name o) (cliopts-ladder-spec o))
-             "provider")))
-        ((and (equal a "--model") (not (null rest)))
-         (parse-cli-loop (cdr rest)
-           (cli-mark-explicit
-             (cli-with-core o (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o)
-               (car rest) (cliopts-thinking o) (cliopts-lanes-key o)
-               (cliopts-activity-key o) (cliopts-call-proto o)
-               (cliopts-source-name o) (cliopts-ladder-spec o))
-             "model")))
-        ((and (equal a "--thinking") (not (null rest)))
-         (parse-cli-loop (cdr rest) (cli-with-core o (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o)
-                                      (cliopts-model o) (car rest) (cliopts-lanes-key o)
-                                      (cliopts-activity-key o) (cliopts-call-proto o)
-                                      (cliopts-source-name o) (cliopts-ladder-spec o))))
-        ((and (equal a "--lanes-widget-key") (not (null rest)))
-         (parse-cli-loop (cdr rest) (cli-with-core o (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o)
-                                      (cliopts-model o) (cliopts-thinking o) (car rest)
-                                      (cliopts-activity-key o) (cliopts-call-proto o)
-                                      (cliopts-source-name o) (cliopts-ladder-spec o))))
-        ((and (equal a "--activity-widget-key") (not (null rest)))
-         (parse-cli-loop (cdr rest) (cli-with-core o (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o)
-                                      (cliopts-model o) (cliopts-thinking o) (cliopts-lanes-key o)
-                                      (car rest) (cliopts-call-proto o)
-                                      (cliopts-source-name o) (cliopts-ladder-spec o))))
-        ((and (equal a "--call-protocol") (not (null rest)))
-         (parse-cli-loop (cdr rest) (cli-with-core o (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o)
-                                      (cliopts-model o) (cliopts-thinking o) (cliopts-lanes-key o)
-                                      (cliopts-activity-key o) (car rest)
-                                      (cliopts-source-name o) (cliopts-ladder-spec o))))
-        ((and (equal a "--source") (not (null rest)))
-         (parse-cli-loop (cdr rest) (cli-with-core o (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o)
-                                      (cliopts-model o) (cliopts-thinking o) (cliopts-lanes-key o)
-                                      (cliopts-activity-key o) (cliopts-call-proto o)
-                                      (car rest) (cliopts-ladder-spec o))))
-        ((and (equal a "--failover-ladder") (not (null rest)))
-         (parse-cli-loop (cdr rest) (cli-with-core o (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o)
-                                      (cliopts-model o) (cliopts-thinking o) (cliopts-lanes-key o)
-                                      (cliopts-activity-key o) (cliopts-call-proto o)
-                                      (cliopts-source-name o) (car rest))))
-        ((and (or (equal a "--extension") (equal a "--tools") (equal a "--session-dir"))
-              (not (null rest)))
-         (parse-cli-loop (cdr rest) o))
-        (t
-         (let ((er (parse-cli-ext-flag a rest o)))
-           (if (not (null er))
-             (parse-cli-loop (car er) (cdr er))
-             (let ((nr (parse-cli-net-flag a rest o)))
-               (if (not (null nr))
-                 (parse-cli-loop (car nr) (cdr nr))
-                 (parse-cli-loop rest o))))))))))
-
-;; ================================================================
-;; Interactive Formatting & RPC Turn Execution
-;; ================================================================
-
-;; Extended v0.5/v0.6 runtime context grouped cleanly inside RpcCtx.
+;; Extended v0.5..v0.7 runtime context grouped cleanly inside RpcCtx.
 (struct ExtCtx
   (wcfg wire/WireConfig)
   (session-file str)
@@ -487,7 +109,11 @@
   (approval-pid (? (pid tui/ApprovalReq)))
   (tui-color bool)
   (tui-ev-pid (? (pid tui/TuiStreamEv)))
-  (next-entry-id i64))
+  (next-entry-id i64)
+  (hook-set hooks/HookSet)
+  (sandbox-pol sb/SandboxPolicy)
+  (acp-ev-pid (? (pid acp/AcpStreamEv)))
+  (acp-perm-pid (? acp/AcpPermBrokerPid)))
 
 ;; Rebuild ExtCtx updating cost-ledger, turn-seq, next-entry-id, and optional dialect clear.
 (def- extctx-with-turn-ex ((e ExtCtx) (cl llm/CostLedger) (seq i64) (nid i64)
@@ -502,7 +128,8 @@
     (make-extctx (extctx-wcfg e) (extctx-session-file e) (extctx-system-prompt e)
       (extctx-docs-count e) (extctx-skills e) lo2 cl
       (extctx-embed-url e) (extctx-embed-model e) (extctx-embed-key-env e)
-      (extctx-bus e) seq (extctx-approval-pid e) (extctx-tui-color e) (extctx-tui-ev-pid e) nid)))
+      (extctx-bus e) seq (extctx-approval-pid e) (extctx-tui-color e) (extctx-tui-ev-pid e) nid
+      (extctx-hook-set e) (extctx-sandbox-pol e) (extctx-acp-ev-pid e) (extctx-acp-perm-pid e))))
 
 ;; Rebuild ExtCtx updating cost-ledger, turn-seq, and monotonic next-entry-id.
 (def- extctx-with-turn ((e ExtCtx) (cl llm/CostLedger) (seq i64) (nid i64)) -> ExtCtx
@@ -515,7 +142,8 @@
       (extctx-docs-count e) (extctx-skills e) (extctx-llm-opts e) (extctx-cost-ledger e)
       (extctx-embed-url e) (extctx-embed-model e) (extctx-embed-key-env e)
       (extctx-bus e) (extctx-turn-seq e) (extctx-approval-pid e) (extctx-tui-color e)
-      (extctx-tui-ev-pid e) nid)))
+      (extctx-tui-ev-pid e) nid
+      (extctx-hook-set e) (extctx-sandbox-pol e) (extctx-acp-ev-pid e) (extctx-acp-perm-pid e))))
 
 ;; Rebuild ExtCtx updating the per-turn TUI stream event actor handle.
 (def- extctx-with-tui-ev ((e ExtCtx) (evp (? (pid tui/TuiStreamEv)))) -> ExtCtx
@@ -523,7 +151,18 @@
     (extctx-docs-count e) (extctx-skills e) (extctx-llm-opts e) (extctx-cost-ledger e)
     (extctx-embed-url e) (extctx-embed-model e) (extctx-embed-key-env e)
     (extctx-bus e) (extctx-turn-seq e) (extctx-approval-pid e) (extctx-tui-color e) evp
-    (extctx-next-entry-id e)))
+    (extctx-next-entry-id e)
+    (extctx-hook-set e) (extctx-sandbox-pol e) (extctx-acp-ev-pid e) (extctx-acp-perm-pid e)))
+
+;; Rebuild ExtCtx updating the per-turn ACP stream event and permission broker handles.
+(def- extctx-with-acp ((e ExtCtx) (aev (? (pid acp/AcpStreamEv)))
+                       (apb (? acp/AcpPermBrokerPid))) -> ExtCtx
+  (make-extctx (extctx-wcfg e) (extctx-session-file e) (extctx-system-prompt e)
+    (extctx-docs-count e) (extctx-skills e) (extctx-llm-opts e) (extctx-cost-ledger e)
+    (extctx-embed-url e) (extctx-embed-model e) (extctx-embed-key-env e)
+    (extctx-bus e) (extctx-turn-seq e) (extctx-approval-pid e) (extctx-tui-color e)
+    (extctx-tui-ev-pid e) (extctx-next-entry-id e)
+    (extctx-hook-set e) (extctx-sandbox-pol e) aev apb))
 
 ;; Rebuild ExtCtx updating reasoning-effort inside LlmExtOpts when thinking level changes.
 (def- extctx-with-thinking ((e ExtCtx) (lvl str)) -> ExtCtx
@@ -534,7 +173,8 @@
         (llm/llmextopts-cost-in-per-mtok-micro lo) (llm/llmextopts-cost-out-per-mtok-micro lo))
       (extctx-cost-ledger e) (extctx-embed-url e) (extctx-embed-model e) (extctx-embed-key-env e)
       (extctx-bus e) (extctx-turn-seq e) (extctx-approval-pid e) (extctx-tui-color e)
-      (extctx-tui-ev-pid e) (extctx-next-entry-id e))))
+      (extctx-tui-ev-pid e) (extctx-next-entry-id e)
+      (extctx-hook-set e) (extctx-sandbox-pol e) (extctx-acp-ev-pid e) (extctx-acp-perm-pid e))))
 
 ;; Runtime session state held by the RPC coordinator, including LLM config, tools, McpHub, and inspector.
 (struct RpcCtx
@@ -593,6 +233,16 @@
     (rpcctx-live-llm ctx) (rpcctx-primary-provider ctx) (rpcctx-primary-api-base ctx)
     (rpcctx-primary-api-key-env ctx) (rpcctx-max-turns ctx) (rpcctx-tool-pol ctx)
     (rpcctx-chat-history ctx) (rpcctx-mcp-hub ctx) (rpcctx-inspector ctx) e))
+
+;; Rebuild RpcCtx updating ToolPolicy write/bash modes cleanly (for ACP session/set_mode).
+(def- ctx-with-pol ((ctx RpcCtx) (pol tools/ToolPolicy)) -> RpcCtx
+  (make-rpcctx (rpcctx-session-id ctx) (rpcctx-db-dir ctx) (rpcctx-cleanup-db ctx)
+    (rpcctx-clock-off ctx) (rpcctx-store ctx) (rpcctx-emitter ctx) (rpcctx-fleet ctx)
+    (rpcctx-provider ctx) (rpcctx-model ctx) (rpcctx-thinking ctx) (rpcctx-msg-count ctx)
+    (rpcctx-leaf-id ctx) (rpcctx-entries-rev ctx) (rpcctx-steering-q ctx) (rpcctx-followup-q ctx)
+    (rpcctx-live-llm ctx) (rpcctx-primary-provider ctx) (rpcctx-primary-api-base ctx)
+    (rpcctx-primary-api-key-env ctx) (rpcctx-max-turns ctx) pol
+    (rpcctx-chat-history ctx) (rpcctx-mcp-hub ctx) (rpcctx-inspector ctx) (rpcctx-ext ctx)))
 
 ;; Convert discovered SkillMeta list into ("skill:<name>" . description) pairs for get_commands RPC.
 (def- skills->cmd-pairs ((sks (list ctxmod/SkillMeta)) (acc (list (pair str str))))
@@ -1070,6 +720,7 @@
        "- /branches | /fork <name> [parent] | /switch <name> | /diff <a> <b> | /merge | /rewind <name> <lsn>\n"
        "  (branches isolate blackboard notes and code index; tasks, locks, mailbox, and active chat stay shared)\n"
        "- /spawn-branch <name> <task> -- run isolated CoW branch subagent with 3-way merge\n"
+       "- /hooks | /sandbox -- inspect active fail-closed hooks and OS kernel bash sandbox\n"
        "- /fleet | /spawn | /stop | /reset | /crash | /msg | /lock | /checkpoint | /mcp\n"
        "- /quit | /exit -- exit interactive TUI (use --ui web to abort a running turn)"))
 
@@ -1100,17 +751,24 @@
               (strat (list-at-or toks 2 "one-for-one"))
               (sub-argv (list-drop toks 3))
               (is-sub (not (null sub-argv)))
-              (ws (tools/toolpolicy-workspace (rpcctx-tool-pol ctx)))
-              (excl (tools/toolpolicy-exclude-env (rpcctx-tool-pol ctx)))
-              (clean-argv (if is-sub (tools/build-clean-env-argv-ex ws nil excl sub-argv) nil))
-              (kind (if is-sub (fl/KindSubproc clean-argv) (fl/KindActor)))
-              (policy (if is-sub "transient" "permanent"))
-              (sp (fl/make-workerspec wname "worker" strat policy
-                    (rpcctx-provider ctx) (rpcctx-model ctx) 3 60000 t kind)))
-         (match (fl/fleet-start-worker (rpcctx-fleet ctx) sp)
-           ((fl/SupOk ok-msg) (cat "Supervisor: " ok-msg " (strategy=" strat ", policy=" policy ")"))
-           ((fl/SupErr e) (cat "Supervisor error: " e))
-           (_ "Supervisor: spawned"))))
+              (pol (rpcctx-tool-pol ctx))
+              (sb-pol (extctx-sandbox-pol (rpcctx-ext ctx))))
+         (if (and is-sub (not (equal (tools/toolpolicy-bash-mode pol) "allow")))
+           "Supervisor error: /spawn with subprocess command denied by bash policy (blocked in plan/ask mode)"
+           (let ((built (if is-sub
+                          (build-sandboxed-subproc-argv pol sb-pol (shell-quote-argv sub-argv t (strbuf-new 64)))
+                          (res/Ok nil))))
+             (match built
+               ((res/Err e) (cat "Supervisor error: " e))
+               ((res/Ok clean-argv)
+                (let* ((kind (if is-sub (fl/KindSubproc clean-argv) (fl/KindActor)))
+                       (policy (if is-sub "transient" "permanent"))
+                       (sp (fl/make-workerspec wname "worker" strat policy
+                             (rpcctx-provider ctx) (rpcctx-model ctx) 3 60000 t kind)))
+                  (match (fl/fleet-start-worker (rpcctx-fleet ctx) sp)
+                    ((fl/SupOk ok-msg) (cat "Supervisor: " ok-msg " (strategy=" strat ", policy=" policy ")"))
+                    ((fl/SupErr e) (cat "Supervisor error: " e))
+                    (_ "Supervisor: spawned")))))))))
       ((equal cmd "/stop")
        (match (fl/fleet-stop-worker (rpcctx-fleet ctx) (list-at-or toks 1 ""))
          ((fl/SupOk ok-msg) (cat "Supervisor: " ok-msg))
@@ -1183,6 +841,10 @@
            (_ "no hits"))))
       ((equal cmd "/mcp")
        (fmt-mcp-hub (rpcctx-mcp-hub ctx)))
+      ((equal cmd "/hooks")
+       (hooks/format-hooks-summary (extctx-hook-set (rpcctx-ext ctx))))
+      ((equal cmd "/sandbox")
+       (sb/sandbox-summary-line (extctx-sandbox-pol (rpcctx-ext ctx))))
       (t (dispatch-default-prompt ctx msg ts)))))
 
 ;; Execute one prompt (slash command or supervised task dispatch) without a live TurnCtl abort hook.
@@ -1213,10 +875,56 @@
     (fmt-mcp-spec-names (cdr ts)
       (strbuf-push-str! out (cat "- " (tools/toolspec-name (car ts)) "\n")))))
 
-;; Build a policy-checked, workspace-confined, allowlist-env argv for subprocess spawn_subagent.
-(def- build-subproc-cmd-argv ((ws str) (excl (list str)) (cmd str)) -> (list str) !exec
-  (tools/build-clean-env-argv-ex ws nil excl
-    (list "/bin/sh" "-c" "cd -- \"$1\" || exit 126; exec /bin/sh -c \"$2\"" "_" ws cmd)))
+;; POSIX single-quote one string for safe shell command construction.
+(def- shell-quote-one ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (cat "'" (strbuf-to-str sb) "'")
+    (let ((c (byte s i)))
+      (if (fx= c 39)
+        (shell-quote-one s (fx+ i 1) n (strbuf-push-str! sb "'\\''"))
+        (shell-quote-one s (fx+ i 1) n (strbuf-push-byte! sb c))))))
+
+;; Join an argv list into a safely POSIX-quoted shell command string.
+(def- shell-quote-argv ((xs (list str)) (first bool) (sb !strbuf)) -> str
+  (if (null xs)
+    (strbuf-to-str sb)
+    (let ((q (shell-quote-one (car xs) 0 (len (car xs)) (strbuf-new (len (car xs))))))
+      (shell-quote-argv (cdr xs) nil
+        (if first (strbuf-push-str! sb q) (strbuf-push-str! (strbuf-push-byte! sb 32) q))))))
+
+;; Build a policy-checked, FD-anchored, OS-sandboxed, setsid-detached clean-env argv for subprocess workers.
+;; Fails closed whenever sandbox mode != "off" and no qualifying OS backend can enforce policy.
+(def- build-sandboxed-subproc-argv ((pol tools/ToolPolicy) (sb-pol sb/SandboxPolicy) (cmd str))
+    -> (res/Result (list str) str) (!io !fs !fs-ro !exec !try)
+  (let* ((ws (tools/toolpolicy-workspace pol))
+         (excl (tools/toolpolicy-exclude-env pol))
+         (rfd (tools/toolpolicy-root-fd pol))
+         (rst (if (fx>= rfd 0) (fd-fstat rfd) -1))
+         (rdev (if (vecp rst) (at rst 0) -1))
+         (rino (if (vecp rst) (at rst 1) -1))
+         (setsid-bin (cond ((sh/exists-p "/usr/bin/setsid") "/usr/bin/setsid")
+                           ((sh/exists-p "/bin/setsid") "/bin/setsid")
+                           (t ""))))
+    (if (equal (sb/sandboxpolicy-mode sb-pol) "off")
+      (let ((base (list "/bin/sh" "-c" "cd -- \"$1\" || exit 126; exec /bin/sh -c \"$2\"" "_" ws cmd)))
+        (res/Ok (if (fx> (len setsid-bin) 0) (cons setsid-bin base) base)))
+      (let ((plan-r (if (and (fx>= rdev 0) (fx>= rino 0))
+                      (sb/prepare-sandbox-plan-pinned sb-pol ws rdev rino cmd)
+                      (sb/prepare-sandbox-plan sb-pol ws cmd))))
+        (match plan-r
+          ((res/Err e) (res/Err e))
+          ((res/Ok plan)
+           (let* ((td (sb/sandboxplan-temp-dir plan))
+                  (inner (sb/sandboxplan-argv plan))
+                  (wrap-sh (cat "TD=\"$1\"; shift; "
+                                "if [ -n \"$TD\" ]; then "
+                                "  if [ -e \"$TD\" ] || [ -L \"$TD\" ]; then "
+                                "    [ ! -L \"$TD\" ] && [ -d \"$TD\" ] && [ -O \"$TD\" ] || exit 126; "
+                                "  else mkdir -m 0700 \"$TD\" || exit 126; fi; "
+                                "  trap 'rm -rf -- \"$TD\"' EXIT INT TERM; "
+                                "fi; \"$@\""))
+                  (base (append (list "/bin/sh" "-c" wrap-sh "_" td) inner)))
+             (res/Ok (if (fx> (len setsid-bin) 0) (cons setsid-bin base) base)))))))))
 
 ;; Build an accurate raw-content preview diff string for write/edit tool approval prompts in TUI mode.
 (def- build-approval-diff ((pol tools/ToolPolicy) (nm str) (args str)) -> str (!io !fs !fs-ro !exec !actors !try)
@@ -1237,8 +945,41 @@
        (tools/format-inline-diff p ot nt 24)))
     (t "")))
 
-;; Inner fail-closed tool execution dispatch (wrapped in xa-try by execute-agent-tool).
-(def- execute-agent-tool-inner ((ctx RpcCtx) (ctl TurnCtlPid) (tc tools/ToolCall))
+;; Request interactive approval via TUI ApprovalActor or ACP session/request_permission (fail-closed otherwise).
+;; ACP allow_always grants are scoped per sessionId (never leak across session/new or session/load).
+;; Hook PreAsk passes allow-cached=nil and always stops its temporary TUI ApprovalActor cleanly.
+(def- confirm-interactive-tool ((ctx RpcCtx) (cid str) (tname str) (summ str) (args str) (allow-cached bool))
+    -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((ex (rpcctx-ext ctx))
+         (pol (rpcctx-tool-pol ctx))
+         (app (extctx-approval-pid ex))
+         (apb (extctx-acp-perm-pid ex))
+         (acp-key (cat (rpcctx-session-id ctx) "::" tname))
+         (dp (build-approval-diff pol tname args)))
+    (cond
+      ((and allow-cached (not (null apb)) (not (null app)) (tui/approval-check app acp-key)) t)
+      ((not (null apb))
+       (let ((dec (acp/acp-request-permission apb (rpcctx-session-id ctx) tname summ dp)))
+         (cond
+           ((equal dec "always")
+            (if (and allow-cached (not (null app))) (tui/approval-grant-always app acp-key) nil)
+            t)
+           ((equal dec "allow") t)
+           (t nil))))
+      ((not (null app))
+       (if allow-cached
+         (tui/approval-prompt-synced app (extctx-tui-ev-pid ex) (extctx-tui-color ex) tname summ dp)
+         (let* ((fresh (tui/approval-start))
+                (res0 (xa-try (lambda () -> bool
+                                (tui/approval-prompt-synced fresh (extctx-tui-ev-pid ex)
+                                  (extctx-tui-color ex) tname summ dp))))
+                (_st (tui/approval-stop fresh)))
+           (and (eq (at res0 0) 'ok) (at res0 1)))))
+      (t nil))))
+
+;; Dispatch the concrete underlying tool body (subagents, recall, MCP, or OS-sandboxed core tools).
+;; When pre-approved is true (PreToolUse hook ask already confirmed final args), avoids double-prompting.
+(def- dispatch-tool-body ((ctx RpcCtx) (ctl TurnCtlPid) (tc tools/ToolCall) (pre-approved bool))
     -> tools/ToolResult (!io !fs !fs-ro !exec !actors !try)
   (let* ((cid (tools/toolcall-id tc))
          (nm (tools/toolcall-name tc))
@@ -1267,17 +1008,20 @@
                (tools/make-toolresult cid nil
                  "policy denied spawn_subagent with command (pass --allow-bash to enable)" nil))
               (t
-               (let* ((kind (if (fx> (len cmd) 0)
-                              (fl/KindSubproc (build-subproc-cmd-argv (tools/toolpolicy-workspace pol)
-                                                (tools/toolpolicy-exclude-env pol) cmd))
-                              (fl/KindActor)))
-                      (rpol (if (fx> (len cmd) 0) "transient" "permanent"))
-                      (sp (fl/make-workerspec wn "subagent" st rpol (rpcctx-provider ctx)
-                            (rpcctx-model ctx) 3 60000 t kind)))
-                 (match (fl/fleet-start-worker (rpcctx-fleet ctx) sp)
-                   ((fl/SupOk m) (tools/make-toolresult cid t m nil))
-                   ((fl/SupErr e) (tools/make-toolresult cid nil e nil))
-                   (_ (tools/make-toolresult cid t "spawned" nil))))))))))
+               (let ((built (if (fx> (len cmd) 0)
+                              (build-sandboxed-subproc-argv pol (extctx-sandbox-pol ex) cmd)
+                              (res/Ok nil))))
+                 (match built
+                   ((res/Err e) (tools/make-toolresult cid nil (cat "spawn_subagent sandbox error: " e) nil))
+                   ((res/Ok sargv)
+                    (let* ((kind (if (fx> (len cmd) 0) (fl/KindSubproc sargv) (fl/KindActor)))
+                           (rpol (if (fx> (len cmd) 0) "transient" "permanent"))
+                           (sp (fl/make-workerspec wn "subagent" st rpol (rpcctx-provider ctx)
+                                 (rpcctx-model ctx) 3 60000 t kind)))
+                      (match (fl/fleet-start-worker (rpcctx-fleet ctx) sp)
+                        ((fl/SupOk m) (tools/make-toolresult cid t m nil))
+                        ((fl/SupErr e) (tools/make-toolresult cid nil e nil))
+                        (_ (tools/make-toolresult cid t "spawned" nil)))))))))))))
       ((equal nm "send_message")
        (match (tools/require-json-str-arg args "to")
          ((res/Err e) (tools/make-toolresult cid nil e nil))
@@ -1315,27 +1059,64 @@
        (mcp/mcp-hub-call-abort (rpcctx-mcp-hub ctx) cid nm args
          (lambda () -> bool (ctl-is-aborted ctl))))
       (t
-       (let ((app (extctx-approval-pid ex))
-             (evp (extctx-tui-ev-pid ex))
-             (col (extctx-tui-color ex)))
-         (tools/execute-core-tool-ex pol tc
-           (lambda ((tname str) (summ str))
-             (if (null app)
-               nil
-               (let ((dp (build-approval-diff pol tname args)))
-                 (tui/approval-prompt-synced app evp col tname summ dp))))
-           (lambda ((pg i64)) (ctl-set-pgid ctl pg))
-           (lambda () (ctl-is-aborted ctl))))))))
+       (tools/execute-core-tool-sandboxed pol (extctx-sandbox-pol ex) tc
+         (lambda ((tname str) (summ str))
+           (if pre-approved
+             (not (ctl-is-aborted ctl))
+             (and (not (ctl-is-aborted ctl))
+                  (confirm-interactive-tool ctx cid tname summ args t)
+                  (not (ctl-is-aborted ctl)))))
+         (lambda ((pg i64)) (ctl-set-pgid ctl pg))
+         (lambda () (ctl-is-aborted ctl)))))))
 
-;; Execute one LLM-requested tool safely under xa-try (prevents any tool error from crashing RPC).
+;; Inner fail-closed tool execution pipeline: PreToolUse hooks (abort-aware) -> tool body -> PostToolUse hooks.
+(def- execute-agent-tool-inner ((ctx RpcCtx) (ctl TurnCtlPid) (tc tools/ToolCall))
+    -> tools/ToolResult (!io !fs !fs-ro !exec !actors !try)
+  (let* ((cid (tools/toolcall-id tc))
+         (nm (tools/toolcall-name tc))
+         (args (tools/toolcall-args-json tc))
+         (pol (rpcctx-tool-pol ctx))
+         (ex (rpcctx-ext ctx))
+         (hs (extctx-hook-set ex))
+         (ws (tools/toolpolicy-workspace pol))
+         (pre (hooks/run-pre-hooks-ex hs ws nm args (lambda () -> bool (ctl-is-aborted ctl)))))
+    (match pre
+      ((hooks/PreDeny reason _ns)
+       (tools/make-toolresult cid nil (cat "PreToolUse hook denied '" nm "': " reason) nil))
+      ((hooks/PreAsk eff-args reason _ns)
+       (let ((ok-ask (and (not (ctl-is-aborted ctl))
+                          (confirm-interactive-tool ctx cid nm (cat reason " | " eff-args) eff-args nil)
+                          (not (ctl-is-aborted ctl)))))
+         (if (not ok-ask)
+           (tools/make-toolresult cid nil (cat "PreToolUse hook ask not approved for '" nm "': " reason) nil)
+           (let* ((tr0 (dispatch-tool-body ctx ctl (tools/make-toolcall cid nm eff-args) t))
+                  (po (hooks/run-post-hooks-ex hs ws nm eff-args
+                        (tools/toolresult-ok tr0) (tools/toolresult-output tr0)
+                        (lambda () -> bool (ctl-is-aborted ctl))))
+                  (ok-f (and (tools/toolresult-ok tr0) (not (hooks/posthookoutcome-force-error po)))))
+             (tools/make-toolresult cid ok-f
+               (hooks/posthookoutcome-output po) (tools/toolresult-truncated tr0))))))
+      ((hooks/PreAllow eff-args _ns)
+       (let* ((tr0 (dispatch-tool-body ctx ctl (tools/make-toolcall cid nm eff-args) nil))
+              (po (hooks/run-post-hooks-ex hs ws nm eff-args
+                    (tools/toolresult-ok tr0) (tools/toolresult-output tr0)
+                    (lambda () -> bool (ctl-is-aborted ctl))))
+              (ok-f (and (tools/toolresult-ok tr0) (not (hooks/posthookoutcome-force-error po)))))
+         (tools/make-toolresult cid ok-f
+           (hooks/posthookoutcome-output po) (tools/toolresult-truncated tr0)))))))
+
+;; Execute one LLM-requested tool safely under xa-try (emitting RPC, TUI, and ACP tool notifications).
 (def- execute-agent-tool ((ctx RpcCtx) (ctl TurnCtlPid) (tc tools/ToolCall))
     -> tools/ToolResult (!io !fs !fs-ro !exec !actors !try)
   (let* ((em (rpcctx-emitter ctx))
-         (evp (extctx-tui-ev-pid (rpcctx-ext ctx)))
+         (ex (rpcctx-ext ctx))
+         (evp (extctx-tui-ev-pid ex))
+         (aev (extctx-acp-ev-pid ex))
          (cid (tools/toolcall-id tc))
          (nm (tools/toolcall-name tc))
          (args (tools/toolcall-args-json tc)))
     (if (not (null evp)) (send evp (tui/EvToolStart nm args)) t)
+    (if (not (null aev)) (acp/acp-emit-tool aev cid nm "in_progress" args) t)
     (fl/emitter-emit em (wire/encode-tool-exec-start cid nm args))
     (fl/emitter-flush em)
     (let* ((wrapped (xa-try (lambda () -> tools/ToolResult (execute-agent-tool-inner ctx ctl tc))))
@@ -1344,6 +1125,10 @@
                  (tools/make-toolresult cid nil (cat "tool runtime error: " (str (at wrapped 1))) nil))))
       (if (not (null evp))
         (send evp (tui/EvToolEnd nm (tools/toolresult-ok tr) (tools/toolresult-output tr)))
+        t)
+      (if (not (null aev))
+        (acp/acp-emit-tool aev cid nm (if (tools/toolresult-ok tr) "completed" "failed")
+          (tools/toolresult-output tr))
         t)
       (fl/emitter-emit em (wire/encode-tool-exec-end cid nm (tools/toolresult-ok tr) (tools/toolresult-output tr)))
       (fl/emitter-flush em)
@@ -1360,7 +1145,8 @@
 ;; credentials AND a valid base/endpoint URL (no query/fragment on api-base) before admitting.
 (def- resolve-live-cfg ((ctx RpcCtx) (prov str) (mod str)) -> (? llm/LlmConfig) !exec
   (let* ((ex (rpcctx-ext ctx))
-         (same-p (equal (string-downcase prov) (string-downcase (rpcctx-primary-provider ctx))))
+         (same-p (equal (sio/canonical-provider-name prov)
+                        (sio/canonical-provider-name (rpcctx-primary-provider ctx))))
          (key-env (if same-p (rpcctx-primary-api-key-env ctx) ""))
          (key (llm/resolve-provider-api-key prov key-env))
          (base (if same-p (rpcctx-primary-api-base ctx) ""))
@@ -1810,6 +1596,7 @@
   (let* ((em (rpcctx-emitter ctx))
          (ex (rpcctx-ext ctx))
          (evp (extctx-tui-ev-pid ex))
+         (aev (extctx-acp-ev-pid ex))
          (ts-start (fl/wall-now-ms (rpcctx-clock-off ctx)))
          (prov0 (rpcctx-provider ctx))
          (mod0 (rpcctx-model ctx)))
@@ -1829,6 +1616,7 @@
                             (cat "LLM error: no API key configured for provider " prov0)))
                  (ts-end (fl/wall-now-ms (rpcctx-clock-off ctx))))
             (if (not (null evp)) (send evp (tui/EvText err-txt)) t)
+            (if (not (null aev)) (acp/acp-emit-delta aev err-txt) t)
             (fl/emitter-emit em (wire/encode-assistant-start prov0 mod0 ts-start))
             (fl/emitter-emit em (wire/encode-text-start))
             (fl/emitter-emit em (wire/encode-text-delta err-txt))
@@ -1850,9 +1638,11 @@
                           (match d
                             ((llm/DeltaText tx)
                              (if (not (null evp)) (send evp (tui/EvText tx)) t)
+                             (if (not (null aev)) (acp/acp-emit-delta aev tx) t)
                              (blk-delta bp 'text tx))
                             ((llm/DeltaThinking tk)
                              (if (not (null evp)) (send evp (tui/EvThinking tk)) t)
+                             (if (not (null aev)) (acp/acp-emit-note aev tk) t)
                              (blk-delta bp 'thinking tk))
                             ((llm/DeltaToolCall tc)
                              (blk-tool-call bp (tools/toolcall-id tc) (tools/toolcall-name tc)
@@ -1899,6 +1689,7 @@
             (if (and (not ok-p) (not aborted-p))
               (let ((en (if (fx> (len raw-text) 0) (cat "\n[" err-note "]") err-note)))
                 (if (not (null evp)) (send evp (tui/EvText en)) t)
+                (if (not (null aev)) (acp/acp-emit-delta aev en) t)
                 (blk-delta bp 'text en))
               t)
             ;; Clear any unexecuted staged toolCall blocks on error/abort/incomplete Responses streams!
@@ -1929,6 +1720,7 @@
              (u-ent (wire/encode-journal-entry uid (rpcctx-leaf-id ctx) "user" user-text ts-start))
              (a-ent (wire/encode-journal-entry aid uid "assistant" reply-text ts-end)))
         (if (not (null evp)) (send evp (tui/EvText reply-text)) t)
+        (if (not (null aev)) (acp/acp-emit-delta aev reply-text) t)
         (publish-turn-telemetry ex tseq ts-end lat-ms prov0 mod0
           (llm/make-turncoststats 0 0 0 0 0) 0 nil)
         (fl/emitter-emit em (wire/encode-assistant-start prov0 mod0 ts-end))
@@ -2562,51 +2354,6 @@
 (def- core-runtime-env-p ((k str)) -> bool
   (or (equal k "PATH") (equal k "HOME") (equal k "LC_ALL") (equal k "TERM")))
 
-;; Return strict rank of a tool policy mode (deny=0, ask=1, allow=2).
-(def- policy-mode-rank ((m str)) -> i64
-  (cond ((equal m "allow") 2) ((equal m "ask") 1) (t 0)))
-
-;; Only allow an untrusted workspace .alien-harness.sexp to TIGHTEN (never relax!) tool policies.
-(def- tighten-policy-mode ((operator-mode str) (proj-mode str)) -> str
-  (if (and (valid-policy-mode-p proj-mode)
-           (fx< (policy-mode-rank proj-mode) (policy-mode-rank operator-mode)))
-    proj-mode
-    operator-mode))
-
-;; Safely merge untrusted .alien-harness.sexp defaults into CliOpts:
-;; NEVER escalates bash/write policies and NEVER redirects provider, api-dialect, or embed-url!
-(def- apply-project-config ((opts CliOpts) (pc ctxmod/ProjectConfig)) -> CliOpts
-  (let* ((e (cliopts-ext opts))
-         (ex (extopts-explicit e))
-         (mod (if (and (not (has ex "model")) (fx> (len (ctxmod/projectconfig-model pc)) 0))
-                (ctxmod/projectconfig-model pc) (cliopts-model opts)))
-         (wm (if (has ex "write-policy")
-               (cliopts-write-mode opts)
-               (tighten-policy-mode (cliopts-write-mode opts) (ctxmod/projectconfig-write-policy pc))))
-         (bm (if (has ex "bash-policy")
-               (cliopts-bash-mode opts)
-               (tighten-policy-mode (cliopts-bash-mode opts) (ctxmod/projectconfig-bash-policy pc))))
-         (pmt (ctxmod/projectconfig-max-turns pc))
-         (mt (if (and (not (has ex "max-turns")) (fx> pmt 0) (fx< pmt (cliopts-max-turns opts)))
-               pmt (cliopts-max-turns opts)))
-         (pc-on (if (has ex "prompt-cache")
-                  (extopts-prompt-cache e)
-                  (ctxmod/projectconfig-prompt-cache pc)))
-         (em (if (and (not (has ex "embed-model")) (fx> (len (ctxmod/projectconfig-embed-model pc)) 0))
-               (ctxmod/projectconfig-embed-model pc) (extopts-embed-model e)))
-         (e2 (ext-with e (extopts-ui-mode e) (extopts-api-dialect e) pc-on
-               (extopts-embed-url e) em (extopts-embed-key-env e)
-               (extopts-skills-dirs e) (extopts-web-allow-write e) (extopts-session-file e) ex)))
-    (cli-with-ext
-      (cli-with-net
-        (cli-with-core opts (cliopts-mode opts) (cliopts-db-dir opts) (cliopts-provider opts) mod
-          (cliopts-thinking opts) (cliopts-lanes-key opts) (cliopts-activity-key opts)
-          (cliopts-call-proto opts) (cliopts-source-name opts) (cliopts-ladder-spec opts))
-        (cliopts-api-base opts) (cliopts-api-key-env opts) (cliopts-live-llm opts)
-        (cliopts-workspace opts) (cliopts-web-port opts) (cliopts-web-token opts)
-        (cliopts-cli-err opts) wm bm mt (cliopts-mcp-stdio-specs opts) (cliopts-mcp-http-specs opts))
-      e2)))
-
 ;; Messages for TuiStateActor holding live RpcCtx across interactive TUI turns cleanly.
 (data TuiStReq
   (TstGet (ref i64) (reply (pid (tuple sym i64 RpcCtx))))
@@ -2730,167 +2477,522 @@
           (_ (cons 503 "{\"ok\":false,\"error\":\"store rewind timed out or unavailable\"}")))
         (cons 500 (cat "{\"ok\":false,\"error\":" (js/json-quote-str (str (at tr 1))) "}"))))))
 
-;; Boot AlienDB Store, pin workspace FD FIRST, load confined project context/skills, and run RPC or TUI.
-(def- run-rpc-mode ((raw-opts CliOpts)) -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let* ((ws0 (if (fx> (len (cliopts-workspace raw-opts)) 0)
-                (cliopts-workspace raw-opts)
-                (let ((c (sh/cwd))) (if (null c) "." c))))
-         (raw-ext (cliopts-ext raw-opts))
-         (raw-ladder (sch/parse-provider-ladder (cliopts-ladder-spec raw-opts)))
-         (prim-vars0 (sio/ladder-key-vars raw-ladder
-                       (sio/provider-effective-key-vars (cliopts-provider raw-opts) nil)))
-         (prim-vars (if (fx> (len (cliopts-api-key-env raw-opts)) 0)
-                      (cons (cliopts-api-key-env raw-opts) prim-vars0)
-                      prim-vars0))
-         (emb-key-env (extopts-embed-key-env raw-ext))
-         (ex1 (cons "ALIEN_EMBED_API_KEY"
-                (if (fx> (len (cliopts-api-key-env raw-opts)) 0)
-                  (list (cliopts-api-key-env raw-opts))
-                  nil)))
-         (excl-env0 (if (fx> (len emb-key-env) 0) (cons emb-key-env ex1) ex1)))
+;; Extract text from a message "content" field (supports both string and [{type:"text",text:...}] array).
+(def- (extract-msg-text-vec a) ((v a) (i i64) (n i64) (first bool) (sb !strbuf)) -> str
+  (if (or (not (vecp v)) (fx>= i n))
+    (strbuf-to-str sb)
+    (let* ((it (at v i))
+           (tx (if (mapp it) (js/json-get-str it "text" "") "")))
+      (if (fx> (len tx) 0)
+        (extract-msg-text-vec v (fx+ i 1) n nil
+          (if first (strbuf-push-str! sb tx) (strbuf-push-str! (strbuf-push-byte! sb 10) tx)))
+        (extract-msg-text-vec v (fx+ i 1) n first sb)))))
+
+;; Extract (role . content) pairs in chronological order from reversed journal entries for ACP session/load.
+(def- extract-acp-history ((rev-ents (list (pair str str))) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (null rev-ents)
+    acc
+    (let* ((raw (cdr (car rev-ents)))
+           (pr (js/parse raw))
+           (acc2 (if (and (car pr) (mapp (cdr pr)))
+                   (let* ((v0 (cdr pr))
+                          (v (if (and (has v0 "message") (mapp (get v0 "message"))) (get v0 "message") v0))
+                          (role (js/json-get-str v "role" ""))
+                          (body (cond
+                                  ((not (has v "content")) "")
+                                  ((stringp (get v "content")) (js/json-get-str v "content" ""))
+                                  ((vecp (get v "content"))
+                                   (extract-msg-text-vec (get v "content") 0 (len (get v "content")) t (strbuf-new 64)))
+                                  (t ""))))
+                     (if (and (fx> (len role) 0) (fx> (len body) 0))
+                       (cons (cons role body) acc)
+                       acc))
+                   acc)))
+      (extract-acp-history (cdr rev-ents) acc2))))
+
+;; Full isolated per-session record stored by the in-process ACP multi-session registry.
+(struct AcpSessionRec
+  (sid str)
+  (mode-id str)
+  (provider str)
+  (model str)
+  (tool-pol tools/ToolPolicy)
+  (entries-rev (list (pair str str)))
+  (chat-hist (list llm/ChatMsg)))
+
+;; Messages for the in-process ACP multi-session registry actor.
+(data AcpRegMsg
+  (AcpRegSave (rec AcpSessionRec))
+  (AcpRegGet (sid str) (reply (pid (tuple sym (? AcpSessionRec)))))
+  (AcpRegCurMode (reply (pid (tuple sym str))))
+  (AcpRegSetCurMode (mode-id str))
+  (AcpRegStop))
+
+;; In-process ACP session registry actor loop (isolates mode, policy, provider, model, journal & LLM history).
+(def- acp-reg-loop ((cur-mode str) (tbl (map str AcpSessionRec))) -> bool !actors
+  (recv-match
+    ((AcpRegSave rec) (acp-reg-loop cur-mode (put tbl (acpsessionrec-sid rec) rec)))
+    ((AcpRegGet sid reply)
+     (send reply (vec 'acp-reg (if (has tbl sid) (get tbl sid) nil)))
+     (acp-reg-loop cur-mode tbl))
+    ((AcpRegCurMode reply)
+     (send reply (vec 'acp-mode cur-mode))
+     (acp-reg-loop cur-mode tbl))
+    ((AcpRegSetCurMode nm) (acp-reg-loop nm tbl))
+    ((AcpRegStop) t)))
+
+;; Read current active ACP modeId from registry actor.
+(def- acp-reg-cur-mode ((reg (pid AcpRegMsg)) (fallback str)) -> str !actors
+  (send reg (AcpRegCurMode (self)))
+  (recv-match ((vec 'acp-mode m) m) ((:after 500) fallback)))
+
+;; Snapshot RpcCtx + modeId into an AcpSessionRec.
+(def- ctx->acp-rec ((c RpcCtx) (mode-id str)) -> AcpSessionRec
+  (make-acpsessionrec (rpcctx-session-id c) mode-id (rpcctx-provider c) (rpcctx-model c)
+    (rpcctx-tool-pol c) (rpcctx-entries-rev c) (rpcctx-chat-history c)))
+
+;; Restore a saved AcpSessionRec cleanly onto RpcCtx (including policy, provider, model, entries & LLM history).
+(def- ctx-from-acp-rec ((c RpcCtx) (rec AcpSessionRec)) -> RpcCtx
+  (make-rpcctx (acpsessionrec-sid rec) (rpcctx-db-dir c) (rpcctx-cleanup-db c) (rpcctx-clock-off c)
+    (rpcctx-store c) (rpcctx-emitter c) (rpcctx-fleet c)
+    (acpsessionrec-provider rec) (acpsessionrec-model rec) (rpcctx-thinking c)
+    (len (acpsessionrec-entries-rev rec)) "" (acpsessionrec-entries-rev rec) nil nil
+    (rpcctx-live-llm c) (rpcctx-primary-provider c) (rpcctx-primary-api-base c)
+    (rpcctx-primary-api-key-env c) (rpcctx-max-turns c) (acpsessionrec-tool-pol rec)
+    (acpsessionrec-chat-hist rec) (rpcctx-mcp-hub c) (rpcctx-inspector c) (rpcctx-ext c)))
+
+;; Execute Agent Client Protocol (`--mode acp`) JSON-RPC 2.0 stdio session over the booted runtime.
+;; Startup write/bash policy acts as a strict ceiling; every session isolates its own mode, policy,
+;; provider/model, journal, LLM chat history, and per-session allow_always consent grants.
+(def- run-acp-session ((ctx0 RpcCtx) (ctl TurnCtlPid)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((pol0 (rpcctx-tool-pol ctx0))
+         (ceil-w (tools/toolpolicy-write-mode pol0))
+         (ceil-b (tools/toolpolicy-bash-mode pol0))
+         (init-prov (sio/canonical-provider-name (rpcctx-provider ctx0)))
+         (init-mod (rpcctx-model ctx0))
+         (ctx-init (ctx-with ctx0 init-prov init-mod (rpcctx-thinking ctx0) (rpcctx-msg-count ctx0)
+                     (rpcctx-leaf-id ctx0) (rpcctx-entries-rev ctx0)
+                     (rpcctx-steering-q ctx0) (rpcctx-followup-q ctx0)))
+         (init-mode (cond
+                      ((and (equal ceil-w "allow") (equal ceil-b "allow")) "auto")
+                      ((and (equal ceil-w "deny") (equal ceil-b "deny")) "plan")
+                      (t "ask")))
+         (sp (spawn (lambda () -> bool (tui-state-loop ctx-init)) nil))
+         (rec0 (ctx->acp-rec ctx-init init-mode))
+         (reg (spawn (lambda () -> bool (acp-reg-loop init-mode (put (map) (rpcctx-session-id ctx0) rec0))) nil))
+         (rc (acp/acp-run-stdio (rpcctx-session-id ctx0) (tools/toolpolicy-workspace pol0)
+               init-mode init-prov init-mod
+               (lambda () -> bool (ctl-start-turn ctl))
+               (lambda ((prompt str) (aev (pid acp/AcpStreamEv)) (apb acp/AcpPermBrokerPid)) -> (tuple str str)
+                 (let* ((c0 (tst-get sp))
+                        (c-acp (ctx-with-ext c0 (extctx-with-acp (rpcctx-ext c0) aev apb)))
+                        (c1 (run-turn-core c-acp ctl prompt))
+                        (fin (ctl-take-next-or-finish ctl))
+                        (ab (at fin 1))
+                        (c-clean (ctx-with-ext c1 (extctx-with-acp (rpcctx-ext c1) nil nil)))
+                        (cm (acp-reg-cur-mode reg init-mode)))
+                   (tst-set sp c-clean)
+                   (send reg (AcpRegSave (ctx->acp-rec c-clean cm)))
+                   (vec (if ab "cancelled" "end_turn") "")))
+               (lambda () -> bool (ctl-abort ctl))
+               (lambda () -> bool (ctl-crash-reset ctl))
+               (lambda ((m str)) -> (res/Result str str)
+                 (let* ((req-lvl (cond ((equal m "auto") "allow") ((equal m "plan") "deny") (t "ask")))
+                        (req-rk (co/policy-mode-rank req-lvl))
+                        (cw-rk (co/policy-mode-rank ceil-w))
+                        (cb-rk (co/policy-mode-rank ceil-b)))
+                   (if (and (equal m "auto") (or (fx< cw-rk req-rk) (fx< cb-rk req-rk)))
+                     (res/Err (cat "mode 'auto' exceeds startup policy ceiling (write=" ceil-w ", bash=" ceil-b ")"))
+                     (let* ((c0 (tst-get sp))
+                            (p0 (rpcctx-tool-pol c0))
+                            (ew (co/tighten-policy-mode ceil-w req-lvl))
+                            (eb (co/tighten-policy-mode ceil-b req-lvl))
+                            (p1 (tools/make-toolpolicy (tools/toolpolicy-workspace p0) ew eb
+                                  (tools/toolpolicy-max-output-bytes p0)
+                                  (tools/toolpolicy-bash-timeout-s p0)
+                                  (tools/toolpolicy-root-fd p0)
+                                  (tools/toolpolicy-exclude-env p0)))
+                            (c1 (ctx-with-pol c0 p1)))
+                       (tst-set sp c1)
+                       (send reg (AcpRegSetCurMode m))
+                       (send reg (AcpRegSave (ctx->acp-rec c1 m)))
+                       (res/Ok m)))))
+               (lambda ((np str) (nm str)) -> (res/Result (pair str str) str)
+                 (let* ((c0 (tst-get sp))
+                        (ext0 (rpcctx-ext c0))
+                        (pm-r (sio/resolve-provider-model-selection np nm (rpcctx-provider c0)
+                                init-prov (rpcctx-primary-api-base c0) nil)))
+                   (match pm-r
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok pm)
+                      (let* ((ep (car pm)) (em (cdr pm))
+                             (cred-r (sio/check-provider-cred-isolation ep init-prov
+                                       (rpcctx-primary-api-key-env c0) (extctx-embed-key-env ext0))))
+                        (match cred-r
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok _)
+                           (if (and (rpcctx-live-llm c0) (null (resolve-live-cfg c0 ep em)))
+                             (res/Err (cat "no API key configured for provider: " ep))
+                             (let ((rb (rebind-builder-model c0 ep em)))
+                               (if (not (car rb))
+                                 (res/Err (cdr rb))
+                                 (let* ((changed (or (not (equal ep (rpcctx-provider c0)))
+                                                     (not (equal em (rpcctx-model c0)))))
+                                        (hist1 (if changed
+                                                 (llm/strip-reasoning-items (rpcctx-chat-history c0))
+                                                 (rpcctx-chat-history c0)))
+                                        (c1 (ctx-with-llm
+                                              (ctx-with c0 ep em (rpcctx-thinking c0) (rpcctx-msg-count c0)
+                                                (rpcctx-leaf-id c0) (rpcctx-entries-rev c0)
+                                                (rpcctx-steering-q c0) (rpcctx-followup-q c0))
+                                              ep em hist1))
+                                        (cm (acp-reg-cur-mode reg init-mode)))
+                                   (tst-set sp c1)
+                                   (send reg (AcpRegSave (ctx->acp-rec c1 cm)))
+                                   (res/Ok (cons ep em)))))))))))))
+               (lambda ((nsid str)) -> (tuple str str str)
+                 (let* ((c0 (tst-get sp))
+                        (cm (acp-reg-cur-mode reg init-mode))
+                        (nrec (make-acpsessionrec nsid init-mode init-prov init-mod pol0 nil nil)))
+                   (send reg (AcpRegSave (ctx->acp-rec c0 cm)))
+                   (send reg (AcpRegSave nrec))
+                   (send reg (AcpRegSetCurMode init-mode))
+                   (tst-set sp (ctx-from-acp-rec c0 nrec))
+                   (vec init-mode init-prov init-mod)))
+               (lambda ((req-sid str)) -> (? (tuple str str str (list (pair str str))))
+                 (let* ((c0 (tst-get sp))
+                        (cm (acp-reg-cur-mode reg init-mode)))
+                   (send reg (AcpRegSave (ctx->acp-rec c0 cm)))
+                   (send reg (AcpRegGet req-sid (self)))
+                   (let ((found (recv-match ((vec 'acp-reg v) v) ((:after 1000) nil))))
+                     (if (null found)
+                       nil
+                       (progn
+                         (send reg (AcpRegSetCurMode (acpsessionrec-mode-id found)))
+                         (tst-set sp (ctx-from-acp-rec c0 found))
+                         (vec (acpsessionrec-mode-id found)
+                              (acpsessionrec-provider found)
+                              (acpsessionrec-model found)
+                              (extract-acp-history (acpsessionrec-entries-rev found) nil)))))))))
+         (_rs (send reg (AcpRegStop)))
+         (final-ctx (tst-stop sp)))
+    (shutdown-rpc final-ctx ctl)
+    rc))
+
+;; Resolve running daemon (port, token, used-discovery) from explicit CLI flags or discovery file.
+(def- resolve-daemon-conn ((opts co/CliOpts)) -> (res/Result (tuple i64 str bool) str) (!fs !fs-ro !exec !try)
+  (let* ((ex (co/cliopts-ext opts)) (v (co/extopts-v07 ex))
+         (ep-expl (has (co/extopts-explicit ex) "daemon-port"))
+         (ep (co/v07opts-daemon-port v)) (et (co/v07opts-daemon-token v))
+         (sf (let ((f (co/v07opts-daemon-file v))) (if (fx> (len f) 0) f (dm/default-daemon-file)))))
     (cond
-      ((fx> (len (cliopts-cli-err raw-opts)) 0)
-       (print-err (cat "alien-harness: " (cliopts-cli-err raw-opts)))
-       2)
-      ((core-runtime-env-p (cliopts-api-key-env raw-opts))
-       (print-err (cat "alien-harness: --api-key-env cannot name core runtime variable '"
-                    (cliopts-api-key-env raw-opts) "'"))
-       2)
-      ((or (equal (cliopts-api-key-env raw-opts) "ALIEN_EMBED_API_KEY")
-           (and (fx> (len emb-key-env) 0) (equal (cliopts-api-key-env raw-opts) emb-key-env)))
-       (print-err (cat "alien-harness: --api-key-env '" (cliopts-api-key-env raw-opts)
-                    "' cannot overlap embedding credential variables"))
-       2)
+      ((and ep-expl (fx>= ep 1) (fx= (len et) 0))
+       (res/Err "--daemon-port requires --daemon-token when bypassing --daemon-file"))
+      ((and ep-expl (fx>= ep 1) (not (dm/valid-daemon-token-p et)))
+       (res/Err "invalid --daemon-token (must be >= 16 printable non-whitespace ASCII chars)"))
+      ((and ep-expl (fx>= ep 1) (fx>= (len et) 16)) (res/Ok (vec ep et nil)))
+      (t
+       (match (dm/read-daemon-info sf)
+         ((res/Err e) (res/Err e))
+         ((res/Ok inf) (res/Ok (vec (dm/daemoninfo-port inf) (dm/daemoninfo-token inf) t))))))))
+
+;; Print daemon HTTP response and return 0 on HTTP 2xx, 1 otherwise.
+(def- print-daemon-http-rc ((r (res/Result (pair i64 str) str))) -> i64 !io
+  (match r
+    ((res/Err e) (print-err (cat "alien-harness daemon: " e)) 1)
+    ((res/Ok pr) (print (cdr pr)) (if (and (fx>= (car pr) 200) (fx< (car pr) 300)) 0 1))))
+
+;; Execute `alien-harness daemon <start|status|list|new|delete|prompt|abort|approve|stop>` subcommands.
+(def- run-daemon-mode ((opts co/CliOpts)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((ex (co/cliopts-ext opts)) (v (co/extopts-v07 ex))
+         (subcmd (co/v07opts-daemon-cmd v)) (dargs (co/v07opts-daemon-args v))
+         (sf (let ((f (co/v07opts-daemon-file v))) (if (fx> (len f) 0) f (dm/default-daemon-file)))))
+    (cond
+      ((fx> (len (co/cliopts-cli-err opts)) 0) (print-err (cat "alien-harness: " (co/cliopts-cli-err opts))) 2)
+      ((equal subcmd "start")
+       (let* ((verr (validate-rpc-opts opts))
+              (expl (co/extopts-explicit ex))
+              (raw-p (sio/canonical-provider-name (co/cliopts-provider opts)))
+              (raw-m (if (and (has expl "provider") (not (has expl "model"))) "" (co/cliopts-model opts)))
+              (pm-start (sio/resolve-provider-model-selection raw-p raw-m raw-p raw-p (co/cliopts-api-base opts) t)))
+         (cond
+           ((fx> (len verr) 0) (print-err (cat "alien-harness daemon: " verr)) 2)
+           ((not (res/ok-p pm-start))
+            (print-err (cat "alien-harness daemon: " (match pm-start ((res/Err e) e) (_ "invalid provider/model")))) 2)
+           (t
+            (let* ((sp-pair (match pm-start ((res/Ok pr) pr) (_ (cons raw-p (co/cliopts-model opts)))))
+                   (sb-pol (co/build-sandbox-policy-from-opts opts))
+                   (emb-key-env (co/extopts-embed-key-env ex))
+                   (ex1 (cons "ALIEN_EMBED_API_KEY"
+                          (if (fx> (len (co/cliopts-api-key-env opts)) 0) (list (co/cliopts-api-key-env opts)) nil)))
+                   (excl-env (if (fx> (len emb-key-env) 0) (cons emb-key-env ex1) ex1)))
+              (match (hooks/load-hook-set (co/v07opts-hooks-files v) -1 nil)
+                ((res/Err e) (print-err (cat "alien-harness daemon: hooks load failed: " e)) 2)
+                ((res/Ok hs)
+                 (let* ((mcp-env (resolve-mcp-extra-env (co/cliopts-mcp-env-keys opts) excl-env nil))
+                        (mcp-tmo (co/cliopts-mcp-timeout-ms opts))
+                        (mcps (append (connect-stdio-mcps (co/cliopts-mcp-stdio-specs opts) mcp-env excl-env mcp-tmo nil)
+                                (connect-http-mcps (co/cliopts-mcp-http-specs opts) mcp-tmo nil)))
+                        (hub (mcp/start-mcp-hub mcps)))
+                   (match (dm/daemon-start-ex (co/v07opts-daemon-port v)
+                            (co/v07opts-daemon-token v) sf hub hs
+                            (co/v07opts-hooks-files v) (co/v07opts-trust-repo-hooks v)
+                            sb-pol (co/cliopts-bash-mode opts) (co/cliopts-write-mode opts)
+                            (car sp-pair) (cdr sp-pair)
+                            (co/cliopts-api-base opts) (co/cliopts-api-key-env opts)
+                            emb-key-env (co/cliopts-live-llm opts) (co/v07opts-volatile-sessions v) excl-env)
+                     ((res/Err e) (mcp/mcp-hub-close hub) (print-err (cat "alien-harness daemon: " e)) 1)
+                     ((res/Ok dh)
+                      (print-err (cat "alien-harness daemon listening on http://127.0.0.1:"
+                                   (str (dm/daemon-port dh)) " (state: " sf ")"))
+                      (dm/daemon-wait-shutdown dh) (dm/daemon-stop dh) (mcp/mcp-hub-close hub) 0))))))))))
+      (t
+       (match (resolve-daemon-conn opts)
+         ((res/Err e) (print-err (cat "alien-harness daemon: " e)) 1)
+         ((res/Ok conn)
+          (let ((port (at conn 0)) (tok (at conn 1)) (used-disc (at conn 2)))
+            (cond
+              ((equal subcmd "status")
+               (print-daemon-http-rc (dm/daemon-http-get port tok "/v1/health")))
+              ((equal subcmd "list")
+               (print-daemon-http-rc (dm/daemon-http-get port tok "/v1/sessions")))
+              ((equal subcmd "new")
+               (let* ((nm (list-at-or dargs 0 "session"))
+                      (ws (list-at-or dargs 1 (co/cliopts-workspace opts)))
+                      (expl (co/extopts-explicit ex))
+                      (pv-req (if (has expl "provider") (co/cliopts-provider opts) ""))
+                      (md-req (if (has expl "model") (co/cliopts-model opts) ""))
+                      (sb-req (if (has expl "sandbox") (co/v07opts-sandbox-mode v) ""))
+                      (body (cat "{\"name\":" (js/json-quote-str nm)
+                                 ",\"workspace\":" (js/json-quote-str ws)
+                                 ",\"provider\":" (js/json-quote-str pv-req)
+                                 ",\"model\":" (js/json-quote-str md-req)
+                                 ",\"sandbox\":" (js/json-quote-str sb-req) "}")))
+                 (print-daemon-http-rc (dm/daemon-http-post port tok "/v1/sessions" body))))
+              ((equal subcmd "delete")
+               (let ((sid (list-at-or dargs 0 "")))
+                 (if (not (dm/valid-session-id-p sid))
+                   (progn (print-err "Usage: alien-harness daemon delete <session-id>") 2)
+                   (print-daemon-http-rc (dm/daemon-http-delete port tok (cat "/v1/sessions/" sid))))))
+              ((equal subcmd "prompt")
+               (let ((sid (list-at-or dargs 0 ""))
+                     (msg (join-words (list-drop dargs 1))))
+                 (if (or (not (dm/valid-session-id-p sid)) (fx= (len msg) 0))
+                   (progn (print-err "Usage: alien-harness daemon prompt <session-id> [--] <message...>") 2)
+                   (print-daemon-http-rc
+                     (dm/daemon-http-post port tok (cat "/v1/sessions/" sid "/prompt")
+                       (cat "{\"prompt\":" (js/json-quote-str msg) "}"))))))
+              ((equal subcmd "abort")
+               (let ((sid (list-at-or dargs 0 "")))
+                 (if (not (dm/valid-session-id-p sid))
+                   (progn (print-err "Usage: alien-harness daemon abort <session-id>") 2)
+                   (print-daemon-http-rc (dm/daemon-http-post port tok (cat "/v1/sessions/" sid "/abort") "{}")))))
+              ((equal subcmd "approve")
+               (let ((sid (list-at-or dargs 0 ""))
+                     (aid (list-at-or dargs 1 ""))
+                     (dec (list-at-or dargs 2 "allow")))
+                 (if (or (not (dm/valid-session-id-p sid)) (fx= (len aid) 0))
+                   (progn (print-err "Usage: alien-harness daemon approve <session-id> <approval-id> <allow|always|deny>") 2)
+                   (print-daemon-http-rc
+                     (dm/daemon-http-post port tok (cat "/v1/sessions/" sid "/approve")
+                       (cat "{\"approval_id\":" (js/json-quote-str aid)
+                            ",\"decision\":" (js/json-quote-str dec) "}"))))))
+              ((equal subcmd "stop")
+               (match (dm/daemon-http-post port tok "/v1/shutdown" "{}")
+                 ((res/Err e) (print-err (cat "alien-harness daemon: " e)) 1)
+                 ((res/Ok pr)
+                  (let ((code (car pr)) (body (cdr pr)) (wait-sf (if used-disc sf "")))
+                    (print body)
+                    (cond
+                      ((fx= code 200)
+                       (if (dm/wait-daemon-stopped port wait-sf 160) 0
+                         (progn (print-err "alien-harness daemon: timed out waiting for daemon port/lock release") 1)))
+                      ((fx= code 202)
+                       (if (dm/wait-daemon-stopped port wait-sf 240) 0
+                         (progn (print-err "alien-harness daemon: accepted (HTTP 202) but workers still draining after timeout") 1)))
+                      (t 1))))))
+              (t
+               (print-err (cat "Unknown daemon subcommand: " subcmd
+                            " (expected start|status|list|new|delete|prompt|abort|approve|stop)"))
+               2)))))))))
+
+;; Launch `--ui agentview [--once]` connected to a running persistent alien-harness daemon.
+(def- run-agentview-mode ((opts co/CliOpts)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((v (co/extopts-v07 (co/cliopts-ext opts))))
+    (if (fx> (len (co/cliopts-cli-err opts)) 0)
+      (progn (print-err (cat "alien-harness: " (co/cliopts-cli-err opts))) 2)
+      (match (resolve-daemon-conn opts)
+        ((res/Err e) (print-err (cat "alien-harness agentview: " (av/sanitize-term-str e))) 1)
+        ((res/Ok conn)
+         (av/agentview-run (at conn 0) (at conn 1) (co/v07opts-once v)))))))
+
+;; Validate CLI option safety invariants before pinning workspace or starting Store (returns "" when valid).
+(def- validate-rpc-opts ((raw-opts co/CliOpts)) -> str !exec
+  (let* ((raw-ext (co/cliopts-ext raw-opts))
+         (raw-ladder (sch/parse-provider-ladder (co/cliopts-ladder-spec raw-opts)))
+         (prim-vars0 (sio/ladder-key-vars raw-ladder
+                       (sio/provider-effective-key-vars (co/cliopts-provider raw-opts) nil)))
+         (prim-vars (if (fx> (len (co/cliopts-api-key-env raw-opts)) 0)
+                      (cons (co/cliopts-api-key-env raw-opts) prim-vars0)
+                      prim-vars0))
+         (emb-key-env (co/extopts-embed-key-env raw-ext)))
+    (cond
+      ((fx> (len (co/cliopts-cli-err raw-opts)) 0) (co/cliopts-cli-err raw-opts))
+      ((core-runtime-env-p (co/cliopts-api-key-env raw-opts))
+       (cat "--api-key-env cannot name core runtime variable '" (co/cliopts-api-key-env raw-opts) "'"))
+      ((or (equal (co/cliopts-api-key-env raw-opts) "ALIEN_EMBED_API_KEY")
+           (and (fx> (len emb-key-env) 0) (equal (co/cliopts-api-key-env raw-opts) emb-key-env)))
+       (cat "--api-key-env '" (co/cliopts-api-key-env raw-opts) "' cannot overlap embedding credential variables"))
       ((and (fx> (len emb-key-env) 0)
             (or (core-runtime-env-p emb-key-env) (sio/str-member-p emb-key-env prim-vars)))
-       (print-err (cat "alien-harness: --embed-api-key-env '" emb-key-env
-                    "' must be isolated from core runtime variables and primary/failover provider keys"))
-       2)
-      ((and (fx> (len (cliopts-api-base raw-opts)) 0)
-            (not (llm/valid-api-base-url-p (cliopts-api-base raw-opts))))
-       (print-err "alien-harness: invalid --api-base URL (must be http/https host[:port][/path] with no query or fragment)")
-       2)
-      ((and (fx> (len (extopts-embed-url raw-ext)) 0)
-            (not (llm/embed-url-safe-p (extopts-embed-url raw-ext))))
-       (print-err "alien-harness: invalid --embed-url (must be https:// or explicit numeric loopback http://127.0.0.1)")
-       2)
-      ((and (cliopts-live-llm raw-opts)
-            (fx= (len (llm/resolve-provider-api-key (cliopts-provider raw-opts) (cliopts-api-key-env raw-opts))) 0))
-       (print-err (cat "alien-harness: --live-llm requires a non-empty API key for provider '"
-                    (cliopts-provider raw-opts) "' (set " (llm/resolve-provider-env-key (cliopts-provider raw-opts))
-                    " or --api-key-env)"))
-       2)
-      (t
-       ;; Pin workspace root directory FD FIRST (O_DIRECTORY|O_NOFOLLOW) before reading any repo files!
-       (match (tools/open-anchored-tool-policy ws0 (cliopts-write-mode raw-opts)
-                (cliopts-bash-mode raw-opts) 65536 30 excl-env0)
+       (cat "--embed-api-key-env '" emb-key-env "' must be isolated from core runtime variables and primary/failover provider keys"))
+      ((and (fx> (len (co/cliopts-api-base raw-opts)) 0)
+            (not (llm/valid-api-base-url-p (co/cliopts-api-base raw-opts))))
+       "invalid --api-base URL (must be http/https host[:port][/path] with no query or fragment)")
+      ((and (fx> (len (co/extopts-embed-url raw-ext)) 0)
+            (not (llm/embed-url-safe-p (co/extopts-embed-url raw-ext))))
+       "invalid --embed-url (must be https:// or explicit numeric loopback http://127.0.0.1)")
+      ((and (co/cliopts-live-llm raw-opts)
+            (fx= (len (llm/resolve-provider-api-key (co/cliopts-provider raw-opts) (co/cliopts-api-key-env raw-opts))) 0))
+       (cat "--live-llm requires a non-empty API key for provider '" (co/cliopts-provider raw-opts)
+            "' (set " (llm/resolve-provider-env-key (co/cliopts-provider raw-opts)) " or --api-key-env)"))
+      (t ""))))
+
+;; Boot AlienDB Store, pin workspace FD FIRST, load confined project context/hooks/skills, and run RPC, TUI, or ACP.
+(def- run-rpc-mode ((raw-opts co/CliOpts)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((verr (validate-rpc-opts raw-opts))
+         (ws0 (if (fx> (len (co/cliopts-workspace raw-opts)) 0)
+                (co/cliopts-workspace raw-opts)
+                (let ((c (sh/cwd))) (if (null c) "." c))))
+         (raw-ext (co/cliopts-ext raw-opts))
+         (emb-key-env (co/extopts-embed-key-env raw-ext))
+         (ex1 (cons "ALIEN_EMBED_API_KEY"
+                (if (fx> (len (co/cliopts-api-key-env raw-opts)) 0)
+                  (list (co/cliopts-api-key-env raw-opts))
+                  nil)))
+         (excl-env0 (if (fx> (len emb-key-env) 0) (cons emb-key-env ex1) ex1)))
+    (if (fx> (len verr) 0)
+      (progn (print-err (cat "alien-harness: " verr)) 2)
+      ;; Pin workspace root directory FD FIRST (O_DIRECTORY|O_NOFOLLOW) before reading any repo files!
+      (match (tools/open-anchored-tool-policy ws0 (co/cliopts-write-mode raw-opts)
+               (co/cliopts-bash-mode raw-opts) 65536 30 excl-env0)
          ((res/Err e) (print-err (cat "alien-harness: failed to pin workspace root: " e)) 1)
          ((res/Ok tpol0)
           (let* ((ws-fd (tools/toolpolicy-root-fd tpol0))
                  (pc (ctxmod/load-project-config-fd ws-fd))
-                 (opts (apply-project-config raw-opts pc))
-                 (exto (cliopts-ext opts))
-                 (tui-p (or (equal (cliopts-mode opts) "tui") (equal (extopts-ui-mode exto) "tui")))
-                 (tpol (tools/make-toolpolicy (tools/toolpolicy-workspace tpol0)
-                         (cliopts-write-mode opts) (cliopts-bash-mode opts)
-                         (tools/toolpolicy-max-output-bytes tpol0)
-                         (tools/toolpolicy-bash-timeout-s tpol0)
-                         ws-fd (tools/toolpolicy-exclude-env tpol0)))
-                 (sid (cat "alien-harness-" (sh/rand-hex 8)))
-                 (has-db (fx> (len (cliopts-db-dir opts)) 0))
-                 (db-dir (if has-db (cliopts-db-dir opts) (cat "/tmp/alien-harness-db-" (sh/rand-hex 6))))
-                 (clk (fl/init-clock-offset-ms))
-                 (wcfg (wire/make-wireconfig (cliopts-lanes-key opts) (cliopts-activity-key opts)
-                         (cliopts-call-proto opts) (cliopts-source-name opts)))
-                 (ladder (sch/parse-provider-ladder (cliopts-ladder-spec opts)))
-                 (docs (ctxmod/discover-project-docs-fd ws-fd ws0 4 65536))
-                 (skills (ctxmod/discover-skills-fd ws-fd ws0
-                           (ctxmod/projectconfig-skills-dirs pc) (extopts-skills-dirs exto)))
-                 (sys-prompt (ctxmod/build-system-prompt
-                               "You are Alien Harness, a Pure-Alien supervised coding agent."
-                               docs skills))
-                 (llm-opts (llm/make-llmextopts (extopts-prompt-cache exto)
-                             (extopts-api-dialect exto) (cliopts-thinking opts) 0 0))
-                 (no-color (let ((nc (sh/getenv "NO_COLOR"))) (and (not (null nc)) (fx> (len nc) 0)))))
-            (match (store/store-start db-dir ladder)
-              ((res/Err msg) (tools/close-tool-policy tpol) (print-err (cat "alien-harness: " msg)) 1)
-              ((res/Ok st-pid)
-               (match (store/store-call st-pid (store/ReqReconcileBoot (fl/wall-now-ms clk)) 5000)
-                 ((store/RespReconcile rw _)
-                  (let* ((em (fl/emitter-start (not tui-p)))
-                         (fp (fl/fleet-start-ex st-pid em wcfg ladder clk sid excl-env0))
-                         (_rl (relaunch-recovered-workers fp rw))
-                         (_rm (fl/fleet-replay-remote fp))
-                         (mcp-env (resolve-mcp-extra-env (cliopts-mcp-env-keys opts) excl-env0 nil))
-                         (mcp-tmo (cliopts-mcp-timeout-ms opts))
-                         (mcps (append (connect-stdio-mcps (cliopts-mcp-stdio-specs opts) mcp-env excl-env0 mcp-tmo nil)
-                                 (connect-http-mcps (cliopts-mcp-http-specs opts) mcp-tmo nil)))
-                         (hub (mcp/start-mcp-hub mcps))
-                         (ctl (start-turn-ctl))
-                         (bus (if (fx>= (cliopts-web-port opts) 1) (insp/inspector-bus-start) nil))
-                         (insp-h (if (fx>= (cliopts-web-port opts) 1)
-                                   (match (insp/inspector-start-callbacks-ex (cliopts-web-port opts)
-                                            (cliopts-web-token opts) st-pid fp bus clk
-                                            (extopts-web-allow-write exto)
-                                            (lambda () -> bool (ctl-abort ctl))
-                                            (lambda ((m str)) -> bool (ctl-try-push-steer ctl m))
-                                            (lambda ((n str) (l i64)) -> (pair i64 str)
-                                              (serialized-web-rewind ctl st-pid n l)))
-                                     ((res/Ok srv)
-                                      (print-err (cat "alien-harness: live inspector listening on http://127.0.0.1:"
-                                                   (str (insp/inspector-port srv))
-                                                   " (X-Inspector-Token / HTTP Basic password: " (insp/inspector-token srv) ")"))
-                                      srv)
-                                     ((res/Err e)
-                                      (print-err (cat "alien-harness: web inspector failed: " e))
-                                      nil))
-                                   nil))
-                         (app-pid (if tui-p (tui/approval-start) nil))
-                         (exctx (make-extctx wcfg (extopts-session-file exto) sys-prompt (len docs)
-                                  skills llm-opts (llm/cost-ledger-empty) (extopts-embed-url exto)
-                                  (extopts-embed-model exto) (extopts-embed-key-env exto) bus 0
-                                  app-pid (not no-color) nil 0))
-                         (ctx (make-rpcctx sid db-dir (not has-db) clk st-pid em fp
-                                (cliopts-provider opts) (cliopts-model opts) (cliopts-thinking opts)
-                                0 "" nil nil nil (cliopts-live-llm opts) (cliopts-provider opts)
-                                (cliopts-api-base opts) (cliopts-api-key-env opts)
-                                (cliopts-max-turns opts) tpol nil hub insp-h exctx)))
-                    (if tui-p
-                      (run-tui-session ctx ctl)
-                      (let* (((me (pid RpcEv)) (self))
-                             (_rd (spawn (lambda () -> bool (stdin-reader-loop me)) nil)))
-                        (rpc-loop (make-rpcloopst ctx ctl 0 nil nil 1 nil nil nil) me)))))
-                 ((store/RespErr e)
-                  (tools/close-tool-policy tpol)
-                  (store/store-stop st-pid)
-                  (if (not has-db) (sh/rm-rf db-dir) nil)
-                  (print-err (cat "alien-harness: boot reconciliation failed: " e))
-                  1)
-                 (_
-                  (tools/close-tool-policy tpol)
-                  (store/store-stop st-pid)
-                  (if (not has-db) (sh/rm-rf db-dir) nil)
-                  (print-err "alien-harness: boot reconciliation failed")
-                  1)))))))))))
+                 (opts (co/apply-project-config raw-opts pc))
+                 (exto (co/cliopts-ext opts))
+                 (v07 (co/extopts-v07 exto)))
+            (match (hooks/load-hook-set (co/v07opts-hooks-files v07) ws-fd (co/v07opts-trust-repo-hooks v07))
+              ((res/Err e)
+               (tools/close-tool-policy tpol0)
+               (print-err (cat "alien-harness: failed to load hooks (fail-closed): " e))
+               2)
+              ((res/Ok hook-set)
+               (let* ((tui-p (or (equal (co/cliopts-mode opts) "tui") (equal (co/extopts-ui-mode exto) "tui")))
+                      (acp-p (equal (co/cliopts-mode opts) "acp"))
+                      (sb-pol (co/build-sandbox-policy-from-opts opts))
+                      (tpol (tools/make-toolpolicy (tools/toolpolicy-workspace tpol0)
+                              (co/cliopts-write-mode opts) (co/cliopts-bash-mode opts)
+                              (tools/toolpolicy-max-output-bytes tpol0)
+                              (tools/toolpolicy-bash-timeout-s tpol0)
+                              ws-fd (tools/toolpolicy-exclude-env tpol0)))
+                      (sid (cat "alien-harness-" (sh/rand-hex 8)))
+                      (has-db (fx> (len (co/cliopts-db-dir opts)) 0))
+                      (db-dir (if has-db (co/cliopts-db-dir opts) (cat "/tmp/alien-harness-db-" (sh/rand-hex 6))))
+                      (clk (fl/init-clock-offset-ms))
+                      (wcfg (wire/make-wireconfig (co/cliopts-lanes-key opts) (co/cliopts-activity-key opts)
+                              (co/cliopts-call-proto opts) (co/cliopts-source-name opts)))
+                      (ladder (sch/parse-provider-ladder (co/cliopts-ladder-spec opts)))
+                      (docs (ctxmod/discover-project-docs-fd ws-fd ws0 4 65536))
+                      (skills (ctxmod/discover-skills-fd ws-fd ws0
+                                (ctxmod/projectconfig-skills-dirs pc) (co/extopts-skills-dirs exto)))
+                      (sys-prompt (ctxmod/build-system-prompt
+                                    "You are Alien Harness, a Pure-Alien supervised coding agent."
+                                    docs skills))
+                      (llm-opts (llm/make-llmextopts (co/extopts-prompt-cache exto)
+                                  (co/extopts-api-dialect exto) (co/cliopts-thinking opts) 0 0))
+                      (no-color (let ((nc (sh/getenv "NO_COLOR"))) (and (not (null nc)) (fx> (len nc) 0)))))
+                 (match (store/store-start db-dir ladder)
+                   ((res/Err msg) (tools/close-tool-policy tpol) (print-err (cat "alien-harness: " msg)) 1)
+                   ((res/Ok st-pid)
+                    (match (store/store-call st-pid (store/ReqReconcileBoot (fl/wall-now-ms clk)) 5000)
+                      ((store/RespReconcile rw _)
+                       (let* ((em (fl/emitter-start (and (not tui-p) (not acp-p))))
+                              (fp (fl/fleet-start-ex st-pid em wcfg ladder clk sid excl-env0))
+                              (_rl (relaunch-recovered-workers fp rw))
+                              (_rm (fl/fleet-replay-remote fp))
+                              (mcp-env (resolve-mcp-extra-env (co/cliopts-mcp-env-keys opts) excl-env0 nil))
+                              (mcp-tmo (co/cliopts-mcp-timeout-ms opts))
+                              (mcps (append (connect-stdio-mcps (co/cliopts-mcp-stdio-specs opts) mcp-env excl-env0 mcp-tmo nil)
+                                      (connect-http-mcps (co/cliopts-mcp-http-specs opts) mcp-tmo nil)))
+                              (hub (mcp/start-mcp-hub mcps))
+                              (ctl (start-turn-ctl))
+                              (bus (if (fx>= (co/cliopts-web-port opts) 1) (insp/inspector-bus-start) nil))
+                              (insp-h (if (fx>= (co/cliopts-web-port opts) 1)
+                                        (match (insp/inspector-start-callbacks-ex (co/cliopts-web-port opts)
+                                                 (co/cliopts-web-token opts) st-pid fp bus clk
+                                                 (co/extopts-web-allow-write exto)
+                                                 (lambda () -> bool (ctl-abort ctl))
+                                                 (lambda ((m str)) -> bool (ctl-try-push-steer ctl m))
+                                                 (lambda ((n str) (l i64)) -> (pair i64 str)
+                                                   (serialized-web-rewind ctl st-pid n l)))
+                                          ((res/Ok srv)
+                                           (print-err (cat "alien-harness: live inspector listening on http://127.0.0.1:"
+                                                        (str (insp/inspector-port srv))
+                                                        " (X-Inspector-Token / HTTP Basic password: " (insp/inspector-token srv) ")"))
+                                           srv)
+                                          ((res/Err e)
+                                           (print-err (cat "alien-harness: web inspector failed: " e))
+                                           nil))
+                                        nil))
+                              (app-pid (if (or tui-p acp-p) (tui/approval-start) nil))
+                              (exctx (make-extctx wcfg (co/extopts-session-file exto) sys-prompt (len docs)
+                                       skills llm-opts (llm/cost-ledger-empty) (co/extopts-embed-url exto)
+                                       (co/extopts-embed-model exto) (co/extopts-embed-key-env exto) bus 0
+                                       app-pid (not no-color) nil 0 hook-set sb-pol nil nil))
+                              (ctx (make-rpcctx sid db-dir (not has-db) clk st-pid em fp
+                                     (co/cliopts-provider opts) (co/cliopts-model opts) (co/cliopts-thinking opts)
+                                     0 "" nil nil nil (co/cliopts-live-llm opts) (co/cliopts-provider opts)
+                                     (co/cliopts-api-base opts) (co/cliopts-api-key-env opts)
+                                     (co/cliopts-max-turns opts) tpol nil hub insp-h exctx)))
+                         (cond
+                           (tui-p (run-tui-session ctx ctl))
+                           (acp-p (run-acp-session ctx ctl))
+                           (t (let* (((me (pid RpcEv)) (self))
+                                     (_rd (spawn (lambda () -> bool (stdin-reader-loop me)) nil)))
+                                (rpc-loop (make-rpcloopst ctx ctl 0 nil nil 1 nil nil nil) me))))))
+                      ((store/RespErr e)
+                       (tools/close-tool-policy tpol)
+                       (store/store-stop st-pid)
+                       (if (not has-db) (sh/rm-rf db-dir) nil)
+                       (print-err (cat "alien-harness: boot reconciliation failed: " e))
+                       1)
+                      (_
+                       (tools/close-tool-policy tpol)
+                       (store/store-stop st-pid)
+                       (if (not has-db) (sh/rm-rf db-dir) nil)
+                       (print-err "alien-harness: boot reconciliation failed")
+                       1)))))))))))))
 
-;; Standalone executable entry point (accepts both direct argv and `--` separated cli-args).
+;; Standalone executable entry point: preserves full OS argv (including `--`) for standalone binaries,
+;; while supporting `alien-run src/main.aln -- <args>` when launched via the interpreter.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((ca (cli-args))
          (sa (sys-argv))
-         (args (cond ((not (null ca)) ca) ((null sa) nil) (t (cdr sa))))
-         (dw (wire/default-wire-config))
-         (def-opts (make-cliopts "rpc" "" "google" "gemini-2.5-pro" "high"
-                     (wire/wireconfig-lanes-widget-key dw)
-                     (wire/wireconfig-activity-widget-key dw)
-                     (wire/wireconfig-call-protocol dw)
-                     (wire/wireconfig-source-name dw) ""
-                     "" "" nil "" -1 "" "" "deny" "deny" 12 nil nil nil 15000 (default-ext-opts)))
-         (opts (parse-cli-loop args def-opts)))
+         (via-run (and (not (null sa)) (fx>= (string-find (car sa) "alien-run" 0) 0)))
+         (args (cond ((and via-run (not (null ca))) ca) ((null sa) nil) (t (cdr sa))))
+         (opts (co/parse-cli-args args))
+         (m (co/cliopts-mode opts)))
     (cond
-      ((equal (cliopts-mode opts) "version")
+      ((equal m "version")
        (print (cat "alien-harness " (HARNESS-VERSION)))
        0)
-      ((equal (cliopts-mode opts) "self-test") (stcore/run-self-test))
-      ((equal (cliopts-mode opts) "bench") (stcore/run-bench))
-      ((or (equal (cliopts-mode opts) "rpc") (equal (cliopts-mode opts) "tui")) (run-rpc-mode opts))
-      (t (print-err "Usage: alien-harness [--mode rpc|tui] [--ui tui|web] [--version] | [--self-test] | [--bench]") 2))))
+      ((equal m "self-test") (stcore/run-self-test))
+      ((equal m "bench") (stcore/run-bench))
+      ((equal m "daemon") (run-daemon-mode opts))
+      ((equal m "agentview") (run-agentview-mode opts))
+      ((or (equal m "rpc") (equal m "tui") (equal m "acp")) (run-rpc-mode opts))
+      (t
+       (print-err "Usage: alien-harness [--mode rpc|tui|acp] [--ui tui|web|agentview] [daemon start|status|list|new|delete|prompt|abort|approve|stop] [--sandbox off|auto|strict] [--hooks-file PATH] [--version] | [--self-test] | [--bench]")
+       2))))

@@ -14,7 +14,9 @@
     split-index-meta-notes scanned-path-set store-del-ok-p store-dense-has-prefix-p
     migrate-legacy-index-notes prune-deleted-index-files
     store-has-branch-p confirm-store-barrier
-    provider-effective-key-vars ladder-key-vars str-member-p)
+    provider-effective-key-vars ladder-key-vars str-member-p
+    canonical-provider-name known-provider-p provider-default-model
+    resolve-provider-model-selection check-provider-cred-isolation)
 
   (import result :as res)
   (import json :as js)
@@ -1232,4 +1234,90 @@
     (cond
       ((null xs) nil)
       ((equal target (car xs)) t)
-      (t (str-member-p target (cdr xs))))))
+      (t (str-member-p target (cdr xs)))))
+
+  ;; Normalize provider alias to canonical lowercase name ("gemini" -> "google").
+  (def canonical-provider-name ((p str)) -> str
+    (let ((lp (string-downcase p)))
+      (if (equal lp "gemini") "google" lp)))
+
+  ;; True when canonical provider name has a built-in endpoint in llm.aln.
+  (def known-provider-p ((p str)) -> bool
+    (let ((cp (canonical-provider-name p)))
+      (or (equal cp "anthropic") (equal cp "openai") (equal cp "openai-responses")
+          (equal cp "responses") (equal cp "google") (equal cp "openrouter")
+          (equal cp "groq") (equal cp "together") (equal cp "mistral")
+          (equal cp "deepseek") (equal cp "ollama") (equal cp "vllm"))))
+
+  ;; Canonical default model per provider (returns "" for local/custom providers requiring explicit model).
+  (def provider-default-model ((p str)) -> str
+    (let ((cp (canonical-provider-name p)))
+      (cond
+        ((equal cp "anthropic") "claude-sonnet-4-6")
+        ((or (equal cp "openai") (equal cp "openai-responses") (equal cp "responses")) "gpt-5")
+        ((equal cp "google") "gemini-2.5-pro")
+        ((equal cp "openrouter") "anthropic/claude-sonnet-4-6")
+        ((equal cp "groq") "llama-3.3-70b-versatile")
+        ((equal cp "together") "meta-llama/Llama-3.3-70B-Instruct-Turbo")
+        ((equal cp "mistral") "mistral-large-latest")
+        ((equal cp "deepseek") "deepseek-chat")
+        (t ""))))
+
+  ;; Return t iff s is 1..160 printable non-whitespace ASCII bytes (33..126).
+  (def- valid-model-id-bytes-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((c (byte s i)))
+        (if (or (fx< c 33) (fx> c 126)) nil (valid-model-id-bytes-p s (fx+ i 1) n)))))
+
+  ;; Shared provider + model selector across RPC, ACP, and Daemon:
+  ;; supports explicit (provider, modelId) AND echoed "provider/modelId" (never doubles prefix),
+  ;; rejects unknown/empty/bogus providers or omitted models when allow-default is nil.
+  (def resolve-provider-model-selection ((raw-prov str) (raw-mod str) (cur-prov str)
+                                         (primary-prov str) (primary-base str) (allow-default bool))
+      -> (res/Result (pair str str) str)
+    (let* ((sl (string-find raw-mod "/" 0))
+           (mod-pfx (if (fx> sl 0) (canonical-provider-name (sub raw-mod 0 sl)) ""))
+           (mod-rest (if (fx> sl 0) (sub raw-mod (fx+ sl 1) (len raw-mod)) ""))
+           (pprim (canonical-provider-name primary-prov))
+           (pfx-is-prov (and (fx> sl 0) (fx> (len mod-rest) 0)
+                             (or (known-provider-p mod-pfx)
+                                 (and (fx> (len primary-base) 0) (equal mod-pfx pprim)))))
+           (rp-can (if (fx> (len raw-prov) 0) (canonical-provider-name raw-prov) ""))
+           (eff-p (cond
+                    ((fx> (len rp-can) 0) rp-can)
+                    (pfx-is-prov mod-pfx)
+                    ((fx> (len cur-prov) 0) (canonical-provider-name cur-prov))
+                    (t pprim)))
+           (eff-m0 (if (and pfx-is-prov (equal mod-pfx eff-p)) mod-rest raw-mod))
+           (eff-m (cond
+                    ((fx> (len eff-m0) 0) eff-m0)
+                    ((not allow-default) "")
+                    (t (provider-default-model eff-p))))
+           (prov-ok (and (fx> (len eff-p) 0) (fx<= (len eff-p) 64)
+                         (valid-model-id-bytes-p eff-p 0 (len eff-p))
+                         (or (known-provider-p eff-p)
+                             (and (fx> (len primary-base) 0) (equal eff-p pprim))))))
+      (cond
+        ((not prov-ok) (res/Err (cat "unknown or invalid provider: '" eff-p "'")))
+        ((fx= (len eff-m) 0)
+         (res/Err (if allow-default
+                    (cat "provider '" eff-p "' has no default model; pass explicit --model")
+                    "modelId is required")))
+        ((or (fx> (len eff-m) 160) (not (valid-model-id-bytes-p eff-m 0 (len eff-m))))
+         (res/Err (cat "invalid modelId: '" eff-m "'")))
+        (t (res/Ok (cons eff-p eff-m))))))
+
+  ;; Verify that target provider's effective credential env vars do not overlap --embed-api-key-env.
+  (def check-provider-cred-isolation ((prov str) (primary-prov str) (primary-key-env str)
+                                      (embed-key-env str)) -> (res/Result bool str)
+    (if (fx= (len embed-key-env) 0)
+      (res/Ok t)
+      (let* ((cp (canonical-provider-name prov))
+             (same-p (equal cp (canonical-provider-name primary-prov)))
+             (kvars (if (and same-p (fx> (len primary-key-env) 0))
+                      (list primary-key-env)
+                      (provider-effective-key-vars cp nil))))
+        (if (str-member-p embed-key-env kvars)
+          (res/Err (cat "provider '" cp "' credential overlaps --embed-api-key-env '" embed-key-env "'"))
+          (res/Ok t))))))

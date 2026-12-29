@@ -197,18 +197,22 @@
                         "--api-base http://127.0.0.1:" (str p-fu) " --workspace " ws))
                  ""))
          (fu-out (at r-fu 1))
-         ;; 5. Subprocess /spawn preserves ALIEN_PROVIDER + ALIEN_MODEL inside env -i AND /merge works via RPC!
+         ;; 5. Subprocess /spawn is denied without --allow-bash (C1), and with --allow-bash --sandbox strict
+         ;; preserves ALIEN_PROVIDER + ALIEN_MODEL inside env -i + kernel sandbox AND /merge works via RPC!
+         (r-sub-deny (sh/exec-cmd
+                       (list bin "--mode" "rpc" "--workspace" ws)
+                       "{\"id\":\"sd1\",\"type\":\"prompt\",\"message\":\"/spawn envchk one-for-one /usr/bin/env\"}\n"))
          (r-sub (sh/exec-env (list (cons "OPENAI_API_KEY" "SECRET_SHOULD_NOT_APPEAR"))
                   (list "/bin/sh" "-c"
                     (cat "{ printf '{\"id\":\"s1\",\"type\":\"prompt\",\"message\":\"/spawn envchk one-for-one /usr/bin/env\"}\\n'; "
-                         "sleep 0.8; printf '{\"id\":\"s2\",\"type\":\"prompt\",\"message\":\"/recall envchk\"}\\n'; "
+                         "sleep 1.0; printf '{\"id\":\"s2\",\"type\":\"prompt\",\"message\":\"/recall envchk\"}\\n'; "
                          "printf '{\"id\":\"s3\",\"type\":\"prompt\",\"message\":\"/note br base b0\"}\\n'; "
                          "printf '{\"id\":\"s4\",\"type\":\"prompt\",\"message\":\"/fork m-a\"}\\n'; "
                          "printf '{\"id\":\"s5\",\"type\":\"prompt\",\"message\":\"/note br ka alpha\"}\\n'; "
                          "printf '{\"id\":\"s6\",\"type\":\"prompt\",\"message\":\"/fork m-b main\"}\\n'; "
                          "printf '{\"id\":\"s7\",\"type\":\"prompt\",\"message\":\"/note br kb beta\"}\\n'; "
                          "printf '{\"id\":\"s8\",\"type\":\"prompt\",\"message\":\"/merge main m-a m-b main\"}\\n'; } | "
-                         bin " --mode rpc --provider anthropic --model claude-opus-4 --workspace " ws))
+                         bin " --mode rpc --allow-bash --sandbox strict --provider anthropic --model claude-opus-4 --workspace " ws))
                   ""))
          (sub-out (at r-sub 1))
          ;; 6. Invalid --api-base with query fails closed (rc=2) AND large /spawn seq output is retained!
@@ -220,7 +224,7 @@
                   (list "/bin/sh" "-c"
                     (cat "{ printf '{\"id\":\"q1\",\"type\":\"prompt\",\"message\":\"/spawn seqw one-for-one /usr/bin/seq 100000000000 100000003200\"}\\n'; "
                          "sleep 1.2; printf '{\"id\":\"q2\",\"type\":\"prompt\",\"message\":\"/recall seqw\"}\\n'; } | "
-                         bin " --mode rpc --workspace " ws))
+                         bin " --mode rpc --allow-bash --workspace " ws))
                   ""))
          (seq-out (at r-seq 1))
          (ok (and (fx= (at r-scr 0) 0)
@@ -238,6 +242,7 @@
                     (and (fx>= pos-set 0) (fx> pos-ab pos-set)))
                   (has-sub-p ab-out "scrub-done")
                   (has-sub-p fu-out "followup-ran-auto")
+                  (has-sub-p (at r-sub-deny 1) "denied by bash policy")
                   (has-sub-p sub-out "ALIEN_PROVIDER=anthropic")
                   (has-sub-p sub-out "ALIEN_MODEL=claude-opus-4")
                   (not (has-sub-p sub-out "SECRET_SHOULD_NOT_APPEAR"))
@@ -302,7 +307,7 @@
     (write-file (cat sk-dir "/SKILL.md")
       "---\nname: check-build\ndescription: Verify build health\n---\nRun make test.")
     (let* ((ver-r (sh/exec-cmd (list bin "--version") ""))
-           (ver-ok (and (fx= (at ver-r 0) 0) (has-sub-p (at ver-r 1) "alien-harness 0.6.0")))
+           (ver-ok (and (fx= (at ver-r 0) 0) (has-sub-p (at ver-r 1) "alien-harness 0.7.0")))
            (tui-r (sh/exec-cmd
                     (list bin "--ui" "tui" "--workspace" ws "--db" db-tui)
                     "/help\n/cost\n/skills\n/index\n/spawn-branch audit check hello\n/quit\n"))
@@ -338,6 +343,330 @@
                         (has-sub-p rpc-out "\"id\":\"sw1\",\"type\":\"response\",\"command\":\"switch_session\",\"success\":true"))))
       (sh/rm-rf root)
       (and ver-ok tui-ok rpc-ok))))
+
+;; Poll for daemon state file existence up to tries * 50 ms.
+(def- wait-for-file ((p str) (tries i64)) -> bool (!fs-ro !actors)
+  (cond
+    ((sh/exists-p p) t)
+    ((fx<= tries 0) nil)
+    (t (progn (recv-match ((:after 50) t)) (wait-for-file p (fx- tries 1))))))
+
+;; Read one line from ph with an absolute wall-clock deadline (never hangs indefinitely).
+(def- read-line-deadline ((ph i64) (rem-ms i64)) -> (tuple sym (? str)) (!io !exec !actors !try)
+  (if (fx<= rem-ms 0)
+    (vec 'timeout nil)
+    (let ((me (self)))
+      (spawn (lambda () -> bool
+               (let* ((r (xa-try (lambda () -> (? str) (proc-read-line ph))))
+                      (ln (if (eq (at r 0) 'ok) (at r 1) nil)))
+                 (send me (vec 'rl-res ln))
+                 t))
+        nil)
+      (recv-match
+        ((vec 'rl-res ln) (vec 'ok ln))
+        ((:after rem-ms) (vec 'timeout nil))))))
+
+;; Read lines from ph until needle arrives, EOF, tries expire, or dl-ns wall-clock deadline hits.
+(def- read-until-sub-dl ((ph i64) (needle str) (tries i64) (dl-ns i64) (sb !strbuf)) -> str (!io !exec !actors !try)
+  (let ((rem-ms (fx/ (fx- dl-ns (sys-time-ns)) 1000000)))
+    (if (or (fx<= tries 0) (fx<= rem-ms 0))
+      (strbuf-to-str sb)
+      (let ((rr (read-line-deadline ph rem-ms)))
+        (if (not (eq (at rr 0) 'ok))
+          (strbuf-to-str sb)
+          (let ((ln (at rr 1)))
+            (cond
+              ((null ln) (strbuf-to-str sb))
+              ((has-sub-p ln needle)
+               (strbuf-to-str (strbuf-push-str! (strbuf-push-str! sb ln) "\n")))
+              (t
+               (read-until-sub-dl ph needle (fx- tries 1) dl-ns
+                 (strbuf-push-str! (strbuf-push-str! sb ln) "\n"))))))))))
+
+;; Read lines from ph until a line containing needle arrives (bounded by 8s wall-clock deadline).
+(def- read-until-sub ((ph i64) (needle str) (tries i64) (sb !strbuf)) -> str (!io !exec !actors !try)
+  (read-until-sub-dl ph needle tries (fx+ (sys-time-ns) 8000000000) sb))
+
+;; Wait for child process ph with a bounded wall-clock timeout (kills pgrp on timeout).
+(def- wait-proc-bounded ((ph i64) (tmo-ms i64)) -> i64 (!io !exec !actors !try)
+  (let ((me (self)))
+    (spawn (lambda () -> bool
+             (let ((wr (xa-try (lambda () -> i64 (proc-wait ph)))))
+               (send me (vec 'pw-res (if (eq (at wr 0) 'ok) (at wr 1) 1)))
+               t))
+      nil)
+    (recv-match
+      ((vec 'pw-res rc) rc)
+      ((:after tmo-ms) (xa-try (lambda () -> bool (proc-kill-pgrp ph))) 1))))
+
+;; Scan decimal digits starting at i in s, returning the first non-negative CPU number string.
+(def- scan-cpu-digits ((s str) (i i64) (n i64) (start i64)) -> str
+  (cond
+    ((fx>= i n) (if (fx> i start) (sub s start i) ""))
+    ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (scan-cpu-digits s (fx+ i 1) n start))
+    (t (if (fx> i start) (sub s start i) ""))))
+
+;; Pick the first CPU allowed in our current Linux cpuset (/proc/self/status Cpus_allowed_list:).
+(def- pick-allowed-cpu () -> str (!fs-ro !try)
+  (let ((r (xa-try (lambda () -> str (read-file "/proc/self/status")))))
+    (if (not (eq (at r 0) 'ok))
+      "0"
+      (let* ((txt (at r 1))
+             (key "Cpus_allowed_list:")
+             (pos (string-find txt key 0)))
+        (if (fx< pos 0)
+          "0"
+          (let* ((i0 (skip-ws-tabs txt (fx+ pos (len key)) (len txt)))
+                 (cpu (scan-cpu-digits txt i0 (len txt) i0)))
+            (if (fx> (len cpu) 0) cpu "0")))))))
+
+;; Skip spaces/tabs starting at i in s.
+(def- skip-ws-tabs ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (or (fx= (byte s i) 32) (fx= (byte s i) 9)))
+    (skip-ws-tabs s (fx+ i 1) n)
+    i))
+
+;; Extract "sessionId":"..." from JSONL text s (returns "" if absent).
+(def- extract-json-str-val ((s str) (key str)) -> str
+  (let* ((pat (cat "\"" key "\":\""))
+         (i (find-sub-idx s pat 0 (len s) (len pat))))
+    (if (fx< i 0)
+      ""
+      (let* ((v0 (fx+ i (len pat)))
+             (v1 (find-quote-idx s v0 (len s))))
+        (if (fx> v1 v0) (sub s v0 v1) "")))))
+
+;; Find index of substring pat in s at or after i, or -1.
+(def- find-sub-idx ((s str) (pat str) (i i64) (sn i64) (pn i64)) -> i64
+  (cond
+    ((fx> (fx+ i pn) sn) -1)
+    ((equal (sub s i (fx+ i pn)) pat) i)
+    (t (find-sub-idx s pat (fx+ i 1) sn pn))))
+
+;; Find next '"' byte in s at or after i, or -1.
+(def- find-quote-idx ((s str) (i i64) (n i64)) -> i64
+  (cond ((fx>= i n) -1) ((fx= (byte s i) 34) i) (t (find-quote-idx s (fx+ i 1) n))))
+
+;; Verify live ACP permission request + session/cancel + subsequent prompt settlement (ask mode).
+(def- verify-acp-consent-cancel-e2e ((bin str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((root (cat "/tmp/alien-harness-acp-perm-" (sh/rand-hex 6)))
+         (ws (cat root "/ws"))
+         (db (cat root "/db"))
+         (no-file (cat ws "/SHOULD_NOT_RUN"))
+         (_m (sh/mkdir-p ws))
+         (tc-args (cat "{\\\"command\\\":\\\"touch " no-file "\\\"}"))
+         (s1 (cat "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc1\",\"function\":{\"name\":\"bash\",\"arguments\":\"" tc-args "\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"))
+         (resp1 (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " (str (len s1)) "\r\n\r\n" s1))
+         (mp (start-e2e-mock (list (cons 0 resp1))))
+         (aph (proc-spawn (list "/usr/bin/env" "OPENAI_API_KEY=test-oa-key" bin
+                            "--mode" "acp" "--workspace" ws "--db" db "--bash-policy" "ask"
+                            "--live-llm" "--provider" "openai" "--model" "gpt-5"
+                            "--api-base" (cat "http://127.0.0.1:" (str mp)))))
+         (_w1 (proc-write aph (cat "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n"
+                                   "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"" ws "\"}}\n")))
+         (r1 (read-until-sub aph "\"id\":2" 25 (strbuf-new 256)))
+         (sid (extract-json-str-val r1 "sessionId"))
+         ;; Trigger real LLM bash tool call in ask mode -> emits session/request_permission -> send session/cancel!
+         (_w2 (proc-write aph (cat "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"" sid "\",\"prompt\":[{\"type\":\"text\",\"text\":\"run bash\"}]}}\n")))
+         (r2 (read-until-sub aph "session/request_permission" 30 (strbuf-new 512)))
+         (_w3 (proc-write aph (cat "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"" sid "\"}}\n")))
+         (r3 (read-until-sub aph "\"id\":3" 30 (strbuf-new 512)))
+         ;; Follow-up read-only prompt on same session MUST settle cleanly with end_turn!
+         (_w4 (proc-write aph (cat "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"" sid "\",\"prompt\":[{\"type\":\"text\",\"text\":\"/hooks\"}]}}\n")))
+         (r4 (read-until-sub aph "\"id\":5" 30 (strbuf-new 512)))
+         (_cl (proc-write aph nil))
+         (rc (let ((wr (xa-try (lambda () -> i64 (proc-wait aph)))))
+               (if (eq (at wr 0) 'ok) (at wr 1) (progn (proc-kill-pgrp aph) 1))))
+         (all (cat r1 (cat r2 (cat r3 r4))))
+         (ok (and (fx> mp 0) (fx= rc 0)
+                  (has-sub-p r2 "session/request_permission")
+                  (has-sub-p all "\"stopReason\":\"cancelled\"")
+                  (not (sh/exists-p no-file))
+                  (has-sub-p r4 "\"id\":5")
+                  (has-sub-p r4 "\"stopReason\":\"end_turn\""))))
+    (sh/rm-rf root)
+    ok))
+
+;; Verify ACP responds promptly with stdin kept open even when pinned to 1 allowed CPU (`taskset`).
+;; Enforces real wall-clock read & cleanup deadlines and requires taskset on Linux hosts.
+(def- verify-acp-single-cpu-e2e ((bin str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let ((is-linux (sh/exists-p "/proc/self/status"))
+        (ts (cond ((sh/exists-p "/usr/bin/taskset") "/usr/bin/taskset")
+                  ((sh/exists-p "/bin/taskset") "/bin/taskset")
+                  (t ""))))
+    (cond
+      ((and is-linux (fx= (len ts) 0)) nil)
+      ((fx= (len ts) 0) t)
+      (t
+       (let* ((cpu (pick-allowed-cpu))
+              (root (cat "/tmp/alien-harness-1cpu-" (sh/rand-hex 6)))
+              (ws (cat root "/ws"))
+              (db (cat root "/db"))
+              (_m (sh/mkdir-p ws))
+              (h (proc-spawn-pgrp (list ts "-c" cpu bin "--mode" "acp" "--workspace" ws "--db" db)))
+              (_w1 (proc-write h (cat "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"" ws "\"}}\n")))
+              (r1 (read-until-sub-dl h "\"id\":1" 15 (fx+ (sys-time-ns) 5000000000) (strbuf-new 256)))
+              (sid (extract-json-str-val r1 "sessionId"))
+              (_w2 (if (fx> (len sid) 0)
+                     (proc-write h (cat "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"" sid "\",\"prompt\":[{\"type\":\"text\",\"text\":\"/hooks\"}]}}\n"))
+                     nil))
+              (r2 (if (fx> (len sid) 0)
+                    (read-until-sub-dl h "\"id\":2" 25 (fx+ (sys-time-ns) 5000000000) (strbuf-new 512))
+                    ""))
+              (_cl (proc-write h nil))
+              (rc (wait-proc-bounded h 4000)))
+         (sh/rm-rf root)
+         (and (fx> (len sid) 0)
+              (has-sub-p r2 "\"id\":2")
+              (has-sub-p r2 "\"stopReason\":\"end_turn\"")
+              (fx= rc 0)))))))
+
+;; Verify ACP works cleanly when stdout is a Unix socketpair (Node.js child_process & Neovim libuv).
+(def- verify-acp-socket-stdout-e2e ((bin str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((py (cond ((sh/exists-p "/usr/bin/python3") "/usr/bin/python3")
+                  ((sh/exists-p "/usr/local/bin/python3") "/usr/local/bin/python3")
+                  (t ""))))
+    (if (fx= (len py) 0)
+      t
+      (let* ((root (cat "/tmp/alien-harness-acp-sock-" (sh/rand-hex 6)))
+             (ws (cat root "/ws"))
+             (db (cat root "/db"))
+             (_m (sh/mkdir-p ws))
+             (script (cat "import socket,subprocess,json,sys,time\n"
+                          "s1,s2=socket.socketpair(socket.AF_UNIX,socket.SOCK_STREAM)\n"
+                          "p=subprocess.Popen([sys.argv[1],'--mode','acp','--workspace',sys.argv[2],'--db',sys.argv[3]],stdin=subprocess.PIPE,stdout=s2.fileno(),stderr=subprocess.PIPE,text=True)\n"
+                          "s2.close(); s1.settimeout(0.5)\n"
+                          "buf=b''; ok=False\n"
+                          "try:\n"
+                          "  p.stdin.write(json.dumps({'jsonrpc':'2.0','id':1,'method':'initialize','params':{'protocolVersion':1}})+'\\n')\n"
+                          "  p.stdin.write(json.dumps({'jsonrpc':'2.0','id':2,'method':'session/new','params':{'cwd':sys.argv[2]}})+'\\n')\n"
+                          "  p.stdin.close()\n"
+                          "  dl=time.monotonic()+10.0\n"
+                          "  while time.monotonic()<dl:\n"
+                          "    try:\n"
+                          "      c=s1.recv(4096)\n"
+                          "      if not c: break\n"
+                          "      buf+=c\n"
+                          "    except socket.timeout:\n"
+                          "      continue\n"
+                          "  else:\n"
+                          "    p.kill(); p.wait(timeout=2); sys.exit(1)\n"
+                          "  rc=p.wait(timeout=max(0.5,dl-time.monotonic()))\n"
+                          "  ls=[json.loads(x) for x in buf.decode().splitlines() if x.strip()]\n"
+                          "  ok=(rc==0 and len(ls)==2 and ls[0]['id']==1 and ls[1]['id']==2)\n"
+                          "finally:\n"
+                          "  s1.close()\n"
+                          "  if p.poll() is None: p.kill(); p.wait(timeout=2)\n"
+                          "sys.exit(0 if ok else 1)\n"))
+             (r (sh/exec-cmd (list py "-c" script bin ws db) "")))
+        (sh/rm-rf root)
+        (fx= (at r 0) 0)))))
+
+;; Verify v0.7 live CLI flows: strict --mode acp JSON-RPC 2.0 session (version negotiation, -32700,
+;; sessionId enforcement, startup policy ceiling -32003, /hooks, /sandbox, /spawn blocked in plan mode),
+;; fail-closed --hooks-file, and persistent daemon start -> status -> new -> prompt -> agentview -> stop.
+(def- verify-v07-e2e ((bin str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((root (cat "/tmp/alien-harness-v07-e2e-" (sh/rand-hex 6)))
+         (ws (cat root "/ws"))
+         (db-acp (cat root "/db-acp"))
+         (dfile (cat root "/daemon.json"))
+         (bad-hooks (cat root "/bad-hooks.json")))
+    (sh/mkdir-p ws)
+    (write-file bad-hooks "{broken")
+    (let* ((bad-hk-r (sh/exec-cmd (list bin "--mode" "rpc" "--workspace" ws "--hooks-file" bad-hooks) ""))
+           (bad-hk-ok (fx= (at bad-hk-r 0) 2))
+           ;; Interactive ACP live pipe so we pass exact sessionId returned by session/new!
+           (aph (proc-spawn (list bin "--mode" "acp" "--workspace" ws "--db" db-acp "--sandbox" "auto")))
+           (_aw1 (proc-write aph (cat "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":999}}\n"
+                                      "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"" ws "\"}}\n")))
+           (a-init (read-until-sub aph "\"id\":2" 25 (strbuf-new 512)))
+           (asid (extract-json-str-val a-init "sessionId"))
+           (_aw2 (proc-write aph (cat "{broken\n"
+                                      "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/set_mode\",\"params\":{\"sessionId\":\"" asid "\",\"modeId\":\"auto\"}}\n"
+                                      "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"WRONG\",\"prompt\":[{\"type\":\"text\",\"text\":\"/hooks\"}]}}\n"
+                                      "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"session/set_mode\",\"params\":{\"sessionId\":\"" asid "\",\"modeId\":\"plan\"}}\n"
+                                      "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"" asid "\",\"prompt\":[{\"type\":\"text\",\"text\":\"/hooks\"}]}}\n"
+                                      "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"" asid "\",\"prompt\":[{\"type\":\"text\",\"text\":\"/sandbox\"}]}}\n"
+                                      "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"" asid "\",\"prompt\":[{\"type\":\"text\",\"text\":\"/spawn bad one-for-one /bin/true\"}]}}\n")))
+           (a-mid (read-until-sub aph "\"id\":8" 40 (strbuf-new 1024)))
+           (_aw3 (proc-write aph (cat "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"session/new\",\"params\":{\"cwd\":\"" ws "\"}}\n")))
+           (a-s2 (read-until-sub aph "\"id\":9" 30 (strbuf-new 512)))
+           (asid2 (extract-json-str-val (find-jsonl-line a-s2 0 (len a-s2) "\"id\":9") "sessionId"))
+           (_aw4 (proc-write aph (cat "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"session/load\",\"params\":{\"sessionId\":\"" asid2 "\",\"cwd\":\"" ws "\"}}\n"
+                                      "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"session/load\",\"params\":{\"sessionId\":\"" asid "\",\"cwd\":\"" ws "\"}}\n")))
+           (a-end (read-until-sub aph "\"id\":11" 40 (strbuf-new 1024)))
+           (_acl (proc-write aph nil))
+           (acp-rc (let ((wr (xa-try (lambda () -> i64 (proc-wait aph)))))
+                     (if (eq (at wr 0) 'ok) (at wr 1) (progn (proc-kill-pgrp aph) 1))))
+           (acp-out (cat a-init (cat a-mid (cat a-s2 a-end))))
+           (acp-load-empty (find-jsonl-line acp-out 0 (len acp-out) "\"id\":10"))
+           (acp-load-a (find-jsonl-line acp-out 0 (len acp-out) "\"id\":11"))
+           (acp-jl (verify-jsonl-lines acp-out 0 (len acp-out) 0 0 0))
+           (acp-ok (and (fx= acp-rc 0) (fx= (cdr acp-jl) 0) (fx> (len asid) 0)
+                        (fx> (len asid2) 0) (not (equal asid asid2))
+                        (has-sub-p acp-load-empty "\"result\":")
+                        (has-sub-p acp-load-a "\"currentModeId\":\"plan\"")
+                        (has-sub-p acp-out "\"protocolVersion\":1")
+                        (not (has-sub-p acp-out "\"protocolVersion\":999"))
+                        (has-sub-p acp-out "\"version\":\"0.7.0\"")
+                        (has-sub-p acp-out "-32700")
+                        (has-sub-p acp-out "-32003")
+                        (has-sub-p acp-out "-32602")
+                        (has-sub-p acp-out "hooks: operator=")
+                        (has-sub-p acp-out "sandbox mode=auto")
+                        (has-sub-p acp-out "denied by bash policy")
+                        (has-sub-p acp-out "\"sessionUpdate\":\"user_message_chunk\"")
+                        (has-sub-p acp-out "\"stopReason\":\"end_turn\"")))
+           ;; README daemon workflow with observable active child start BEFORE abort:
+           ;; --sandbox auto --allow-bash, `daemon new` WITHOUT --sandbox,
+           ;; `/exec touch STARTED; sleep 4; touch AFTER_ABORT`, wait for STARTED, THEN `daemon abort`,
+           ;; verify STARTED exists AND AFTER_ABORT does NOT exist!
+           (st-file (cat ws "/STARTED"))
+           (ab-file (cat ws "/AFTER_ABORT"))
+           (has-proc (sh/dir-p "/proc/self/fd"))
+           (dm-argv (if has-proc
+                      (list bin "daemon" "start" "--daemon-port" "0" "--sandbox" "auto" "--allow-bash" "--daemon-file" dfile)
+                      (list bin "daemon" "start" "--daemon-port" "0" "--sandbox" "auto" "--allow-bash" "--volatile-sessions" "--daemon-file" dfile)))
+           (dm-h (proc-spawn dm-argv))
+           (dm-up (wait-for-file dfile 60))
+           (st-r (if dm-up (sh/exec-cmd (list bin "daemon" "status" "--daemon-file" dfile) "") (vec 1 "" "")))
+           (nw-r (if dm-up (sh/exec-cmd (list bin "daemon" "new" "e2e-alpha" ws "--daemon-file" dfile) "") (vec 1 "" "")))
+           (want-dm-st (if has-proc "\"storage\":\"durable-fd\"" "\"storage\":\"volatile-memory\""))
+           (dsid (extract-json-str-val (at nw-r 1) "id"))
+           (ex-r (if (and dm-up (fx> (len dsid) 0))
+                   (sh/exec-cmd (list bin "daemon" "prompt" "--daemon-file" dfile dsid "--"
+                                  (cat "/exec touch " st-file "; sleep 4; touch " ab-file)) "")
+                   (vec 1 "" "")))
+           (child-started (if (and dm-up (fx= (at ex-r 0) 0)) (wait-for-file st-file 40) nil))
+           (ab-r (if (and dm-up child-started (fx> (len dsid) 0))
+                   (sh/exec-cmd (list bin "daemon" "abort" dsid "--daemon-file" dfile) "")
+                   (vec 1 "" "")))
+           (pr-r (if (and dm-up (fx> (len dsid) 0))
+                   (sh/exec-cmd (list bin "daemon" "prompt" "--daemon-file" dfile dsid "--" "/hooks") "")
+                   (vec 1 "" "")))
+           (av-r (if dm-up (sh/exec-cmd (list bin "--ui" "agentview" "--once" "--daemon-file" dfile) "") (vec 1 "" "")))
+           (sp-r (if dm-up (sh/exec-cmd (list bin "daemon" "stop" "--daemon-file" dfile) "") (vec 1 "" "")))
+           (dm-rc (if (and dm-up (fx= (at sp-r 0) 0))
+                    (let ((wr (xa-try (lambda () -> i64 (proc-wait dm-h)))))
+                      (if (eq (at wr 0) 'ok) (at wr 1) (progn (proc-kill-pgrp dm-h) 1)))
+                    (progn (xa-try (lambda () -> bool (proc-kill-pgrp dm-h))) 1)))
+           (dm-ok (and dm-up child-started
+                       (fx= (at st-r 0) 0) (has-sub-p (at st-r 1) "\"ok\":true")
+                       (fx= (at nw-r 0) 0) (has-sub-p (at nw-r 1) "\"name\":\"e2e-alpha\"")
+                       (has-sub-p (at nw-r 1) want-dm-st)
+                       (fx= (at ex-r 0) 0) (has-sub-p (at ex-r 1) "\"accepted\":true")
+                       (fx= (at ab-r 0) 0) (has-sub-p (at ab-r 1) "\"aborted\":true")
+                       (sh/exists-p st-file)
+                       (not (sh/exists-p ab-file))
+                       (fx= (at pr-r 0) 0) (has-sub-p (at pr-r 1) "\"accepted\":true")
+                       (fx= (at av-r 0) 0) (has-sub-p (at av-r 1) "ALIEN-HARNESS AGENTVIEW v0.7.0")
+                       (has-sub-p (at av-r 1) "e2e-alpha")
+                       (has-sub-p (at av-r 1) "AIMD:")
+                       (fx= (at sp-r 0) 0) (fx= dm-rc 0)
+                       (not (sh/exists-p dfile)))))
+      (sh/rm-rf root)
+      (and bad-hk-ok acp-ok dm-ok (verify-acp-consent-cancel-e2e bin)
+           (verify-acp-single-cpu-e2e bin) (verify-acp-socket-stdout-e2e bin)))))
 
 ;; Drive compiled ./build/alien-harness through full offline RPC, live security/abort RPC, and WAL reopen.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
@@ -377,7 +706,7 @@
                     "{\"id\":\"p23\",\"type\":\"prompt\",\"message\":\"/mcp\",\"streamingBehavior\":\"followUp\"}\n"
                     "{\"id\":\"c1\",\"type\":\"compact\",\"customInstructions\":\"preserve invariants\"}\n"
                     "{\"id\":\"e1\",\"type\":\"get_entries\"}\n"))
-         (res (sh/exec-cmd (list bin "--mode" "rpc" "--no-session" "--extension" "ignored.ts"
+         (res (sh/exec-cmd (list bin "--mode" "rpc" "--allow-bash" "--no-session" "--extension" "ignored.ts"
                                  "--lanes-widget-key" "host.lanes.v1"
                                  "--call-protocol" "host:call:v1"
                                  "--db" (cat db-dir "/"))
@@ -395,7 +724,7 @@
                      "{\"id\":\"p24\",\"type\":\"prompt\",\"message\":\"/spawn sleeper one-for-one /bin/true\",\"streamingBehavior\":\"followUp\"}\n"
                      "{\"id\":\"p25\",\"type\":\"prompt\",\"message\":\"/branches\",\"streamingBehavior\":\"followUp\"}\n"
                      "{\"id\":\"p26\",\"type\":\"prompt\",\"message\":\"/recall DurableTier2Sync\",\"streamingBehavior\":\"followUp\"}\n"))
-         (res2 (sh/exec-cmd (list bin "--mode" "rpc" "--no-session" "--db" db-dir) cmds2))
+         (res2 (sh/exec-cmd (list bin "--mode" "rpc" "--allow-bash" "--no-session" "--db" db-dir) cmds2))
          (rc2 (at res2 0))
          (out2 (at res2 1))
          (jl2 (verify-jsonl-lines out2 0 (len out2) 0 0 0))
@@ -403,6 +732,7 @@
          (live-r2-ok (verify-live-rpc-r2 bin))
          (mcp-http-ok (verify-rpc-mcp-http-boot bin))
          (v06-ok (verify-v06-e2e bin))
+         (v07-ok (verify-v07-e2e bin))
          (all-ok (and (fx= rc 0) (fx= bad-lines 0) (fx>= good-lines 290)
                       (fx= settled-cnt 23) (fx= sleeper-starts 2)
                       (has-sub-p out "\"command\":\"get_state\"")
@@ -447,12 +777,12 @@
                       (has-sub-p out2 "exp-1")
                       (has-sub-p out2 "[arch/wal-rule]")
                       (has-sub-p out2 "protects harness state")
-                      live-sec-ok live-r2-ok mcp-http-ok v06-ok)))
+                      live-sec-ok live-r2-ok mcp-http-ok v06-ok v07-ok)))
     (sh/rm-rf db-dir)
     (if all-ok
       (progn
         (print (cat "[PASS] Pure-Alien live RPC E2E: " (str good-lines)
-                    " + " (str (car jl2)) " valid JSONL frames (23/23 settled), --version, --ui tui REPL, switch_session, skills, compaction events, --mcp-http boot, live security, cooperative bash abort & auto follow_up verified"))
+                    " + " (str (car jl2)) " valid JSONL frames (23/23 settled), --version 0.7.0, --ui tui, --mode acp, persistent daemon + --ui agentview, fail-closed hooks, switch_session, skills, compaction, --mcp-http, live security, cooperative bash abort & auto follow_up verified"))
         0)
       (progn
         (print (cat "[FAIL] Pure-Alien live RPC E2E rc=" (str rc)
@@ -460,5 +790,6 @@
                     " live-sec=" (if live-sec-ok "ok" "FAIL")
                     " live-r2=" (if live-r2-ok "ok" "FAIL")
                     " mcp-http=" (if mcp-http-ok "ok" "FAIL")
-                    " v06=" (if v06-ok "ok" "FAIL")))
+                    " v06=" (if v06-ok "ok" "FAIL")
+                    " v07=" (if v07-ok "ok" "FAIL")))
         1))))

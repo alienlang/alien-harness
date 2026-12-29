@@ -1,0 +1,622 @@
+;;; src/alien_harness/agentview.aln -- Multi-session split ANSI TUI for alien-harness daemon.
+;;; Connects to the persistent daemon over authenticated loopback HTTP and renders:
+;;;   - Left pane: 5-bucket triage inbox (Pinned -> Needs You -> Working -> Unread -> Idle),
+;;;     preserving unknown bucket labels safely under Idle.
+;;;   - Right pane: Selected session inspector (workspace, provider/model, sandbox/hooks, CoW branch,
+;;;     pending approval with approval_id + diff lines, last summary, and fleet AIMD/MCP/cost bar).
+;;;   - Strict terminal escape sanitization (ESC, C0, raw C1, UTF-8 C1) on EVERY stdout and stderr sink.
+;;;   - Correlated approval_id submissions and strict HTTP 2xx status checking on every action.
+
+(module alien_harness.agentview
+  (export
+    AvSession make-avsession avsession-id avsession-name avsession-workspace avsession-provider
+    avsession-model avsession-sandbox avsession-hooks-count avsession-status avsession-bucket
+    avsession-pinned avsession-unread avsession-branch avsession-last-summary
+    avsession-cost-micro-usd avsession-appr-id avsession-appr-tool avsession-appr-summary
+    avsession-appr-diff
+    AvAimd make-avaimd avaimd-provider avaimd-model avaimd-cwnd avaimd-in-flight
+    avaimd-cool-until-ms avaimd-hits-429
+    AvSnapshot make-avsnapshot avsnapshot-seq avsnapshot-port avsnapshot-mcp-servers
+    avsnapshot-aimd avsnapshot-sessions
+    sanitize-term-str format-full-approval-preview parse-daemon-snapshot
+    sort-sessions-5-buckets render-agentview-frame agentview-run)
+
+  (import json :as js)
+  (import result :as res)
+  (import alien_harness.daemon :as dm)
+
+  ;; Decoded session row rendered in the agentview inbox and inspector.
+  (struct AvSession
+    (id str)
+    (name str)
+    (workspace str)
+    (provider str)
+    (model str)
+    (sandbox str)
+    (hooks-count i64)
+    (status str)
+    (bucket str)
+    (pinned bool)
+    (unread bool)
+    (branch str)
+    (last-summary str)
+    (cost-micro-usd i64)
+    (appr-id str)
+    (appr-tool str)
+    (appr-summary str)
+    (appr-diff str))
+
+  ;; Decoded global AIMD entry shown in the fleet health bar.
+  (struct AvAimd
+    (provider str)
+    (model str)
+    (cwnd i64)
+    (in-flight i64)
+    (cool-until-ms i64)
+    (hits-429 i64))
+
+  ;; Decoded fleet snapshot returned by GET /v1/sessions.
+  (struct AvSnapshot
+    (seq i64)
+    (port i64)
+    (mcp-servers i64)
+    (aimd (list AvAimd))
+    (sessions (list AvSession)))
+
+  ;; Return t iff byte b is a valid UTF-8 continuation byte (0x80..0xBF = 128..191).
+  (def- utf8-cont-p ((b i64)) -> bool (and (fx>= b 128) (fx<= b 191)))
+
+  ;; Skip OSC sequence (ESC ] ... BEL or ESC \) safely.
+  (def- skip-osc ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((c (byte s i)))
+        (cond
+          ((fx= c 7) (fx+ i 1))
+          ((and (fx= c 27) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 92)) (fx+ i 2))
+          (t (skip-osc s (fx+ i 1) n))))))
+
+  ;; Sanitize any untrusted text for terminal output: strips ESC (CSI/OSC), C0 (< 32, 127),
+  ;; raw C1 (0x80..0x9F), UTF-8 C1 (U+0080..U+009F = 0xC2 0x80..0x9F), and invalid UTF-8 bytes,
+  ;; while preserving all valid multi-byte UTF-8 Unicode scalar values intact.
+  (def sanitize-term-str ((s str)) -> str
+    (san-term-loop s 0 (len s) (strbuf-new (len s))))
+
+  ;; Inner UTF-8-aware byte-scanning loop for sanitize-term-str.
+  (def- san-term-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((c (byte s i)))
+        (cond
+          ((fx= c 27)
+           (cond
+             ((and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 91))
+              (san-term-loop s (skip-csi s (fx+ i 2) n) n sb))
+             ((and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 93))
+              (san-term-loop s (skip-osc s (fx+ i 2) n) n sb))
+             (t (san-term-loop s (fx+ i 1) n sb))))
+          ((or (fx= c 9) (fx= c 10) (fx= c 13))
+           (san-term-loop s (fx+ i 1) n (strbuf-push-byte! sb 32)))
+          ((and (fx>= c 32) (fx<= c 126))
+           (san-term-loop s (fx+ i 1) n (strbuf-push-byte! sb c)))
+          ((and (fx= c 194) (fx< (fx+ i 1) n)
+                (fx>= (byte s (fx+ i 1)) 128) (fx<= (byte s (fx+ i 1)) 159))
+           (san-term-loop s (fx+ i 2) n sb))
+          ((and (fx>= c 194) (fx<= c 223) (fx< (fx+ i 1) n) (utf8-cont-p (byte s (fx+ i 1))))
+           (san-term-loop s (fx+ i 2) n
+             (strbuf-push-byte! (strbuf-push-byte! sb c) (byte s (fx+ i 1)))))
+          ((and (fx>= c 224) (fx<= c 239) (fx< (fx+ i 2) n)
+                (utf8-cont-p (byte s (fx+ i 1))) (utf8-cont-p (byte s (fx+ i 2)))
+                (not (and (fx= c 224) (fx< (byte s (fx+ i 1)) 160)))
+                (not (and (fx= c 237) (fx>= (byte s (fx+ i 1)) 160))))
+           (san-term-loop s (fx+ i 3) n
+             (strbuf-push-byte!
+               (strbuf-push-byte! (strbuf-push-byte! sb c) (byte s (fx+ i 1)))
+               (byte s (fx+ i 2)))))
+          ((and (fx>= c 240) (fx<= c 244) (fx< (fx+ i 3) n)
+                (utf8-cont-p (byte s (fx+ i 1))) (utf8-cont-p (byte s (fx+ i 2)))
+                (utf8-cont-p (byte s (fx+ i 3)))
+                (not (and (fx= c 240) (fx< (byte s (fx+ i 1)) 144)))
+                (not (and (fx= c 244) (fx>= (byte s (fx+ i 1)) 144))))
+           (san-term-loop s (fx+ i 4) n
+             (strbuf-push-byte!
+               (strbuf-push-byte!
+                 (strbuf-push-byte! (strbuf-push-byte! sb c) (byte s (fx+ i 1)))
+                 (byte s (fx+ i 2)))
+               (byte s (fx+ i 3)))))
+          (t (san-term-loop s (fx+ i 1) n sb))))))
+
+  ;; Skip CSI parameter/intermediate bytes until final byte (0x40..0x7E) or end.
+  (def- skip-csi ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((c (byte s i)))
+        (if (and (fx>= c 64) (fx<= c 126)) (fx+ i 1) (skip-csi s (fx+ i 1) n)))))
+
+  ;; Sanitize and truncate s to at most max-n bytes without splitting a multi-byte UTF-8 sequence.
+  (def- san-fit ((s str) (max-n i64)) -> str
+    (let* ((cl (sanitize-term-str s))
+           (n (len cl)))
+      (cond
+        ((fx<= n max-n) cl)
+        ((fx<= max-n 3) (utf8-safe-prefix cl max-n))
+        (t (cat (utf8-safe-prefix cl (fx- max-n 3)) "...")))))
+
+  ;; Return prefix of s of at most lim bytes backed off from any trailing UTF-8 continuation bytes (10xxxxxx).
+  (def- utf8-safe-prefix ((s str) (lim i64)) -> str
+    (if (or (fx<= lim 0) (fx>= lim (len s)))
+      (sub s
+        0
+        (cond
+          ((fx< lim 0) 0)
+          ((fx> lim (len s)) (len s))
+          (t lim)))
+      (let ((cut (backoff-utf8-start s lim)))
+        (sub s 0 cut))))
+
+  ;; Walk back while byte s[i] is a UTF-8 continuation byte (0x80..0xBF = 128..191).
+  (def- backoff-utf8-start ((s str) (i i64)) -> i64
+    (if (and (fx> i 0) (fx>= (byte s i) 128) (fx<= (byte s i) 191))
+      (backoff-utf8-start s (fx- i 1))
+      i))
+
+  ;; Normalize bucket string to one of the 5 known buckets (unknown buckets safely map to "idle").
+  (def- normalize-bucket ((b str)) -> str
+    (cond
+      ((equal b "pinned") "pinned")
+      ((equal b "needs_you") "needs_you")
+      ((equal b "working") "working")
+      ((equal b "unread") "unread")
+      (t "idle")))
+
+  ;; Normalize session status string safely for display.
+  (def- normalize-status ((s str)) -> str
+    (cond
+      ((equal s "working") "working")
+      ((equal s "needs_you") "needs_you")
+      ((equal s "idle") "idle")
+      ((equal s "error") "error")
+      (t (san-fit s 16))))
+
+  ;; Decode one session JSON object map into AvSession.
+  (def- (decode-av-session a) ((v a)) -> AvSession
+    (if (not (mapp v))
+      (make-avsession "" "" "" "" "" "" 0 "idle" "idle" nil nil "main" "" 0 "" "" "" "")
+      (let* ((has-ap (and (has v "pending_approval") (mapp (get v "pending_approval"))))
+             (ap (if has-ap (get v "pending_approval") (map)))
+             (aid (if has-ap (js/json-get-str ap "approval_id" "") ""))
+             (atool (if has-ap (js/json-get-str ap "tool" "") ""))
+             (asum (if has-ap (js/json-get-str ap "summary" "") ""))
+             (adiff (if has-ap (js/json-get-str ap "diff" "") "")))
+        (make-avsession
+          (js/json-get-str v "id" "")
+          (js/json-get-str v "name" "")
+          (js/json-get-str v "workspace" "")
+          (js/json-get-str v "provider" "")
+          (js/json-get-str v "model" "")
+          (js/json-get-str v "sandbox" "")
+          (js/json-get-int v "hooks_count" 0)
+          (normalize-status (js/json-get-str v "status" "idle"))
+          (normalize-bucket (js/json-get-str v "bucket" "idle"))
+          (js/json-get-bool v "pinned" nil)
+          (js/json-get-bool v "unread" nil)
+          (js/json-get-str v "branch" "main")
+          (js/json-get-str v "last_summary" "")
+          (js/json-get-int v "cost_micro_usd" 0)
+          aid atool asum adiff))))
+
+  ;; Decode session JSON vector into list of AvSession.
+  (def- (decode-sessions-vec a) ((v a) (i i64) (n i64) (acc (list AvSession))) -> (list AvSession)
+    (if (or (not (vecp v)) (fx>= i n))
+      (reverse acc)
+      (decode-sessions-vec v (fx+ i 1) n (cons (decode-av-session (at v i)) acc))))
+
+  ;; Decode AIMD JSON vector into list of AvAimd.
+  (def- (decode-aimd-vec a) ((v a) (i i64) (n i64) (acc (list AvAimd))) -> (list AvAimd)
+    (if (or (not (vecp v)) (fx>= i n))
+      (reverse acc)
+      (let* ((it (at v i))
+             (e (if (mapp it)
+                  (make-avaimd (js/json-get-str it "provider" "") (js/json-get-str it "model" "")
+                    (js/json-get-int it "cwnd" 0) (js/json-get-int it "in_flight" 0)
+                    (js/json-get-int it "cool_until_ms" 0) (js/json-get-int it "hits_429" 0))
+                  (make-avaimd "" "" 0 0 0 0))))
+        (decode-aimd-vec v (fx+ i 1) n (cons e acc)))))
+
+  ;; Parse raw GET /v1/sessions JSON body into AvSnapshot.
+  (def parse-daemon-snapshot ((raw str)) -> (res/Result AvSnapshot str)
+    (let ((pr (js/parse raw)))
+      (if (not (car pr))
+        (res/Err "invalid snapshot JSON from daemon")
+        (let ((v (cdr pr)))
+          (if (not (mapp v))
+            (res/Err "daemon snapshot must be a JSON object")
+            (let* ((seq (js/json-get-int v "seq" 0))
+                   (port (js/json-get-int v "port" 0))
+                   (mcp-n (js/json-get-int v "mcp_servers" 0))
+                   (ss (if (and (has v "sessions") (vecp (get v "sessions")))
+                         (let ((sv (get v "sessions"))) (decode-sessions-vec sv 0 (len sv) nil))
+                         nil))
+                   (as (if (and (has v "aimd") (vecp (get v "aimd")))
+                         (let ((av0 (get v "aimd"))) (decode-aimd-vec av0 0 (len av0) nil))
+                         nil)))
+              (res/Ok (make-avsnapshot seq port mcp-n as ss))))))))
+
+  ;; Partition sessions into the 5 attention buckets (unknown buckets safely preserved in idle).
+  (def- filter-bucket ((ss (list AvSession)) (bk str) (acc (list AvSession))) -> (list AvSession)
+    (cond
+      ((null ss) (reverse acc))
+      ((equal (normalize-bucket (avsession-bucket (car ss))) bk)
+       (filter-bucket (cdr ss) bk (cons (car ss) acc)))
+      (t (filter-bucket (cdr ss) bk acc))))
+
+  ;; Sort sessions into the canonical 5-bucket triage order: Pinned -> Needs You -> Working -> Unread -> Idle.
+  (def sort-sessions-5-buckets ((ss (list AvSession))) -> (list AvSession)
+    (let ((b0 (filter-bucket ss "pinned" nil))
+          (b1 (filter-bucket ss "needs_you" nil))
+          (b2 (filter-bucket ss "working" nil))
+          (b3 (filter-bucket ss "unread" nil))
+          (b4 (filter-bucket ss "idle" nil)))
+      (append b0 (append b1 (append b2 (append b3 b4))))))
+
+  ;; Sum total micro-USD across all daemon sessions.
+  (def- sum-cost-micro ((ss (list AvSession)) (acc i64)) -> i64
+    (if (null ss) acc (sum-cost-micro (cdr ss) (fx+ acc (avsession-cost-micro-usd (car ss))))))
+
+  ;; Format micro-USD integer as "$X.YYYY".
+  (def- fmt-usd ((micro i64)) -> str
+    (let* ((d (fx/ micro 1000000))
+           (frac (fx/ (fxmod micro 1000000) 100))
+           (fstr (str frac))
+           (pad (cond ((fx< frac 10) "000") ((fx< frac 100) "00") ((fx< frac 1000) "0") (t ""))))
+      (cat "$" (str d) "." pad fstr)))
+
+  ;; Format a short one-character status badge for the inbox row.
+  (def- bucket-badge ((bk str)) -> str
+    (cond
+      ((equal bk "pinned") "*")
+      ((equal bk "needs_you") "!")
+      ((equal bk "working") ">")
+      ((equal bk "unread") "+")
+      (t ".")))
+
+  ;; Lookup nth session in list (nil if out of bounds).
+  (def- nth-session ((ss (list AvSession)) (idx i64)) -> (? AvSession)
+    (cond
+      ((null ss) nil)
+      ((fx<= idx 0) (car ss))
+      (t (nth-session (cdr ss) (fx- idx 1)))))
+
+  ;; Render inbox lines (bucket headers + numbered rows) into sb.
+  (def- render-inbox-loop ((ss (list AvSession)) (idx i64) (sel i64) (cur-bk str) (sb !strbuf)) -> !strbuf
+    (if (null ss)
+      sb
+      (let* ((s (car ss))
+             (bk (normalize-bucket (avsession-bucket s)))
+             (hdr (if (not (equal bk cur-bk)) (cat "  [" bk "]\n") ""))
+             (mark (if (fx= idx sel) ">" " "))
+             (row (cat hdr "  " mark " " (str (fx+ idx 1)) ". [" (bucket-badge bk) "] "
+                       (san-fit (avsession-name s) 22)
+                       " (" (san-fit (avsession-status s) 10) ", "
+                       (san-fit (avsession-branch s) 14) ")\n")))
+        (render-inbox-loop (cdr ss) (fx+ idx 1) sel bk (strbuf-push-str! sb row)))))
+
+  ;; Split diff text on '\n' and render up to max-lines sanitized lines into sb.
+  (def- render-diff-lines ((diff str) (i i64) (n i64) (left i64) (sb !strbuf)) -> !strbuf
+    (if (or (fx>= i n) (fx<= left 0))
+      sb
+      (let* ((eol (find-nl diff i n))
+             (line (sub diff i eol)))
+        (render-diff-lines diff (fx+ eol 1) n (fx- left 1)
+          (strbuf-push-str! sb (cat "    | " (san-fit line 72) "\n"))))))
+
+  ;; Find next '\n' (10) byte in s at or after i, or n.
+  (def- find-nl ((s str) (i i64) (n i64)) -> i64
+    (cond ((fx>= i n) n) ((fx= (byte s i) 10) i) (t (find-nl s (fx+ i 1) n))))
+
+  ;; Render global AIMD entries summary string.
+  (def- render-aimd-bar ((xs (list AvAimd)) (first bool) (sb !strbuf)) -> str
+    (if (null xs)
+      (if first "AIMD: nominal" (strbuf-to-str sb))
+      (let* ((e (car xs))
+             (part (cat (san-fit (avaimd-provider e) 16) "/" (san-fit (avaimd-model e) 20)
+                        " inflight=" (str (avaimd-in-flight e)) "/" (str (avaimd-cwnd e))
+                        " 429s=" (str (avaimd-hits-429 e)))))
+        (render-aimd-bar (cdr xs) nil
+          (if first
+            (strbuf-push-str! sb (cat "AIMD: " part))
+            (strbuf-push-str! sb (cat " | " part)))))))
+
+  ;; Format complete untruncated sanitized approval preview for interactive inspection (`I` key).
+  (def format-full-approval-preview ((cur AvSession)) -> str
+    (let ((aid (avsession-appr-id cur))
+          (tool (avsession-appr-tool cur))
+          (summ (avsession-appr-summary cur))
+          (diff (avsession-appr-diff cur)))
+      (if (fx= (len aid) 0)
+        "No pending approval on selected session."
+        (cat "=== FULL APPROVAL PREVIEW ===\n"
+             "  session     : " (sanitize-term-str (avsession-name cur))
+             " [" (sanitize-term-str (avsession-id cur)) "]\n"
+             "  approval_id : " (sanitize-term-str aid) "\n"
+             "  tool        : " (sanitize-term-str tool) "\n"
+             "  summary     : " (sanitize-term-str summ) "\n"
+             (if (fx> (len diff) 0)
+               (cat "  diff        :\n" (sanitize-diff-multiline diff 0 (len diff) (strbuf-new (len diff))))
+               "  diff        : (none)\n")
+             "============================="))))
+
+  ;; Sanitize multiline diff preserving line breaks while stripping terminal escapes/controls.
+  (def- sanitize-diff-multiline ((s str) (pos i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= pos n)
+      (strbuf-to-str sb)
+      (let* ((nl (string-find s "\n" pos))
+             (end (if (fx< nl 0) n nl))
+             (nxt (if (fx< nl 0) n (fx+ nl 1)))
+             (ln (sanitize-term-str (sub s pos end))))
+        (sanitize-diff-multiline s nxt n (strbuf-push-str! sb (cat "    | " ln "\n"))))))
+
+  ;; Render inspector section into sb cleanly without aliasing !strbuf.
+  (def- render-inspector-buf ((cur (? AvSession)) (sb !strbuf)) -> !strbuf
+    (if (null cur)
+      (strbuf-push-str! sb "INSPECTOR: (none selected)\n")
+      (let* ((a-tool (avsession-appr-tool cur))
+             (a-id (avsession-appr-id cur))
+             (a-diff (avsession-appr-diff cur))
+             (head (cat "INSPECTOR: " (san-fit (avsession-name cur) 32)
+                        " [" (san-fit (avsession-id cur) 24) "]\n"
+                        "  workspace : " (san-fit (avsession-workspace cur) 64) "\n"
+                        "  model     : " (san-fit (avsession-provider cur) 20) "/"
+                        (san-fit (avsession-model cur) 32)
+                        " | sandbox=" (san-fit (avsession-sandbox cur) 12)
+                        " | hooks=" (str (avsession-hooks-count cur)) "\n"
+                        "  branch    : " (san-fit (avsession-branch cur) 32)
+                        " | status=" (san-fit (avsession-status cur) 16)
+                        " | cost=" (fmt-usd (avsession-cost-micro-usd cur)) "\n"
+                        "  summary   : " (san-fit (avsession-last-summary cur) 68) "\n")))
+        (if (fx> (len a-tool) 0)
+          (let ((ahdr (cat head "  APPROVAL  : [" (san-fit a-id 20) "] "
+                           (san-fit a-tool 20) " -- "
+                           (san-fit (avsession-appr-summary cur) 54)
+                           " (press I for full preview)\n")))
+            (if (fx> (len a-diff) 0)
+              (render-diff-lines a-diff 0 (len a-diff) 6 (strbuf-push-str! sb ahdr))
+              (strbuf-push-str! sb ahdr)))
+          (strbuf-push-str! sb head)))))
+
+  ;; Render the complete agentview split TUI frame (100% terminal-sanitized across every field).
+  (def render-agentview-frame ((snap AvSnapshot) (sel-idx i64) (notice str)) -> str
+    (let* ((sorted (sort-sessions-5-buckets (avsnapshot-sessions snap)))
+           (n (len sorted))
+           (eff-sel (cond ((fx= n 0) 0) ((fx< sel-idx 0) 0) ((fx>= sel-idx n) (fx- n 1)) (t sel-idx)))
+           (cur (nth-session sorted eff-sel))
+           (total-cost (fmt-usd (sum-cost-micro sorted 0)))
+           (top-s (cat "==============================================================================\n"
+                       " ALIEN-HARNESS AGENTVIEW v0.7.0 | daemon=127.0.0.1:"
+                       (str (avsnapshot-port snap))
+                       " | sessions=" (str n)
+                       " | mcp=" (str (avsnapshot-mcp-servers snap))
+                       " | cost=" total-cost "\n"
+                       " " (render-aimd-bar (avsnapshot-aimd snap) t (strbuf-new 128)) "\n"
+                       "==============================================================================\n"
+                       "INBOX (Pinned -> Needs You -> Working -> Unread -> Idle):\n"))
+           (foot-s (cat "------------------------------------------------------------------------------\n"
+                        (if (fx> (len notice) 0) (cat "STATUS: " (san-fit notice 70) "\n") "")
+                        "KEYS: j/k/1..9 select | I inspect | y/a/n approve | p <text> prompt | x abort | P pin | m read\n"
+                        "      N <name> | <ws> new | D delete | B create|switch|merge|rewind <arg> | r refresh | q quit\n"))
+           (inbox-s (strbuf-to-str
+                      (if (fx= n 0)
+                        (strbuf-push-str! (strbuf-new 96)
+                          "  (no sessions yet -- press 'N <name> | <workspace>' to create one)\n")
+                        (render-inbox-loop sorted 0 eff-sel "" (strbuf-new 512)))))
+           (insp-s (strbuf-to-str (render-inspector-buf cur (strbuf-new 512)))))
+      (cat top-s inbox-s
+           "------------------------------------------------------------------------------\n"
+           insp-s foot-s)))
+
+  ;; Fetch and decode live fleet snapshot from the daemon.
+  (def- fetch-snapshot ((port i64) (tok str)) -> (res/Result AvSnapshot str) (!io !try)
+    (match (dm/daemon-http-get port tok "/v1/sessions")
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr)
+       (if (not (fx= (car pr) 200))
+         (res/Err (cat "daemon HTTP " (str (car pr)) ": " (san-fit (cdr pr) 80)))
+         (parse-daemon-snapshot (cdr pr))))))
+
+  ;; Return t iff HTTP status code is 2xx.
+  (def- http-2xx-p ((code i64)) -> bool
+    (and (fx>= code 200) (fx< code 300)))
+
+  ;; Format a sanitized status notice from an HTTP response pair (checking 2xx strictly).
+  (def- check-http-res ((r (res/Result (pair i64 str) str)) (ok-msg str)) -> str
+    (match r
+      ((res/Err e) (cat "error: " (san-fit e 60)))
+      ((res/Ok pr)
+       (if (http-2xx-p (car pr))
+         ok-msg
+         (cat "HTTP " (str (car pr)) ": " (san-fit (cdr pr) 56))))))
+
+  ;; Parse leading non-negative integer for branch rewind LSN; returns -1 on invalid input.
+  (def- parse-lsn-strict ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      (if (fx> i 0) acc -1)
+      (let ((c (byte s i)))
+        (if (and (fx>= c 48) (fx<= c 57))
+          (parse-lsn-strict s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
+          -1))))
+
+  ;; Trim leading/trailing spaces from s.
+  (def- trim-sp ((s str)) -> str
+    (let ((n (len s)))
+      (trim-sp-end s (trim-sp-beg s 0 n) n)))
+
+  ;; Skip leading spaces.
+  (def- trim-sp-beg ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx= (byte s i) 32)) (trim-sp-beg s (fx+ i 1) n) i))
+
+  ;; Skip trailing spaces.
+  (def- trim-sp-end ((s str) (lo i64) (hi i64)) -> str
+    (if (and (fx> hi lo) (fx= (byte s (fx- hi 1)) 32)) (trim-sp-end s lo (fx- hi 1)) (sub s lo hi)))
+
+  ;; Find first occurrence of byte ch in s starting at i, or -1.
+  (def- find-byte ((s str) (ch i64) (i i64) (n i64)) -> i64
+    (cond ((fx>= i n) -1) ((fx= (byte s i) ch) i) (t (find-byte s ch (fx+ i 1) n))))
+
+  ;; Parse `N <name> | <workspace>` (supports spaces in workspace) or fallback `N <name> <workspace>`.
+  (def- parse-new-session-cmd ((rest str)) -> (? (pair str str))
+    (let* ((tr (trim-sp rest))
+           (bar (find-byte tr 124 0 (len tr))))
+      (if (fx> bar 0)
+        (let ((nm (trim-sp (sub tr 0 bar)))
+              (ws (trim-sp (sub tr (fx+ bar 1) (len tr)))))
+          (if (and (fx> (len nm) 0) (fx> (len ws) 0)) (cons nm ws) nil))
+        (let ((sp (find-byte tr 32 0 (len tr))))
+          (if (fx> sp 0)
+            (let ((nm (trim-sp (sub tr 0 sp)))
+                  (ws (trim-sp (sub tr (fx+ sp 1) (len tr)))))
+              (if (and (fx> (len nm) 0) (fx> (len ws) 0)) (cons nm ws) nil))
+            nil)))))
+
+  ;; Send correlated approval decision (including exact approval_id) for selected session.
+  (def- submit-approval-cmd ((port i64) (tok str) (cur (? AvSession)) (dec str)) -> str (!io !try)
+    (cond
+      ((null cur) "no session selected")
+      ((fx= (len (avsession-appr-id cur)) 0) "selected session has no pending approval")
+      (t
+       (let* ((sid (avsession-id cur))
+              (aid (avsession-appr-id cur))
+              (body (cat "{\"approval_id\":" (js/json-quote-str aid)
+                         ",\"decision\":" (js/json-quote-str dec) "}")))
+         (check-http-res
+           (dm/daemon-http-post port tok (cat "/v1/sessions/" sid "/approve") body)
+           (cat "approval " aid " -> " dec))))))
+
+  ;; Execute one interactive command line from agentview; returns (pair continue-p (pair new-sel notice)).
+  (def- handle-av-cmd ((port i64) (tok str) (sorted (list AvSession)) (sel i64) (line str))
+      -> (pair bool (pair i64 str)) (!io !try)
+    (let* ((n (len sorted))
+           (cur (nth-session sorted sel))
+           (tr (trim-sp line)))
+      (cond
+        ((or (equal tr "q") (equal tr "quit")) (cons nil (cons sel "bye")))
+        ((or (fx= (len tr) 0) (equal tr "r")) (cons t (cons sel "refreshed")))
+        ((equal tr "j") (cons t (cons (if (fx< (fx+ sel 1) n) (fx+ sel 1) sel) "")))
+        ((equal tr "k") (cons t (cons (if (fx> sel 0) (fx- sel 1) 0) "")))
+        ((and (fx= (len tr) 1) (fx>= (byte tr 0) 49) (fx<= (byte tr 0) 57))
+         (let ((idx (fx- (byte tr 0) 49)))
+           (cons t (cons (if (fx< idx n) idx sel) ""))))
+        ((equal tr "I")
+         (if (null cur)
+           (cons t (cons sel "no session selected"))
+           (progn
+             (print (format-full-approval-preview cur))
+             (cons t (cons sel "displayed full approval preview")))))
+        ((equal tr "y") (cons t (cons sel (submit-approval-cmd port tok cur "allow"))))
+        ((equal tr "a") (cons t (cons sel (submit-approval-cmd port tok cur "always"))))
+        ((equal tr "n") (cons t (cons sel (submit-approval-cmd port tok cur "deny"))))
+        ((equal tr "x")
+         (if (null cur)
+           (cons t (cons sel "no session selected"))
+           (cons t (cons sel
+                     (check-http-res
+                       (dm/daemon-http-post port tok (cat "/v1/sessions/" (avsession-id cur) "/abort") "{}")
+                       "turn aborted")))))
+        ((equal tr "D")
+         (if (null cur)
+           (cons t (cons sel "no session selected"))
+           (cons t (cons (if (fx> sel 0) (fx- sel 1) 0)
+                     (check-http-res
+                       (dm/daemon-http-delete port tok (cat "/v1/sessions/" (avsession-id cur)))
+                       (cat "deleted session " (avsession-id cur)))))))
+        ((equal tr "P")
+         (if (null cur)
+           (cons t (cons sel "no session selected"))
+           (let ((np (not (avsession-pinned cur))))
+             (cons t (cons sel
+                       (check-http-res
+                         (dm/daemon-http-post port tok (cat "/v1/sessions/" (avsession-id cur) "/pin")
+                           (cat "{\"pinned\":" (if np "true" "false") "}"))
+                         (if np "session pinned" "session unpinned")))))))
+        ((equal tr "m")
+         (if (null cur)
+           (cons t (cons sel "no session selected"))
+           (cons t (cons sel
+                     (check-http-res
+                       (dm/daemon-http-post port tok (cat "/v1/sessions/" (avsession-id cur) "/read") "{}")
+                       "marked read")))))
+        ((and (fx>= (len tr) 3) (equal (sub tr 0 2) "p "))
+         (if (null cur)
+           (cons t (cons sel "no session selected"))
+           (let ((txt (sub tr 2 (len tr))))
+             (cons t (cons sel
+                       (check-http-res
+                         (dm/daemon-http-post port tok (cat "/v1/sessions/" (avsession-id cur) "/prompt")
+                           (cat "{\"prompt\":" (js/json-quote-str txt) "}"))
+                         "prompt submitted"))))))
+        ((and (fx>= (len tr) 3) (equal (sub tr 0 2) "N "))
+         (let ((pr (parse-new-session-cmd (sub tr 2 (len tr)))))
+           (if (null pr)
+             (cons t (cons sel "usage: N <name> | <workspace>"))
+             (cons t (cons sel
+                       (check-http-res
+                         (dm/daemon-http-post port tok "/v1/sessions"
+                           (cat "{\"name\":" (js/json-quote-str (car pr))
+                                ",\"workspace\":" (js/json-quote-str (cdr pr)) "}"))
+                         (cat "created session " (car pr))))))))
+        ((and (fx>= (len tr) 3) (equal (sub tr 0 2) "B "))
+         (if (null cur)
+           (cons t (cons sel "no session selected"))
+           (let* ((bargs (trim-sp (sub tr 2 (len tr))))
+                  (sp (find-byte bargs 32 0 (len bargs)))
+                  (op (if (fx> sp 0) (sub bargs 0 sp) bargs))
+                  (arg (if (fx> sp 0) (trim-sp (sub bargs (fx+ sp 1) (len bargs))) "")))
+             (cond
+               ((equal op "rewind")
+                (let ((lsn (parse-lsn-strict arg 0 (len arg) 0)))
+                  (if (fx< lsn 0)
+                    (cons t (cons sel "usage: B rewind <nonneg-lsn>"))
+                    (cons t (cons sel
+                              (check-http-res
+                                (dm/daemon-http-post port tok (cat "/v1/sessions/" (avsession-id cur) "/branch")
+                                  (cat "{\"op\":\"rewind\",\"lsn\":" (str lsn) "}"))
+                                (cat "rewound to LSN " (str lsn))))))))
+               ((or (equal op "create") (equal op "switch") (equal op "merge"))
+                (if (fx= (len arg) 0)
+                  (cons t (cons sel (cat "usage: B " op " <branch-name>")))
+                  (cons t (cons sel
+                            (check-http-res
+                              (dm/daemon-http-post port tok (cat "/v1/sessions/" (avsession-id cur) "/branch")
+                                (cat "{\"op\":" (js/json-quote-str op)
+                                     ",\"name\":" (js/json-quote-str arg) "}"))
+                              (cat "branch " op " " arg))))))
+               (t (cons t (cons sel "usage: B create|switch|merge|rewind <arg>")))))))
+        (t (cons t (cons sel (cat "unknown key: " (san-fit tr 20))))))))
+
+  ;; Interactive agentview command loop (sanitizing every error written to stderr!).
+  (def- agentview-loop ((port i64) (tok str) (sel i64) (notice str)) -> i64 (!io !try)
+    (match (fetch-snapshot port tok)
+      ((res/Err e)
+       (print-err (cat "agentview: " (sanitize-term-str e)))
+       1)
+      ((res/Ok snap)
+       (let ((sorted (sort-sessions-5-buckets (avsnapshot-sessions snap))))
+         (print (render-agentview-frame snap sel notice))
+         (let ((ln (read-line)))
+           (if (null ln)
+             0
+             (let ((r (handle-av-cmd port tok sorted sel ln)))
+               (if (car r)
+                 (agentview-loop port tok (car (cdr r)) (cdr (cdr r)))
+                 0))))))))
+
+  ;; Run --ui agentview in single-frame (--once) or interactive loop mode.
+  (def agentview-run ((port i64) (tok str) (once-p bool)) -> i64 (!io !try)
+    (if once-p
+      (match (fetch-snapshot port tok)
+        ((res/Err e)
+         (print-err (cat "agentview: " (sanitize-term-str e)))
+         1)
+        ((res/Ok snap)
+         (print (render-agentview-frame snap 0 ""))
+         0))
+      (agentview-loop port tok 0 ""))))

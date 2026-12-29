@@ -24,7 +24,7 @@
     RespBranchLsn RespDiff RespMerge RespRewind
     RespAncestry RespReconcile RespStats RespEvents
     MAX-NOTE-BYTES truncate-note-content-to-fit
-    store-start store-call store-stop)
+    store-start store-start-memory store-call store-stop)
 
   (import result :as res)
   (import acr_otp :as gen)
@@ -856,7 +856,8 @@
                   (fd-close lfd)
                   (res/Err (cat "create db failed: " (dbt/db-err-msg e))))
                  ((res/Ok ddb0)
-                  (let ((rc (fd-fsync-dir (parent-dir dir))))
+                  (let* ((pdir (parent-dir dir))
+                         (rc (if (equal pdir "/proc/self/fd") 0 (fd-fsync-dir pdir))))
                     (if (fx< rc 0)
                       (progn
                         (stor/disk-db-close ddb0)
@@ -2978,12 +2979,21 @@
       ((res/Err msg) (res/Err msg))
       ((res/Ok st0) (res/Ok (gen/gen-start st0 store-handle-call store-handle-cast)))))
 
+  ;; Start a memory-backed AlienDB Store actor (DurableMemory: zero pathname-backed disk I/O).
+  (def store-start-memory ((ladder (list sch/ProviderEntry)))
+      -> (res/Result StorePid str) (!io !fs !fs-ro !exec !actors !try)
+    (let ((eff (if (null ladder) (sch/default-provider-ladder) ladder)))
+      (match (stor/disk-db-create "" "alien-harness-v1" (stor/DurableMemory) (MAX-MEM-ROWS) (CKPT-THRESH))
+        ((res/Err e) (res/Err (cat "create memory db failed: " (dbt/db-err-msg e))))
+        ((res/Ok ddb0)
+         (match (hydrate-store-state ddb0 eff)
+           ((res/Err msg) (res/Err msg))
+           ((res/Ok st0) (res/Ok (gen/gen-start st0 store-handle-call store-handle-cast))))))))
+
   ;; Execute a synchronous typed call against the Store actor (distinct RespTimeout on timeout/exit).
   (def store-call ((srv StorePid) (req StoreReq) (timeout-ms i64)) -> StoreResp (!io !actors)
-    (let ((ans (gen/gen-call srv req timeout-ms)))
-      (if (null ans) (RespTimeout "store call timeout or exited") ans)))
+    (let ((ans (gen/gen-call srv req timeout-ms))) (if (null ans) (RespTimeout "store call timeout or exited") ans)))
 
   ;; Cleanly close the AlienDB handle and stop the Store actor.
   (def store-stop ((srv StorePid)) -> bool (!io !actors)
-    (let ((_ (store-call srv (ReqClose) 5000)))
-      (gen/gen-stop srv 5000))))
+    (let ((_ (store-call srv (ReqClose) 5000))) (gen/gen-stop srv 5000))))

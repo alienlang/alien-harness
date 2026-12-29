@@ -14,8 +14,8 @@
     core-tool-specs subagent-tool-specs all-builtin-tool-specs
     build-clean-env-argv build-clean-env-argv-ex kill-pgrp-argv kill-pgrp! wrap-setsid-argv
     resolve-safe-path read-raw-file-bounded
-    tool-read tool-write tool-edit tool-bash tool-bash-ex tool-grep tool-find
-    execute-core-tool execute-core-tool-ex
+    tool-read tool-write tool-edit tool-bash tool-bash-ex tool-bash-sandboxed tool-grep tool-find
+    execute-core-tool execute-core-tool-ex execute-core-tool-sandboxed
     tool-read-only-p
     ToolBatchCall make-toolbatchcall toolbatchcall-p
     toolbatchcall-call-id toolbatchcall-name toolbatchcall-args-json
@@ -26,13 +26,15 @@
     CodeFileEntry make-codefileentry codefileentry-p codefileentry-rel-path codefileentry-content
     scan-workspace-code-files scan-workspace-code-files-ex
     extract-json-str-arg extract-json-int-arg extract-json-bool-arg
-    require-json-str-arg validate-json-object-str)
+    require-json-str-arg validate-json-object-str
+    proc-read-line-deadline proc-wait-typed)
 
   (import result :as res)
   (import sh :as sh)
   (import json :as json)
   (import acr_supervisor :as sup)
   (import acr_ref :as aref)
+  (import alien_harness.sandbox :as sb)
 
   ;; ================================================================
   ;; Data Types & Policy
@@ -892,12 +894,12 @@
       (let ((_1 (xa-try (lambda () -> (tuple i64 str str) (sh/exec-cmd (kill-pgrp-argv "TERM" pgid) "")))))
         t)))
 
-  ;; Kill an entire process group cleanly (TERM then KILL) via POSIX shell builtin kill when pgid > 1.
+  ;; Atomically SIGKILL an entire process group via POSIX shell builtin kill when pgid > 1
+  ;; (avoids a SIGTERM window where an inner shell could run commands after `;` before SIGKILL).
   (def kill-pgrp! ((pgid i64)) -> bool (!fs-ro !exec !try)
     (if (fx<= pgid 1)
       t
-      (let ((_1 (xa-try (lambda () -> (tuple i64 str str) (sh/exec-cmd (kill-pgrp-argv "TERM" pgid) ""))))
-            (_2 (xa-try (lambda () -> (tuple i64 str str) (sh/exec-cmd (kill-pgrp-argv "KILL" pgid) "")))))
+      (let ((_1 (xa-try (lambda () -> (tuple i64 str str) (sh/exec-cmd (kill-pgrp-argv "KILL" pgid) "")))))
         t)))
 
   ;; Create a private 0600 temp file under /tmp via O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW (77).
@@ -927,7 +929,7 @@
           (cons (sanitize-utf8-loop body 0 (len body) (strbuf-new (len body))) trunc)))))
 
   ;; Read one line from subprocess ph with a deadline using an isolated waiter actor.
-  (def- proc-read-line-deadline ((ph i64) (ms i64)) -> (tuple sym str) (!io !exec !actors !try)
+  (def proc-read-line-deadline ((ph i64) (ms i64)) -> (tuple sym str) (!io !exec !actors !try)
     (if (fx<= ms 0)
       (vec 'timeout "")
       (let* ((caller (self))
@@ -956,7 +958,7 @@
         (recv-match ((vec 'bash-rd-ans r v) :when (fx= r cref) v)))))
 
   ;; Wait for subprocess handle ph with a bounded deadline, returning (vec 'ok rc) | (vec 'timeout 0) | (vec 'err 0).
-  (def- proc-wait-typed ((ph i64) (ms i64)) -> (tuple sym i64) (!io !exec !actors !try)
+  (def proc-wait-typed ((ph i64) (ms i64)) -> (tuple sym i64) (!io !exec !actors !try)
     (let* ((caller (self))
            (cref (sys-time-ns)))
       (spawn
@@ -1017,11 +1019,130 @@
              (bash-ctrl-read-loop ph me dref sent-done t))
             (t (bash-ctrl-read-loop ph me dref sent-done saw-cap)))))))
 
-  ;; Execute a shell command verified against root-fd's kernel (dev, ino) (immune to Yama ptrace_scope=1),
-  ;; passing dir/root-id as argv (newline-safe) and requiring confirmed capture completion & typed reap.
+  ;; Execute an inner command argv inside pinned dir verified against root-fd (dev, ino),
+  ;; enforcing writer-capped capture, PGID tracking, abort, timeout, and confirmed CAPEOF reap.
+  (def- (tool-bash-exec-argv !e1 !e2) ((root-fd i64) (dir str) (root-id str) (inner-argv (list str))
+                                       (timeout-s i64) (max-bytes i64) (exclude-env (list str))
+                                       (on-pgid (fn (i64) bool !e1)) (abort-check (fn () bool !e2)))
+      -> ToolResult (!io !fs !fs-ro !exec !actors !try !e1 !e2)
+    (let* ((secs (cond ((fx<= timeout-s 0) 30) ((fx> timeout-s 300) 300) (t timeout-s)))
+           (cap (if (fx<= max-bytes 0) 65536 max-bytes))
+           (hard-cap
+             (let ((h (fx* cap 64)))
+               (cond ((fx< h 262144) 262144) ((fx> h 8388608) 8388608) (t h))))
+           (pinned-flag (if (fx>= root-fd 0) "1" "0"))
+           (out-file (make-private-tmp "ah-bout"))
+           (rc-file (make-private-tmp "ah-brc")))
+      (if (or (null out-file) (null rc-file))
+        (let ((_1 (if (null out-file) t (unlink-quiet out-file)))
+              (_2 (if (null rc-file) t (unlink-quiet rc-file))))
+          (make-toolresult "" nil "failed to allocate temporary bash capture files" nil))
+        (let* ((head-bin (resolve-sys-exe (list "/usr/bin/head" "/bin/head")))
+               (stat-bin (resolve-sys-exe (list "/usr/bin/stat" "/bin/stat" "stat")))
+               (cap-cmd (if (sh/exists-p "/usr/bin/stdbuf")
+                          (cat "/usr/bin/stdbuf -o0 " head-bin)
+                          head-bin))
+               ;; $1=WD, $2=RID, $3=stat-bin, $4=pinned("1"/"0"), "$@"=inner command argv.
+               (script (cat "trap '' TERM; exec 3>&1; IFS= read -r OF; IFS= read -r RF; IFS= read -r LIM; "
+                         "echo \"$$\" >&3; "
+                         "WD=\"$1\"; RID=\"$2\"; STB=\"$3\"; PIN=\"$4\"; shift 4; "
+                         "cd -P -- \"$WD\" || { printf '126\\n' >\"$RF\"; echo DONE >&3; echo CAPEOF >&3; exit 126; }; "
+                         "if [ \"$PIN\" = \"1\" ]; then "
+                         "CUR=$(\"$STB\" -c '%d:%i' . 2>/dev/null || \"$STB\" -f '%d:%i' . 2>/dev/null); "
+                         "{ [ -n \"$RID\" ] && [ \"$CUR\" = \"$RID\" ]; } || { printf '126\\n' >\"$RF\"; echo DONE >&3; echo CAPEOF >&3; exit 126; }; fi; "
+                         "{ trap - TERM; \"$@\" </dev/null 3>&- 2>&1; printf '%d\\n' \"$?\" >\"$RF\"; echo DONE >&3; } | "
+                         "{ " cap-cmd " -c \"$LIM\" >\"$OF\" 3>&- && echo CAPEOF >&3; }"))
+               (argv (build-clean-env-argv-ex dir nil exclude-env
+                       (append (list "/bin/sh" "-c" script "_" dir root-id stat-bin pinned-flag)
+                               inner-argv)))
+               ;; Detach controlling terminal with setsid (new session + PGID == PID) so sandboxed/bash
+               ;; commands can never write escape sequences directly to /dev/tty.
+               (setsid-bin (cond ((sh/exists-p "/usr/bin/setsid") "/usr/bin/setsid")
+                                 ((sh/exists-p "/bin/setsid") "/bin/setsid")
+                                 (t "")))
+               (sp
+                 (cond
+                   ((fx> (len setsid-bin) 0)
+                    (xa-try (lambda () -> i64 (proc-spawn (cons setsid-bin argv)))))
+                   ((sh/exists-p "/usr/bin/perl")
+                    (xa-try (lambda () -> i64 (proc-spawn (wrap-setsid-argv argv nil)))))
+                   (t (xa-try (lambda () -> i64 (proc-spawn-pgrp argv)))))))
+          (if (not (eq (at sp 0) 'ok))
+            (let ((_1 (unlink-quiet out-file)) (_2 (unlink-quiet rc-file)))
+              (make-toolresult "" nil (cat "failed to spawn bash: " (str (at sp 1))) nil))
+            (let* ((ph (at sp 1))
+                   (cfg-in (cat out-file "\n" rc-file "\n" (str (fx+ hard-cap 1)) "\n"))
+                   (_w-in (xa-try (lambda () -> bool (proc-write ph cfg-in))))
+                   (_cl-in (xa-try (lambda () -> bool (proc-write ph nil))))
+                   (dl-ns (fx+ (sys-time-ns) (fx* secs 1000000000)))
+                   (hdr-r (proc-read-line-deadline ph (if (fx< secs 2) (fx* secs 1000) 2000)))
+                   (pgid (if (eq (at hdr-r 0) 'line) (parse-pos-pid (at hdr-r 1)) 0))
+                   (_reg (if (fx> pgid 1) (on-pgid pgid) t))
+                   (me (self))
+                   (dref (sys-time-ns))
+                   (rdr (spawn (lambda () -> bool (bash-ctrl-read-loop ph me dref nil nil)) nil))
+                   (status0 (if (eq (at hdr-r 0) 'timeout)
+                              'timeout
+                              (wait-bash-done dref dl-ns out-file hard-cap abort-check)))
+                   (early-st (if (eq status0 'done)
+                               (recv-match
+                                 ((vec 'bash-eof r clean saw-cap) :when (fx= r dref)
+                                  (if (and clean saw-cap) 'ok-cap 'early-fail))
+                                 ((:after 250) 'still-open))
+                               'still-open))
+                   (term-st (if (and (eq status0 'done) (eq early-st 'still-open))
+                              (let ((_tm (kill-pgrp-term! pgid)))
+                                (recv-match
+                                  ((vec 'bash-eof r clean saw-cap) :when (fx= r dref)
+                                   (if (and clean saw-cap) 'ok-cap 'early-fail))
+                                  ((:after 500) 'still-open)))
+                              early-st))
+                   (_kill-h (xa-try (lambda () -> bool (proc-kill-pgrp ph))))
+                   (_kill (kill-pgrp! pgid))
+                   (_clr (if (fx> pgid 1) (on-pgid 0) t))
+                   (wres (proc-wait-typed ph 1000))
+                   (eof-ok (cond
+                             ((eq term-st 'ok-cap) t)
+                             ((eq term-st 'early-fail) nil)
+                             (t (recv-match
+                                  ((vec 'bash-eof r clean saw-cap) :when (fx= r dref)
+                                   (if (eq status0 'done) (and clean saw-cap) clean))
+                                  ((:after 500) nil)))))
+                   (_krdr (xa-try (lambda () -> bool (sup/exit-actor rdr 'kill))))
+                   (reaped-ok (and (eq (at wres 0) 'ok) eof-ok))
+                   (wrc (at wres 1)))
+              (if (not reaped-ok)
+                (let ((_u1 (unlink-quiet out-file)) (_u2 (unlink-quiet rc-file)))
+                  (make-toolresult "" nil "bash cleanup error: failed to confirm capture writer exit and reap" nil))
+                (let* ((status (if (and (eq status0 'done) (fx> (tmp-file-size out-file) hard-cap))
+                                 'outcap
+                                 status0))
+                       (rc-txt (car (read-bounded-tmp rc-file 32)))
+                       (out-pr (read-bounded-tmp out-file cap))
+                       (_u1 (unlink-quiet out-file))
+                       (_u2 (unlink-quiet rc-file))
+                       (text (car out-pr))
+                       (trunc (or (cdr out-pr) (eq status 'outcap)))
+                       (rc (cond
+                             ((eq status 'timeout) 124)
+                             ((eq status 'aborted) 130)
+                             ((eq status 'outcap) 141)
+                             (t (parse-rc-str rc-txt wrc))))
+                       (note (cond
+                               ((eq status 'timeout) " (timed out)")
+                               ((eq status 'aborted) " (aborted)")
+                               ((eq status 'outcap) (cat " (killed: output exceeded " (str hard-cap) " byte cap)"))
+                               (t "")))
+                       (ok (and (eq status 'done) (fx= rc 0)))
+                       (body (cat "exit_code=" (str rc) note "\n" text
+                               (if trunc "\n...[truncated]" ""))))
+                  (make-toolresult "" ok body trunc)))))))))
+
+  ;; Execute a shell command verified against root-fd's kernel (dev, ino) with optional OS kernel sandboxing.
   (def- (tool-bash-impl !e1 !e2) ((root-fd i64) (root str) (cmd str) (timeout-s i64) (max-bytes i64)
-                                  (exclude-env (list str))
-                                  (on-pgid (fn (i64) bool !e1)) (abort-check (fn () bool !e2))) -> ToolResult (!io !fs !fs-ro !exec !actors !try !e1 !e2)
+                                  (exclude-env (list str)) (sb-pol sb/SandboxPolicy)
+                                  (on-pgid (fn (i64) bool !e1)) (abort-check (fn () bool !e2)))
+      -> ToolResult (!io !fs !fs-ro !exec !actors !try !e1 !e2)
     (let* ((root-st (if (fx>= root-fd 0) (safe-fstat root-fd) nil))
            (root-id (if (vecp root-st) (stat-dev-ino-str root-st) "")))
       (cond
@@ -1031,137 +1152,34 @@
         ((and (fx< root-fd 0) (not (stat-dir-p (safe-stat root))))
          (make-toolresult "" nil (cat "workspace directory missing: " root) nil))
         (t
-         (let* ((secs (cond ((fx<= timeout-s 0) 30) ((fx> timeout-s 300) 300) (t timeout-s)))
-                (cap (if (fx<= max-bytes 0) 65536 max-bytes))
-                (hard-cap
-                  (let ((h (fx* cap 64)))
-                    (cond
-                      ((fx< h 262144) 262144)
-                      ((fx> h 8388608) 8388608)
-                      (t h))))
-                (real-root (safe-realpath root))
+         (let* ((real-root (safe-realpath root))
                 (dir (if (null real-root) root real-root))
-                (pinned-flag (if (fx>= root-fd 0) "1" "0"))
-                (out-file (make-private-tmp "ah-bout"))
-                (rc-file (make-private-tmp "ah-brc")))
-           (if (or (null out-file) (null rc-file))
-             (let ((_1 (if (null out-file) t (unlink-quiet out-file)))
-                   (_2 (if (null rc-file) t (unlink-quiet rc-file))))
-               (make-toolresult "" nil "failed to allocate temporary bash capture files" nil))
-             (let* ((head-bin (resolve-sys-exe (list "/usr/bin/head" "/bin/head")))
-                    (stat-bin (resolve-sys-exe (list "/usr/bin/stat" "/bin/stat" "stat")))
-                    (cap-cmd (if (sh/exists-p "/usr/bin/stdbuf")
-                               (cat "/usr/bin/stdbuf -o0 " head-bin)
-                               head-bin))
-                    ;; $1=cmd, $2=WD (newline-safe argv!), $3=RID, $4=stat-bin, $5=pinned("1"/"0").
-                    ;; Stdin carries only internal mktemp paths OF/RF and numeric LIM.
-                    ;; Native proc-spawn-pgrp establishes PGID == child PID in the kernel before exec.
-                    ;; Outer shell + capture writer ignore SIGTERM so a post-DONE SIGTERM releases any
-                    ;; bg grandchildren holding the pipe while head finishes flushing and emits CAPEOF.
-                    (script (cat "trap '' TERM; exec 3>&1; IFS= read -r OF; IFS= read -r RF; IFS= read -r LIM; "
-                              "echo \"$$\" >&3; "
-                              "cd -P -- \"$2\" || { printf '126\\n' >\"$RF\"; echo DONE >&3; echo CAPEOF >&3; exit 126; }; "
-                              "if [ \"$5\" = \"1\" ]; then "
-                              "CUR=$(\"$4\" -c '%d:%i' . 2>/dev/null || \"$4\" -f '%d:%i' . 2>/dev/null); "
-                              "{ [ -n \"$3\" ] && [ \"$CUR\" = \"$3\" ]; } || { printf '126\\n' >\"$RF\"; echo DONE >&3; echo CAPEOF >&3; exit 126; }; fi; "
-                              "{ trap - TERM; /bin/sh -c \"$1\" </dev/null 3>&- 2>&1; printf '%d\\n' \"$?\" >\"$RF\"; echo DONE >&3; } | "
-                              "{ " cap-cmd " -c \"$LIM\" >\"$OF\" 3>&- && echo CAPEOF >&3; }"))
-                    (argv (build-clean-env-argv-ex dir nil exclude-env
-                            (list "/bin/sh" "-c" script "_" cmd dir root-id stat-bin pinned-flag)))
-                    (sp0 (xa-try (lambda () -> i64 (proc-spawn-pgrp argv))))
-                    ;; Native proc-spawn-pgrp on Linux; on macOS/Darwin fallback to clean-env POSIX::setsid()
-                    ;; wrapper via `env -i /usr/bin/perl` so child establishes PGID == PID atomically before exec.
-                    (sp
-                      (cond
-                        ((eq (at sp0 0) 'ok) sp0)
-                        ((sh/exists-p "/usr/bin/perl")
-                         (xa-try (lambda () -> i64 (proc-spawn (wrap-setsid-argv argv nil)))))
-                        (t sp0))))
-               (if (not (eq (at sp 0) 'ok))
-                 (let ((_1 (unlink-quiet out-file)) (_2 (unlink-quiet rc-file)))
-                   (make-toolresult "" nil (cat "failed to spawn bash: " (str (at sp 1))) nil))
-                 (let* ((ph (at sp 1))
-                        (cfg-in (cat out-file "\n" rc-file "\n" (str (fx+ hard-cap 1)) "\n"))
-                        (_w-in (xa-try (lambda () -> bool (proc-write ph cfg-in))))
-                        (_cl-in (xa-try (lambda () -> bool (proc-write ph nil))))
-                        (dl-ns (fx+ (sys-time-ns) (fx* secs 1000000000)))
-                        (hdr-r (proc-read-line-deadline ph (if (fx< secs 2) (fx* secs 1000) 2000)))
-                        (pgid (if (eq (at hdr-r 0) 'line) (parse-pos-pid (at hdr-r 1)) 0))
-                        (_reg (if (fx> pgid 1) (on-pgid pgid) t))
-                        (me (self))
-                        (dref (sys-time-ns))
-                        (rdr (spawn
-                               (lambda () -> bool
-                                 (bash-ctrl-read-loop ph me dref nil nil))
-                               nil))
-                        (status0 (if (eq (at hdr-r 0) 'timeout)
-                                   'timeout
-                                   (wait-bash-done dref dl-ns out-file hard-cap abort-check)))
-                        ;; Normal path: wait up to 250 ms for capture writer to emit CAPEOF & close FD 3.
-                        ;; If a bg child still holds the pipe, send SIGTERM (capture writer ignores TERM)
-                        ;; and give 500 ms for full flush + CAPEOF before hard SIGKILL.
-                        (early-st (if (eq status0 'done)
-                                    (recv-match
-                                      ((vec 'bash-eof r clean saw-cap) :when (fx= r dref)
-                                       (if (and clean saw-cap) 'ok-cap 'early-fail))
-                                      ((:after 250) 'still-open))
-                                    'still-open))
-                        (term-st (if (and (eq status0 'done) (eq early-st 'still-open))
-                                   (let ((_tm (kill-pgrp-term! pgid)))
-                                     (recv-match
-                                       ((vec 'bash-eof r clean saw-cap) :when (fx= r dref)
-                                        (if (and clean saw-cap) 'ok-cap 'early-fail))
-                                       ((:after 500) 'still-open)))
-                                   early-st))
-                        (_kill-h (xa-try (lambda () -> bool (proc-kill-pgrp ph))))
-                        (_kill (kill-pgrp! pgid))
-                        (_clr (if (fx> pgid 1) (on-pgid 0) t))
-                        (wres (proc-wait-typed ph 1000))
-                        ;; For normal exit ('done), ALWAYS require confirmed CAPEOF (never accept
-                        ;; incomplete capture as exit_code=0 success); non-'done paths fail regardless.
-                        (eof-ok (cond
-                                  ((eq term-st 'ok-cap) t)
-                                  ((eq term-st 'early-fail) nil)
-                                  (t (recv-match
-                                       ((vec 'bash-eof r clean saw-cap) :when (fx= r dref)
-                                        (if (eq status0 'done) (and clean saw-cap) clean))
-                                       ((:after 500) nil)))))
-                        (_krdr (xa-try (lambda () -> bool (sup/exit-actor rdr 'kill))))
-                        (reaped-ok (and (eq (at wres 0) 'ok) eof-ok))
-                        (wrc (at wres 1)))
-                   (if (not reaped-ok)
-                     (let ((_u1 (unlink-quiet out-file)) (_u2 (unlink-quiet rc-file)))
-                       (make-toolresult "" nil "bash cleanup error: failed to confirm capture writer exit and reap" nil))
-                     (let* ((status (if (and (eq status0 'done) (fx> (tmp-file-size out-file) hard-cap))
-                                      'outcap
-                                      status0))
-                            (rc-txt (car (read-bounded-tmp rc-file 32)))
-                            (out-pr (read-bounded-tmp out-file cap))
-                            (_u1 (unlink-quiet out-file))
-                            (_u2 (unlink-quiet rc-file))
-                            (text (car out-pr))
-                            (trunc (or (cdr out-pr) (eq status 'outcap)))
-                            (rc (cond
-                                  ((eq status 'timeout) 124)
-                                  ((eq status 'aborted) 130)
-                                  ((eq status 'outcap) 141)
-                                  (t (parse-rc-str rc-txt wrc))))
-                            (note (cond
-                                    ((eq status 'timeout) " (timed out)")
-                                    ((eq status 'aborted) " (aborted)")
-                                    ((eq status 'outcap) (cat " (killed: output exceeded " (str hard-cap) " byte cap)"))
-                                    (t "")))
-                            (ok (and (eq status 'done) (fx= rc 0)))
-                            (body (cat "exit_code=" (str rc) note "\n" text
-                                    (if trunc "\n...[truncated]" ""))))
-                       (make-toolresult "" ok body trunc))))))))))))
+                (r-dev (if (vecp root-st) (at root-st 0) -1))
+                (r-ino (if (vecp root-st) (at root-st 1) -1))
+                (plan-r (if (and (fx>= r-dev 0) (fx>= r-ino 0))
+                          (sb/prepare-sandbox-plan-pinned sb-pol dir r-dev r-ino cmd)
+                          (sb/prepare-sandbox-plan sb-pol dir cmd))))
+           (match plan-r
+             ((res/Err e) (make-toolresult "" nil e nil))
+             ((res/Ok plan)
+              (let* ((res (tool-bash-exec-argv root-fd dir root-id (sb/sandboxplan-argv plan)
+                            timeout-s max-bytes exclude-env on-pgid abort-check))
+                     (_cl (sb/cleanup-sandbox-plan plan)))
+                res))))))))
+
+  ;; Execute a shell command inside workspace under an explicit OS kernel SandboxPolicy.
+  (def (tool-bash-sandboxed !e1 !e2) ((root str) (cmd str) (timeout-s i64) (max-bytes i64)
+                                      (sb-pol sb/SandboxPolicy)
+                                      (on-pgid (fn (i64) bool !e1)) (abort-check (fn () bool !e2)))
+      -> ToolResult (!io !fs !fs-ro !exec !actors !try !e1 !e2)
+    (tool-bash-impl -1 root cmd timeout-s max-bytes nil sb-pol on-pgid abort-check))
 
   ;; Execute a shell command inside workspace with explicit env allowlist, setsid PGID tracking,
   ;; cooperative abort, hard wall-clock deadline, and writer-enforced output cap.
   (def (tool-bash-ex !e1 !e2) ((root str) (cmd str) (timeout-s i64) (max-bytes i64)
                                (on-pgid (fn (i64) bool !e1)) (abort-check (fn () bool !e2)))
       -> ToolResult (!io !fs !fs-ro !exec !actors !try !e1 !e2)
-    (tool-bash-impl -1 root cmd timeout-s max-bytes nil on-pgid abort-check))
+    (tool-bash-impl -1 root cmd timeout-s max-bytes nil (sb/default-sandbox-policy) on-pgid abort-check))
 
   ;; Execute a shell command inside workspace using default no-op abort/PGID hooks.
   (def tool-bash ((root str) (cmd str) (timeout-s i64) (max-bytes i64))
@@ -1580,11 +1598,12 @@
                (tool-edit-pinned (toolpolicy-root-fd pol) (toolpolicy-workspace pol) p old-t new-t)
                (make-toolresult cid nil (cat "policy denied edit to " p) nil)))))))))
 
-  ;; Execute one of the 6 core coding tools with pinned workspace root-fd, abort & PGID tracking hooks.
-  (def (execute-core-tool-ex !e1 !e2 !e3) ((pol ToolPolicy) (call ToolCall)
-                                           (confirm-fn (fn (str str) bool !e1))
-                                           (on-pgid (fn (i64) bool !e2))
-                                           (abort-check (fn () bool !e3)))
+  ;; Execute one of the 6 core coding tools with pinned workspace root-fd, optional OS kernel sandbox,
+  ;; and abort/PGID tracking hooks.
+  (def (execute-core-tool-sandboxed !e1 !e2 !e3) ((pol ToolPolicy) (sb-pol sb/SandboxPolicy) (call ToolCall)
+                                                  (confirm-fn (fn (str str) bool !e1))
+                                                  (on-pgid (fn (i64) bool !e2))
+                                                  (abort-check (fn () bool !e3)))
       -> ToolResult (!io !fs !fs-ro !exec !actors !try !e1 !e2 !e3)
     (let* ((cid (toolcall-id call))
            (name (toolcall-name call))
@@ -1609,7 +1628,7 @@
                   ((res/Ok cmd)
                    (if (check-policy (toolpolicy-bash-mode pol) "bash" cmd confirm-fn)
                      (tool-bash-impl rfd root cmd (extract-json-int-arg args "timeout" (toolpolicy-bash-timeout-s pol))
-                       max-b excl on-pgid abort-check)
+                       max-b excl sb-pol on-pgid abort-check)
                      (make-toolresult cid nil "policy denied bash execution" nil)))))
                ((equal name "grep")
                 (match (require-json-str-arg args "pattern")
@@ -1627,6 +1646,14 @@
                (t
                 (make-toolresult cid nil (cat "unknown core tool: " name) nil)))))
       (make-toolresult cid (toolresult-ok res) (toolresult-output res) (toolresult-truncated res))))
+
+  ;; Execute one of the 6 core coding tools with pinned workspace root-fd, abort & PGID tracking hooks.
+  (def (execute-core-tool-ex !e1 !e2 !e3) ((pol ToolPolicy) (call ToolCall)
+                                           (confirm-fn (fn (str str) bool !e1))
+                                           (on-pgid (fn (i64) bool !e2))
+                                           (abort-check (fn () bool !e3)))
+      -> ToolResult (!io !fs !fs-ro !exec !actors !try !e1 !e2 !e3)
+    (execute-core-tool-sandboxed pol (sb/default-sandbox-policy) call confirm-fn on-pgid abort-check))
 
   ;; Execute one of the 6 core coding tools with default no-op abort/PGID hooks.
   (def (execute-core-tool !e) ((pol ToolPolicy) (call ToolCall)
