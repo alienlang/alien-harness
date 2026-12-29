@@ -244,27 +244,55 @@
             (strbuf-push-str! sb (cat " (literal " (sbpl-quote p) ")")))
           (push-sbpl-literals (cdr ps) sb)))))
 
-  ;; Canonicalize an existing path (resolving macOS /tmp -> /private/tmp symlinks) cleanly.
+  ;; Canonicalize an existing path via sh/realpath-existing or shell pwd -P (returns nil if unresolvable).
+  (def- canonicalize-existing ((clean str)) -> (? str) (!fs-ro !exec !try)
+    (if (fx= (len clean) 0)
+      nil
+      (let* ((rp (xa-try (lambda () -> (? str) (sh/realpath-existing clean))))
+             (rv (if (eq (at rp 0) 'ok) (at rp 1) nil)))
+        (if (not (null rv))
+          (strip-trail-slash rv)
+          (let ((st (fd-fstatat -100 clean 0)))
+            (if (not (vecp st))
+              nil
+              (let* ((env-bin (find-exe (list "/usr/bin/env" "/bin/env")))
+                     (is-d (fx= (fxand (at st 3) 61440) 16384))
+                     (cmd (if is-d
+                            "cd -P -- \"$1\" 2>/dev/null && pwd -P"
+                            "d=$(dirname -- \"$1\"); b=$(basename -- \"$1\"); cd -P -- \"$d\" 2>/dev/null && printf '%s/%s' \"$(pwd -P)\" \"$b\""))
+                     (ex (xa-try (lambda () -> (tuple i64 str str)
+                                   (sh/exec-cmd (list env-bin "-i" "/bin/sh" "-c" cmd "_" clean) "")))))
+                (if (and (eq (at ex 0) 'ok) (fx= (at (at ex 1) 0) 0))
+                  (let* ((o (at (at ex 1) 1))
+                         (n (len o))
+                         (tr (if (and (fx> n 0) (fx= (byte o (fx- n 1)) 10)) (sub o 0 (fx- n 1)) o)))
+                    (if (valid-abs-path-p tr) (strip-trail-slash tr) nil))
+                  nil))))))))
+
+  ;; Walk up from p to the nearest canonicalizable ancestor directory and re-append tail (bounded depth).
+  (def- canonicalize-nearest-parent ((cur str) (tail str) (depth i64)) -> str (!fs-ro !exec !try)
+    (cond
+      ((or (equal cur "/") (fx<= (len cur) 1)) (cat "/" tail))
+      ((fx<= depth 0) (cat cur (if (fx> (len tail) 0) (cat "/" tail) "")))
+      (t
+       (let ((par (sh/dirname cur))
+             (base (sh/basename cur)))
+         (if (or (equal par cur) (fx= (len base) 0))
+           (cat cur (if (fx> (len tail) 0) (cat "/" tail) ""))
+           (let ((ntail (if (fx> (len tail) 0) (cat base "/" tail) base))
+                 (res (canonicalize-existing par)))
+             (if (not (null res))
+               (if (equal res "/") (cat "/" ntail) (cat res "/" ntail))
+               (canonicalize-nearest-parent par ntail (fx- depth 1)))))))))
+
+  ;; Canonicalize a path (resolving macOS /tmp -> /private/tmp and symlinked ancestors even when
+  ;; leaf or intermediate components are missing or EACCES-restricted).
   (def- canonicalize-path ((p str)) -> str (!fs-ro !exec !try)
     (let* ((clean (strip-trail-slash p))
-           (rp (xa-try (lambda () -> (? str) (sh/realpath-existing clean))))
-           (rv (if (eq (at rp 0) 'ok) (at rp 1) nil)))
+           (direct (canonicalize-existing clean)))
       (cond
-        ((not (null rv)) (strip-trail-slash rv))
-        ((and (fx> (len clean) 0) (sh/exists-p clean))
-         (let* ((env-bin (find-exe (list "/usr/bin/env" "/bin/env")))
-                (is-d (sh/dir-p clean))
-                (cmd (if is-d
-                       "cd -P -- \"$1\" 2>/dev/null && pwd -P"
-                       "d=$(dirname -- \"$1\"); b=$(basename -- \"$1\"); cd -P -- \"$d\" 2>/dev/null && printf '%s/%s' \"$(pwd -P)\" \"$b\""))
-                (ex (xa-try (lambda () -> (tuple i64 str str)
-                              (sh/exec-cmd (list env-bin "-i" "/bin/sh" "-c" cmd "_" clean) "")))))
-           (if (and (eq (at ex 0) 'ok) (fx= (at (at ex 1) 0) 0))
-             (let* ((o (at (at ex 1) 1))
-                    (n (len o))
-                    (tr (if (and (fx> n 0) (fx= (byte o (fx- n 1)) 10)) (sub o 0 (fx- n 1)) o)))
-               (if (valid-abs-path-p tr) (strip-trail-slash tr) clean))
-             clean)))
+        ((not (null direct)) direct)
+        ((valid-abs-path-p clean) (canonicalize-nearest-parent clean "" 32))
         (t clean))))
 
   ;; Canonicalize every path in ps so macOS /tmp and /var symlinks match Seatbelt realpaths.

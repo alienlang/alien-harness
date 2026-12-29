@@ -767,6 +767,7 @@
            (cwd-dir (if is-repo ws "/"))
            (wid (if is-repo repo-ws-id ""))
            (script (cat "exec 3>&1; echo \"$$\" >&3; "
+                        "IFS= read -r _go || exit 126; [ \"$_go\" = GO ] || exit 126; "
                         "WD=\"$1\"; CMD=\"$2\"; IF=\"$3\"; OF=\"$4\"; RF=\"$5\"; DF=\"$6\"; LIM=\"$7\"; WID=\"$8\"; "
                         "cd -P -- \"$WD\" 2>/dev/null || { printf '126\\n' >\"$RF\"; echo HDONE >&3; exit 126; }; "
                         "if [ -n \"$WID\" ]; then "
@@ -823,24 +824,37 @@
                       (tmo (clamp-hook-timeout (hookrule-timeout-ms rule)))
                       (dl-ns (fx+ (sys-time-ns) (fx* tmo 1000000)))
                       (argv (build-hook-argv rule ws repo-ws-id tool in-file out-file rc-file done-file cap))
-                      (sp (xa-try (lambda () -> i64 (proc-spawn-pgrp argv)))))
+                      (sp0 (xa-try (lambda () -> i64 (proc-spawn-pgrp argv))))
+                      (sp (if (or (eq (at sp0 0) 'ok) (not (sh/exists-p "/usr/bin/perl")))
+                            sp0
+                            (xa-try (lambda () -> i64 (proc-spawn (tools/wrap-setsid-argv argv nil)))))))
                  (if (not (eq (at sp 0) 'ok))
                    (let ((_0 (unlink-tmp in-file)) (_1 (unlink-tmp out-file))
                          (_2 (unlink-tmp rc-file)) (_3 (unlink-tmp done-file)))
                      (vec 'err 126 "" nil (cat "failed to spawn hook: " (str (at sp 1)))))
                    (let* ((ph (at sp 1))
-                          (_cl (xa-try (lambda () -> bool (proc-write ph nil))))
                           (rem0 (fx/ (fx- dl-ns (sys-time-ns)) 1000000))
                           (hdr (if (fx<= rem0 0)
                                  (vec 'timeout "")
                                  (tools/proc-read-line-deadline ph (if (fx< rem0 1000) rem0 1000))))
                           (pgid (if (eq (at hdr 0) 'line) (parse-pos-int (at hdr 1)) 0))
+                          (pre-ab (abort-check))
+                          (pre-tmo (fx>= (sys-time-ns) dl-ns))
+                          (can-go (and (eq (at hdr 0) 'line) (fx> pgid 1) (not pre-ab) (not pre-tmo)))
+                          (_go (if can-go
+                                 (xa-try (lambda () -> bool (proc-write ph "GO\n")))
+                                 (vec 'ok nil)))
+                          (_cl (xa-try (lambda () -> bool (proc-write ph nil))))
                           (me (self))
                           (dref (sys-time-ns))
-                          (rdr (if (eq (at hdr 0) 'line)
+                          (rdr (if can-go
                                  (spawn (lambda () -> bool (hook-ctrl-read-loop ph me dref)) nil)
                                  nil))
-                          (st (if (eq (at hdr 0) 'timeout) 'timeout (wait-hook-done dref dl-ns abort-check)))
+                          (st (cond
+                                (pre-ab 'aborted)
+                                ((or (eq (at hdr 0) 'timeout) pre-tmo) 'timeout)
+                                ((fx<= pgid 1) 'err)
+                                (t (wait-hook-done dref dl-ns abort-check))))
                           (_kp1 (xa-try (lambda () -> bool (proc-kill-pgrp ph))))
                           (_kp2 (kill-hook-pgrp pgid))
                           (wres (tools/proc-wait-typed ph 1000))
