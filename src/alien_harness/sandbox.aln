@@ -419,6 +419,94 @@
                            (sh/exec-cmd (list py "-I" "-S" "-c" (seccomp-afunix-py-src) chk) "")))))
         (and (eq (at ex 0) 'ok) (fx= (at (at ex 1) 0) 0)))))
 
+  ;; Return Python seccomp-BPF snippet (without execv) blocking all external network/socket syscalls,
+  ;; fd-stealing (pidfd_getfd), and io_uring (for Landlock + --sandbox-net deny on userns-restricted
+  ;; Linux hosts such as Ubuntu 24.04). Allows ONLY anonymous local socketpair(AF_UNIX, SOCK_STREAM, 0),
+  ;; sendto with NULL dest_addr/0 addrlen, recvfrom, and recvmsg so Node spawn/fork IPC and Python
+  ;; asyncio work while blocking all external sockets, abstract Unix sockets, and SCM_RIGHTS sendmsg.
+  (def- seccomp-allnet-install-py () -> str
+    (cat "m=os.uname().machine\n"
+         "if m=='x86_64':\n"
+         "  arch,sp_nr,st_nr,x32=0xc000003e,53,44,1\n"
+         "  deny=(41,42,43,46,49,50,288,299,307,425,426,427,438)\n"
+         "elif m in ('aarch64','arm64'):\n"
+         "  arch,sp_nr,st_nr,x32=0xc00000b7,199,206,0\n"
+         "  deny=(198,200,201,202,203,211,242,243,269,425,426,427,438)\n"
+         "else: sys.exit(126)\n"
+         "ops=[]; lbl={}\n"
+         "def mk(name): lbl[name]=len(ops)\n"
+         "ops+=[('LD',4),('JEQ',arch,'ok_arch','deny')]\n"
+         "mk('ok_arch')\n"
+         "ops+=[('LD',0)]\n"
+         "if x32:\n"
+         "  ops+=[('AND',0x40000000),('JEQ',0,'ok_nr','deny')]\n"
+         "  mk('ok_nr'); ops+=[('LD',0)]\n"
+         "ops+=[('JEQ',sp_nr,'chk_sp',None),('JEQ',st_nr,'chk_st',None)]\n"
+         "for nr in deny: ops+=[('JEQ',nr,'deny',None)]\n"
+         "ops+=[('RET',0x7fff0000)]\n"
+         "mk('chk_sp')\n"
+         "ops+=[('LD',16),('JEQ',1,None,'deny'),('LD',20),('JEQ',0,None,'deny'),"
+         "('LD',24),('AND',0xfff7f7ff),('JEQ',1,None,'deny'),('LD',28),('JEQ',0,None,'deny'),"
+         "('LD',32),('JEQ',0,None,'deny'),('LD',36),('JEQ',0,'allow','deny')]\n"
+         "mk('chk_st')\n"
+         "ops+=[('LD',48),('JEQ',0,None,'deny'),('LD',52),('JEQ',0,None,'deny'),"
+         "('LD',56),('JEQ',0,None,'deny'),('LD',60),('JEQ',0,'allow','deny')]\n"
+         "mk('allow'); ops+=[('RET',0x7fff0000)]\n"
+         "mk('deny'); ops+=[('RET',0x00050001)]\n"
+         "insns=[]\n"
+         "for i,op in enumerate(ops):\n"
+         "  t=op[0]\n"
+         "  if t=='LD': insns.append((0x20,0,0,op[1]))\n"
+         "  elif t=='AND': insns.append((0x54,0,0,op[1]))\n"
+         "  elif t=='RET': insns.append((0x06,0,0,op[1]))\n"
+         "  else:\n"
+         "    jt=0 if op[2] is None else lbl[op[2]]-(i+1)\n"
+         "    jf=0 if op[3] is None else lbl[op[3]]-(i+1)\n"
+         "    if jt<0 or jf<0 or jt>255 or jf>255: sys.exit(126)\n"
+         "    insns.append((0x15,jt,jf,op[1]))\n"
+         "bpf=b''.join(struct.pack('HBBI',c,jt,jf,k) for c,jt,jf,k in insns)\n"
+         "buf=ctypes.create_string_buffer(bpf)\n"
+         "prog=struct.pack('HP',len(insns),ctypes.addressof(buf))\n"
+         "if libc.prctl(38,1,0,0,0)!=0: sys.exit(126)\n"
+         "if libc.prctl(22,2,ctypes.c_char_p(prog),0,0)!=0: sys.exit(126)\n"))
+
+  ;; Probe that Python seccomp-BPF network filter blocks AF_INET/AF_INET6/AF_UNIX/AF_VSOCK sockets,
+  ;; non-stream socketpair, addressed sendto, sendmsg, io_uring_setup, and pidfd_getfd with EPERM
+  ;; while allowing anonymous local socketpair(AF_UNIX, SOCK_STREAM, 0) for Node/asyncio.
+  (def- probe-seccomp-allnet-works ((py str)) -> bool (!fs-ro !exec !try)
+    (if (fx= (len py) 0)
+      nil
+      (let* ((wrap (cat "import ctypes,os,struct,sys\n"
+                        "libc=ctypes.CDLL('libc.so.6',use_errno=True)\n"
+                        (seccomp-allnet-install-py)
+                        "os.execv('/bin/sh',['/bin/sh','-c',sys.argv[1]])\n"))
+             (chk (cat "\"" py "\" -I -S -c \""
+                       "import ctypes,errno,socket,sys\n"
+                       "for f in (socket.AF_INET,socket.AF_INET6,socket.AF_UNIX,40):\n"
+                       "  try: socket.socket(f,socket.SOCK_STREAM); sys.exit(10)\n"
+                       "  except OSError as e:\n"
+                       "    if e.errno!=errno.EPERM: sys.exit(11)\n"
+                       "try: socket.socketpair(socket.AF_UNIX,socket.SOCK_DGRAM); sys.exit(12)\n"
+                       "except OSError as e:\n"
+                       "  if e.errno!=errno.EPERM: sys.exit(13)\n"
+                       "a,b=socket.socketpair(socket.AF_UNIX,socket.SOCK_STREAM)\n"
+                       "a.send(b'k')\n"
+                       "if b.recv(1)!=b'k': sys.exit(14)\n"
+                       "try: a.sendto(b'x','/tmp/ah.sock'); sys.exit(15)\n"
+                       "except OSError as e:\n"
+                       "  if e.errno!=errno.EPERM: sys.exit(16)\n"
+                       "try: a.sendmsg([b'x']); sys.exit(17)\n"
+                       "except OSError as e:\n"
+                       "  if e.errno!=errno.EPERM: sys.exit(18)\n"
+                       "a.close(); b.close()\n"
+                       "libc=ctypes.CDLL('libc.so.6',use_errno=True)\n"
+                       "if not (libc.syscall(425,1,0)<0 and ctypes.get_errno()==errno.EPERM): sys.exit(19)\n"
+                       "if not (libc.syscall(438,0,0,0)<0 and ctypes.get_errno()==errno.EPERM): sys.exit(20)\n"
+                       "sys.exit(0)\""))
+             (ex (xa-try (lambda () -> (tuple i64 str str)
+                           (sh/exec-cmd (list py "-I" "-S" "-c" wrap chk) "")))))
+        (and (eq (at ex 0) 'ok) (fx= (at (at ex 1) 0) 0)))))
+
   ;; Probe Linux Landlock ABI version (returns ABI >= 1, or 0 if unavailable/ENOSYS).
   (def- probe-landlock-abi () -> i64 (!fs-ro !exec !try)
     (let ((py (find-exe (list "/usr/bin/python3" "/usr/local/bin/python3" "/bin/python3"))))
@@ -440,7 +528,8 @@
           acc))))
 
   ;; Probe the host kernel and pick the strongest enforcing sandbox backend.
-  ;; Landlock requires ABI >= 3 and NEVER claims full network enforcement (TCP-only, no UDP/Unix isolation).
+  ;; Landlock requires ABI >= 3; under --sandbox auto --sandbox-net deny it pairs with seccomp-BPF
+  ;; network denial and FD sanitization (no mount/PID namespaces; requires bwrap/unshare for strict).
   (def probe-sandbox-backend ((mode str) (net-allow bool)) -> SandboxProbe (!fs-ro !exec !try)
     (let ((os (detect-host-os)))
       (cond
@@ -470,12 +559,27 @@
              (t
               (let ((abi (probe-landlock-abi)))
                 (if (fx>= abi 3)
-                  (if (and net-allow (not (equal mode "strict")))
-                    (make-sandboxprobe os "landlock" t nil
-                      (cat "Linux Landlock LSM ABI v" (str abi) " (filesystem-only; --sandbox-net allow)"))
-                    (make-sandboxprobe os "none" nil nil
-                      (cat "Landlock ABI v" (str abi)
-                           " lacks UDP/Unix network isolation; require bwrap/unshare for --sandbox-net deny or strict")))
+                  (cond
+                    ((equal mode "strict")
+                     (make-sandboxprobe os "none" nil nil
+                       (cat "Landlock ABI v" (str abi)
+                            " lacks mount/PID namespaces; require bwrap or unshare for --sandbox strict")))
+                    (net-allow
+                     (make-sandboxprobe os "landlock" t nil
+                       (cat "Linux Landlock LSM ABI v" (str abi)
+                            " (filesystem-only; --sandbox-net allow; no PID/mount ns or chmod/xattr restriction"
+                            (if (fx>= abi 6) "; signal-scoped" "; no signal scope")
+                            "; install bwrap or enable unprivileged userns for full isolation)")))
+                    ((probe-seccomp-allnet-works py)
+                     (make-sandboxprobe os "landlock" t t
+                       (cat "Linux Landlock LSM ABI v" (str abi)
+                            " + seccomp network deny (no PID/mount ns or chmod/xattr restriction"
+                            (if (fx>= abi 6) "; signal-scoped" "; no signal scope")
+                            "; install bwrap or enable unprivileged userns for full isolation)")))
+                    (t
+                     (make-sandboxprobe os "none" nil nil
+                       (cat "Landlock ABI v" (str abi)
+                            " cannot enforce --sandbox-net deny without seccomp-BPF or bwrap/unshare"))))
                   (make-sandboxprobe os "none" nil nil
                     "no Linux kernel sandbox backend available (need bwrap, unshare+setpriv, or Landlock ABI >= 3)")))))))
         (t
@@ -670,15 +774,44 @@
            (tail (append extra-rw (append extra-ro (append deny-paths (list cmd))))))
       (append head tail)))
 
-  ;; Build Linux Landlock LSM ABI v3+ Python trampoline argv (filesystem-only; NO /proc, NO broad /dev,
-  ;; single pinned ws_fd used for fstat identity check, landlock_add_rule, AND fchdir).
-  (def- build-landlock-argv ((py str) (ws str) (ws-id str) (ptmp str)
+  ;; Build Linux Landlock LSM ABI v3+ Python trampoline argv (NO /proc, NO broad /dev, closes all
+  ;; inherited fds >= 3 via close_range before opening ws_fd/rfd with EBADF-only fallback tolerance,
+  ;; replaces socket stderr with /dev/null and rejects socket stdin/stdout under --sandbox-net deny,
+  ;; enables LANDLOCK_SCOPE_SIGNAL (+ abstract Unix socket scope under --sandbox-net deny) on ABI >= 6,
+  ;; and installs kernel seccomp-BPF network + io_uring deny).
+  (def- build-landlock-argv ((py str) (ws str) (ws-id str) (ptmp str) (net-allow bool)
                              (extra-rw (list str)) (extra-ro (list str)) (cmd str)) -> (list str)
-    (let* ((tramp
-             (cat "import ctypes,os,struct,sys\n"
+    (let* ((sc-step (if net-allow "" (seccomp-allnet-install-py)))
+           (sock-chk (if net-allow
+                       ""
+                       (cat "for _fd in (0,1,2):\n"
+                            "  try: _st=os.fstat(_fd)\n"
+                            "  except OSError as _e:\n"
+                            "    if _e.errno!=errno.EBADF: sys.exit(126)\n"
+                            "    continue\n"
+                            "  if stat.S_ISSOCK(_st.st_mode):\n"
+                            "    if _fd==2:\n"
+                            "      _dn=os.open('/dev/null',os.O_RDWR|O_CLOEXEC)\n"
+                            "      os.dup2(_dn,2); os.close(_dn)\n"
+                            "    else: sys.exit(126)\n")))
+           (scope-mask (if net-allow "2" "3"))
+           (tramp
+             (cat "import ctypes,errno,os,stat,struct,sys\n"
                   "ws,wid,ptmp,nro,nrw=sys.argv[1],sys.argv[2],sys.argv[3],int(sys.argv[4]),int(sys.argv[5])\n"
                   "ros=sys.argv[6:6+nro]; rws=sys.argv[6+nro:6+nro+nrw]; cmd=sys.argv[6+nro+nrw]\n"
+                  "O_PATH=getattr(os,'O_PATH',0x200000); O_CLOEXEC=getattr(os,'O_CLOEXEC',0x80000)\n"
+                  "O_DIR=getattr(os,'O_DIRECTORY',0x10000); O_NOF=getattr(os,'O_NOFOLLOW',0x20000)\n"
                   "libc=ctypes.CDLL('libc.so.6',use_errno=True)\n"
+                  "if libc.syscall(436,ctypes.c_uint(3),ctypes.c_uint(0xffffffff),ctypes.c_uint(0))!=0:\n"
+                  "  try:\n"
+                  "    for _f in os.listdir('/proc/self/fd'):\n"
+                  "      _n=int(_f)\n"
+                  "      if _n>=3:\n"
+                  "        try: os.close(_n)\n"
+                  "        except OSError as _e:\n"
+                  "          if _e.errno!=errno.EBADF: sys.exit(126)\n"
+                  "  except (OSError,ValueError): sys.exit(126)\n"
+                  sock-chk
                   "abi=libc.syscall(444,0,0,1)\n"
                   "if abi<3: sys.exit(126)\n"
                   "if libc.prctl(38,1,0,0,0)!=0: sys.exit(126)\n"
@@ -686,11 +819,9 @@
                   "dir_ro=file_ro|(1<<3)\n"
                   "file_rw=file_ro|(1<<1)|(1<<14)\n"
                   "dir_rw=dir_ro|(1<<1)|(1<<4)|(1<<5)|(1<<6)|(1<<7)|(1<<8)|(1<<9)|(1<<10)|(1<<11)|(1<<12)|(1<<13)|(1<<14)\n"
-                  "attr=struct.pack('=Q',dir_rw)\n"
+                  "attr=struct.pack('=QQQ',dir_rw,0," scope-mask ") if abi>=6 else struct.pack('=Q',dir_rw)\n"
                   "rfd=libc.syscall(444,ctypes.c_char_p(attr),len(attr),0)\n"
                   "if rfd<0: sys.exit(126)\n"
-                  "O_PATH=getattr(os,'O_PATH',0x200000); O_CLOEXEC=getattr(os,'O_CLOEXEC',0x80000)\n"
-                  "O_DIR=getattr(os,'O_DIRECTORY',0x10000); O_NOF=getattr(os,'O_NOFOLLOW',0x20000)\n"
                   "def add_fd(fd,acc):\n"
                   "  ra=struct.pack('=Qi',acc,fd)\n"
                   "  if libc.syscall(445,rfd,1,ctypes.c_char_p(ra),0)!=0: sys.exit(126)\n"
@@ -715,6 +846,7 @@
                   "for p in rws: add(p,dir_rw,file_rw)\n"
                   "if libc.syscall(446,rfd,0)!=0: sys.exit(126)\n"
                   "os.close(rfd)\n"
+                  sc-step
                   "os.fchdir(ws_fd); os.close(ws_fd)\n"
                   "os.environ['TMPDIR']=ptmp; os.environ['HOME']=ws\n"
                   "os.execv('/bin/sh',['/bin/sh','-c',cmd])\n"))
@@ -822,8 +954,8 @@
                          (sys-roots (list "/bin" "/sbin" "/lib" "/lib64" "/usr" "/etc" "/opt"))
                          (all-granted (append rw-roots (append cro sys-roots))))
                     (cond
-                      ((not (sandboxpolicy-net-allow pol))
-                       (res/Err "sandbox landlock cannot enforce --sandbox-net deny (UDP/Unix sockets)"))
+                      ((and (not (sandboxpolicy-net-allow pol)) (not (sandboxprobe-net-enforced pr)))
+                       (res/Err "sandbox landlock cannot enforce --sandbox-net deny without seccomp-BPF"))
                       ((any-path-overlaps-any-p denies all-granted)
                        (res/Err "sandbox landlock cannot enforce deny-paths overlapping granted trees"))
                       ((any-path-under-any-p cro rw-roots)
@@ -834,8 +966,9 @@
                          (if (or (null ptmp) (fx= (len py) 0))
                            (res/Err "failed to initialize exclusive 0700 landlock sandbox tmpdir")
                            (res/Ok (make-sandboxplan "landlock"
-                                     (build-landlock-argv py cws ws-id ptmp crw cro cmd)
-                                     ptmp nil))))))))
+                                     (build-landlock-argv py cws ws-id ptmp
+                                       (sandboxpolicy-net-allow pol) crw cro cmd)
+                                     ptmp (sandboxprobe-net-enforced pr)))))))))
                  (t (res/Err (cat "unknown sandbox backend: " bk)))))))))))
 
   ;; Prepare a kernel-enforced execution plan by snapshotting workspace (dev, ino) upfront.

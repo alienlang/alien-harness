@@ -204,54 +204,84 @@
                          (not (has-sub-p sbpl "(subpath \"/dev\")"))
                          (not (has-sub-p sbpl "(subpath \"/private/var/db\")"))
                          (not (has-sub-p sbpl "/dev/tty"))))
-           ;; 2. Live kernel sandbox check on this host (auto mode with deny-paths + space RO dir + RO file + AF_UNIX/VSOCK/io_uring deny).
+           ;; 2. Live kernel sandbox check on this host (auto mode):
+           ;; - bwrap/unshare/seatbelt: nested --sandbox-ro + deny-paths + CapEff=0/PID=1 + AF_UNIX/VSOCK/io_uring deny.
+           ;; - landlock: disjoint workspace RW, outside-ws blocked, seccomp external-net deny (external sockets,
+           ;;   non-stream socketpair, addressed sendto, sendmsg, io_uring, pidfd_getfd denied; local stream
+           ;;   socketpair + recvmsg + asyncio allowed), AND independent refusals for nested RO, deny-paths, strict.
            (pr (sb/probe-sandbox-backend "auto" nil))
            (bk (sb/sandboxprobe-backend pr))
            (is-ns-bk (or (equal bk "unshare") (equal bk "bwrap")))
            (pol (sb/make-sandboxpolicy "auto" nil nil (list ro-sub ro-file) (list sec-in-ws)))
            (ok-live
-             (if (not (sb/sandboxprobe-available pr))
-               (match (sb/prepare-sandbox-plan pol ws "echo nope") ((res/Err _) t) (_ nil))
-               (let* ((nop-pg (lambda ((_p i64)) -> bool t))
-                      (nop-ab (lambda () -> bool nil))
-                      (r-in (tools/tool-bash-sandboxed ws "echo INSIDE_OK > inside.txt && cat inside.txt"
-                              15 8192 pol nop-pg nop-ab))
-                      (r-out (tools/tool-bash-sandboxed ws (cat "echo ESCAPE > " outside)
+             (cond
+               ((not (sb/sandboxprobe-available pr))
+                (match (sb/prepare-sandbox-plan pol ws "echo nope") ((res/Err _) t) (_ nil)))
+               ((equal bk "landlock")
+                (let* ((nop-pg (lambda ((_p i64)) -> bool t))
+                       (nop-ab (lambda () -> bool nil))
+                       (ll-pol (sb/make-sandboxpolicy "auto" nil nil nil (list (cat tmp "/disjoint-deny"))))
+                       (ll-ro-fail (match (sb/prepare-sandbox-plan
+                                            (sb/make-sandboxpolicy "auto" nil nil (list ro-sub) nil) ws "echo nope")
+                                     ((res/Err _) t) (_ nil)))
+                       (ll-deny-fail (match (sb/prepare-sandbox-plan
+                                              (sb/make-sandboxpolicy "auto" nil nil nil (list sec-in-ws)) ws "echo nope")
+                                       ((res/Err _) t) (_ nil)))
+                       (ll-strict-fail (match (sb/prepare-sandbox-plan (sb/make-sandboxpolicy "strict" nil nil nil nil) ws "echo nope")
+                                         ((res/Err _) t) (_ nil)))
+                       (r-in (tools/tool-bash-sandboxed ws "echo INSIDE_OK > inside.txt && cat inside.txt"
+                               15 8192 ll-pol nop-pg nop-ab))
+                       (r-out (tools/tool-bash-sandboxed ws (cat "echo ESCAPE > " outside)
+                                15 8192 ll-pol nop-pg nop-ab))
+                       (r-net (tools/tool-bash-sandboxed ws
+                                "/usr/bin/python3 -c 'import asyncio,ctypes,errno,socket\nok=(asyncio.run(asyncio.sleep(0,\"ok\"))==\"ok\")\nfor f in (socket.AF_INET,socket.AF_INET6,socket.AF_UNIX,40):\n try: socket.socket(f,socket.SOCK_STREAM); ok=False\n except OSError as e: ok=ok and (e.errno==errno.EPERM)\ntry: socket.socketpair(socket.AF_UNIX,socket.SOCK_DGRAM); ok=False\nexcept OSError as e: ok=ok and (e.errno==errno.EPERM)\na,b=socket.socketpair(socket.AF_UNIX,socket.SOCK_STREAM)\na.send(b\"x\"); ok=ok and (b.recvmsg(1)[0]==b\"x\")\ntry: a.sendto(b\"x\",\"/tmp/ah.sock\"); ok=False\nexcept OSError as e: ok=ok and (e.errno==errno.EPERM)\ntry: a.sendmsg([b\"x\"]); ok=False\nexcept OSError as e: ok=ok and (e.errno==errno.EPERM)\na.close(); b.close()\nlibc=ctypes.CDLL(\"libc.so.6\",use_errno=True)\nok=ok and (libc.syscall(425,1,0)<0 and ctypes.get_errno()==errno.EPERM)\nok=ok and (libc.syscall(438,0,0,0)<0 and ctypes.get_errno()==errno.EPERM)\nprint(\"OK_ALLNET_DENIED\" if ok else \"BAD_NET\")'"
+                                15 8192 ll-pol nop-pg nop-ab)))
+                  (and ll-ro-fail ll-deny-fail ll-strict-fail
+                       (tools/toolresult-ok r-in)
+                       (has-sub-p (tools/toolresult-output r-in) "INSIDE_OK")
+                       (not (sh/exists-p outside))
+                       (has-sub-p (tools/toolresult-output r-net) "OK_ALLNET_DENIED"))))
+               (t
+                (let* ((nop-pg (lambda ((_p i64)) -> bool t))
+                       (nop-ab (lambda () -> bool nil))
+                       (r-in (tools/tool-bash-sandboxed ws "echo INSIDE_OK > inside.txt && cat inside.txt"
                                15 8192 pol nop-pg nop-ab))
-                      (r-ro (tools/tool-bash-sandboxed ws (cat "echo MUT > \"" ro-sub "/pinned.txt\"")
-                              15 8192 pol nop-pg nop-ab))
-                      (r-rof (tools/tool-bash-sandboxed ws (cat "cat \"" ro-file "\" && (echo X > \"" ro-file "\" 2>/dev/null && echo BAD || echo ROF_OK)")
+                       (r-out (tools/tool-bash-sandboxed ws (cat "echo ESCAPE > " outside)
+                                15 8192 pol nop-pg nop-ab))
+                       (r-ro (tools/tool-bash-sandboxed ws (cat "echo MUT > \"" ro-sub "/pinned.txt\"")
                                15 8192 pol nop-pg nop-ab))
-                      (r-sec (tools/tool-bash-sandboxed ws (cat "cat " sec-in-ws "/id_rsa")
-                               15 8192 pol nop-pg nop-ab))
-                      (r-cap (if is-ns-bk
-                               (tools/tool-bash-sandboxed ws "echo PID=$$; grep CapEff /proc/self/status; [ ! -e /dev/tty ] && echo NOTTY"
+                       (r-rof (tools/tool-bash-sandboxed ws (cat "cat \"" ro-file "\" && (echo X > \"" ro-file "\" 2>/dev/null && echo BAD || echo ROF_OK)")
+                                15 8192 pol nop-pg nop-ab))
+                       (r-sec (tools/tool-bash-sandboxed ws (cat "cat " sec-in-ws "/id_rsa")
+                                15 8192 pol nop-pg nop-ab))
+                       (r-cap (if is-ns-bk
+                                (tools/tool-bash-sandboxed ws "echo PID=$$; grep CapEff /proc/self/status; [ ! -e /dev/tty ] && echo NOTTY"
+                                  15 8192 pol nop-pg nop-ab)
+                                (tools/make-toolresult "" t "PID=1\nCapEff:\t0000000000000000\nNOTTY" nil)))
+                       (r-ux (if (and is-ns-bk (sb/sandboxprobe-net-enforced pr))
+                               (tools/tool-bash-sandboxed ws
+                                 "python3 -c 'import ctypes,errno,socket\ntry:\n socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)\n print(\"BAD_UX\")\nexcept OSError as e:\n print(\"OK_AFUNIX_DENIED\" if e.errno==errno.EPERM else \"BAD_UX\")\ntry:\n socket.socket(40,socket.SOCK_STREAM)\n print(\"BAD_VS\")\nexcept OSError as e:\n print(\"OK_VSOCK_DENIED\" if e.errno==errno.EPERM else \"BAD_VS\")\nlibc=ctypes.CDLL(\"libc.so.6\",use_errno=True)\nr=libc.syscall(425,1,0)\nprint(\"OK_URING_DENIED\" if (r<0 and ctypes.get_errno()==errno.EPERM) else \"BAD_URING\")'"
                                  15 8192 pol nop-pg nop-ab)
-                               (tools/make-toolresult "" t "PID=1\nCapEff:\t0000000000000000\nNOTTY" nil)))
-                      (r-ux (if (and is-ns-bk (sb/sandboxprobe-net-enforced pr))
-                              (tools/tool-bash-sandboxed ws
-                                "python3 -c 'import ctypes,errno,socket\ntry:\n socket.socket(socket.AF_UNIX,socket.SOCK_STREAM)\n print(\"BAD_UX\")\nexcept OSError as e:\n print(\"OK_AFUNIX_DENIED\" if e.errno==errno.EPERM else \"BAD_UX\")\ntry:\n socket.socket(40,socket.SOCK_STREAM)\n print(\"BAD_VS\")\nexcept OSError as e:\n print(\"OK_VSOCK_DENIED\" if e.errno==errno.EPERM else \"BAD_VS\")\nlibc=ctypes.CDLL(\"libc.so.6\",use_errno=True)\nr=libc.syscall(425,1,0)\nprint(\"OK_URING_DENIED\" if (r<0 and ctypes.get_errno()==errno.EPERM) else \"BAD_URING\")'"
-                                15 8192 pol nop-pg nop-ab)
-                              (tools/make-toolresult "" t "OK_AFUNIX_DENIED\nOK_VSOCK_DENIED\nOK_URING_DENIED" nil)))
-                      (ro-miss (sb/prepare-sandbox-plan (sb/make-sandboxpolicy "auto" nil nil (list (cat ws "/no-such-ro-target")) nil) ws "echo x"))
-                      (ok-ro-miss (if is-ns-bk (match ro-miss ((res/Err _) t) (_ nil)) t))
-                      (ro-intact (and (equal (read-file (cat ro-sub "/pinned.txt")) "RO_ORIG")
-                                      (equal (read-file ro-file) "KEEP_ME_INTACT"))))
-                 (and (tools/toolresult-ok r-in)
-                      (has-sub-p (tools/toolresult-output r-in) "INSIDE_OK")
-                      (not (sh/exists-p outside))
-                      (not (tools/toolresult-ok r-ro))
-                      (has-sub-p (tools/toolresult-output r-rof) "KEEP_ME_INTACT")
-                      (has-sub-p (tools/toolresult-output r-rof) "ROF_OK")
-                      ro-intact
-                      ok-ro-miss
-                      (not (has-sub-p (tools/toolresult-output r-sec) "TOP_SECRET_SSH_KEY"))
-                      (has-sub-p (tools/toolresult-output r-cap) "PID=1")
-                      (has-sub-p (tools/toolresult-output r-cap) "0000000000000000")
-                      (has-sub-p (tools/toolresult-output r-cap) "NOTTY")
-                      (has-sub-p (tools/toolresult-output r-ux) "OK_AFUNIX_DENIED")
-                      (has-sub-p (tools/toolresult-output r-ux) "OK_VSOCK_DENIED")
-                      (has-sub-p (tools/toolresult-output r-ux) "OK_URING_DENIED")))))
+                               (tools/make-toolresult "" t "OK_AFUNIX_DENIED\nOK_VSOCK_DENIED\nOK_URING_DENIED" nil)))
+                       (ro-miss (sb/prepare-sandbox-plan (sb/make-sandboxpolicy "auto" nil nil (list (cat ws "/no-such-ro-target")) nil) ws "echo x"))
+                       (ok-ro-miss (if is-ns-bk (match ro-miss ((res/Err _) t) (_ nil)) t))
+                       (ro-intact (and (equal (read-file (cat ro-sub "/pinned.txt")) "RO_ORIG")
+                                       (equal (read-file ro-file) "KEEP_ME_INTACT"))))
+                  (and (tools/toolresult-ok r-in)
+                       (has-sub-p (tools/toolresult-output r-in) "INSIDE_OK")
+                       (not (sh/exists-p outside))
+                       (not (tools/toolresult-ok r-ro))
+                       (has-sub-p (tools/toolresult-output r-rof) "KEEP_ME_INTACT")
+                       (has-sub-p (tools/toolresult-output r-rof) "ROF_OK")
+                       ro-intact
+                       ok-ro-miss
+                       (not (has-sub-p (tools/toolresult-output r-sec) "TOP_SECRET_SSH_KEY"))
+                       (has-sub-p (tools/toolresult-output r-cap) "PID=1")
+                       (has-sub-p (tools/toolresult-output r-cap) "0000000000000000")
+                       (has-sub-p (tools/toolresult-output r-cap) "NOTTY")
+                       (has-sub-p (tools/toolresult-output r-ux) "OK_AFUNIX_DENIED")
+                       (has-sub-p (tools/toolresult-output r-ux) "OK_VSOCK_DENIED")
+                       (has-sub-p (tools/toolresult-output r-ux) "OK_URING_DENIED"))))))
            (_rm (sh/rm-rf tmp)))
       (cons (and ok-sbpl ok-live)
             "T22: OS-native kernel bash sandbox (deny-default SBPL/unshare CapEff=0+PID=1+space-RO+file-RO+AF_UNIX-seccomp)")))

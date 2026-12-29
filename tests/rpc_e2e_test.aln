@@ -197,8 +197,21 @@
                         "--api-base http://127.0.0.1:" (str p-fu) " --workspace " ws))
                  ""))
          (fu-out (at r-fu 1))
-         ;; 5. Subprocess /spawn is denied without --allow-bash (C1), and with --allow-bash --sandbox strict
+         ;; 5. Subprocess /spawn is denied without --allow-bash (C1), and with --allow-bash + strongest
+         ;; available kernel sandbox (strict required whenever host unprivileged userns works; auto
+         ;; Landlock+seccomp fallback only on userns-restricted hosts like Ubuntu 24.04 AppArmor)
          ;; preserves ALIEN_PROVIDER + ALIEN_MODEL inside env -i + kernel sandbox AND /merge works via RPC!
+         (r-unsh-host (sh/exec-cmd
+                        (list "/bin/sh" "-c"
+                              "unshare --user --map-root-user --mount --pid --ipc --uts --net --fork setpriv --no-new-privs --bounding-set=-all --inh-caps=-all true 2>/dev/null")
+                        ""))
+         (host-has-unsh (fx= (at r-unsh-host 0) 0))
+         (r-sb-probe (sh/exec-cmd
+                       (list bin "--mode" "rpc" "--sandbox" "strict" "--workspace" ws)
+                       "{\"id\":\"sbp\",\"type\":\"prompt\",\"message\":\"/sandbox\"}\n"))
+         (strict-avail (has-sub-p (at r-sb-probe 1) "available=true"))
+         (strict-honest (if host-has-unsh strict-avail t))
+         (sb-mode (if (or host-has-unsh strict-avail) "strict" "auto"))
          (r-sub-deny (sh/exec-cmd
                        (list bin "--mode" "rpc" "--workspace" ws)
                        "{\"id\":\"sd1\",\"type\":\"prompt\",\"message\":\"/spawn envchk one-for-one /usr/bin/env\"}\n"))
@@ -212,7 +225,7 @@
                          "printf '{\"id\":\"s6\",\"type\":\"prompt\",\"message\":\"/fork m-b main\"}\\n'; "
                          "printf '{\"id\":\"s7\",\"type\":\"prompt\",\"message\":\"/note br kb beta\"}\\n'; "
                          "printf '{\"id\":\"s8\",\"type\":\"prompt\",\"message\":\"/merge main m-a m-b main\"}\\n'; } | "
-                         bin " --mode rpc --allow-bash --sandbox strict --provider anthropic --model claude-opus-4 --workspace " ws))
+                         bin " --mode rpc --allow-bash --sandbox " sb-mode " --provider anthropic --model claude-opus-4 --workspace " ws))
                   ""))
          (sub-out (at r-sub 1))
          ;; 6. Invalid --api-base with query fails closed (rc=2) AND large /spawn seq output is retained!
@@ -242,6 +255,7 @@
                     (and (fx>= pos-set 0) (fx> pos-ab pos-set)))
                   (has-sub-p ab-out "scrub-done")
                   (has-sub-p fu-out "followup-ran-auto")
+                  strict-honest
                   (has-sub-p (at r-sub-deny 1) "denied by bash policy")
                   (has-sub-p sub-out "ALIEN_PROVIDER=anthropic")
                   (has-sub-p sub-out "ALIEN_MODEL=claude-opus-4")
@@ -252,6 +266,8 @@
                   (has-sub-p seq-out "seqw-gen-1")
                   (has-sub-p seq-out "[output truncated]"))))
     (sh/rm-rf ws)
+    (print-err (cat "live-r2 sandbox=" sb-mode " host-unsh=" (if host-has-unsh "1" "0")
+                    " strict-avail=" (if strict-avail "1" "0")))
     ok))
 
 ;; Verify --mode rpc booted with --mcp-http survives startup cleanly (no stray monitor 'down in
@@ -665,8 +681,19 @@
                        (fx= (at sp-r 0) 0) (fx= dm-rc 0)
                        (not (sh/exists-p dfile)))))
       (sh/rm-rf root)
-      (and bad-hk-ok acp-ok dm-ok (verify-acp-consent-cancel-e2e bin)
-           (verify-acp-single-cpu-e2e bin) (verify-acp-socket-stdout-e2e bin)))))
+      (let* ((c-ok (verify-acp-consent-cancel-e2e bin))
+             (s1-ok (verify-acp-single-cpu-e2e bin))
+             (sk-ok (verify-acp-socket-stdout-e2e bin))
+             (all-ok (and bad-hk-ok acp-ok dm-ok c-ok s1-ok sk-ok)))
+        (if (not all-ok)
+          (print-err (cat "v07-e2e detail: bad-hk=" (if bad-hk-ok "ok" "FAIL")
+                          " acp=" (if acp-ok "ok" "FAIL")
+                          " dm=" (if dm-ok "ok" "FAIL")
+                          " consent=" (if c-ok "ok" "FAIL")
+                          " 1cpu=" (if s1-ok "ok" "FAIL")
+                          " sock=" (if sk-ok "ok" "FAIL")))
+          nil)
+        all-ok))))
 
 ;; Drive compiled ./build/alien-harness through full offline RPC, live security/abort RPC, and WAL reopen.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)

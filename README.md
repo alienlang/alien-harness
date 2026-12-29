@@ -54,9 +54,15 @@ MCP client support, and a live SSE web inspector (`--ui web`).
   `--new-session`, unprivileged `unshare` user/mount/pid/ipc/uts/net namespaces
   with private `/proc`, verified recursive read-only mounts, `pivot_root`, and
   mandatory `setpriv --no-new-privs --bounding-set=-all --inh-caps=-all`, plus
-  Linux Landlock LSM ABI v3+ for filesystem-only confinement under
-  `--sandbox-net allow`) and macOS (`sandbox-exec` deny-default Seatbelt SBPL
-  v1 profiles under `--sandbox auto`). On Linux (`bwrap`/`unshare`, supported
+  Linux Landlock LSM ABI v3+ under `--sandbox auto` paired with inherited-FD
+  sanitization, `LANDLOCK_SCOPE_SIGNAL` on ABI >= 6, and kernel seccomp-BPF
+  network/`io_uring` denial under `--sandbox-net deny` for userns-restricted
+  hosts such as Ubuntu 24.04; note Landlock lacks PID/mount namespaces and
+  cannot restrict metadata syscalls like `chmod`/`setxattr` or cross-process
+  signals below ABI v6, so install `bwrap` or enable unprivileged user
+  namespaces for namespace-grade isolation, which `--sandbox strict` requires)
+  and macOS (`sandbox-exec` deny-default Seatbelt SBPL v1 profiles
+  under `--sandbox auto`). On Linux (`bwrap`/`unshare`, supported
   in both `auto` and `strict`), confines writes strictly to the kernel
   inode-pinned workspace `(dev, ino)` and mount-namespace-only scratch temp
   dirs, fails closed if any mounted deny target is absent or vanishes before
@@ -192,14 +198,18 @@ Sandbox and hook flags:
 - `--sandbox <off|auto|strict>` (also `--sandbox=...`): Select kernel
   confinement for `bash` and subprocess workers (`--sandbox` alone defaults to
   `auto`; any mode other than `off` fails closed if no verified kernel backend
-  can enforce the policy; `--sandbox-net deny` requires full kernel netns +
-  seccomp-BPF socket-family allowlist/`io_uring` isolation on Linux (`auto` and
-  `strict`) or Seatbelt on macOS (`auto` only; `strict` is Linux-only and
-  requires a kernel inode-pinned workspace view via `bwrap`/`unshare`, while
-  macOS Seatbelt under `--sandbox auto` uses pathname-based SBPL rules and
-  permits reads from standard system roots such as `/Library` and `/opt` for
-  toolchain compatibility without inode-level protection against external parent
-  renames).
+  can enforce the policy; under `--sandbox strict`, Linux requires mount/PID
+  namespaces via `bwrap` or `unshare` with inode-pinned workspace views, plus a
+  network namespace when `--sandbox-net deny` is active; under `--sandbox auto`
+  with `--sandbox-net deny`, Linux prefers `bwrap`/`unshare` with netns +
+  seccomp-BPF and falls back on userns-restricted hosts to Landlock ABI v3+
+  with FD sanitization,
+  `LANDLOCK_SCOPE_SIGNAL` on ABI >= 6, and seccomp-BPF external network +
+  `io_uring` denial, without PID/mount namespaces or metadata restrictions like
+  `chmod`/`setxattr`, while macOS Seatbelt under `--sandbox auto` uses
+  pathname-based SBPL rules and permits reads from standard system roots such
+  as `/Library` and `/opt` for toolchain compatibility without inode-level
+  protection against external parent renames).
 - `--sandbox-net <deny|allow>` (default `deny`): Control network egress inside
   sandboxed commands.
 - `--sandbox-rw <path>` / `--sandbox-ro <path>` (repeatable): Grant additional
