@@ -10,7 +10,8 @@
     v07opts-daemon-file v07opts-once v07opts-volatile-sessions v07opts-allow-web-fetch
     ExtOpts make-extopts extopts-ui-mode extopts-api-dialect extopts-prompt-cache
     extopts-embed-url extopts-embed-model extopts-embed-key-env extopts-skills-dirs
-    extopts-web-allow-write extopts-session-file extopts-explicit extopts-v07
+    extopts-web-allow-write extopts-session-file extopts-max-tokens extopts-timeout-ms
+    extopts-explicit extopts-v07
     CliOpts make-cliopts cliopts-mode cliopts-db-dir cliopts-provider cliopts-model
     cliopts-thinking cliopts-lanes-key cliopts-activity-key cliopts-call-proto
     cliopts-source-name cliopts-ladder-spec cliopts-api-base cliopts-api-key-env
@@ -43,7 +44,7 @@
     (volatile-sessions bool)
     (allow-web-fetch bool))
 
-  ;; Extended v0.5..v0.7 CLI options grouped cleanly inside CliOpts.
+  ;; Extended v0.5..v0.9 CLI options grouped cleanly inside CliOpts.
   (struct ExtOpts
     (ui-mode str)
     (api-dialect str)
@@ -54,6 +55,8 @@
     (skills-dirs (list str))
     (web-allow-write bool)
     (session-file str)
+    (max-tokens i64)
+    (timeout-ms i64)
     (explicit (map str bool))
     (v07 V07Opts))
 
@@ -132,9 +135,9 @@
   (def default-v07-opts () -> V07Opts
     (make-v07opts "off" nil nil nil nil nil "" nil 7420 "" "" nil nil nil))
 
-  ;; Default ExtOpts with RPC mode, prompt caching enabled, and read-only web inspector.
+  ;; Default ExtOpts with RPC mode, prompt caching enabled, auto LLM limits, and read-only web inspector.
   (def default-ext-opts () -> ExtOpts
-    (make-extopts "rpc" "" t "" "" "" nil nil "" (map) (default-v07-opts)))
+    (make-extopts "rpc" "" t "" "" "" nil nil "" 0 0 (map) (default-v07-opts)))
 
   ;; Construct default CliOpts matching alien-harness baseline defaults.
   (def default-cli-opts () -> CliOpts
@@ -152,10 +155,17 @@
       (sb/make-sandboxpolicy (v07opts-sandbox-mode v) (v07opts-sandbox-net-allow v)
         (v07opts-sandbox-rw v) (v07opts-sandbox-ro v) nil)))
 
-  ;; Rebuild ExtOpts updating one or more fields cleanly.
+  ;; Rebuild ExtOpts updating core extended fields while preserving LLM token/timeout limits.
   (def- ext-with ((e ExtOpts) (ui str) (ad str) (pc bool) (eu str) (em str) (eke str)
                   (sd (list str)) (waw bool) (sf str) (ex (map str bool)) (v07 V07Opts)) -> ExtOpts
-    (make-extopts ui ad pc eu em eke sd waw sf ex v07))
+    (make-extopts ui ad pc eu em eke sd waw sf (extopts-max-tokens e) (extopts-timeout-ms e) ex v07))
+
+  ;; Rebuild ExtOpts updating explicit max-tokens and timeout-ms overrides cleanly.
+  (def- ext-with-llm-limits ((e ExtOpts) (mt i64) (tmo i64) (ex (map str bool))) -> ExtOpts
+    (make-extopts (extopts-ui-mode e) (extopts-api-dialect e) (extopts-prompt-cache e)
+      (extopts-embed-url e) (extopts-embed-model e) (extopts-embed-key-env e)
+      (extopts-skills-dirs e) (extopts-web-allow-write e) (extopts-session-file e)
+      mt tmo ex (extopts-v07 e)))
 
   ;; Rebuild CliOpts updating ExtOpts cleanly.
   (def- cli-with-ext ((o CliOpts) (e ExtOpts)) -> CliOpts
@@ -454,8 +464,8 @@
                                 (v07opts-daemon-file v) (v07opts-once v) (v07opts-volatile-sessions v) (v07opts-allow-web-fetch v))))))
         (t nil))))
 
-  ;; Handle v0.5/v0.6 extended CLI flags (--ui tui, --api-dialect, --no-prompt-cache, embeddings,
-  ;; skills, write/bash policies, --web-allow-write, --session-file) cleanly.
+  ;; Handle extended CLI flags (--ui tui, --api-dialect, --no-prompt-cache, --max-tokens,
+  ;; --timeout-ms, embeddings, skills, policies, --web-allow-write, --session-file) cleanly.
   (def- parse-cli-ext-flag ((a str) (rest (list str)) (o CliOpts)) -> (? (pair (list str) CliOpts))
     (let ((e (cliopts-ext o)))
       (cond
@@ -514,6 +524,24 @@
                              (extopts-embed-url e) (extopts-embed-model e) (extopts-embed-key-env e)
                              (extopts-skills-dirs e) (extopts-web-allow-write e) (car rest)
                              (extopts-explicit e) (extopts-v07 e)))))
+        ((equal a "--max-tokens")
+         (if (or (null rest) (looks-like-flag-p (car rest)))
+           (cons rest (cli-with-err o "--max-tokens requires a positive integer (1..1048576)"))
+           (let ((v (parse-nonneg-strict (car rest))))
+             (cons (cdr rest)
+               (if (and (fx>= v 1) (fx<= v 1048576))
+                 (cli-with-ext o (ext-with-llm-limits e v (extopts-timeout-ms e)
+                                   (put (extopts-explicit e) "max-tokens" t)))
+                 (cli-with-err o (cat "invalid --max-tokens (1..1048576): " (car rest))))))))
+        ((equal a "--timeout-ms")
+         (if (or (null rest) (looks-like-flag-p (car rest)))
+           (cons rest (cli-with-err o "--timeout-ms requires a millisecond value (1000..600000)"))
+           (let ((v (parse-nonneg-strict (car rest))))
+             (cons (cdr rest)
+               (if (and (fx>= v 1000) (fx<= v 600000))
+                 (cli-with-ext o (ext-with-llm-limits e (extopts-max-tokens e) v
+                                   (put (extopts-explicit e) "timeout-ms" t)))
+                 (cli-with-err o (cat "invalid --timeout-ms (1000..600000): " (car rest))))))))
         ((equal a "--write-policy")
          (if (or (null rest) (looks-like-flag-p (car rest)))
            (cons rest (cli-with-err o "--write-policy requires a value (allow|ask|deny)"))
@@ -708,11 +736,13 @@
                        (cliopts-activity-key o) (cliopts-call-proto o)
                        (cliopts-source-name o) (cliopts-ladder-spec o))
                      "model"))))
-              ((and (equal a "--thinking") (not (null rest)))
-               (parse-cli-loop (cdr rest) (cli-with-core o (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o)
-                                            (cliopts-model o) (car rest) (cliopts-lanes-key o)
-                                            (cliopts-activity-key o) (cliopts-call-proto o)
-                                            (cliopts-source-name o) (cliopts-ladder-spec o))))
+              ((equal a "--thinking")
+               (if (or (null rest) (looks-like-flag-p (car rest)))
+                 (parse-cli-loop rest (cli-with-err o "--thinking requires a thinking level"))
+                 (parse-cli-loop (cdr rest) (cli-with-core o (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o)
+                                              (cliopts-model o) (car rest) (cliopts-lanes-key o)
+                                              (cliopts-activity-key o) (cliopts-call-proto o)
+                                              (cliopts-source-name o) (cliopts-ladder-spec o)))))
               ((and (equal a "--lanes-widget-key") (not (null rest)))
                (parse-cli-loop (cdr rest) (cli-with-core o (cliopts-mode o) (cliopts-db-dir o) (cliopts-provider o)
                                             (cliopts-model o) (cliopts-thinking o) (car rest)
@@ -780,7 +810,8 @@
   (def- recognized-val-flag-p ((k str)) -> bool
     (or (equal k "--ui") (equal k "--api-base") (equal k "--api-key-env") (equal k "--api-dialect")
         (equal k "--workspace") (equal k "--web-port") (equal k "--web-token")
-        (equal k "--max-turns") (equal k "--mcp-stdio") (equal k "--mcp-http")
+        (equal k "--max-turns") (equal k "--max-tokens") (equal k "--timeout-ms")
+        (equal k "--mcp-stdio") (equal k "--mcp-http")
         (equal k "--mcp-env") (equal k "--mcp-timeout-ms") (equal k "--thinking")
         (equal k "--lanes-widget-key") (equal k "--activity-widget-key")
         (equal k "--call-protocol") (equal k "--source") (equal k "--failover-ladder")

@@ -1,10 +1,11 @@
-;;; src/alien_harness/selftest_v08.aln -- Self-tests T26..T30 for alien-harness v0.8.0.
+;;; src/alien_harness/selftest_v08.aln -- Self-tests T26..T31 for alien-harness v0.8.x.
 ;;; Covers:
 ;;;   T26: Zero-Python native Typed Alien-S Linux sandbox (socketpair allow + writable helper never probed/executed)
 ;;;   T27: SSRF-guarded web_fetch (IPv4/IPv6/::/96/fec0/3fff CIDR + ?query redirect + Content-Length & 128 KiB chunk truncation)
 ;;;   T28: Multimodal raster images (canonical encode-tool-image-json + RFC 4648 pad bits + parallel OpenAI tool ordering)
 ;;;   T29: Hardened git worktrees (.git write deny, real hook sentinel, 0755 exec preservation, committed+UTF8-z merge)
 ;;;   T30: Portable Linux/macOS double-restart durable ACP session/load (prompt #1 -> load -> prompt #2 -> load) + cwd mismatch deny
+;;;   T31: Gemini 2.5/3/4 protocol conformance (parametersJsonSchema, thoughtSignature, grouped functionResponse, thinkingConfig, Vertex Bearer)
 
 (module alien_harness.selftest_v08
   (export
@@ -13,7 +14,8 @@
     t27-ssrf-web-fetch
     t28-multimodal-images
     t29-worktree-subagents
-    t30-acp-durable-load-and-platform)
+    t30-acp-durable-load-and-platform
+    t31-gemini-protocol-conformance)
 
   (import result :as res)
   (import json :as js)
@@ -565,12 +567,410 @@
       (cons (and ok-restart has-wf has-ri (not (osfd/windows-p)))
             "T30: Live double-restart durable ACP session/load (e-1..e-4 + cwd-mismatch deny) & os_fd parity")))
 
-  ;; Execute all five v0.8.0 self-tests (T26..T30) and return count of failures.
+  ;; Parse Content-Length header value from raw HTTP request headers (returns 0 if absent).
+  (def- gem-parse-cl ((head str)) -> i64
+    (let* ((low (string-downcase head))
+           (idx (string-find low "content-length:" 0)))
+      (if (fx< idx 0)
+        0
+        (let* ((p0 (fx+ idx 15))
+               (eol0 (string-find head "\r\n" p0))
+               (eol (if (fx< eol0 0) (len head) eol0))
+               (raw (sub head p0 eol))
+               (n (len raw)))
+          (gem-parse-cl-digits raw 0 n 0)))))
+
+  ;; Skip leading spaces and parse decimal digits for Content-Length.
+  (def- gem-parse-cl-digits ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((c (byte s i)))
+        (cond
+          ((and (fx= acc 0) (or (fx= c 32) (fx= c 9))) (gem-parse-cl-digits s (fx+ i 1) n 0))
+          ((and (fx>= c 48) (fx<= c 57))
+           (gem-parse-cl-digits s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48))))
+          (t acc)))))
+
+  ;; Read full HTTP request (headers + Content-Length body) from accepted loopback socket.
+  (def- gem-read-http-req ((fd i64) (buf str)) -> str !io
+    (let ((sep (string-find buf "\r\n\r\n" 0)))
+      (if (fx>= sep 0)
+        (let* ((head (sub buf 0 sep))
+               (need (fx+ (fx+ sep 4) (gem-parse-cl head))))
+          (if (fx>= (len buf) need)
+            (sub buf 0 need)
+            (let ((c (net/acr-tcp-read-opt fd 16384 2000)))
+              (if (or (null c) (fx= (len c) 0)) buf (gem-read-http-req fd (cat buf c))))))
+        (let ((c (net/acr-tcp-read-opt fd 16384 2000)))
+          (if (or (null c) (fx= (len c) 0)) buf (gem-read-http-req fd (cat buf c)))))))
+
+  ;; Typed recorder messages for T31 Gemini mock HTTP server and DeltaUsage counter.
+  (data GemRecMsg
+    (GemRecPush (s str))
+    (GemRecGet (ref i64) (reply (pid (tuple sym i64 (list str))))))
+
+  ;; Recorder actor storing raw HTTP requests captured by the T31 Gemini mock server.
+  (def- gem-rec-loop ((acc (list str))) -> bool !actors
+    (recv-match
+      ((GemRecPush s) (gem-rec-loop (cons s acc)))
+      ((GemRecGet r reply) (send reply (vec 'reqs r (reverse acc))) t)))
+
+  ;; Serve ordered mock HTTP responses while recording every inbound HTTP request.
+  (def- gem-serve-loop ((lfd i64) (resps (list str)) (rec (pid GemRecMsg))) -> bool (!io !actors)
+    (if (null resps)
+      (net/acr-tcp-close lfd)
+      (let ((cfd (net/acr-tcp-accept-opt lfd 4000)))
+        (if (null cfd)
+          (net/acr-tcp-close lfd)
+          (let ((req (gem-read-http-req cfd "")))
+            (send rec (GemRecPush req))
+            (net/acr-tcp-write-opt cfd (car resps) 2000)
+            (net/acr-tcp-close cfd)
+            (gem-serve-loop lfd (cdr resps) rec))))))
+
+  ;; Start loopback HTTP mock server returning (port . recorder-pid).
+  (def- gem-start-mock ((resps (list str))) -> (pair i64 (pid GemRecMsg)) (!io !actors)
+    (let* ((rec (spawn (lambda () -> bool (gem-rec-loop nil)) nil))
+           (lp (net/acr-tcp-listen-opt 0)))
+      (if (null lp)
+        (cons -1 rec)
+        (let ((lfd (car lp))
+              (port (cdr lp)))
+          (spawn (lambda () -> bool (gem-serve-loop lfd resps rec)) nil)
+          (cons port rec)))))
+
+  ;; Fetch recorded strings from recorder actor (ref-correlated).
+  (def- gem-fetch-reqs ((rec (pid GemRecMsg))) -> (list str) (!io !actors)
+    (let ((ref (sys-time-ns)))
+      (send rec (GemRecGet ref (self)))
+      (recv-match ((vec 'reqs r xs) :when (fx= r ref) xs) ((:after 2000) nil))))
+
+  ;; Extract HTTP body text after "\r\n\r\n" from a captured raw HTTP request.
+  (def- gem-http-body ((raw str)) -> str
+    (let ((sep (string-find raw "\r\n\r\n" 0)))
+      (if (fx< sep 0) "" (sub raw (fx+ sep 4) (len raw)))))
+
+  ;; Check whether header pair list contains lowercase key k with exact value v.
+  (def- hdr-has-pair-p ((hs (list (pair str str))) (k str) (v str)) -> bool
+    (cond
+      ((null hs) nil)
+      ((and (equal (string-downcase (car (car hs))) k) (equal (cdr (car hs)) v)) t)
+      (t (hdr-has-pair-p (cdr hs) k v))))
+
+  ;; Check whether header pair list contains lowercase key k.
+  (def- hdr-has-key-p ((hs (list (pair str str))) (k str)) -> bool
+    (cond
+      ((null hs) nil)
+      ((equal (string-downcase (car (car hs))) k) t)
+      (t (hdr-has-key-p (cdr hs) k))))
+
+  ;; Verify Gemini request schemas, thinkingConfig variants, Vertex URL/Bearer auth,
+  ;; contiguous user-turn compaction, and --max-tokens / --timeout-ms CLI parsing.
+  (def- t31-gemini-request-shapes () -> bool
+    (let* ((hist1 (list (llm/make-chatmsg "user" "hello" "" "" nil)))
+           (opts-hi (llm/make-llmextopts t "" "high" 0 0))
+           (opts-off (llm/make-llmextopts t "" "off" 0 0))
+           ;; 1. parametersJsonSchema emitted for all built-in tools (including parameterless list_subagents).
+           (b-tools (llm/build-request-body-ex
+                      (llm/make-llmconfig "google" "gemini-2.5-pro" "k" "" 0 0 "" 4)
+                      hist1 (tools/all-builtin-tool-specs) opts-hi))
+           (ok-schema (and (has-sub-p b-tools "\"parametersJsonSchema\"")
+                           (has-sub-p b-tools "\"list_subagents\"")
+                           (not (has-sub-p b-tools "\"parameters\":"))
+                           (has-sub-p b-tools "\"maxOutputTokens\":16384")
+                           (has-sub-p b-tools "\"thinkingBudget\":8192")
+                           (has-sub-p b-tools "\"includeThoughts\":true")
+                           (not (has-sub-p b-tools "\"thinkingLevel\""))))
+           ;; 2. Gemini 3/4 uses uppercase thinkingLevel (clamping xhigh->HIGH); 2.5-flash off -> budget 0;
+           ;; 2.5-pro off & 2.0-flash omit thinkingConfig.
+           (opts-xhi (llm/make-llmextopts t "" "xhigh" 0 0))
+           (b-g3 (llm/build-request-body-ex
+                   (llm/make-llmconfig "google" "gemini-3-pro" "k" "" 0 0 "" 4) hist1 nil opts-hi))
+           (b-g3x (llm/build-request-body-ex
+                    (llm/make-llmconfig "google" "gemini-3-pro" "k" "" 0 0 "" 4) hist1 nil opts-xhi))
+           (b-f0 (llm/build-request-body-ex
+                   (llm/make-llmconfig "google" "gemini-2.5-flash" "k" "" 0 0 "" 4) hist1 nil opts-off))
+           (b-p0 (llm/build-request-body-ex
+                   (llm/make-llmconfig "google" "gemini-2.5-pro" "k" "" 0 0 "" 4) hist1 nil opts-off))
+           (b-20 (llm/build-request-body-ex
+                   (llm/make-llmconfig "google" "gemini-2.0-flash" "k" "" 0 0 "" 4) hist1 nil opts-hi))
+           (ok-think (and (has-sub-p b-g3 "\"thinkingLevel\":\"HIGH\"")
+                          (has-sub-p b-g3 "\"includeThoughts\":true")
+                          (not (has-sub-p b-g3 "\"thinkingBudget\""))
+                          (has-sub-p b-g3x "\"thinkingLevel\":\"HIGH\"")
+                          (has-sub-p b-f0 "\"thinkingBudget\":0")
+                          (not (has-sub-p b-p0 "\"thinkingConfig\""))
+                          (not (has-sub-p b-20 "\"thinkingConfig\""))))
+           ;; 3. Vertex AI URL normalization + Bearer auth vs AI Studio x-goog-api-key (anti-spoof + HTTPS-only).
+           (vbase "https://us-central1-aiplatform.googleapis.com/v1/projects/p1/locations/us-central1/publishers/google")
+           (vgbase "https://aiplatform.googleapis.com/v1/projects/p1/locations/global/publishers/google")
+           (vurl (llm/resolve-endpoint-url-ex "google" "gemini-2.5-pro" vbase opts-hi))
+           (vreq (llm/build-provider-request-ex
+                   (llm/make-llmconfig "google" "gemini-2.5-pro" "v-tok" vbase 0 0 "" 4) hist1 nil opts-hi))
+           (sreq (llm/build-provider-request-ex
+                   (llm/make-llmconfig "google" "gemini-2.5-pro" "k-tok"
+                     "https://evil.example/aiplatform.googleapis.com" 0 0 "" 4) hist1 nil opts-hi))
+           (ok-vtx (and (equal vurl (cat vbase "/models/gemini-2.5-pro:streamGenerateContent?alt=sse"))
+                        (llm/gemini-vertex-base-p vbase)
+                        (llm/gemini-vertex-base-p vgbase)
+                        (not (llm/gemini-vertex-base-p "http://us-central1-aiplatform.googleapis.com/v1"))
+                        (not (llm/gemini-vertex-base-p "https://evil.example/aiplatform.googleapis.com"))
+                        (not (llm/gemini-vertex-base-p "https://evil.com-aiplatform.googleapis.com/v1"))
+                        (not (llm/gemini-vertex-base-p "https://us-central1-aiplatform.googleapis.com.evil.com/v1"))
+                        (hdr-has-pair-p (car vreq) "authorization" "Bearer v-tok")
+                        (not (hdr-has-key-p (car vreq) "x-goog-api-key"))
+                        (hdr-has-pair-p (car sreq) "x-goog-api-key" "k-tok")
+                        (not (hdr-has-key-p (car sreq) "authorization"))))
+           ;; 4. Consecutive user messages (e.g. post-compaction) merge into one role="user" turn.
+           (h-comp (list (llm/make-chatmsg "user" "goal" "" "" nil)
+                         (llm/make-chatmsg "user" "[Compacted 25 earlier messages]" "" "" nil)
+                         (llm/make-chatmsg "assistant" "ack" "" "" nil)))
+           (b-comp (llm/build-request-body-ex
+                     (llm/make-llmconfig "google" "gemini-2.5-pro" "k" "" 512 5000 "" 2) h-comp nil opts-off))
+           (p-comp (js/json-parse b-comp))
+           (ok-comp (if (and (car p-comp) (mapp (cdr p-comp)))
+                      (let ((cs (get (cdr p-comp) "contents")))
+                        (if (and (vecp cs) (fx= (len cs) 2))
+                          (let ((c0 (at cs 0))
+                                (c1 (at cs 1)))
+                            (and (mapp c0) (mapp c1)
+                                 (equal (js/json-get-str c0 "role" "") "user")
+                                 (vecp (get c0 "parts"))
+                                 (fx= (len (get c0 "parts")) 2)
+                                 (equal (js/json-get-str c1 "role" "") "model")))
+                          nil))
+                      nil))
+           ;; 5. CLI --max-tokens / --timeout-ms parsing + fail-closed validation + provider defaults.
+           (co-ok (co/parse-cli-args (list "--max-tokens" "32768" "--timeout-ms" "180000")))
+           (co-bad1 (co/parse-cli-args (list "--max-tokens" "0")))
+           (co-bad2 (co/parse-cli-args (list "--timeout-ms" "50")))
+           (ok-cli (and (fx= (len (co/cliopts-cli-err co-ok)) 0)
+                        (fx= (co/extopts-max-tokens (co/cliopts-ext co-ok)) 32768)
+                        (fx= (co/extopts-timeout-ms (co/cliopts-ext co-ok)) 180000)
+                        (fx> (len (co/cliopts-cli-err co-bad1)) 0)
+                        (fx> (len (co/cliopts-cli-err co-bad2)) 0)
+                        (fx= (llm/default-max-tokens-for "google" "gemini-3-pro") 16384)
+                        (fx= (llm/default-max-tokens-for "anthropic" "claude-sonnet-4-6") 4096)
+                        (fx= (llm/default-timeout-ms-for "google" "gemini-2.5-pro") 120000))))
+      (and ok-schema ok-think ok-vtx ok-comp ok-cli)))
+
+  ;; Inspect parsed Turn-2 Gemini JSON request body for strict alternating turns, thoughtSignature,
+  ;; explicit functionCall/Response IDs, and single-turn grouped parallel tool replies + steer.
+  (def- verify-gemini-turn2-body ((body str)) -> bool
+    (let ((pr (js/json-parse body)))
+      (if (not (and (car pr) (mapp (cdr pr))))
+        nil
+        (let ((cs (get (cdr pr) "contents")))
+          (if (or (not (vecp cs)) (not (fx= (len cs) 3)))
+            nil
+            (let ((m1 (at cs 1))
+                  (u2 (at cs 2)))
+              (if (not (and (mapp m1) (mapp u2)))
+                nil
+                (let ((mp (get m1 "parts"))
+                      (up (get u2 "parts")))
+                  (if (or (not (equal (js/json-get-str m1 "role" "") "model"))
+                          (not (equal (js/json-get-str u2 "role" "") "user"))
+                          (not (vecp mp)) (not (fx= (len mp) 2))
+                          (not (vecp up)) (not (fx= (len up) 3)))
+                    nil
+                    (let ((mp0 (at mp 0))
+                          (mp1 (at mp 1))
+                          (up0 (at up 0))
+                          (up1 (at up 1))
+                          (up2 (at up 2)))
+                      (if (not (and (mapp mp0) (mapp mp1) (mapp up0) (mapp up1) (mapp up2)))
+                        nil
+                        (let ((fc0 (get mp0 "functionCall"))
+                              (fc1 (get mp1 "functionCall"))
+                              (fr0 (get up0 "functionResponse"))
+                              (fr1 (get up1 "functionResponse")))
+                          (and (mapp fc0) (mapp fc1) (mapp fr0) (mapp fr1)
+                               (equal (js/json-get-str fc0 "id" "") "call_g1")
+                               (equal (js/json-get-str mp0 "thoughtSignature" "") "sig_turn1_opaque")
+                               (equal (js/json-get-str fc1 "id" "") "call_g2")
+                               (fx= (len (js/json-get-str mp1 "thoughtSignature" "")) 0)
+                               (equal (js/json-get-str fr0 "id" "") "call_g1")
+                               (equal (js/json-get-str fr1 "id" "") "call_g2")
+                               (equal (js/json-get-str up2 "text" "") "extra-steer-note"))))))))))))))
+
+  ;; Verify live multi-turn Gemini SSE loop: thought + parallel functionCall with thoughtSignature/id,
+  ;; grouped turn-2 functionResponse + steer, DeltaUsage, cross-model signature stripping, and MALFORMED_FUNCTION_CALL.
+  (def- t31-gemini-live-multiturn () -> bool (!io !fs-ro !actors !try)
+    (let* ((s1 (cat "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"planning two reads\"}]}}]}\n\n"
+                 "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"id\":\"call_g1\",\"name\":\"read\",\"args\":{\"path\":\"a.txt\"}},\"thoughtSignature\":\"sig_turn1_opaque\"},{\"functionCall\":{\"id\":\"call_g2\",\"name\":\"read\",\"args\":{\"path\":\"b.txt\"}}}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":120,\"cachedContentTokenCount\":40,\"candidatesTokenCount\":15,\"thoughtsTokenCount\":25}}\n\n"))
+           (s2 "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"both-files-read\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":150,\"cachedContentTokenCount\":50,\"candidatesTokenCount\":10,\"thoughtsTokenCount\":5}}\n\n")
+           (s3 "data: {\"candidates\":[{\"content\":{\"parts\":[]},\"finishReason\":\"MALFORMED_FUNCTION_CALL\"}]}\n\n")
+           (r1 (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " (str (len s1)) "\r\n\r\n" s1))
+           (r2 (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " (str (len s2)) "\r\n\r\n" s2))
+           (r3 (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " (str (len s3)) "\r\n\r\n" s3))
+           (srv (gem-start-mock (list r1 r2 r3)))
+           (port (car srv))
+           (rec (cdr srv))
+           (base (cat "http://127.0.0.1:" (str port)))
+           (cfg (llm/make-llmconfig "google" "gemini-3-pro" "k-gem" base 0 5000 "sys" 4))
+           (opts (llm/make-llmextopts t "" "high" 0 0))
+           (st-act (spawn (lambda () -> bool
+                            (match (recv) ((vec 'poll r) (send r (vec 'st (list "extra-steer-note")))))
+                            (match (recv) ((vec 'poll r) (send r (vec 'st nil))))
+                            t)
+                     nil))
+           (du-act (spawn (lambda () -> bool (gem-rec-loop nil)) nil))
+           (mpr (llm/run-agent-loop-ex cfg nil "read two files" (tools/all-builtin-tool-specs)
+                  (lambda ((d llm/StreamDelta)) -> bool
+                    (match d
+                      ((llm/DeltaUsage _ _) (send du-act (GemRecPush "u")) t)
+                      ((llm/DeltaDone _) (send du-act (GemRecPush "d")) t)
+                      (_ t)))
+                  (lambda ((tc tools/ToolCall)) -> tools/ToolResult
+                    (tools/make-toolresult (tools/toolcall-id tc) t
+                      (cat "content:" (tools/toolcall-id tc)) nil))
+                  (lambda () -> (list str)
+                    (send st-act (vec 'poll (self)))
+                    (recv-match ((vec 'st xs) xs)))
+                  (lambda () -> bool nil)
+                  (lambda ((_p str) (_m str) (_w str)) -> (? llm/LlmConfig) nil)
+                  opts))
+           (out (car mpr))
+           (cs (cdr mpr))
+           (malf-res (llm/stream-llm-completion cfg (list (llm/make-chatmsg "user" "hi" "" "" nil)) nil
+                       (lambda ((_d llm/StreamDelta)) -> bool t) (lambda () -> bool nil)))
+           (reqs (gem-fetch-reqs rec))
+           (du-hits (gem-fetch-reqs du-act))
+           (req2-body (if (and (not (null reqs)) (not (null (cdr reqs))))
+                        (gem-http-body (car (cdr reqs)))
+                        ""))
+           ;; Re-encoding history for a DIFFERENT Gemini model MUST omit stale thoughtSignature,
+           ;; injecting skip_thought_signature_validator for Gemini 3+ (never for Gemini 2.5).
+           (other-body (llm/build-request-body-ex
+                         (llm/make-llmconfig "google" "gemini-3-flash" "k-gem" base 0 5000 "" 4)
+                         (llm/agentturnoutcome-history out) nil opts))
+           (stripped (llm/strip-reasoning-items (llm/agentturnoutcome-history out)))
+           (strip-body (llm/build-request-body-ex cfg stripped nil opts))
+           (g25-body (llm/build-request-body-ex
+                       (llm/make-llmconfig "google" "gemini-2.5-pro" "k-gem" base 0 5000 "" 4)
+                       stripped nil opts))
+           ;; Also verify promptFeedback.blockReason (non-retryable Err), FINISH_REASON_UNSPECIFIED,
+           ;; and empty functionCall.name fail closed over live SSE.
+           (s4 "data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}\n\n")
+           (s5 "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"partial\"}]},\"finishReason\":\"FINISH_REASON_UNSPECIFIED\"}]}\n\n")
+           (s6 "data: {\"candidates\":[{\"content\":{\"parts\":[{\"functionCall\":{\"name\":\"\",\"args\":{}}}]},\"finishReason\":\"STOP\"}]}\n\n")
+           (r4 (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " (str (len s4)) "\r\n\r\n" s4))
+           (r5 (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " (str (len s5)) "\r\n\r\n" s5))
+           (r6 (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " (str (len s6)) "\r\n\r\n" s6))
+           (srv2 (gem-start-mock (list r4 r5 r6)))
+           (cfg2 (llm/make-llmconfig "google" "gemini-3-pro" "k-gem" (cat "http://127.0.0.1:" (str (car srv2))) 0 5000 "" 4))
+           (u1 (list (llm/make-chatmsg "user" "hi" "" "" nil)))
+           (blk-res (llm/stream-llm-completion cfg2 u1 nil (lambda ((_d llm/StreamDelta)) -> bool t) (lambda () -> bool nil)))
+           (unsp-res (llm/stream-llm-completion cfg2 u1 nil (lambda ((_d llm/StreamDelta)) -> bool t) (lambda () -> bool nil)))
+           (enm-res (llm/stream-llm-completion cfg2 u1 nil (lambda ((_d llm/StreamDelta)) -> bool t) (lambda () -> bool nil)))
+           (_drain2 (gem-fetch-reqs (cdr srv2))))
+      (and (fx> port 0)
+           (llm/agentturnoutcome-ok out)
+           (equal (llm/agentturnoutcome-text out) "both-files-read")
+           (fx= (llm/agentturnoutcome-in-tokens out) 180)
+           (fx= (llm/agentturnoutcome-out-tokens out) 55)
+           (fx= (llm/turncoststats-cache-read cs) 90)
+           (fx>= (len du-hits) 4)
+           (verify-gemini-turn2-body req2-body)
+           (not (has-sub-p other-body "sig_turn1_opaque"))
+           (has-sub-p other-body "skip_thought_signature_validator")
+           (not (has-sub-p strip-body "sig_turn1_opaque"))
+           (has-sub-p strip-body "skip_thought_signature_validator")
+           (not (has-sub-p g25-body "skip_thought_signature_validator"))
+           (match malf-res ((res/Err _) t) (_ nil))
+           (match blk-res ((res/Err e) (not (llm/llm-error-retryable-p e))) (_ nil))
+           (match unsp-res ((res/Err _) t) (_ nil))
+           (match enm-res ((res/Err _) t) (_ nil)))))
+
+  ;; Build n synthetic "tool" ChatMsgs for compact-history large-batch preservation testing.
+  (def- make-n-tool-msgs ((n i64) (acc (list llm/ChatMsg))) -> (list llm/ChatMsg)
+    (if (fx<= n 0)
+      acc
+      (make-n-tool-msgs (fx- n 1)
+        (cons (llm/make-chatmsg "tool" (cat "out-" (str n)) (cat "tc-" (str n)) "read" nil) acc))))
+
+  ;; Build n filler "user"/"assistant" pairs for compact-history boundary testing.
+  (def- make-n-chat-pairs ((n i64) (acc (list llm/ChatMsg))) -> (list llm/ChatMsg)
+    (if (fx<= n 0)
+      acc
+      (make-n-chat-pairs (fx- n 1)
+        (cons (llm/make-chatmsg "user" (cat "u-" (str n)) "" "" nil)
+          (cons (llm/make-chatmsg "assistant" (cat "a-" (str n)) "" "" nil) acc)))))
+
+  ;; Verify Gemini edge cases: model-specific thinking clamps, non-thinking exclusions, Vertex Express Mode,
+  ;; models/ prefix stripping, nested functionResponse.parts images, leading-model guard, and >=16-tool compaction.
+  (def- t31-gemini-edge-cases () -> bool
+    (let* ((h1 (list (llm/make-chatmsg "user" "hi" "" "" nil)))
+           (o-min (llm/make-llmextopts t "" "minimal" 0 0))
+           (o-med (llm/make-llmextopts t "" "medium" 0 0))
+           (o-hi (llm/make-llmextopts t "" "high" 0 0))
+           (b-3p-min (llm/build-request-body-ex (llm/make-llmconfig "google" "gemini-3-pro" "k" "" 0 0 "" 2) h1 nil o-min))
+           (b-3p-med (llm/build-request-body-ex (llm/make-llmconfig "google" "gemini-3-pro" "k" "" 0 0 "" 2) h1 nil o-med))
+           (b-3f-min (llm/build-request-body-ex (llm/make-llmconfig "google" "gemini-3-flash" "k" "" 0 0 "" 2) h1 nil o-min))
+           (b-31-med (llm/build-request-body-ex (llm/make-llmconfig "google" "gemini-3.1-pro" "k" "" 0 0 "" 2) h1 nil o-med))
+           (b-fl-512 (llm/build-request-body-ex (llm/make-llmconfig "google" "gemini-2.5-flash-lite" "k" "" 512 5000 "" 2) h1 nil o-hi))
+           (b-fl-2k (llm/build-request-body-ex (llm/make-llmconfig "google" "gemini-2.5-flash-lite" "k" "" 2048 5000 "" 2) h1 nil o-hi))
+           (b-img (llm/build-request-body-ex (llm/make-llmconfig "google" "gemini-2.5-flash-image" "k" "" 0 0 "" 2) h1 nil o-hi))
+           (b-img3 (llm/build-request-body-ex (llm/make-llmconfig "google" "gemini-3-pro-image-preview" "k" "" 0 0 "" 2) h1 nil o-hi))
+           (ok-clamps (and (has-sub-p b-3p-min "\"thinkingLevel\":\"LOW\"")
+                           (has-sub-p b-3p-med "\"thinkingLevel\":\"HIGH\"")
+                           (has-sub-p b-3f-min "\"thinkingLevel\":\"MINIMAL\"")
+                           (has-sub-p b-31-med "\"thinkingLevel\":\"MEDIUM\"")
+                           (not (has-sub-p b-fl-512 "\"thinkingConfig\""))
+                           (has-sub-p b-fl-2k "\"thinkingBudget\":1024")
+                           (not (has-sub-p b-img "\"thinkingConfig\""))
+                           (not (has-sub-p b-img3 "\"thinkingConfig\""))))
+           (vexp (llm/build-provider-request-ex
+                   (llm/make-llmconfig "google" "gemini-2.5-pro" "AIzaSyExampleKey"
+                     "https://aiplatform.googleapis.com/v1/publishers/google" 0 0 "" 2) h1 nil o-hi))
+           (nokey (llm/build-provider-request-ex
+                    (llm/make-llmconfig "google" "gemini-2.5-pro" "" "http://127.0.0.1:9999" 0 0 "" 2) h1 nil o-hi))
+           (murl (llm/resolve-endpoint-url-ex "google" "models/gemini-2.5-pro" "" o-hi))
+           (ok-vtx2 (and (hdr-has-pair-p (car vexp) "x-goog-api-key" "AIzaSyExampleKey")
+                         (not (hdr-has-key-p (car vexp) "authorization"))
+                         (not (hdr-has-key-p (car nokey) "x-goog-api-key"))
+                         (not (hdr-has-key-p (car nokey) "authorization"))
+                         (llm/gemini-vertex-base-p "HTTPS://aiplatform.googleapis.com./v1/publishers/google")
+                         (not (llm/gemini-vertex-base-p "https://aiplatform.googleapis.com:8443/v1"))
+                         (not (llm/gemini-vertex-base-p "https://aiplatform.googleapis.com/v1?x=1"))
+                         (equal murl "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse")))
+           ;; Leading assistant message gets synthetic user opener; read_image nests inlineData in functionResponse.parts.
+           (lead-b (llm/build-request-body-ex (llm/make-llmconfig "google" "gemini-2.5-pro" "k" "" 512 5000 "" 2)
+                     (list (llm/make-chatmsg "assistant" "hello" "" "" nil)) nil o-hi))
+           (png (sample-png-bytes))
+           (blk (mm/make-imageblock "image/png" (mm/base64-encode png) (len png)))
+           (mm-b (llm/build-request-body-ex (llm/make-llmconfig "google" "gemini-3-pro" "k" "" 512 5000 "" 2)
+                   (list (llm/chatmsg-with-images (llm/make-chatmsg "tool" "ok" "c1" "read_image" nil) (list blk)))
+                   nil o-hi))
+           (ok-wire (and (has-sub-p lead-b "\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"Continue.\"}]},{\"role\":\"model\"")
+                         (has-sub-p mm-b "\"functionResponse\":{\"name\":\"read_image\",\"response\":{\"result\":\"ok\"},\"parts\":[{\"inlineData\":")))
+           ;; compact-history preserves a trailing 18-tool parallel batch intact alongside its owning assistant turn.
+           (big-h (append (make-n-chat-pairs 14 nil)
+                    (cons (llm/make-chatmsg "assistant" "" "" ""
+                            (list (tools/make-toolcall "tc-1" "read" "{}")))
+                      (make-n-tool-msgs 18 nil))))
+           (cmp-h (llm/compact-history big-h))
+           (co-bad-th (co/parse-cli-args (list "--thinking" "--live-llm"))))
+      (and ok-clamps ok-vtx2 ok-wire
+           (fx>= (len cmp-h) 21)
+           (has-sub-p (str cmp-h) "out-18")
+           (has-sub-p (str cmp-h) "out-1")
+           (fx> (len (co/cliopts-cli-err co-bad-th)) 0))))
+
+  ;; T31: Verify Gemini 2.5/3/4 protocol conformance (parametersJsonSchema, thoughtSignature + id roundtrip,
+  ;; grouped parallel functionResponse + steer/compaction, thinkingConfig, Vertex Bearer, MALFORMED_FUNCTION_CALL).
+  (def t31-gemini-protocol-conformance () -> (pair bool str) (!io !fs-ro !actors !try)
+    (cons (and (t31-gemini-request-shapes) (t31-gemini-live-multiturn) (t31-gemini-edge-cases))
+          "T31: Gemini 2.5/3/4 protocol (parametersJsonSchema/thoughtSignature/grouped tools/thinkingConfig/Vertex)"))
+
+  ;; Execute all six v0.8.x self-tests (T26..T31) and return count of failures.
   (def run-v08-self-tests () -> i64 (!io !fs !fs-ro !exec !actors !try)
     (let* ((f1 (report-one (t26-zero-python-sandbox)))
            (f2 (report-one (t27-ssrf-web-fetch)))
            (f3 (report-one (t28-multimodal-images)))
            (f4 (report-one (t29-worktree-subagents)))
-           (f5 (report-one (t30-acp-durable-load-and-platform))))
-      (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5))))))
+           (f5 (report-one (t30-acp-durable-load-and-platform)))
+           (f6 (report-one (t31-gemini-protocol-conformance))))
+      (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 f6)))))))
 )
