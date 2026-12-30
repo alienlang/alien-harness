@@ -1,0 +1,24 @@
+# Changelog
+
+All notable changes to `alien-harness` are grouped by calendar date (`America/Los_Angeles`).
+
+## Unreleased
+
+- Preparing `v0.9.0` with live streaming `bash`, background `/jobs`, parallel `/spawn-worktree` batch orchestration, fuzzy `/resume`, session-scoped `/allow`, MCP `resources`/`prompts` with OAuth 2.1 PKCE `0600` token store, structured compaction checkpoints, prompt-cache hit-rate telemetry, and hardening fixes.
+
+## 2026-12-29
+
+- `v0.8.0` (`57c6e20`, macOS follow-up `0c708ab`): Zero-Python native Typed Alien-S Linux sandbox helpers (`x86_64` and `aarch64`), SSRF-guarded `web_fetch`, multimodal image input across all four LLM dialects, hardened FD-confined git worktrees, Win64 platform overlay, durable ACP `session/load`, and portable anonymous-pipe macOS self-tests.
+- `v0.7.2` (`14358a3`, `d1ee003`): Fixed macOS hook spawning and symlink-ancestor path canonicalization.
+- `v0.7.1` (`9e104fd`, `22aab17`): Hardened Linux Landlock sandbox with seccomp-BPF network denial and FD sanitization.
+- `v0.7.0` (`a2f29a9`): Added fail-closed `PreToolUse`/`PostToolUse` hooks, OS-native kernel bash sandbox (Seatbelt on macOS, Landlock + unshare on Linux), persistent HTTP/SSE daemon, Agent Client Protocol (`--mode acp`), and `agentview` split TUI.
+- Repository gate cleanup (`4b7ec41`): Removed non-public review trailers and model identifiers from repository gates and docs.
+
+## 2026-12-28
+
+- `v0.6.0` (`e39de15`, `c6829e8`, `3b192dd`): Shipped interactive terminal UI with diff-preview approvals, prompt caching, OpenAI `/v1/responses`, micro-USD cost ledger, copy-on-write branch subagents, dense code indexing, live web SSE inspector, macOS/BSD portability hardening, and cross-compiled multi-platform release workflow.
+- `v0.2` through `v0.4` (`a068e72`, `b591aff`, `99c217f`): Multi-provider streaming LLM client, core coding tools, stdio and HTTP/SSE MCP hub, embedded web UI inspector, isolated database branching, hybrid BM25 + SIMD vector recall, and upstream `acr-tls-abort!` TLS cancellation.
+
+## 2026-12-27
+
+- Initial Pure-Alien supervised multi-agent harness (`850f7d3`) with OTP-style supervision trees, AIMD 429 provider failover, durable AlienDB WAL store, and JSONL RPC protocol.
