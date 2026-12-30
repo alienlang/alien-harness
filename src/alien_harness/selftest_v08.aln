@@ -16,6 +16,7 @@
     t30-acp-durable-load-and-platform)
 
   (import result :as res)
+  (import json :as js)
   (import sh :as sh)
   (import acr_net :as net)
   (import alien_harness.os_fd :as osfd)
@@ -450,6 +451,59 @@
       (cons (and id-ok ok-git)
             "T29: Hardened git worktrees (.git-deny/real-hook-block/FD-openat/0755-preserve/committed+UTF8-z)")))
 
+  ;; Drain all remaining stdout lines from a spawned ACP child process into sb until EOF.
+  (def- drain-proc-lines ((ph i64) (sb !strbuf) (lim i64)) -> str (!io !exec !try)
+    (if (fx<= lim 0)
+      (strbuf-to-str sb)
+      (let ((r (xa-try (lambda () -> (? str) (proc-read-line ph)))))
+        (if (not (eq (at r 0) 'ok))
+          (strbuf-to-str sb)
+          (let ((ln (at r 1)))
+            (if (null ln)
+              (strbuf-to-str sb)
+              (let* (((sb1 !strbuf) (strbuf-push-str! sb ln))
+                     ((sb2 !strbuf) (strbuf-push-byte! sb1 10)))
+                (drain-proc-lines ph sb2 (fx- lim 1)))))))))
+
+  ;; Extract result.sessionId from an ACP JSON-RPC response line in Pure Alien (no sed/awk).
+  (def- extract-acp-sid ((line str)) -> str
+    (let ((p (js/parse line)))
+      (if (and (car p) (mapp (cdr p)))
+        (let ((res-v (get (cdr p) "result")))
+          (if (mapp res-v) (js/json-get-str res-v "sessionId" "") ""))
+        "")))
+
+  ;; Spawn an interactive ACP subprocess over real anonymous pipes (initialize -> session/new ->
+  ;; optional 0500 DB chmod -> session/prompt /help -> stdin EOF -> drain + reap).
+  (def- run-acp-pipe-session ((self-bin str) (db str) (ws str) (chmod-ro-db bool))
+      -> (tuple i64 str str) (!io !fs !fs-ro !exec !try)
+    (let ((sp (xa-try (lambda () -> i64 (proc-spawn (list self-bin "--mode" "acp" "--db" db "--workspace" ws))))))
+      (if (not (eq (at sp 0) 'ok))
+        (vec 1 "" "")
+        (let* ((ph (at sp 1))
+               (_w1 (xa-try (lambda () -> bool
+                              (proc-write ph "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n"))))
+               (_l1 (xa-try (lambda () -> (? str) (proc-read-line ph))))
+               (new-req (cat "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":"
+                          (js/json-quote-str ws) "}}\n"))
+               (_w2 (xa-try (lambda () -> bool (proc-write ph new-req))))
+               (l2r (xa-try (lambda () -> (? str) (proc-read-line ph))))
+               (l2o (if (eq (at l2r 0) 'ok) (at l2r 1) nil))
+               (l2 (if (null l2o) "" l2o))
+               (sid (extract-acp-sid l2))
+               (_ch (if chmod-ro-db
+                      (let ((dfd (osfd/os-openat -100 db 576 0)))
+                        (if (fx>= dfd 0) (let ((_ (osfd/os-fchmod dfd 320))) (fd-close dfd)) 0))
+                      0))
+               (pr-req (cat "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":{\"sessionId\":"
+                         (js/json-quote-str sid) ",\"prompt\":[{\"type\":\"text\",\"text\":\"/help\"}]}}\n"))
+               (_w3 (xa-try (lambda () -> bool (proc-write ph pr-req))))
+               (_cl (xa-try (lambda () -> bool (proc-write ph nil))))
+               (out (drain-proc-lines ph (strbuf-new 256) 64))
+               (wr (xa-try (lambda () -> i64 (proc-wait ph))))
+               (rc (if (eq (at wr 0) 'ok) (at wr 1) 1)))
+          (vec rc sid out)))))
+
   ;; T30: Verify LIVE DOUBLE-RESTART durable ACP session/load (process #1 new+prompt -> restart #1 ->
   ;; process #2 load+prompt #2 -> restart #2 -> process #3 load verifies BOTH turns replay cleanly)
   ;; AND verify a journal with mismatched cwd is refused fail-closed.
@@ -466,17 +520,7 @@
            (ok-restart
              (if (fx= (len self-bin) 0)
                nil
-               (let* ((sh-p1 (cat "mkfifo \"$1/in\" \"$1/out\" || exit 1; "
-                                  "\"$2\" --mode acp --db \"$3\" --workspace \"$4\" <\"$1/in\" >\"$1/out\" & "
-                                  "P=$!; exec 3>\"$1/in\" 4<\"$1/out\"; "
-                                  "printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\\n' >&3; "
-                                  "read -r _l1 <&4; "
-                                  "printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"%s\"}}\\n' \"$4\" >&3; "
-                                  "read -r L2 <&4; "
-                                  "SID=$(printf '%s\\n' \"$L2\" | sed -En 's/.*\"sessionId\":\"([^\"]*)\".*/\\1/p'); "
-                                  "printf '{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"%s\",\"prompt\":[{\"type\":\"text\",\"text\":\"/help\"}]}}\\n' \"$SID\" >&3; "
-                                  "exec 3>&-; cat <&4 >/dev/null; exec 4<&-; wait \"$P\"; printf '%s' \"$SID\""))
-                      (r1 (sh/exec-cmd (list "/bin/sh" "-c" sh-p1 "_" tmp self-bin db ws) ""))
+               (let* ((r1 (run-acp-pipe-session self-bin db ws nil))
                       (sid (at r1 1))
                       (jpath (cat db "/acp-" sid ".jsonl"))
                       (jst (if (fx> (len sid) 0) (osfd/os-fstatat -100 jpath 1) -2))
@@ -501,19 +545,9 @@
                       ;; Making DB dir read-only (0500) after session/new MUST surface persistence failure as JSON-RPC error!
                       (ro-db (cat tmp "/rodb"))
                       (_mkro (osfd/os-mkdirat -100 ro-db 448))
-                      (sh-ro (cat "mkfifo \"$1/in5\" \"$1/out5\" || exit 1; "
-                                  "\"$2\" --mode acp --db \"$3\" --workspace \"$4\" <\"$1/in5\" >\"$1/out5\" & "
-                                  "P=$!; exec 3>\"$1/in5\" 4<\"$1/out5\"; "
-                                  "printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\\n' >&3; "
-                                  "read -r _l1 <&4; "
-                                  "printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"%s\"}}\\n' \"$4\" >&3; "
-                                  "read -r L2 <&4; "
-                                  "chmod 0500 \"$3\"; "
-                                  "S=$(printf '%s\\n' \"$L2\" | sed -En 's/.*\"sessionId\":\"([^\"]*)\".*/\\1/p'); "
-                                  "printf '{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"%s\",\"prompt\":[{\"type\":\"text\",\"text\":\"/help\"}]}}\\n' \"$S\" >&3; "
-                                  "exec 3>&-; cat <&4; exec 4<&-; wait \"$P\""))
-                      (r5 (sh/exec-cmd (list "/bin/sh" "-c" sh-ro "_" tmp self-bin ro-db ws) ""))
-                      (_chro (sh/exec-cmd (list "/bin/sh" "-c" "chmod 0700 \"$1\"" "_" ro-db) "")))
+                      (r5 (run-acp-pipe-session self-bin ro-db ws t))
+                      (_chro (let ((dfd (osfd/os-openat -100 ro-db 576 0)))
+                               (if (fx>= dfd 0) (let ((_ (osfd/os-fchmod dfd 448))) (fd-close dfd)) 0))))
                  (and (fx= (at r1 0) 0)
                       (fx> (len sid) 0)
                       mode-ok
@@ -522,8 +556,8 @@
                       (has-sub-p (at r3 1) "/help")
                       (has-sub-p (at r3 1) "/cost")
                       (has-sub-p (at r4 1) "\"error\"")
-                      (has-sub-p (at r5 1) "\"error\"")
-                      (has-sub-p (at r5 1) "ACP turn not persisted")))))
+                      (has-sub-p (at r5 2) "\"error\"")
+                      (has-sub-p (at r5 2) "ACP turn not persisted")))))
            (specs (tools/all-builtin-tool-specs))
            (has-wf (has-sub-p (str specs) "web_fetch"))
            (has-ri (has-sub-p (str specs) "read_image"))

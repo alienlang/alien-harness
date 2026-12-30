@@ -20,6 +20,7 @@
   (import sh :as sh)
   (import acr_ref :as aref)
   (import alien_harness.multimodal :as mm)
+  (import alien_harness.sandbox :as sbx)
 
   ;; Parsed incoming JSON-RPC 2.0 ACP message (preserving exact id presence vs notification).
   (data AcpMsg
@@ -587,11 +588,9 @@
     (let ((n (len p)))
       (if (and (fx> n 1) (fx= (byte p (fx- n 1)) 47)) (strip-slash (sub p 0 (fx- n 1))) p)))
 
-  ;; Canonicalize a path for cwd validation if it exists.
+  ;; Canonicalize a path for cwd validation using portable realpath/pwd -P (handles macOS /tmp -> /private/tmp).
   (def- canon-path ((p str)) -> str (!fs-ro !exec !try)
-    (let* ((rp (xa-try (lambda () -> (? str) (sh/realpath-existing p))))
-           (rv (if (eq (at rp 0) 'ok) (at rp 1) nil)))
-      (strip-slash (if (null rv) p rv))))
+    (strip-slash (sbx/canonicalize-path p)))
 
   ;; Check whether optional `cwd` matches pinned workspace and optional `mcpServers` is empty.
   (def- validate-session-new-params ((params-json str) (ws str)) -> str (!fs-ro !exec !try)
