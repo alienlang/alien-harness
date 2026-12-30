@@ -16,6 +16,7 @@
     find-skill render-skills-xml build-system-prompt)
 
   (import result :as res)
+  (import alien_harness.os_fd :as osfd)
   (import path :as pth)
   (import sh :as sh)
 
@@ -69,19 +70,19 @@
 
   ;; Safely inspect an open descriptor via fd-fstat, returning -22 on exception.
   (def- safe-fstat ((fd i64)) -> (or i64 (vec i64)) (!fs-ro !try)
-    (match (res/from-try (xa-try (lambda () -> (or i64 (vec i64)) (fd-fstat fd))))
+    (match (res/from-try (xa-try (lambda () -> (or i64 (vec i64)) (osfd/os-fstat fd))))
       ((res/Ok v) v)
       ((res/Err _) -22)))
 
   ;; Safely inspect entry name inside dfd via fd-fstatat, returning -22 on exception.
   (def- safe-fstatat ((dfd i64) (name str) (flags i64)) -> (or i64 (vec i64)) (!fs-ro !try)
-    (match (res/from-try (xa-try (lambda () -> (or i64 (vec i64)) (fd-fstatat dfd name flags))))
+    (match (res/from-try (xa-try (lambda () -> (or i64 (vec i64)) (osfd/os-fstatat dfd name flags))))
       ((res/Ok v) v)
       ((res/Err _) -22)))
 
   ;; Safely open a directory or file via fd-openat, returning negative errno on failure.
   (def- safe-openat ((dfd i64) (name str) (flags i64) (mode i64)) -> i64 (!fs !try)
-    (match (res/from-try (xa-try (lambda () -> i64 (fd-openat dfd name flags mode))))
+    (match (res/from-try (xa-try (lambda () -> i64 (osfd/os-openat dfd name flags mode))))
       ((res/Ok v) v)
       ((res/Err _) -22)))
 
@@ -90,7 +91,7 @@
     (let ((fresh (safe-openat dfd "." 576 0)))
       (if (fx< fresh 0)
         nil
-        (let* ((res0 (match (res/from-try (xa-try (lambda () -> (or i64 (list str)) (fd-readdir fresh))))
+        (let* ((res0 (match (res/from-try (xa-try (lambda () -> (or i64 (list str)) (osfd/os-readdir fresh))))
                        ((res/Ok v) (if (numberp v) nil v))
                        ((res/Err _) nil)))
                (_cl (close-fd-quiet fresh)))

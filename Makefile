@@ -9,7 +9,7 @@ ALIEN_RUN := $(ALIEN_BIN_DIR)/alien-run
 ALIEN_FMT := $(ALIEN_BIN_DIR)/alien-fmt
 CHECK_HEAD ?= HEAD
 
-.PHONY: install-hooks check build test bench clean
+.PHONY: install-hooks check build build-binaries build-sandbox build-win64 test bench clean
 
 # Atomically install immutable trusted hooks, all 5 Alien toolchain binaries, Alien lib/,
 # and tools/scripts/ into <git-common-dir>/alien-trusted-hooks.d/v-<sha256-16>, verify
@@ -175,10 +175,46 @@ check:
 
 # Compile pure-Alien native binaries (strict-types + ACR actor runtime at -O2).
 # Set ALIEN_TARGET (e.g. aarch64-apple-darwin) to target a specific platform; Darwin uses --link-exe.
+# Reusable shell recipe to build and atomically publish alien-sandbox into $$SBX_DEST_DIR (no recursive Make).
+SBX_OUT_DIR ?= build
 ALIEN_TARGET ?=
-build:
+define BUILD_SANDBOX_SH
+set -eu; \
+umask 022; \
+if [ "$$(uname -s)" = "Linux" ] && ! printf '%s' "$(ALIEN_TARGET)" | grep -q "darwin"; then \
+  SBX_TGT="x86-64-linux"; SBX_SRC="src/sandbox_helper/linux_sandbox_x64.als"; \
+  if [ "$$(uname -m)" = "aarch64" ] || printf '%s' "$(ALIEN_TARGET)" | grep -q "aarch64"; then \
+    SBX_TGT="aarch64-linux"; SBX_SRC="src/sandbox_helper/linux_sandbox_a64.als"; \
+  fi; \
+  if [ -L "$$SBX_DEST_DIR" ]; then echo "error: $$SBX_DEST_DIR must not be a symlink" >&2; exit 1; fi; \
+  mkdir -p "$$SBX_DEST_DIR"; \
+  chmod 0755 "$$SBX_DEST_DIR"; \
+  if [ -L "$$SBX_DEST_DIR" ] || [ ! -d "$$SBX_DEST_DIR" ] || [ "$$(stat -c '%u' "$$SBX_DEST_DIR")" != "$$(id -u)" ] || [ "$$(( 0$$(stat -c '%a' "$$SBX_DEST_DIR") & 022 ))" -ne 0 ]; then \
+    echo "error: $$SBX_DEST_DIR directory must be owner-owned and not group/world-writable" >&2; exit 1; \
+  fi; \
+  SBX_TMP=$$(umask 077 && mktemp -d "$$SBX_DEST_DIR/.sbx-stage-XXXXXX"); \
+  trap 'rm -rf "$$SBX_TMP"' EXIT; \
+  if [ "$$(stat -c '%d' "$$SBX_DEST_DIR")" != "$$(stat -c '%d' "$$SBX_TMP")" ]; then \
+    echo "error: staging directory must reside on destination filesystem" >&2; exit 1; \
+  fi; \
+  "$(ALIEN)" --alien-s --allow-syscall --target "$$SBX_TGT" --file "$$SBX_SRC" --out-obj "$$SBX_TMP/alien-sandbox.o" || exit 1; \
+  ld -nostdlib -static -e sbx_entry -o "$$SBX_TMP/alien-sandbox" "$$SBX_TMP/alien-sandbox.o" || exit 1; \
+  chmod 0755 "$$SBX_TMP/alien-sandbox" || exit 1; \
+  mv -f -T "$$SBX_TMP/alien-sandbox" "$$SBX_DEST_DIR/alien-sandbox" || exit 1; \
+  rm -rf "$$SBX_TMP"; \
+  trap - EXIT; \
+fi
+endef
+
+build-sandbox:
+	@SBX_DEST_DIR="$(SBX_OUT_DIR)"; $(BUILD_SANDBOX_SH)
+
+build-binaries:
 	@set -eu; \
+	umask 022; \
+	if [ -L build ]; then echo "error: build must not be a symlink" >&2; exit 1; fi; \
 	mkdir -p build; \
+	chmod 0755 build; \
 	TARGET_ARGS=""; \
 	OUT_FLAG="--out-elf"; \
 	if [ -n "$(ALIEN_TARGET)" ]; then TARGET_ARGS="--target $(ALIEN_TARGET)"; fi; \
@@ -189,16 +225,38 @@ build:
 	"$(ALIEN)" --check-only --strict-types --caps none --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/alien_harness/rpc_wire.aln; \
 	"$(ALIEN)" --check-only --strict-types --caps none --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/alien_harness/memory_ext.aln; \
 	"$(ALIEN)" --check-only --strict-types --caps none --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/alien_harness/llm_cost.aln; \
-	"$(ALIEN)" --acr $$TARGET_ARGS --strict-types -O2 --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/main.aln $$OUT_FLAG build/alien-harness; \
-	"$(ALIEN)" --acr $$TARGET_ARGS --strict-types -O2 --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file tests/rpc_e2e_test.aln $$OUT_FLAG build/rpc-e2e-test
+	"$(ALIEN)" --acr $$TARGET_ARGS --strict-types -O2 --lib-dir src/platform/posix --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/main.aln $$OUT_FLAG build/alien-harness; \
+	"$(ALIEN)" --acr $$TARGET_ARGS --strict-types -O2 --lib-dir src/platform/posix --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file tests/rpc_e2e_test.aln $$OUT_FLAG build/rpc-e2e-test
 
-# Full test suite: template gate + strict pure checks + 25-suite self-test + GC 64 KiB stress + live RPC E2E.
+build: build-binaries build-sandbox
+
+# Cross-compile native Windows x86-64 ACR COFF object (link on Windows with lld-link/link.exe).
+build-win64:
+	@set -eu; \
+	mkdir -p build; \
+	"$(ALIEN)" --target win64 --acr --strict-types -O2 --lib-dir src/platform/win --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/main.aln --out-obj build/alien-harness-win64.obj
+
+# Full test suite: template gate + strict pure checks + 30-suite self-test + GC 64 KiB stress + live RPC E2E.
 test: check build
 	@set -eu; \
+	if [ "$$(uname -s)" = "Linux" ]; then \
+	  SBX_REG=$$(umask 077 && mktemp -d); \
+	  trap 'rm -rf "$$SBX_REG"' EXIT; \
+	  mkdir -p "$$SBX_REG/alien-sandbox"; \
+	  set +e; (SBX_DEST_DIR="$$SBX_REG"; $(BUILD_SANDBOX_SH)) >/dev/null 2>&1; SBX_RC=$$?; set -e; \
+	  if [ "$$SBX_RC" -eq 0 ]; then \
+	    echo "FAIL: build-sandbox must fail when destination is a directory" >&2; exit 1; \
+	  fi; \
+	  if [ -e "$$SBX_REG/alien-sandbox/alien-sandbox" ]; then \
+	    echo "FAIL: build-sandbox moved helper inside existing destination directory" >&2; exit 1; \
+	  fi; \
+	  rm -rf "$$SBX_REG"; \
+	  trap - EXIT; \
+	fi; \
 	./build/alien-harness --self-test; \
 	gc_out="$$(./build/alien-harness --gc-size 65536 --self-test)"; \
 	printf '%s\n' "$$gc_out"; \
-	printf '%s\n' "$$gc_out" | grep -q "Self-test summary: 25/25 passed"; \
+	printf '%s\n' "$$gc_out" | grep -q "Self-test summary: 30/30 passed"; \
 	./build/rpc-e2e-test
 
 # Run measured AlienDB WAL, BM25 recall, and live actor crash-recovery microbenchmarks.

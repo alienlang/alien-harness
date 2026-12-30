@@ -27,6 +27,7 @@
     store-start store-start-memory store-call store-stop)
 
   (import result :as res)
+  (import alien_harness.os_fd :as osfd)
   (import acr_otp :as gen)
   (import db.types :as dbt)
   (import db.store :as st)
@@ -37,6 +38,7 @@
   (import json :as js)
   (import alien_harness.schema :as sch)
   (import alien_harness.memory_ext :as mext)
+  (import alien_harness.store_codec :as sc)
 
   ;; Synchronous request protocol served by the AlienDB Store actor.
   (data StoreReq
@@ -161,605 +163,14 @@
     (ladder (list sch/ProviderEntry))
     (closed bool))
 
-  ;; Maximum in-memory row cap enforced by AlienDB across all tables.
-  (def- MAX-MEM-ROWS () -> i64 200000)
-
-  ;; Automatic WAL checkpoint threshold (2 MiB).
-  (def- CKPT-THRESH () -> i64 2097152)
-
-  ;; Bounded ring retention limit for audit events.
-  (def- MAX-EVENTS () -> i64 2000)
-
-  ;; Bounded retention limit for completed/failed task history rows.
-  (def- MAX-DONE-TASKS () -> i64 2000)
-
-  ;; Bounded retention limit for blackboard and compaction spill rows.
-  (def- MAX-NOTES () -> i64 10000)
-
-  ;; Bounded retention limit for released/expired user lock rows.
-  (def- MAX-RETAINED-LOCKS () -> i64 2000)
-
-  ;; Reserved metadata lock row storing the highest epoch ever pruned for strict monotonic fencing.
-  (def- LOCK-EPOCH-META-NAME () -> str "aimd:meta:lock-epoch")
-
-  ;; Minimum grants between full expired-lock sweeps when released-locks is empty (avoids O(N^2)).
-  (def- LOCK-SWEEP-INTERVAL () -> i64 256)
-
-  ;; Rebuild FTS linearly via fts-build once this many notes have been evicted.
-  (def- FTS-COMPACT-THRESH () -> i64 512)
-
-  ;; Maximum retained revisions per branch in TBL-BRANCH-REVS (bounds disk & boot memory).
-  (def- MAX-REVS-PER-BRANCH () -> i64 32)
-
-  ;; Maximum total UTF-8 byte budget per TBL-BRANCH-REVS row (256 KiB, well under 4 MiB row limit).
-  (def- BRANCH-CHUNK-BYTES () -> i64 262144)
-
-  ;; Maximum payload bytes per "#C:"/"#E:" chunk (reserves 3 bytes for prefix marker).
-  (def- BRANCH-CHUNK-PAYLOAD () -> i64 262141)
-
-  ;; Maximum JSON-encoded UTF-8 bytes per single blackboard note (64 KiB).
-  (def- MAX-NOTE-BYTES () -> i64 65536)
-
-  ;; Maximum JSON-encoded live blackboard bytes (4 MiB), keeping multi-snapshot txns well under 64 MiB.
-  (def- MAX-BOARD-BYTES () -> i64 4194304)
-
-  ;; Hard encoded transaction byte cap (32 MiB, half of AlienDB's 64 MiB WAL txn ceiling).
-  (def- MAX-TXN-BYTES () -> i64 33554432)
-
-  ;; True when an xa-try result succeeded and returned integer 0 (POSIX syscall success).
-  (def- (try-zero-ok a) ((r (vec a))) -> bool
-    (and (vecp r) (eq (at r 0) 'ok) (equal (at r 1) 0)))
-
-  ;; Strip trailing slash bytes from a directory path while preserving root "/".
-  (def- strip-trailing-slashes-loop ((p str) (n i64)) -> str
-    (if (and (fx> n 1) (fx= (byte p (fx- n 1)) 47))
-      (strip-trailing-slashes-loop p (fx- n 1))
-      (sub p 0 n)))
-
-  ;; Normalize DB directory path so staging siblings never land inside a trailing-slash target.
-  (def- strip-trailing-slashes ((p str)) -> str
-    (strip-trailing-slashes-loop p (len p)))
-
-  ;; Find the parent directory of path (or "." when no slash is present).
-  (def- parent-dir-loop ((p str) (i i64)) -> str
-    (cond
-      ((fx< i 0) ".")
-      ((fx= (byte p i) 47) (if (fx= i 0) "/" (sub p 0 i)))
-      (t (parent-dir-loop p (fx- i 1)))))
-
-  ;; Return parent directory of path for Tier-2 directory fsync.
-  (def- parent-dir ((p str)) -> str
-    (let ((n (len p)))
-      (if (fx<= n 1) "." (parent-dir-loop p (fx- n (if (fx= (byte p (fx- n 1)) 47) 2 1))))))
-
-  ;; Compute max(pk) + 1 over a list of DbRows.
-  (def- max-pk-plus-one ((rows (list dbt/DbRow)) (best i64)) -> i64
-    (if (null rows)
-      (fx+ best 1)
-      (let ((pk (dbt/dbrow-pk (car rows))))
-        (max-pk-plus-one (cdr rows) (if (fx> pk best) pk best)))))
-
-  ;; Compute (min-pk . max-pk) over rows, returning (0 . 0) when empty.
-  (def- min-max-pk ((rows (list dbt/DbRow)) (lo i64) (hi i64)) -> (pair i64 i64)
-    (if (null rows)
-      (cons lo hi)
-      (let ((pk (dbt/dbrow-pk (car rows))))
-        (min-max-pk (cdr rows)
-          (if (or (fx= lo 0) (fx< pk lo)) pk lo)
-          (if (fx> pk hi) pk hi)))))
-
-  ;; Initialize per-table PK allocators from a recovered DbSnap (keeping mailbox PKs monotonic across empties).
-  (def- init-next-pks ((snap st/DbSnap)) -> (map i64 i64)
-    (let* ((ev-next (max-pk-plus-one (st/db-snap-all-rows snap (sch/TBL-EVENTS)) 0))
-           (m-raw (max-pk-plus-one (st/db-snap-all-rows snap (sch/TBL-MAILBOX)) 0))
-           (m-next (if (fx> ev-next m-raw) ev-next m-raw))
-           (m (map))
-           (m (put m (sch/TBL-WORKERS) (max-pk-plus-one (st/db-snap-all-rows snap (sch/TBL-WORKERS)) 0)))
-           (m (put m (sch/TBL-TASKS) (max-pk-plus-one (st/db-snap-all-rows snap (sch/TBL-TASKS)) 0)))
-           (m (put m (sch/TBL-MAILBOX) m-next))
-           (m (put m (sch/TBL-LOCKS) (max-pk-plus-one (st/db-snap-all-rows snap (sch/TBL-LOCKS)) 0)))
-           (m (put m (sch/TBL-BLACKBOARD) (max-pk-plus-one (st/db-snap-all-rows snap (sch/TBL-BLACKBOARD)) 0)))
-           (m (put m (sch/TBL-EVENTS) ev-next))
-           (m (put m (sch/TBL-BRANCH-REVS) (max-pk-plus-one (st/db-snap-all-rows snap (sch/TBL-BRANCH-REVS)) 0)))
-           (m (put m (sch/TBL-BRANCH-META) 2)))
-      m))
-
-  ;; Index worker name -> pk in one linear pass at boot.
-  (def- index-workers ((rows (list dbt/DbRow)) (m (map str i64))) -> (map str i64)
-    (if (null rows)
-      m
-      (let ((w (sch/row->worker (car rows))))
-        (index-workers (cdr rows) (put m (sch/workerrec-name w) (sch/workerrec-pk w))))))
-
-  ;; Index lock name -> pk, rehydrate AIMD streaks, lock-epoch floor, and deduplicated released user locks in O(N).
-  (def- index-locks-and-streaks ((rows (list dbt/DbRow)) (lm (map str i64)) (sm (map str i64))
-                                 (ep-floor i64) (rel (map str bool)))
-      -> (tuple (map str i64) (map str i64) i64 (map str bool))
-    (if (null rows)
-      (vec lm sm ep-floor rel)
-      (let* ((lk (sch/row->lock (car rows)))
-             (nm (sch/lockrec-name lk))
-             (st-v (sch/parse-aimd-streak (sch/lockrec-meta lk)))
-             (sm2 (if (fx> st-v 0) (put sm nm st-v) sm))
-             (ef2 (if (and (equal nm (LOCK-EPOCH-META-NAME)) (fx> (sch/lockrec-epoch lk) ep-floor))
-                    (sch/lockrec-epoch lk) ep-floor))
-             (rel2 (if (and (not (sch/reserved-lock-name-p nm)) (equal (sch/lockrec-holder lk) ""))
-                     (put rel nm t) rel)))
-        (index-locks-and-streaks (cdr rows) (put lm nm (sch/lockrec-pk lk)) sm2 ef2 rel2))))
-
-  ;; Remove one pk from an integer list while preserving order.
-  (def- remove-i64 ((xs (list i64)) (target i64) (acc (list i64))) -> (list i64)
-    (cond
-      ((null xs) (reverse acc))
-      ((fx= (car xs) target) (remove-i64 (cdr xs) target acc))
-      (t (remove-i64 (cdr xs) target (cons (car xs) acc)))))
-
-  ;; Append pk to the tail of a per-actor pending-mail PK list.
-  (def- push-mail-pk ((m (map str (list i64))) (to-a str) (pk i64)) -> (map str (list i64))
-    (put m to-a (append (get-or m to-a nil) (list pk))))
-
-  ;; Remove pk from a per-actor pending-mail map.
-  (def- drop-mail-pk ((m (map str (list i64))) (to-a str) (pk i64)) -> (map str (list i64))
-    (let ((rem (remove-i64 (get-or m to-a nil) pk nil)))
-      (if (null rem) (del m to-a) (put m to-a rem))))
-
-  ;; Reverse every list value in a map of actor -> reversed PK list in O(N).
-  (def- reverse-mail-lists ((ks (list str)) (m (map str (list i64)))) -> (map str (list i64))
-    (if (null ks)
-      m
-      (let ((k (car ks)))
-        (reverse-mail-lists (cdr ks) (put m k (reverse (get-or m k nil)))))))
-
-  ;; Index pending mailbox rows in strictly O(N) time by prepending and reversing once.
-  (def- index-mail-rev ((rows (list dbt/DbRow)) (m (map str (list i64)))) -> (map str (list i64))
-    (if (null rows)
-      (reverse-mail-lists (map-keys m) m)
-      (let ((mr (sch/row->mail (car rows))))
-        (if (equal (sch/mailrec-status mr) "pending")
-          (let ((to-a (sch/mailrec-to-actor mr)))
-            (index-mail-rev (cdr rows) (put m to-a (cons (sch/mailrec-pk mr) (get-or m to-a nil)))))
-          (index-mail-rev (cdr rows) m)))))
-
-  ;; Partition tasks into (active-pks . done-pks) in ascending PK order at boot.
-  (def- index-tasks ((rows (list dbt/DbRow)) (act (list i64)) (done (list i64))) -> (pair (list i64) (list i64))
-    (if (null rows)
-      (cons (reverse act) (reverse done))
-      (let* ((tk (sch/row->task (car rows)))
-             (stt (sch/taskrec-status tk))
-             (pk (sch/taskrec-pk tk)))
-        (if (or (equal stt "queued") (equal stt "running"))
-          (index-tasks (cdr rows) (cons pk act) done)
-          (index-tasks (cdr rows) act (cons pk done))))))
-
-  ;; Format searchable text for one blackboard NoteRec.
-  (def- note-search-text ((n sch/NoteRec)) -> str
-    (cat (sch/noterec-ns n) " " (sch/noterec-kind n) " " (sch/noterec-key-name n) " " (sch/noterec-content n)))
-
-  ;; Collect blackboard note texts into an affine vector for O(N) fts-build.
-  (def- collect-fts-docs ((rows (list dbt/DbRow)) (i i64) (docs (!vec str))
-                          (d2p (map i64 i64)) (p2d (map i64 i64)))
-      -> (tuple (vec str) (map i64 i64) (map i64 i64))
-    (if (null rows)
-      (vec docs d2p p2d)
-      (let* ((note (sch/row->note (car rows)))
-             (pk (sch/noterec-pk note)))
-        (collect-fts-docs (cdr rows) (fx+ i 1)
-          (put docs i (note-search-text note))
-          (put d2p i pk)
-          (put p2d pk i)))))
-
-  ;; Rebuild the live BM25 FTS index in strictly O(N) time using fts/fts-build.
-  (def- rebuild-fts-linear ((rows (list dbt/DbRow))) -> (tuple fts/FtsIndex (map i64 i64) (map i64 i64))
-    (let ((n (len rows)))
-      (if (fx= n 0)
-        (vec (fts/fts-new (fts/fts-config-default)) (map) (map))
-        (let* ((tr (collect-fts-docs rows 0 (vec-make n "") (map) (map)))
-               (idx (fts/fts-build (fts/fts-config-default) (at tr 0))))
-          (vec idx (at tr 1) (at tr 2))))))
-
-  ;; Populate HybridMem SIMD vector index linearly from blackboard rows.
-  (def- rebuild-hybrid-linear ((rows (list dbt/DbRow)) (hm mext/HybridMem)) -> mext/HybridMem
-    (if (null rows)
-      hm
-      (let ((note (sch/row->note (car rows))))
-        (rebuild-hybrid-linear (cdr rows)
-          (mext/hybrid-insert hm (sch/noterec-pk note) (note-search-text note))))))
-
-  ;; Batch-delete evicted note PKs in HybridMem (at most one bulk FlatVecIndex rebuild per batch).
-  (def- apply-hybrid-evictions ((_snap st/DbSnap) (hm mext/HybridMem) (evicted (list i64))) -> mext/HybridMem
-    (if (null evicted) hm (mext/hybrid-mark-deleted-batch hm evicted)))
-
-  ;; Compute sweep wait budget max(256, n / 2) so every subsequent scan visits O(W) rows.
-  (def- sweep-wait-for ((n i64)) -> i64
-    (let ((half (fx/ n 2)))
-      (if (fx> half (LOCK-SWEEP-INTERVAL)) half (LOCK-SWEEP-INTERVAL))))
-
-  ;; Insert blackboard rows sequentially into a pure DbSnap for isolated branch diff/merge/rewind.
-  (def- put-bb-rows-snap ((snap st/DbSnap) (rows (list dbt/DbRow))) -> st/DbSnap
-    (if (null rows)
-      snap
-      (match (st/db-snap-put snap (sch/TBL-BLACKBOARD) (car rows))
-        ((res/Err _) (put-bb-rows-snap snap (cdr rows)))
-        ((res/Ok s2) (put-bb-rows-snap s2 (cdr rows))))))
-
-  ;; Build an isolated blackboard-only DbSnap from rows (eliminates audit/branch-table diff noise).
-  (def- make-blackboard-snap ((rows (list dbt/DbRow))) -> st/DbSnap
-    (let ((s0 (st/db-empty-snap "alien-harness-branch")))
-      (match (st/db-create-table s0 (sch/blackboard-schema))
-        ((res/Err _) s0)
-        ((res/Ok s1) (put-bb-rows-snap s1 rows)))))
-
-  ;; Encode one NoteRec as its exact JSON object string (shared by WAL persistence and size admission).
-  (def- encode-one-note-json ((nt sch/NoteRec)) -> str
-    (cat "{\"pk\":" (str (sch/noterec-pk nt))
-         ",\"ns\":" (js/json-quote-str (sch/noterec-ns nt))
-         ",\"a\":" (js/json-quote-str (sch/noterec-author nt))
-         ",\"k\":" (js/json-quote-str (sch/noterec-kind nt))
-         ",\"kn\":" (js/json-quote-str (sch/noterec-key-name nt))
-         ",\"c\":" (js/json-quote-str (sch/noterec-content nt))
-         ",\"ts\":" (str (sch/noterec-created-ms nt)) "}"))
-
-  ;; Serialize blackboard rows into a JSON array string for durable persistence in TBL-BRANCH-REVS.
-  (def- encode-notes-json-loop ((rows (list dbt/DbRow)) (first bool) (sb !strbuf)) -> str
-    (if (null rows)
-      (strbuf-to-str (strbuf-push-byte! sb 93))
-      (let* ((nt (sch/row->note (car rows)))
-             (pfx (if first "" ","))
-             (item (cat pfx (encode-one-note-json nt))))
-        (encode-notes-json-loop (cdr rows) nil (strbuf-push-str! sb item)))))
-
-  ;; Compute exact JSON-encoded byte size of one NoteRec (+1 for array separator) using the real encoder.
-  (def- note-byte-size ((nt sch/NoteRec)) -> i64
-    (fx+ (len (encode-one-note-json nt)) 1))
-
-  ;; Return a copy of NoteRec nt with content replaced by c.
-  (def- note-with-content ((nt sch/NoteRec) (c str)) -> sch/NoteRec
-    (sch/make-noterec (sch/noterec-pk nt) (sch/noterec-ns nt) (sch/noterec-author nt)
-      (sch/noterec-kind nt) (sch/noterec-key-name nt) c (sch/noterec-created-ms nt)))
-
-  ;; Binary search the largest raw prefix length in [lo..hi] whose exact JSON-encoded note fits cap.
-  (def- bsearch-note-cut ((nt sch/NoteRec) (raw str) (sfx str) (cap i64) (lo i64) (hi i64)) -> i64
-    (if (fx>= lo hi)
-      lo
-      (let* ((mid (fx+ lo (fx/ (fx+ (fx- hi lo) 1) 2)))
-             (cut (mext/utf8-safe-cut raw 0 mid 3))
-             (cand (note-with-content nt (cat (sub raw 0 cut) sfx))))
-        (if (fx<= (note-byte-size cand) cap)
-          (bsearch-note-cut nt raw sfx cap mid hi)
-          (bsearch-note-cut nt raw sfx cap lo (fx- mid 1))))))
-
-  ;; Truncate nt's content on a UTF-8 boundary so exact JSON-encoded note fits cap, or nil if metadata
-  ;; alone exceeds cap (preventing silent truncation failures or invalid-UTF-8 escape overflow).
-  (def truncate-note-content-to-fit ((nt sch/NoteRec) (cap i64)) -> (? str)
-    (cond
-      ((fx<= (note-byte-size nt) cap) (sch/noterec-content nt))
-      ((fx> (note-byte-size (note-with-content nt "")) cap) nil)
-      (t
-       (let* ((raw (sch/noterec-content nt))
-              (sfx0 "\n[output truncated]")
-              (sfx (if (fx<= (note-byte-size (note-with-content nt sfx0)) cap) sfx0 ""))
-              (best (bsearch-note-cut nt raw sfx cap 0 (len raw)))
-              (cut (mext/utf8-safe-cut raw 0 best 3)))
-         (cat (sub raw 0 cut) sfx)))))
-
-  ;; Sum encoded JSON byte sizes across all rows currently in TBL-BLACKBOARD.
-  (def- sum-board-bytes ((rows (list dbt/DbRow)) (acc i64)) -> i64
-    (if (null rows) acc (sum-board-bytes (cdr rows) (fx+ acc (note-byte-size (sch/row->note (car rows)))))))
-
-  ;; Sum exact encoded byte sizes + framing overhead of TBL-BRANCH-REVS rows for MAX-TXN-BYTES.
-  (def- sum-rev-rows-bytes ((rows (list dbt/DbRow)) (acc i64)) -> i64
-    (if (null rows)
-      acc
-      (let ((r (sch/row->branchrev (car rows))))
-        (sum-rev-rows-bytes (cdr rows)
-          (fx+ acc (fx+ (fx+ (len (sch/branchrevrec-notes-json r))
-                             (len (sch/branchrevrec-branch-name r))) 128))))))
-
-  ;; Encode blackboard rows as one plain JSON array or bounded UTF-8-safe "#C:"/"#E:" chunk rows.
-  (def- encode-notes-chunks ((rows (list dbt/DbRow))) -> (list str)
-    (let ((raw (encode-notes-json-loop rows t (strbuf-push-byte! (strbuf-new 256) 91))))
-      (mext/slice-utf8-chunks raw (BRANCH-CHUNK-BYTES) (BRANCH-CHUNK-PAYLOAD))))
-
-  ;; Decode a parsed JSON array of persisted note objects strictly back into DbRows + max PK seen.
-  (def- (decode-notes-arr-strict v) ((arr (vec v)) (i i64) (n i64) (acc (list dbt/DbRow)) (max-pk i64))
-      -> (res/Result (pair (list dbt/DbRow) i64) str)
-    (if (fx>= i n)
-      (res/Ok (cons (reverse acc) max-pk))
-      (let ((el (at arr i)))
-        (if (not (mapp el))
-          (res/Err "corrupt branch snapshot: expected note JSON object")
-          (let* ((pk (js/json-get-int el "pk" -1)))
-            (if (fx< pk 0)
-              (res/Err "corrupt branch snapshot: note missing non-negative pk")
-              (let ((nt (sch/make-noterec pk
-                          (js/json-get-str el "ns" "") (js/json-get-str el "a" "")
-                          (js/json-get-str el "k" "") (js/json-get-str el "kn" "")
-                          (js/json-get-str el "c" "") (js/json-get-int el "ts" 0)))
-                    (mp2 (if (fx> pk max-pk) pk max-pk)))
-                (decode-notes-arr-strict arr (fx+ i 1) n (cons (sch/note->row nt) acc) mp2))))))))
-
-  ;; Strictly decode persisted notes JSON string (fails loudly on corrupt JSON instead of empty branch).
-  (def- decode-notes-json-strict ((raw str)) -> (res/Result (pair (list dbt/DbRow) i64) str)
-    (let ((pr (js/json-parse raw)))
-      (if (and (car pr) (vecp (cdr pr)))
-        (decode-notes-arr-strict (cdr pr) 0 (len (cdr pr)) nil 0)
-        (res/Err "corrupt branch snapshot JSON in TBL-BRANCH-REVS"))))
-
-  ;; Reassemble consecutive "#C:"/"#E:" chunk rows from TBL-BRANCH-REVS with strict branch+LSN matching.
-  (def- reassemble-revs-loop ((rows (list dbt/DbRow)) (cur-b str) (cur-lsn i64) (cur-ts i64) (cur-buf str)
-                              (acc (list (tuple str i64 i64 (list dbt/DbRow)))) (max-pk i64))
-      -> (res/Result (pair (list (tuple str i64 i64 (list dbt/DbRow))) i64) str)
-    (if (null rows)
-      (if (fx> (len cur-buf) 0)
-        (res/Err "truncated multi-chunk branch revision in TBL-BRANCH-REVS")
-        (res/Ok (cons (reverse acc) max-pk)))
-      (let* ((rec (sch/row->branchrev (car rows)))
-             (bn (sch/branchrevrec-branch-name rec))
-             (lsn (sch/branchrevrec-lsn rec))
-             (ts (sch/branchrevrec-ts-ms rec))
-             (raw (sch/branchrevrec-notes-json rec)))
-        (cond
-          ((and (fx>= (len raw) 3) (string-eq-at raw 0 "#C:"))
-           (let ((chunk (sub raw 3 (len raw))))
-             (if (and (fx> (len cur-buf) 0) (or (not (equal bn cur-b)) (not (fx= lsn cur-lsn))))
-               (res/Err "interleaved corrupt branch revision chunks in TBL-BRANCH-REVS")
-               (reassemble-revs-loop (cdr rows) bn lsn ts (cat cur-buf chunk) acc max-pk))))
-          ((and (fx>= (len raw) 3) (string-eq-at raw 0 "#E:"))
-           (if (and (fx> (len cur-buf) 0) (or (not (equal bn cur-b)) (not (fx= lsn cur-lsn))))
-             (res/Err "mismatched terminal #E: chunk branch/lsn in TBL-BRANCH-REVS")
-             (let ((full (cat cur-buf (sub raw 3 (len raw)))))
-               (match (decode-notes-json-strict full)
-                 ((res/Err e) (res/Err e))
-                 ((res/Ok pr)
-                  (let ((mp2 (if (fx> (cdr pr) max-pk) (cdr pr) max-pk)))
-                    (reassemble-revs-loop (cdr rows) "" -1 0 ""
-                      (cons (vec bn lsn ts (car pr)) acc) mp2)))))))
-          ((fx> (len cur-buf) 0)
-           (res/Err "incomplete multi-chunk branch revision before next row"))
-          (t
-           (match (decode-notes-json-strict raw)
-             ((res/Err e) (res/Err e))
-             ((res/Ok pr)
-              (let ((mp2 (if (fx> (cdr pr) max-pk) (cdr pr) max-pk)))
-                (reassemble-revs-loop (cdr rows) "" -1 0 ""
-                  (cons (vec bn lsn ts (car pr)) acc) mp2)))))))))
-
-  ;; Compare two revision tuples: ascending LSN first, then ascending topological branch depth (parent before child).
-  (def- rev-le-p ((a (tuple str i64 i64 (list dbt/DbRow)))
-                  (b (tuple str i64 i64 (list dbt/DbRow)))
-                  (depths (map str i64))) -> bool
-    (let ((la (at a 1)) (lb (at b 1)))
-      (cond
-        ((fx< la lb) t)
-        ((fx> la lb) nil)
-        (t (fx<= (get-or depths (at a 0) 0) (get-or depths (at b 0) 0))))))
-
-  ;; Merge two sorted revision lists stably (parent-before-child on equal LSN, left-before-right otherwise).
-  (def- merge-sorted-revs ((a (list (tuple str i64 i64 (list dbt/DbRow))))
-                           (b (list (tuple str i64 i64 (list dbt/DbRow))))
-                           (depths (map str i64))
-                           (acc (list (tuple str i64 i64 (list dbt/DbRow)))))
-      -> (list (tuple str i64 i64 (list dbt/DbRow)))
-    (cond
-      ((null a) (append (reverse acc) b))
-      ((null b) (append (reverse acc) a))
-      ((rev-le-p (car a) (car b) depths)
-       (merge-sorted-revs (cdr a) b depths (cons (car a) acc)))
-      (t (merge-sorted-revs a (cdr b) depths (cons (car b) acc)))))
-
-  ;; Sort persisted revisions stably by ascending (LSN, topological branch depth) in O(N log N) time.
-  (def- sort-revs-by-lsn ((revs (list (tuple str i64 i64 (list dbt/DbRow))))
-                          (depths (map str i64)))
-      -> (list (tuple str i64 i64 (list dbt/DbRow)))
-    (let ((n (len revs)))
-      (if (fx<= n 1)
-        revs
-        (let ((hp (mext/split-at-n revs (fx/ n 2) nil)))
-          (merge-sorted-revs (sort-revs-by-lsn (car hp) depths)
-            (sort-revs-by-lsn (cdr hp) depths) depths nil)))))
-
-  ;; Check whether revs contains any revision for branch bn strictly earlier than max-lsn.
-  (def- has-rev-before ((revs (list (tuple str i64 i64 (list dbt/DbRow)))) (bn str) (max-lsn i64)) -> bool
-    (cond
-      ((null revs) nil)
-      ((and (equal (at (car revs) 0) bn) (fx< (at (car revs) 1) max-lsn)) t)
-      (t (has-rev-before (cdr revs) bn max-lsn))))
-
-  ;; Find the persisted revision row matching (bn, lsn) if present, or nil.
-  (def- find-rev-exact ((revs (list (tuple str i64 i64 (list dbt/DbRow)))) (bn str) (lsn i64))
-      -> (? (tuple str i64 i64 (list dbt/DbRow)))
-    (cond
-      ((null revs) nil)
-      ((and (equal (at (car revs) 0) bn) (fx= (at (car revs) 1) lsn)) (car revs))
-      (t (find-rev-exact (cdr revs) bn lsn))))
-
-  ;; Migrate legacy forks missing an exact parent@fork-lsn seed (even if parent later advanced past fork-lsn):
-  ;; verifies child has no rev < fork-lsn and has an exact mirror at fork-lsn, returning (sorted-revs . seeds).
-  (def- migrate-legacy-fork-seeds ((ks (list str)) (anc (map str (pair str i64)))
-                                   (depths (map str i64))
-                                   (revs (list (tuple str i64 i64 (list dbt/DbRow))))
-                                   (seeds (list (tuple str i64 i64 (list dbt/DbRow)))))
-      -> (pair (list (tuple str i64 i64 (list dbt/DbRow))) (list (tuple str i64 i64 (list dbt/DbRow))))
-    (if (null ks)
-      (if (null seeds) (cons revs nil) (cons (sort-revs-by-lsn (append seeds revs) depths) seeds))
-      (let* ((ch (car ks))
-             (pr (get anc ch)))
-        (if (null pr)
-          (migrate-legacy-fork-seeds (cdr ks) anc depths revs seeds)
-          (let* ((par (car pr))
-                 (flsn (cdr pr))
-                 (par-has-exact (or (not (null (find-rev-exact revs par flsn)))
-                                    (not (null (find-rev-exact seeds par flsn)))))
-                 (ch-has-earlier (has-rev-before revs ch flsn))
-                 (mirror (if (or par-has-exact ch-has-earlier) nil (find-rev-exact revs ch flsn))))
-            (if (null mirror)
-              (migrate-legacy-fork-seeds (cdr ks) anc depths revs seeds)
-              (migrate-legacy-fork-seeds (cdr ks) anc depths revs
-                (cons (vec par flsn (at mirror 2) (at mirror 3)) seeds))))))))
-
-  ;; Apply all pending forks whose parent already exists and whose fork-lsn <= ceiling-lsn.
-  ;; Repeats until fixed point so same-LSN nested forks (A -> B -> C at LSN k) replay cleanly.
-  (def- apply-ready-forks-step ((ks (list str)) (pending (map str (pair str i64))) (ceiling i64)
-                                (bs mext/BranchSet) (done-any bool))
-      -> (res/Result (tuple mext/BranchSet (map str (pair str i64)) bool) str)
-    (if (null ks)
-      (res/Ok (vec bs pending done-any))
-      (let* ((ch (car ks))
-             (pr (get pending ch)))
-        (if (or (null pr) (fx> (cdr pr) ceiling) (null (mext/branchset-get-head bs (car pr))))
-          (apply-ready-forks-step (cdr ks) pending ceiling bs done-any)
-          (match (mext/branchset-restore-fork-at bs (car pr) ch (cdr pr))
-            ((res/Err e) (res/Err e))
-            ((res/Ok bs1)
-             (apply-ready-forks-step (cdr ks) (del pending ch) ceiling bs1 t)))))))
-
-  ;; Run apply-ready-forks-step to fixed point at ceiling LSN.
-  (def- apply-ready-forks ((pending (map str (pair str i64))) (ceiling i64) (bs mext/BranchSet))
-      -> (res/Result (pair mext/BranchSet (map str (pair str i64))) str)
-    (match (apply-ready-forks-step (map-keys pending) pending ceiling bs nil)
-      ((res/Err e) (res/Err e))
-      ((res/Ok tr)
-       (if (at tr 2)
-         (apply-ready-forks (at tr 1) ceiling (at tr 0))
-         (res/Ok (cons (at tr 0) (at tr 1)))))))
-
-  ;; Replay all revisions and fork ancestry strictly in global ascending LSN order so a parent
-  ;; advancing after a fork NEVER clobbers the child's history or skips child revisions.
-  (def- replay-causal-loop ((revs (list (tuple str i64 i64 (list dbt/DbRow))))
-                            (pending (map str (pair str i64))) (anc (map str (pair str i64)))
-                            (bs mext/BranchSet))
-      -> (res/Result mext/BranchSet str)
-    (if (null revs)
-      ;; Apply any remaining forks at final LSN; fail closed if any ancestry entry stays unresolved!
-      (match (apply-ready-forks pending (dbt/DB-I61-MAX) bs)
-        ((res/Err e) (res/Err e))
-        ((res/Ok pr)
-         (if (not (null (map-keys (cdr pr))))
-           (res/Err (cat "corrupt branch ancestry: unresolved fork(s) at boot: "
-                         (car (map-keys (cdr pr)))))
-           (res/Ok (car pr)))))
-      (let* ((rv (car revs))
-             (bn (at rv 0))
-             (lsn (at rv 1))
-             (ts (at rv 2))
-             (rows (at rv 3)))
-        ;; First fire any forks with fork-lsn < lsn (before any parent advances to lsn)!
-        (match (apply-ready-forks pending (fx- lsn 1) bs)
-          ((res/Err e) (res/Err e))
-          ((res/Ok f0)
-           (let* ((bs0 (car f0))
-                  (pend0 (cdr f0))
-                  ;; If bn itself is a pending fork at exactly lsn and parent already reached lsn, fork first!
-                  (bn-anc (get pend0 bn))
-                  (fork-now-p (and (not (null bn-anc)) (fx= (cdr bn-anc) lsn)
-                                   (not (null (mext/branchset-get-head bs0 (car bn-anc))))))
-                  (r-fork (if fork-now-p
-                            (match (mext/branchset-restore-fork-at bs0 (car bn-anc) bn lsn)
-                              ((res/Err e) (res/Err e))
-                              ((res/Ok bsf) (res/Ok (cons bsf (del pend0 bn)))))
-                            (res/Ok (cons bs0 pend0)))))
-             (match r-fork
-               ((res/Err e) (res/Err e))
-               ((res/Ok f1)
-                (let* ((anc-orig (get anc bn))
-                       (is-mirror (and (not (null anc-orig)) (fx= (cdr anc-orig) lsn))))
-                  (match (mext/branchset-restore-rev (car f1) bn (make-blackboard-snap rows) lsn ts is-mirror)
-                    ((res/Err e) (res/Err e))
-                    ((res/Ok bs2)
-                     ;; Fire any forks pinned at this exact lsn now that parent reached lsn!
-                     (match (apply-ready-forks (cdr f1) lsn bs2)
-                       ((res/Err e) (res/Err e))
-                       ((res/Ok f2) (replay-causal-loop (cdr revs) (cdr f2) anc (car f2)))))))))))))))
-
-  ;; Rehydrate BranchSet, ancestry, active branch, HWM PK, and any migrated legacy parent seeds.
-  (def- hydrate-branches-full ((snap st/DbSnap) (brows (list dbt/DbRow)))
-      -> (res/Result (tuple mext/BranchSet (map str (pair str i64)) i64 (list (tuple str i64 i64 (list dbt/DbRow)))) str)
-    (let* ((meta-opt (match (st/db-snap-get snap (sch/TBL-BRANCH-META) 1)
-                       ((res/Ok row) (sch/row->branchmeta row))
-                       ((res/Err _) nil)))
-           (rev-rows (st/db-snap-all-rows snap (sch/TBL-BRANCH-REVS))))
-      (match (reassemble-revs-loop rev-rows "" -1 0 "" nil 0)
-        ((res/Err e) (res/Err e))
-        ((res/Ok rpr)
-         (let* ((raw-revs (car rpr))
-                (rev-max-pk (cdr rpr)))
-           (if (and (null meta-opt) (null raw-revs))
-             (res/Ok (vec (mext/branchset-init (make-blackboard-snap brows) 0) (map) 0 nil))
-             (let* ((saved-act (if (null meta-opt) "main" (sch/branchmetarec-active-branch meta-opt)))
-                    (saved-npk (if (null meta-opt) 0 (sch/branchmetarec-next-note-pk meta-opt)))
-                    (saved-lsn (if (null meta-opt) 1 (sch/branchmetarec-next-lsn meta-opt)))
-                    (anc-res (if (null meta-opt)
-                               (res/Ok (map))
-                               (mext/decode-ancestry-json-strict (sch/branchmetarec-ancestry-json meta-opt)))))
-               (match anc-res
-                 ((res/Err e) (res/Err e))
-                 ((res/Ok anc)
-                  (let* ((depths (mext/build-branch-depths (map-keys anc) anc (map)))
-                         (revs0 (sort-revs-by-lsn raw-revs depths))
-                         (mpr (migrate-legacy-fork-seeds (map-keys anc) anc depths revs0 nil))
-                         (revs (car mpr))
-                         (migrated (cdr mpr)))
-                    (match (replay-causal-loop revs anc anc (mext/branchset-empty))
-                      ((res/Err e) (res/Err e))
-                      ((res/Ok bs1)
-                       (let* ((bs2 (if (null (mext/branchset-get-head bs1 "main"))
-                                     (mext/branchset-init (make-blackboard-snap brows) 0)
-                                     bs1)))
-                         (if (null (mext/branchset-get-head bs2 saved-act))
-                           (res/Err (cat "corrupt branch metadata: unknown active branch " saved-act))
-                           (let* ((bs3 (mext/branchset-set-next-lsn (mext/branchset-set-active bs2 saved-act) saved-lsn))
-                                  (hwm-pk (let ((p1 (fx+ rev-max-pk 1))) (if (fx> saved-npk p1) saved-npk p1))))
-                             (res/Ok (vec bs3 anc hwm-pk migrated)))))))))))))))))
-
-  ;; Commit one bounded batch of migrated seed rows to TBL-BRANCH-REVS.
-  (def- commit-seed-batch ((ddb stor/DiskDb) (rows (list dbt/DbRow)))
-      -> (res/Result stor/DiskDb str) (!fs !try)
-    (if (null rows)
-      (res/Ok ddb)
-      (match (stor/disk-db-exec-txn-checked ddb
-               (lambda ((tx st/DbTxn))
-                 (match (put-rows-txn tx (sch/TBL-BRANCH-REVS) rows)
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok tx1) (res/Ok (cons tx1 t))))))
-        ((stor/DiskTxnErr db2 e)
-         (stor/disk-db-close db2)
-         (res/Err (cat "failed to persist migrated fork seeds: " (dbt/db-err-msg e))))
-        ((stor/DiskTxnOk db2 _) (res/Ok db2)))))
-
-  ;; Persist migrated legacy parent seeds in bounded WAL batches (<= MAX-TXN-BYTES/2 each) on boot.
-  (def- persist-migrated-seeds-loop ((ddb stor/DiskDb) (seeds (list (tuple str i64 i64 (list dbt/DbRow))))
-                                     (pks (map i64 i64)) (batch (list dbt/DbRow)) (batch-bytes i64))
-      -> (res/Result (pair stor/DiskDb (map i64 i64)) str) (!fs !try)
-    (if (null seeds)
-      (match (commit-seed-batch ddb batch)
-        ((res/Err e) (res/Err e))
-        ((res/Ok ddb2) (res/Ok (cons ddb2 pks))))
-      (let* ((rr-pr (build-all-rev-rows (list (car seeds)) pks nil))
-             (one-rows (car rr-pr))
-             (pks1 (cdr rr-pr))
-             (one-bytes (fx+ (sum-rev-rows-bytes one-rows 0) 4096))
-             (cap (fx/ (MAX-TXN-BYTES) 2)))
-        (cond
-          ((fx> one-bytes (MAX-TXN-BYTES))
-           (stor/disk-db-close ddb)
-           (res/Err "migrated fork seed exceeds WAL transaction byte budget"))
-          ((and (not (null batch)) (fx> (fx+ batch-bytes one-bytes) cap))
-           (match (commit-seed-batch ddb batch)
-             ((res/Err e) (res/Err e))
-             ((res/Ok ddb2) (persist-migrated-seeds-loop ddb2 (cdr seeds) pks1 one-rows one-bytes))))
-          (t
-           (persist-migrated-seeds-loop ddb (cdr seeds) pks1 (append batch one-rows)
-             (fx+ batch-bytes one-bytes)))))))
-
-  ;; Persist migrated legacy parent seeds atomically in bounded WAL batches on boot.
-  (def- persist-migrated-seeds ((ddb stor/DiskDb) (seeds (list (tuple str i64 i64 (list dbt/DbRow))))
-                                (pks (map i64 i64)))
-      -> (res/Result (pair stor/DiskDb (map i64 i64)) str) (!fs !try)
-    (if (null seeds)
-      (res/Ok (cons ddb pks))
-      (persist-migrated-seeds-loop ddb seeds pks nil 0)))
-
   ;; Build initial StoreState from an open DiskDb (ensuring all 8 schemas exist and rehydrating branches).
+  ;; Maximum note payload size in bytes (delegates to store_codec).
+  (def MAX-NOTE-BYTES () -> i64 (sc/MAX-NOTE-BYTES))
+
+  ;; Truncate note content cleanly to fit within byte cap (delegates to store_codec).
+  (def truncate-note-content-to-fit ((nt sch/NoteRec) (cap i64)) -> (? str)
+    (sc/truncate-note-content-to-fit nt cap))
+
   (def- hydrate-store-state ((ddb0 stor/DiskDb) (ladder (list sch/ProviderEntry)))
       -> (res/Result StoreState str) (!fs !try)
     (match (stor/disk-db-exec-txn-checked ddb0 sch/ensure-missing-tables)
@@ -771,44 +182,48 @@
          (progn (stor/disk-db-close ddb) (res/Err "database writer fenced; reopen required"))
          (let* ((snap (stor/diskdb-snap ddb))
                 (brows (st/db-snap-all-rows snap (sch/TBL-BLACKBOARD))))
-           (match (hydrate-branches-full snap brows)
+           (match (sc/hydrate-branches-full snap brows)
              ((res/Err e)
               (stor/disk-db-close ddb)
               (res/Err e))
              ((res/Ok bres)
-              (let* ((pks0 (init-next-pks snap))
+              (let* ((pks0 (sc/init-next-pks snap))
                      (live-npk (get-or pks0 (sch/TBL-BLACKBOARD) 1))
                      (hwm-npk (at bres 2))
                      (pks1 (put pks0 (sch/TBL-BLACKBOARD) (if (fx> hwm-npk live-npk) hwm-npk live-npk))))
-                (match (persist-migrated-seeds ddb (at bres 3) pks1)
+                (match (sc/persist-migrated-seeds ddb (at bres 3) pks1)
                   ((res/Err e) (res/Err e))
                   ((res/Ok mres)
                    (let* ((ddb2 (car mres))
                           (pks (cdr mres))
                           (snap2 (stor/diskdb-snap ddb2))
-                          (wpks (index-workers (st/db-snap-all-rows snap2 (sch/TBL-WORKERS)) (map)))
-                          (ls-tr (index-locks-and-streaks (st/db-snap-all-rows snap2 (sch/TBL-LOCKS)) (map) (map) 0 (map)))
-                          (pmail (index-mail-rev (st/db-snap-all-rows snap2 (sch/TBL-MAILBOX)) (map)))
-                          (tp (index-tasks (st/db-snap-all-rows snap2 (sch/TBL-TASKS)) nil nil))
-                          (ev-mm (min-max-pk (st/db-snap-all-rows snap2 (sch/TBL-EVENTS)) 0 0))
-                          (nt-mm (min-max-pk brows 0 0))
-                          (bb-bytes (sum-board-bytes brows 0))
-                          (rebuilt (rebuild-fts-linear brows))
-                          (hm (rebuild-hybrid-linear brows (mext/hybrid-new))))
+                          (wpks (sc/index-workers (st/db-snap-all-rows snap2 (sch/TBL-WORKERS)) (map)))
+                          (ls-tr (sc/index-locks-and-streaks (st/db-snap-all-rows snap2 (sch/TBL-LOCKS)) (map) (map) 0 (map)))
+                          (pmail (sc/index-mail-rev (st/db-snap-all-rows snap2 (sch/TBL-MAILBOX)) (map)))
+                          (tp (sc/index-tasks (st/db-snap-all-rows snap2 (sch/TBL-TASKS)) nil nil))
+                          (ev-mm (sc/min-max-pk (st/db-snap-all-rows snap2 (sch/TBL-EVENTS)) 0 0))
+                          (nt-mm (sc/min-max-pk brows 0 0))
+                          (bb-bytes (sc/sum-board-bytes brows 0))
+                          (rebuilt (sc/rebuild-fts-linear brows))
+                          (hm (sc/rebuild-hybrid-linear brows (mext/hybrid-new))))
                      (res/Ok (make-storestate ddb2 (at rebuilt 0) (at rebuilt 1) (at rebuilt 2)
                                (car nt-mm) (len brows) 0 pks wpks (at ls-tr 0) pmail
                                (car tp) (cdr tp) (car ev-mm) (cdr ev-mm) (at ls-tr 1)
-                               (at ls-tr 2) (at ls-tr 3) 0 (sweep-wait-for (len (at ls-tr 0)))
+                               (at ls-tr 2) (at ls-tr 3) 0 (sc/sweep-wait-for (len (at ls-tr 0)))
                                hm nil (at bres 0) (at bres 1) bb-bytes ladder nil)))))))))))))
+
+  ;; Return DurableTier2Sync on POSIX and documented single-writer DurableWalBuffered (Tier 1) on Windows.
+  (def- store-durability-mode () -> stor/DurabilityMode
+    (if (osfd/windows-p) (stor/DurableWalBuffered) (stor/DurableTier2Sync)))
 
   ;; Open an existing DB and fsync its parent directory so no starter acknowledges writes before the
   ;; published DB directory entry is durable on disk.
   (def- open-durable-and-hydrate ((dir str) (ladder (list sch/ProviderEntry)) (err-prefix str))
       -> (res/Result StoreState str) (!fs !try)
-    (let ((rc (fd-fsync-dir (parent-dir dir))))
+    (let ((rc (osfd/os-fsync-dir (sc/parent-dir dir))))
       (if (fx< rc 0)
         (res/Err (cat "parent fsync failed: errno=" (str (fx* rc -1))))
-        (match (stor/disk-db-open-mode dir (MAX-MEM-ROWS) (CKPT-THRESH) (stor/DurableTier2Sync))
+        (match (stor/disk-db-open-mode dir (sc/MAX-MEM-ROWS) (sc/CKPT-THRESH) (store-durability-mode))
           ((res/Err e) (res/Err (cat err-prefix (dbt/db-err-msg e))))
           ((res/Ok ddb) (hydrate-store-state ddb ladder))))))
 
@@ -817,8 +232,8 @@
   (def- create-staged-atomic ((dir str) (ladder (list sch/ProviderEntry)))
       -> (res/Result StoreState str) (!fs !fs-ro !exec !try)
     (let ((stage (cat dir ".init-" (sh/rand-hex 6))))
-      (match (stor/disk-db-create stage "alien-harness-v1" (stor/DurableTier2Sync)
-               (MAX-MEM-ROWS) (CKPT-THRESH))
+      (match (stor/disk-db-create stage "alien-harness-v1" (store-durability-mode)
+               (sc/MAX-MEM-ROWS) (sc/CKPT-THRESH))
         ((res/Err e) (res/Err (cat "create stage db failed: " (dbt/db-err-msg e))))
         ((res/Ok ddb0)
          (match (stor/disk-db-exec-txn-checked ddb0 sch/init-all-tables)
@@ -829,7 +244,7 @@
            ((stor/DiskTxnOk db1 _)
             (stor/disk-db-close db1)
             (let* ((rn (xa-try (lambda () (sys-rename-noreplace stage dir))))
-                   (won (try-zero-ok rn)))
+                   (won (sc/try-zero-ok rn)))
               (if won
                 (open-durable-and-hydrate dir ladder "open after atomic create failed: ")
                 (progn
@@ -843,21 +258,21 @@
            (lfd (fd-open lkpath 6 420)))
       (if (fx< lfd 0)
         (res/Err (cat "init lock open failed: errno=" (str (fx* lfd -1))))
-        (let ((lk (fd-flock lfd 6)))
+        (let ((lk (osfd/os-flock lfd 6)))
           (cond
-            ((fx= lk 0)
+            ((or (fx= lk 0) (and (osfd/windows-p) (fx= lk -38)))
              (if (sh/exists-p (cat dir "/MANIFEST"))
                (progn
                  (fd-close lfd)
                  (open-durable-and-hydrate dir ladder "open db failed: "))
-               (match (stor/disk-db-create dir "alien-harness-v1" (stor/DurableTier2Sync)
-                        (MAX-MEM-ROWS) (CKPT-THRESH))
+               (match (stor/disk-db-create dir "alien-harness-v1" (store-durability-mode)
+                        (sc/MAX-MEM-ROWS) (sc/CKPT-THRESH))
                  ((res/Err e)
                   (fd-close lfd)
                   (res/Err (cat "create db failed: " (dbt/db-err-msg e))))
                  ((res/Ok ddb0)
-                  (let* ((pdir (parent-dir dir))
-                         (rc (if (equal pdir "/proc/self/fd") 0 (fd-fsync-dir pdir))))
+                  (let* ((pdir (sc/parent-dir dir))
+                         (rc (if (equal pdir "/proc/self/fd") 0 (osfd/os-fsync-dir pdir))))
                     (if (fx< rc 0)
                       (progn
                         (stor/disk-db-close ddb0)
@@ -879,11 +294,11 @@
   ;; Open an existing DurableTier2Sync AlienDB or create a fresh one without TOCTOU or trailing-slash races.
   (def- open-or-create-db ((raw-dir str) (ladder (list sch/ProviderEntry)))
       -> (res/Result StoreState str) (!fs !fs-ro !exec !actors !try)
-    (let ((dir (strip-trailing-slashes raw-dir))
+    (let ((dir (sc/strip-trailing-slashes raw-dir))
           (eff-ladder (if (null ladder) (sch/default-provider-ladder) ladder)))
-      (match (stor/disk-db-open-mode dir (MAX-MEM-ROWS) (CKPT-THRESH) (stor/DurableTier2Sync))
+      (match (stor/disk-db-open-mode dir (sc/MAX-MEM-ROWS) (sc/CKPT-THRESH) (store-durability-mode))
         ((res/Ok ddb)
-         (let ((rc (fd-fsync-dir (parent-dir dir))))
+         (let ((rc (osfd/os-fsync-dir (sc/parent-dir dir))))
            (if (fx< rc 0)
              (progn (stor/disk-db-close ddb) (res/Err (cat "parent fsync failed: errno=" (str (fx* rc -1)))))
              (hydrate-store-state ddb eff-ladder))))
@@ -893,12 +308,6 @@
             (res/Err (cat "open db failed: " (dbt/db-err-msg open-err))))
            ((sh/exists-p dir) (create-in-existing-dir dir eff-ladder 50))
            (t (create-staged-atomic dir eff-ladder)))))))
-
-  ;; Read the next monotonic PK for table tid and return (pk . updated-map).
-  (def- alloc-pk ((pks (map i64 i64)) (tid i64)) -> (pair i64 (map i64 i64))
-    (let* ((cur (get-or pks tid 1))
-           (next (if (fx<= cur 0) 1 cur)))
-      (cons next (put pks tid (fx+ next 1)))))
 
   ;; Decode all rows of a table using decoder fn f in ascending PK order.
   (def- (decode-rows a) ((rows (list dbt/DbRow)) (f (fn (dbt/DbRow) a)) (acc (list a))) -> (list a)
@@ -924,9 +333,9 @@
           ((res/Ok row) (sch/row->lock row))
           ((res/Err _) nil)))))
 
-  ;; Delete excess oldest event rows inside tx so the events ring stays strictly <= MAX-EVENTS.
+  ;; Delete excess oldest event rows inside tx so the events ring stays strictly <= sc/MAX-EVENTS.
   (def- prune-events-txn ((tx st/DbTxn) (lo i64) (hi i64)) -> (res/Result (pair st/DbTxn i64) dbt/DbErr)
-    (if (or (fx<= lo 0) (fx<= (fx+ (fx- hi lo) 1) (MAX-EVENTS)))
+    (if (or (fx<= lo 0) (fx<= (fx+ (fx- hi lo) 1) (sc/MAX-EVENTS)))
       (res/Ok (cons tx lo))
       (match (st/db-txn-del tx (sch/TBL-EVENTS) lo)
         ((res/Ok tx1) (prune-events-txn tx1 (fx+ lo 1) hi))
@@ -942,24 +351,24 @@
       ((res/Ok tx1)
        (prune-events-txn tx1 (if (fx<= old-lo 0) ev-pk old-lo) ev-pk))))
 
-  ;; Prune oldest completed/failed task rows inside tx when done-pks exceeds MAX-DONE-TASKS.
+  ;; Prune oldest completed/failed task rows inside tx when done-pks exceeds sc/MAX-DONE-TASKS.
   (def- prune-done-tasks-txn ((tx st/DbTxn) (done (list i64))) -> (res/Result (pair st/DbTxn (list i64)) dbt/DbErr)
-    (if (or (null done) (fx<= (len done) (MAX-DONE-TASKS)))
+    (if (or (null done) (fx<= (len done) (sc/MAX-DONE-TASKS)))
       (res/Ok (cons tx done))
       (match (st/db-txn-del tx (sch/TBL-TASKS) (car done))
         ((res/Ok tx1) (prune-done-tasks-txn tx1 (cdr done)))
         ((res/Err _) (prune-done-tasks-txn tx (cdr done))))))
 
-  ;; Evict oldest existing live blackboard rows inside tx until count <= MAX-NOTES and bytes <= MAX-BOARD-BYTES.
+  ;; Evict oldest existing live blackboard rows inside tx until count <= sc/MAX-NOTES and bytes <= sc/MAX-BOARD-BYTES.
   (def- prune-existing-notes-loop ((tx st/DbTxn) (rows (list dbt/DbRow)) (cnt i64)
                                    (bbytes i64) (evicted (list i64)))
       -> (res/Result (tuple st/DbTxn i64 i64 i64 (list i64)) dbt/DbErr)
-    (if (or (null rows) (and (fx<= cnt (MAX-NOTES)) (fx<= bbytes (MAX-BOARD-BYTES))))
+    (if (or (null rows) (and (fx<= cnt (sc/MAX-NOTES)) (fx<= bbytes (sc/MAX-BOARD-BYTES))))
       (let ((next-lo (if (null rows) 0 (dbt/dbrow-pk (car rows)))))
         (res/Ok (vec tx next-lo cnt bbytes (reverse evicted))))
       (let* ((row (car rows))
              (pk (dbt/dbrow-pk row))
-             (nb (note-byte-size (sch/row->note row)))
+             (nb (sc/note-byte-size (sch/row->note row)))
              (b2 (let ((d (fx- bbytes nb))) (if (fx< d 0) 0 d))))
         (match (st/db-txn-del tx (sch/TBL-BLACKBOARD) pk)
           ((res/Err e) (res/Err e))
@@ -969,7 +378,7 @@
   ;; Prune oldest existing blackboard notes when count or encoded bytes exceed caps; O(1) fast path otherwise.
   (def- prune-notes-txn ((tx st/DbTxn) (snap st/DbSnap) (lo i64) (cnt i64) (bbytes i64))
       -> (res/Result (tuple st/DbTxn i64 i64 i64 (list i64)) dbt/DbErr)
-    (if (and (fx<= cnt (MAX-NOTES)) (fx<= bbytes (MAX-BOARD-BYTES)))
+    (if (and (fx<= cnt (sc/MAX-NOTES)) (fx<= bbytes (sc/MAX-BOARD-BYTES)))
       (res/Ok (vec tx lo cnt bbytes nil))
       (prune-existing-notes-loop tx (st/db-snap-all-rows snap (sch/TBL-BLACKBOARD)) cnt bbytes nil)))
 
@@ -978,8 +387,8 @@
                              (p2d (map i64 i64)) (evicted (list i64)) (tombs i64))
       -> (tuple fts/FtsIndex (map i64 i64) (map i64 i64) i64)
     (if (null evicted)
-      (if (fx>= tombs (FTS-COMPACT-THRESH))
-        (let ((reb (rebuild-fts-linear (st/db-snap-all-rows snap (sch/TBL-BLACKBOARD)))))
+      (if (fx>= tombs (sc/FTS-COMPACT-THRESH))
+        (let ((reb (sc/rebuild-fts-linear (st/db-snap-all-rows snap (sch/TBL-BLACKBOARD)))))
           (vec (at reb 0) (at reb 1) (at reb 2) 0))
         (vec idx d2p p2d tombs))
       (let* ((pk (car evicted))
@@ -1059,10 +468,10 @@
   (def- handle-upsert-worker ((s StoreState) (w0 sch/WorkerRec)) -> (pair StoreState StoreResp) (!fs !try)
     (let* ((existing (get-worker-by-name s (sch/workerrec-name w0)))
            (pk-pr (if (null existing)
-                    (alloc-pk (storestate-next-pks s) (sch/TBL-WORKERS))
+                    (sc/alloc-pk (storestate-next-pks s) (sch/TBL-WORKERS))
                     (cons (sch/workerrec-pk existing) (storestate-next-pks s))))
            (wpk (car pk-pr))
-           (ev-pr (alloc-pk (cdr pk-pr) (sch/TBL-EVENTS)))
+           (ev-pr (sc/alloc-pk (cdr pk-pr) (sch/TBL-EVENTS)))
            (epk (car ev-pr))
            (pks2 (cdr ev-pr))
            (w (sch/make-workerrec wpk (sch/workerrec-name w0) (sch/workerrec-role w0)
@@ -1147,7 +556,7 @@
       (if (null existing)
         (cons s (RespErr (cat "unknown worker: " name)))
         (let* ((dec (sch/eval-restart-budget existing exit-reason now-ms))
-               (ev-pr (alloc-pk (storestate-next-pks s) (sch/TBL-EVENTS)))
+               (ev-pr (sc/alloc-pk (storestate-next-pks s) (sch/TBL-EVENTS)))
                (epk (car ev-pr))
                (pks2 (cdr ev-pr))
                (w2 (match dec
@@ -1223,9 +632,9 @@
   ;; Enqueue a new durable task into table 2 and register its PK in active-tasks.
   (def- handle-enqueue-task ((s StoreState) (title str) (payload str) (max-att i64) (now-ms i64))
       -> (pair StoreState StoreResp) (!fs !try)
-    (let* ((tpk-pr (alloc-pk (storestate-next-pks s) (sch/TBL-TASKS)))
+    (let* ((tpk-pr (sc/alloc-pk (storestate-next-pks s) (sch/TBL-TASKS)))
            (tpk (car tpk-pr))
-           (epk-pr (alloc-pk (cdr tpk-pr) (sch/TBL-EVENTS)))
+           (epk-pr (sc/alloc-pk (cdr tpk-pr) (sch/TBL-EVENTS)))
            (epk (car epk-pr))
            (pks2 (cdr epk-pr))
            (ma (if (fx<= max-att 0) 3 max-att))
@@ -1267,7 +676,7 @@
   ;; Commit an atomic SI claim for candidate TaskRec cand.
   (def- commit-task-claim ((s StoreState) (cand sch/TaskRec) (worker-name str) (lease-ms i64) (now-ms i64))
       -> (pair StoreState StoreResp) (!fs !try)
-    (let* ((epk-pr (alloc-pk (storestate-next-pks s) (sch/TBL-EVENTS)))
+    (let* ((epk-pr (sc/alloc-pk (storestate-next-pks s) (sch/TBL-EVENTS)))
            (epk (car epk-pr))
            (pks2 (cdr epk-pr))
            (claimed (sch/make-taskrec (sch/taskrec-pk cand) (sch/taskrec-title cand)
@@ -1322,7 +731,7 @@
                  (not (equal (sch/taskrec-worker old) wname))
                  (not (fx= (sch/taskrec-attempt old) att)))
            (cons s (RespErr (cat "fenced task completion rejected for task #" (str pk))))
-           (let* ((epk-pr (alloc-pk (storestate-next-pks s) (sch/TBL-EVENTS)))
+           (let* ((epk-pr (sc/alloc-pk (storestate-next-pks s) (sch/TBL-EVENTS)))
                   (epk (car epk-pr))
                   (pks2 (cdr epk-pr))
                   (requeue-p (and (not ok) (fx< (sch/taskrec-attempt old) (sch/taskrec-max-attempts old))))
@@ -1330,7 +739,7 @@
                   (upd (sch/make-taskrec pk (sch/taskrec-title old) (sch/taskrec-payload old)
                          stt (if requeue-p "" wname) (sch/taskrec-attempt old) (sch/taskrec-max-attempts old)
                          0 result (sch/taskrec-created-ms old) now-ms))
-                  (act2 (if requeue-p (storestate-active-tasks s) (remove-i64 (storestate-active-tasks s) pk nil)))
+                  (act2 (if requeue-p (storestate-active-tasks s) (sc/remove-i64 (storestate-active-tasks s) pk nil)))
                   (done1 (if requeue-p (storestate-done-tasks s) (append (storestate-done-tasks s) (list pk)))))
              (match (stor/disk-db-exec-txn-checked (storestate-db s)
                       (lambda ((tx st/DbTxn))
@@ -1358,9 +767,9 @@
   ;; Post a durable cross-agent or remote-peer mailbox message.
   (def- handle-post-mail ((s StoreState) (from-a str) (to-a str) (topic str) (payload str) (now-ms i64))
       -> (pair StoreState StoreResp) (!fs !try)
-    (let* ((mpk-pr (alloc-pk (storestate-next-pks s) (sch/TBL-MAILBOX)))
+    (let* ((mpk-pr (sc/alloc-pk (storestate-next-pks s) (sch/TBL-MAILBOX)))
            (mpk (car mpk-pr))
-           (epk-pr (alloc-pk (cdr mpk-pr) (sch/TBL-EVENTS)))
+           (epk-pr (sc/alloc-pk (cdr mpk-pr) (sch/TBL-EVENTS)))
            (epk (car epk-pr))
            (pks2 (cdr epk-pr))
            (mail (sch/make-mailrec mpk from-a to-a topic payload "pending" now-ms 0)))
@@ -1378,7 +787,7 @@
            (storestate-aimd-streaks s) (RespErr (dbt/db-err-msg e))))
         ((stor/DiskTxnOk db2 new-lo)
          (finish-non-note s db2 pks2 (storestate-worker-pks s) (storestate-lock-pks s)
-           (push-mail-pk (storestate-pending-mail s) to-a mpk) (storestate-active-tasks s)
+           (sc/push-mail-pk (storestate-pending-mail s) to-a mpk) (storestate-active-tasks s)
            (storestate-done-tasks s) new-lo epk (storestate-aimd-streaks s) (RespMail mail))))))
 
   ;; Fetch MailRecs for a list of pending PKs in O(|pending|) via direct snapshot lookups.
@@ -1425,7 +834,7 @@
               (storestate-aimd-streaks s) (RespErr (dbt/db-err-msg e))))
            ((stor/DiskTxnOk db2 _)
             (finish-non-note s db2 (storestate-next-pks s) (storestate-worker-pks s)
-              (storestate-lock-pks s) (drop-mail-pk (storestate-pending-mail s) (sch/mailrec-to-actor old) pk)
+              (storestate-lock-pks s) (sc/drop-mail-pk (storestate-pending-mail s) (sch/mailrec-to-actor old) pk)
               (storestate-active-tasks s) (storestate-done-tasks s) (storestate-oldest-ev-pk s)
               (storestate-newest-ev-pk s) (storestate-aimd-streaks s) (RespOk t))))))))
 
@@ -1439,18 +848,18 @@
          (if (or (not (equal (sch/mailrec-to-actor m) wname))
                  (not (equal (sch/mailrec-status m) "pending")))
            (cons s (RespErr (cat "mail recipient or status mismatch for #" (str pk))))
-           (let* ((npk-pr (alloc-pk (storestate-next-pks s) (sch/TBL-BLACKBOARD)))
+           (let* ((npk-pr (sc/alloc-pk (storestate-next-pks s) (sch/TBL-BLACKBOARD)))
                   (npk (car npk-pr))
                   (pks2 (cdr npk-pr))
                   (raw-c (cat "from=" (sch/mailrec-from-actor m) " topic=" (sch/mailrec-topic m)
                            " gen=" (str gen) " body=" (sch/mailrec-payload m)))
                   (raw-note (sch/make-noterec npk "mailbox" wname "mail_handled"
                               (cat "msg-" (str pk)) raw-c now-ms))
-                  (fit-c (truncate-note-content-to-fit raw-note (MAX-NOTE-BYTES))))
+                  (fit-c (sc/truncate-note-content-to-fit raw-note (sc/MAX-NOTE-BYTES))))
              (if (null fit-c)
-               (cons s (RespErr (cat "mail_handled metadata exceeds MAX-NOTE-BYTES (" (str (MAX-NOTE-BYTES)) " bytes)")))
-               (let* ((note (note-with-content raw-note fit-c))
-                      (nb (note-byte-size note))
+               (cons s (RespErr (cat "mail_handled metadata exceeds sc/MAX-NOTE-BYTES (" (str (sc/MAX-NOTE-BYTES)) " bytes)")))
+               (let* ((note (sc/note-with-content raw-note fit-c))
+                      (nb (sc/note-byte-size note))
                       (nlo0 (if (fx<= (storestate-oldest-note-pk s) 0) npk (storestate-oldest-note-pk s)))
                       (ncnt0 (fx+ (storestate-note-count s) 1))
                       (nbytes0 (fx+ (storestate-board-bytes s) nb))
@@ -1480,7 +889,7 @@
                       (storestate-aimd-streaks s) (RespErr (dbt/db-err-msg e))))
                    ((stor/DiskTxnOk db2 pr)
                     (finish-note-commit s db2 note npk pr pks2
-                      (drop-mail-pk (storestate-pending-mail s) wname pk))))))))))))
+                      (sc/drop-mail-pk (storestate-pending-mail s) wname pk))))))))))))
 
   ;; Prune explicitly released user locks from the deduplicated set in O(1) per deleted lock,
   ;; tracking the highest deleted fencing epoch for strict monotonic continuity.
@@ -1537,27 +946,27 @@
       -> (res/Result (tuple st/DbTxn (map str i64) (map i64 i64)) dbt/DbErr)
     (if (fx<= new-ef old-ef)
       (res/Ok (vec tx lm pks))
-      (let* ((mpk0 (get lm (LOCK-EPOCH-META-NAME)))
-             (pr (if (null mpk0) (alloc-pk pks (sch/TBL-LOCKS)) (cons mpk0 pks)))
+      (let* ((mpk0 (get lm (sc/LOCK-EPOCH-META-NAME)))
+             (pr (if (null mpk0) (sc/alloc-pk pks (sch/TBL-LOCKS)) (cons mpk0 pks)))
              (mpk (car pr))
-             (row (sch/lock->row (sch/make-lockrec mpk (LOCK-EPOCH-META-NAME) "" new-ef 0 "floor"))))
+             (row (sch/lock->row (sch/make-lockrec mpk (sc/LOCK-EPOCH-META-NAME) "" new-ef 0 "floor"))))
         (match (st/db-txn-put tx (sch/TBL-LOCKS) row)
           ((res/Err e) (res/Err e))
-          ((res/Ok tx1) (res/Ok (vec tx1 (put lm (LOCK-EPOCH-META-NAME) mpk) (cdr pr))))))))
+          ((res/Ok tx1) (res/Ok (vec tx1 (put lm (sc/LOCK-EPOCH-META-NAME) mpk) (cdr pr))))))))
 
   ;; Commit a newly granted lock row, prune stale user locks preserving monotonic epochs
   ;; (O(1) amortized scan + O(log N) per deleted row), and append a bounded LOCK_GRANT event atomically.
   (def- commit-lock-grant ((s StoreState) (lpk i64) (pks1 (map i64 i64)) (name str) (holder str)
                            (next-ep i64) (ttl-ms i64) (meta str) (streaks (map str i64)) (now-ms i64))
       -> (pair StoreState StoreResp) (!fs !try)
-    (let* ((epk-pr (alloc-pk pks1 (sch/TBL-EVENTS)))
+    (let* ((epk-pr (sc/alloc-pk pks1 (sch/TBL-EVENTS)))
            (epk (car epk-pr))
            (pks2 (cdr epk-pr))
            (lm1 (put (storestate-lock-pks s) name lpk))
            (rel0 (let ((r (storestate-released-locks s)))
                    (if (has r name) (del r name) r)))
            (has-rel (fx> (len rel0) 0))
-           (excess (fx- (len lm1) (MAX-RETAINED-LOCKS)))
+           (excess (fx- (len lm1) (sc/MAX-RETAINED-LOCKS)))
            (ef0 (storestate-lock-epoch-floor s))
            (ticks0 (storestate-lock-prune-ticks s))
            (wait0 (storestate-lock-sweep-wait s))
@@ -1605,7 +1014,7 @@
         ((stor/DiskTxnOk db2 out)
          (let* ((lm-after (at out 1))
                 (next-wait (if (or do-sweep (fx<= excess 0))
-                             (sweep-wait-for (len lm-after))
+                             (sc/sweep-wait-for (len lm-after))
                              wait0)))
            (with-lock-meta
              (finish-non-note s db2 (at out 2) (storestate-worker-pks s) lm-after
@@ -1620,7 +1029,7 @@
           (ef (storestate-lock-epoch-floor s)))
       (cond
         ((null existing)
-         (let ((pk-pr (alloc-pk (storestate-next-pks s) (sch/TBL-LOCKS))))
+         (let ((pk-pr (sc/alloc-pk (storestate-next-pks s) (sch/TBL-LOCKS))))
            (commit-lock-grant s (car pk-pr) (cdr pk-pr) name holder (fx+ ef 1) ttl-ms meta streaks now-ms)))
         ((or (equal (sch/lockrec-holder existing) "")
              (equal (sch/lockrec-holder existing) holder)
@@ -1749,7 +1158,7 @@
                                 (pr (tuple i64 i64 i64 (list i64))) (pks2 (map i64 i64))
                                 (pmail2 (map str (list i64))) (emb (? f32-vec)) (ack-dense bool))
       -> (pair StoreState StoreResp)
-    (let* ((ntxt (note-search-text note))
+    (let* ((ntxt (sc/note-search-text note))
            (added (fts/fts-add-doc (storestate-fts-idx s) ntxt))
            (doc-id (cdr added))
            (d2p1 (put (storestate-doc-to-pk s) doc-id npk))
@@ -1757,7 +1166,7 @@
            (ev (apply-fts-evictions (stor/diskdb-snap db2) (car added) d2p1 p2d1
                  (at pr 3) (storestate-fts-tombstones s)))
            (hm1 (mext/hybrid-insert (storestate-hybrid-mem s) npk ntxt))
-           (hm2 (apply-hybrid-evictions (stor/diskdb-snap db2) hm1 (at pr 3)))
+           (hm2 (sc/apply-hybrid-evictions (stor/diskdb-snap db2) hm1 (at pr 3)))
            (dm-pr (update-dense-mem-ex (storestate-dense-mem s) npk (at pr 3) emb))
            (resp (if ack-dense (RespNoteDense note (cdr dm-pr)) (RespNote note))))
       (with-mem-ext-dense
@@ -1777,14 +1186,14 @@
   (def- handle-put-note-vec ((s StoreState) (ns str) (author str) (kind str) (kname str)
                              (content str) (emb (? f32-vec)) (now-ms i64) (ack-dense bool))
       -> (pair StoreState StoreResp) (!fs !try)
-    (let* ((npk-pr (alloc-pk (storestate-next-pks s) (sch/TBL-BLACKBOARD)))
+    (let* ((npk-pr (sc/alloc-pk (storestate-next-pks s) (sch/TBL-BLACKBOARD)))
            (npk (car npk-pr))
            (pks2 (cdr npk-pr))
            (note (sch/make-noterec npk ns author kind kname content now-ms))
-           (nb (note-byte-size note))
+           (nb (sc/note-byte-size note))
            (snap0 (stor/diskdb-snap (storestate-db s))))
-      (if (fx> nb (MAX-NOTE-BYTES))
-        (cons s (RespErr (cat "note exceeds maximum encoded size (" (str (MAX-NOTE-BYTES)) " bytes)")))
+      (if (fx> nb (sc/MAX-NOTE-BYTES))
+        (cons s (RespErr (cat "note exceeds maximum encoded size (" (str (sc/MAX-NOTE-BYTES)) " bytes)")))
         (let* ((nlo0 (if (fx<= (storestate-oldest-note-pk s) 0) npk (storestate-oldest-note-pk s)))
                (ncnt0 (fx+ (storestate-note-count s) 1))
                (nbytes0 (fx+ (storestate-board-bytes s) nb))
@@ -1813,7 +1222,7 @@
              (finish-note-commit-vec s db2 note npk pr pks2 (storestate-pending-mail s) emb ack-dense)))))))
 
   ;; Commit a bounded blackboard/compaction-spill note to WAL (O(1) running byte counter; auto-evicts
-  ;; oldest live notes on count or MAX-BOARD-BYTES limit so worker outputs never silently wedge).
+  ;; oldest live notes on count or sc/MAX-BOARD-BYTES limit so worker outputs never silently wedge).
   (def- handle-put-note ((s StoreState) (ns str) (author str) (kind str) (kname str)
                          (content str) (now-ms i64)) -> (pair StoreState StoreResp) (!fs !try)
     (handle-put-note-vec s ns author kind kname content nil now-ms nil))
@@ -1899,12 +1308,12 @@
           ((stor/DiskTxnOk db2 _)
            (let* ((snap2 (stor/diskdb-snap db2))
                   (brows2 (st/db-snap-all-rows snap2 (sch/TBL-BLACKBOARD)))
-                  (nt-mm (min-max-pk brows2 0 0))
-                  (bb-bytes (sum-board-bytes brows2 0))
+                  (nt-mm (sc/min-max-pk brows2 0 0))
+                  (bb-bytes (sc/sum-board-bytes brows2 0))
                   (ev (apply-fts-evictions snap2 (storestate-fts-idx s)
                         (storestate-doc-to-pk s) (storestate-pk-to-doc s)
                         del-pks (storestate-fts-tombstones s)))
-                  (hm2 (apply-hybrid-evictions snap2 (storestate-hybrid-mem s) del-pks))
+                  (hm2 (sc/apply-hybrid-evictions snap2 (storestate-hybrid-mem s) del-pks))
                   (dm0 (storestate-dense-mem s))
                   (dm2 (if (null dm0) nil (mark-dense-evictions dm0 del-pks))))
              (with-mem-ext-dense
@@ -1944,260 +1353,6 @@
         ((res/Err e) (res/Err e))
         ((res/Ok tx1) (del-pks-txn tx1 tid (cdr pks))))))
 
-  ;; Delete all existing blackboard rows inside tx.
-  (def- del-bb-rows-txn ((tx st/DbTxn) (rows (list dbt/DbRow))) -> (res/Result st/DbTxn dbt/DbErr)
-    (if (null rows)
-      (res/Ok tx)
-      (match (st/db-txn-del tx (sch/TBL-BLACKBOARD) (dbt/dbrow-pk (car rows)))
-        ((res/Err e) (res/Err e))
-        ((res/Ok tx1) (del-bb-rows-txn tx1 (cdr rows))))))
-
-  ;; Put rows sequentially into table tid inside tx.
-  (def- put-rows-txn ((tx st/DbTxn) (tid i64) (rows (list dbt/DbRow))) -> (res/Result st/DbTxn dbt/DbErr)
-    (if (null rows)
-      (res/Ok tx)
-      (match (st/db-txn-put tx tid (car rows))
-        ((res/Err e) (res/Err e))
-        ((res/Ok tx1) (put-rows-txn tx1 tid (cdr rows))))))
-
-  ;; Allocate bounded <= 256 KiB chunk DbRows for one (branch-name, lsn, ts, bb-rows) revision.
-  (def- build-rev-chunk-rows ((bname str) (lsn i64) (ts-ms i64) (chunks (list str))
-                              (pks (map i64 i64)) (acc (list dbt/DbRow)))
-      -> (pair (list dbt/DbRow) (map i64 i64))
-    (if (null chunks)
-      (cons (reverse acc) pks)
-      (let* ((pk-pr (alloc-pk pks (sch/TBL-BRANCH-REVS)))
-             (rec (sch/make-branchrevrec (car pk-pr) bname lsn ts-ms (car chunks))))
-        (build-rev-chunk-rows bname lsn ts-ms (cdr chunks) (cdr pk-pr)
-          (cons (sch/branchrev->row rec) acc)))))
-
-  ;; Build chunked TBL-BRANCH-REVS rows for a list of pending revisions.
-  (def- build-all-rev-rows ((revs (list (tuple str i64 i64 (list dbt/DbRow))))
-                            (pks (map i64 i64)) (acc (list dbt/DbRow)))
-      -> (pair (list dbt/DbRow) (map i64 i64))
-    (if (null revs)
-      (cons acc pks)
-      (let* ((rv (car revs))
-             (pr (build-rev-chunk-rows (at rv 0) (at rv 1) (at rv 2) (encode-notes-chunks (at rv 3)) pks nil)))
-        (build-all-rev-rows (cdr revs) (cdr pr) (append acc (car pr))))))
-
-  ;; Collect distinct LSNs belonging to branch bname from rev rows in ascending order.
-  (def- branch-rev-lsns ((rows (list dbt/DbRow)) (bname str) (seen (map i64 bool)) (acc (list i64)))
-      -> (list i64)
-    (if (null rows)
-      (reverse acc)
-      (let* ((rec (sch/row->branchrev (car rows)))
-             (bn (sch/branchrevrec-branch-name rec))
-             (lsn (sch/branchrevrec-lsn rec)))
-        (if (and (equal bn bname) (not (has seen lsn)))
-          (branch-rev-lsns (cdr rows) bname (put seen lsn t) (cons lsn acc))
-          (branch-rev-lsns (cdr rows) bname seen acc)))))
-
-  ;; Group pending new revisions into map branch-name -> ascending list of new LSNs.
-  (def- group-new-rev-lsns ((revs (list (tuple str i64 i64 (list dbt/DbRow))))
-                            (acc (map str (list i64)))) -> (map str (list i64))
-    (if (null revs)
-      acc
-      (let* ((rv (car revs))
-             (bn (at rv 0))
-             (lsn (at rv 1))
-             (cur (get-or acc bn nil)))
-        (group-new-rev-lsns (cdr revs) (put acc bn (append cur (list lsn)))))))
-
-  ;; Merge two ascending i64 LSN lists removing duplicates.
-  (def- merge-lsns-uniq ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
-    (cond
-      ((null a) (append (reverse acc) b))
-      ((null b) (append (reverse acc) a))
-      ((fx< (car a) (car b)) (merge-lsns-uniq (cdr a) b (cons (car a) acc)))
-      ((fx> (car a) (car b)) (merge-lsns-uniq a (cdr b) (cons (car b) acc)))
-      (t (merge-lsns-uniq (cdr a) (cdr b) (cons (car a) acc)))))
-
-  ;; Select up to excess oldest UNPINNED old LSNs to drop, returning (drop-set . retained-lsns).
-  (def- split-prune-lsns ((old-lsns (list i64)) (pinned (map i64 bool)) (excess i64)
-                          (drop-s (map i64 bool)) (kept (list i64)))
-      -> (pair (map i64 bool) (list i64))
-    (if (null old-lsns)
-      (cons drop-s (reverse kept))
-      (let ((lsn (car old-lsns)))
-        (if (and (fx> excess 0) (not (has pinned lsn)))
-          (split-prune-lsns (cdr old-lsns) pinned (fx- excess 1) (put drop-s lsn t) kept)
-          (split-prune-lsns (cdr old-lsns) pinned excess drop-s (cons lsn kept))))))
-
-  ;; Filter ascending LSN list to entries <= ceiling-lsn.
-  (def- filter-lsns-le ((xs (list i64)) (ceiling i64) (acc (list i64))) -> (list i64)
-    (cond
-      ((null xs) (reverse acc))
-      ((fx<= (car xs) ceiling) (filter-lsns-le (cdr xs) ceiling (cons (car xs) acc)))
-      (t (reverse acc))))
-
-  ;; Sort an i64 list ascending with deduplication in O(K log K) time via merge sort.
-  (def- sort-i64-asc ((xs (list i64))) -> (list i64)
-    (let ((n (len xs)))
-      (if (fx<= n 1)
-        xs
-        (let ((hp (mext/split-at-n xs (fx/ n 2) nil)))
-          (merge-lsns-uniq (sort-i64-asc (car hp)) (sort-i64-asc (cdr hp)) nil)))))
-
-  ;; Collect ancestor retained LSNs strictly from post-own using a visited set (no arbitrary 64 cap).
-  (def- inherited-from-post ((post-own (map str (list i64))) (anc (map str (pair str i64)))
-                             (bn str) (seen (map str bool)) (acc (list i64))) -> (list i64)
-    (if (get-or seen bn nil)
-      acc
-      (let ((pr (get anc bn)))
-        (if (null pr)
-          acc
-          (let* ((par (car pr))
-                 (flsn (cdr pr))
-                 (par-lsns (filter-lsns-le (get-or post-own par nil) flsn nil)))
-            (inherited-from-post post-own anc par (put seen bn t) (merge-lsns-uniq par-lsns acc nil)))))))
-
-  ;; O(N) single-pass index of TBL-BRANCH-REVS into (unsorted-unique-lsns-by-branch . lsn-pks-by-branch).
-  (def- index-all-revs-once ((rows (list dbt/DbRow)) (lsn-map (map str (list i64)))
-                              (seen-map (map str (map i64 bool)))
-                              (pk-map (map str (list (pair i64 i64))))) -> (pair (map str (list i64)) (map str (list (pair i64 i64))))
-    (if (null rows)
-      (cons lsn-map pk-map)
-      (let* ((rv (sch/row->branchrev (car rows)))
-             (bn (sch/branchrevrec-branch-name rv))
-             (lsn (sch/branchrevrec-lsn rv))
-             (pk (sch/branchrevrec-pk rv))
-             (pk2 (put pk-map bn (cons (cons lsn pk) (get-or pk-map bn nil))))
-             (bseen (get-or seen-map bn (map))))
-        (if (get-or bseen lsn nil)
-          (index-all-revs-once (cdr rows) lsn-map seen-map pk2)
-          (index-all-revs-once (cdr rows)
-            (put lsn-map bn (cons lsn (get-or lsn-map bn nil)))
-            (put seen-map bn (put bseen lsn t))
-            pk2)))))
-
-  ;; Single-pass index of pinned fork LSNs per parent branch across the ancestry map.
-  (def- index-pinned-by-parent ((ks (list str)) (anc (map str (pair str i64)))
-                                (acc (map str (map i64 bool)))) -> (map str (map i64 bool))
-    (if (null ks)
-      acc
-      (let ((pr (get anc (car ks))))
-        (if (null pr)
-          (index-pinned-by-parent (cdr ks) anc acc)
-          (let* ((par (car pr))
-                 (flsn (cdr pr))
-                 (pm (get-or acc par (map))))
-            (index-pinned-by-parent (cdr ks) anc (put acc par (put pm flsn t))))))))
-
-  ;; Collect PKs matching drop-s from one branch's indexed (lsn . pk) list.
-  (def- collect-branch-drop-pks ((pairs (list (pair i64 i64))) (drop-s (map i64 bool))
-                                 (acc (list i64))) -> (list i64)
-    (if (null pairs)
-      acc
-      (let ((pr (car pairs)))
-        (collect-branch-drop-pks (cdr pairs) drop-s
-          (if (get-or drop-s (car pr) nil) (cons (cdr pr) acc) acc)))))
-
-  ;; Phase 1 (indexed single pass): compute drop PKs, pruned branch set, and post-prune own LSNs.
-  (def- compute-post-prune-indexed ((bnames (list str)) (lsn-map (map str (list i64)))
-                                    (pk-map (map str (list (pair i64 i64))))
-                                    (grouped (map str (list i64)))
-                                    (pin-map (map str (map i64 bool)))
-                                    (post-own (map str (list i64)))
-                                    (pruned (map str bool)) (pk-acc (list i64)))
-      -> (tuple (map str (list i64)) (map str bool) (list i64))
-    (if (null bnames)
-      (vec post-own pruned pk-acc)
-      (let* ((bn (car bnames))
-             (old-lsns (sort-i64-asc (get-or lsn-map bn nil)))
-             (new-lsns (get-or grouped bn nil))
-             (all-lsns (merge-lsns-uniq old-lsns new-lsns nil))
-             (excess (fx- (len all-lsns) (MAX-REVS-PER-BRANCH))))
-        (if (or (null new-lsns) (fx<= excess 0))
-          (compute-post-prune-indexed (cdr bnames) lsn-map pk-map grouped pin-map
-            (put post-own bn all-lsns) pruned pk-acc)
-          (let* ((pinned (get-or pin-map bn (map)))
-                 (sp (split-prune-lsns old-lsns pinned excess (map) nil))
-                 (drop-s (car sp))
-                 (kept-own (merge-lsns-uniq (cdr sp) new-lsns nil))
-                 (pk2 (collect-branch-drop-pks (get-or pk-map bn nil) drop-s pk-acc)))
-            (compute-post-prune-indexed (cdr bnames) lsn-map pk-map grouped pin-map
-              (put post-own bn kept-own)
-              (if (null (map-keys drop-s)) pruned (put pruned bn t))
-              pk2))))))
-
-  ;; Build O(B) parent -> children adjacency map from ancestry map anc for linear prune propagation.
-  (def- build-children-map ((ks (list str)) (anc (map str (pair str i64)))
-                            (acc (map str (list str)))) -> (map str (list str))
-    (if (null ks)
-      acc
-      (let* ((ch (car ks))
-             (pr (get anc ch)))
-        (if (null pr)
-          (build-children-map (cdr ks) anc acc)
-          (let ((par (car pr)))
-            (build-children-map (cdr ks) anc (put acc par (cons ch (get-or acc par nil)))))))))
-
-  ;; Propagate pruned-branch impact forward across parent -> children edges in O(B) total time.
-  (def- expand-pruned-descendants ((queue (list str)) (children (map str (list str)))
-                                   (affected (map str bool))) -> (map str bool)
-    (if (null queue)
-      affected
-      (let* ((cur (car queue))
-             (kids (get-or children cur nil)))
-        (expand-pruned-descendants (enqueue-unseen-kids kids affected (cdr queue))
-          children (mark-kids-affected kids affected)))))
-
-  ;; Push unseen children onto the BFS/DFS propagation queue.
-  (def- enqueue-unseen-kids ((kids (list str)) (affected (map str bool)) (q (list str))) -> (list str)
-    (if (null kids)
-      q
-      (let ((k (car kids)))
-        (enqueue-unseen-kids (cdr kids) affected (if (get-or affected k nil) q (cons k q))))))
-
-  ;; Mark children affected in the visited set.
-  (def- mark-kids-affected ((kids (list str)) (affected (map str bool))) -> (map str bool)
-    (if (null kids)
-      affected
-      (mark-kids-affected (cdr kids) (put affected (car kids) t))))
-
-  ;; Phase 2: reconcile ONLY branches in the O(B)-propagated affected set against post-prune survivors.
-  (def- reconcile-affected-branches ((bnames (list str)) (affected (map str bool))
-                                     (post-own (map str (list i64)))
-                                     (anc (map str (pair str i64))) (bs mext/BranchSet)) -> mext/BranchSet
-    (if (null bnames)
-      bs
-      (let ((bn (car bnames)))
-        (if (not (get-or affected bn nil))
-          (reconcile-affected-branches (cdr bnames) affected post-own anc bs)
-          (let* ((own (get-or post-own bn nil))
-                 (inh (inherited-from-post post-own anc bn (map) nil))
-                 (kept-full (merge-lsns-uniq inh own nil)))
-            (reconcile-affected-branches (cdr bnames) affected post-own anc
-              (if (null kept-full) bs (mext/branchset-prune-branch bs bn kept-full))))))))
-
-  ;; Collect all known branch names from BranchSet metadata records.
-  (def- branch-info-names ((xs (list mext/BranchSummary)) (acc (list str))) -> (list str)
-    (if (null xs) (reverse acc) (branch-info-names (cdr xs) (cons (mext/branchsummary-name (car xs)) acc))))
-
-  ;; One-pass indexed branch pruning: O(1) skip when no new revisions were added; otherwise indexes
-  ;; rows & fork pins once and reconciles only branches affected by actual pruning.
-  (def- prune-branches-once ((all-r (list dbt/DbRow)) (grouped (map str (list i64)))
-                             (anc (map str (pair str i64))) (bs mext/BranchSet))
-      -> (pair (list i64) mext/BranchSet)
-    (if (null (map-keys grouped))
-      (cons nil bs)
-      (let* ((all-bnames (branch-info-names (mext/branchset-list bs) nil))
-             (idx (index-all-revs-once all-r (map) (map) (map)))
-             (pin-map (index-pinned-by-parent (map-keys anc) anc (map)))
-             (ph1 (compute-post-prune-indexed all-bnames (car idx) (cdr idx) grouped pin-map (map) (map) nil))
-             (post-own (at ph1 0))
-             (pruned (at ph1 1))
-             (prune-pks (at ph1 2))
-             (bs2 (if (null (map-keys pruned))
-                    bs
-                    (let* ((ch-map (build-children-map (map-keys anc) anc (map)))
-                           (affected (expand-pruned-descendants (map-keys pruned) ch-map pruned)))
-                      (reconcile-affected-branches all-bnames affected post-own anc bs)))))
-        (cons prune-pks bs2))))
-
-  ;; Execute ONE atomic, WAL-fenced transaction committing revision chunks, per-branch retention prunes
-  ;; (on disk and in memory), optional live TBL-BLACKBOARD swap, and TBL-BRANCH-META update together.
   ;; Skips materializing TBL-BRANCH-REVS completely on clean calls with no new revisions.
   (def- commit-branch-txn ((s StoreState) (new-revs (list (tuple str i64 i64 (list dbt/DbRow))))
                            (replace-bb bool) (target-rows (list dbt/DbRow))
@@ -2205,17 +1360,17 @@
       -> (pair StoreState StoreResp) (!fs !try)
     (let* ((snap0 (stor/diskdb-snap (storestate-db s)))
            (cur-bb (if replace-bb (st/db-snap-all-rows snap0 (sch/TBL-BLACKBOARD)) nil))
-           (rr-pr (build-all-rev-rows new-revs (storestate-next-pks s) nil))
+           (rr-pr (sc/build-all-rev-rows new-revs (storestate-next-pks s) nil))
            (rev-rows (car rr-pr))
            (pks1 (cdr rr-pr))
-           (grouped (group-new-rev-lsns new-revs (map)))
+           (grouped (sc/group-new-rev-lsns new-revs (map)))
            (pr-res (if (null (map-keys grouped))
                      (cons nil bs2)
-                     (prune-branches-once (st/db-snap-all-rows snap0 (sch/TBL-BRANCH-REVS))
+                     (sc/prune-branches-once (st/db-snap-all-rows snap0 (sch/TBL-BRANCH-REVS))
                        grouped anc2 bs2)))
            (prune-pks (car pr-res))
            (bs3 (cdr pr-res))
-           (nt-mm (if replace-bb (min-max-pk target-rows 0 0) (cons (storestate-oldest-note-pk s) 0)))
+           (nt-mm (if replace-bb (sc/min-max-pk target-rows 0 0) (cons (storestate-oldest-note-pk s) 0)))
            (cur-npk (get-or pks1 (sch/TBL-BLACKBOARD) 1))
            (next-npk (if (and replace-bb (fx> (fx+ (cdr nt-mm) 1) cur-npk))
                        (fx+ (cdr nt-mm) 1)
@@ -2224,27 +1379,27 @@
            (anc-json (mext/encode-ancestry-json anc2))
            (meta-rec (sch/make-branchmetarec 1 (mext/branchset-active bs3) next-npk
                        (mext/branchset-next-lsn bs3) anc-json))
-           (target-bytes (if replace-bb (sum-board-bytes target-rows 0) (storestate-board-bytes s)))
+           (target-bytes (if replace-bb (sc/sum-board-bytes target-rows 0) (storestate-board-bytes s)))
            ;; Complete WAL txn byte budget: rev chunks + rev deletes + bb swap/deletes + meta + framing!
            (del-bytes (fx* (fx+ (len prune-pks) (if replace-bb (len cur-bb) 0)) 64))
            (meta-bytes (fx+ (fx+ (len anc-json) (len (mext/branchset-active bs3))) 128))
            (bb-put-bytes (if replace-bb (fx+ target-bytes (fx* (len target-rows) 64)) 0))
-           (txn-bytes (fx+ (fx+ (sum-rev-rows-bytes rev-rows 0) del-bytes)
+           (txn-bytes (fx+ (fx+ (sc/sum-rev-rows-bytes rev-rows 0) del-bytes)
                            (fx+ (fx+ meta-bytes bb-put-bytes) 4096))))
-      (if (fx> txn-bytes (MAX-TXN-BYTES))
-        (cons s (RespErr (cat "branch transaction exceeds encoded byte budget (" (str (MAX-TXN-BYTES)) " bytes)")))
+      (if (fx> txn-bytes (sc/MAX-TXN-BYTES))
+        (cons s (RespErr (cat "branch transaction exceeds encoded byte budget (" (str (sc/MAX-TXN-BYTES)) " bytes)")))
         (match (stor/disk-db-exec-txn-checked (storestate-db s)
                  (lambda ((tx st/DbTxn))
-                   (match (put-rows-txn tx (sch/TBL-BRANCH-REVS) rev-rows)
+                   (match (sc/put-rows-txn tx (sch/TBL-BRANCH-REVS) rev-rows)
                      ((res/Err e) (res/Err e))
                      ((res/Ok tx1)
                       (match (del-pks-txn tx1 (sch/TBL-BRANCH-REVS) prune-pks)
                         ((res/Err e) (res/Err e))
                         ((res/Ok tx2)
                          (let ((tx3-res (if replace-bb
-                                          (match (del-bb-rows-txn tx2 cur-bb)
+                                          (match (sc/del-bb-rows-txn tx2 cur-bb)
                                             ((res/Err e) (res/Err e))
-                                            ((res/Ok txa) (put-rows-txn txa (sch/TBL-BLACKBOARD) target-rows)))
+                                            ((res/Ok txa) (sc/put-rows-txn txa (sch/TBL-BLACKBOARD) target-rows)))
                                           (res/Ok tx2))))
                            (match tx3-res
                              ((res/Err e) (res/Err e))
@@ -2259,8 +1414,8 @@
              (storestate-aimd-streaks s) (RespErr (dbt/db-err-msg e))))
           ((stor/DiskTxnOk db2 _)
            (if replace-bb
-             (let* ((rebuilt (rebuild-fts-linear target-rows))
-                    (hm2 (rebuild-hybrid-linear target-rows (mext/hybrid-new)))
+             (let* ((rebuilt (sc/rebuild-fts-linear target-rows))
+                    (hm2 (sc/rebuild-hybrid-linear target-rows (mext/hybrid-new)))
                     (dm2 (sync-dense-after-swap (storestate-dense-mem s) cur-bb target-rows)))
                (with-mem-ext-dense
                  (finish-db-update s db2 (at rebuilt 0) (at rebuilt 1) (at rebuilt 2)
@@ -2277,12 +1432,12 @@
                  (storestate-newest-ev-pk s) (storestate-aimd-streaks s) resp)
                (storestate-hybrid-mem s) bs3 anc2 (storestate-board-bytes s))))))))
 
-  ;; Build map pk -> note-search-text for rows so branch swaps preserve unchanged dense vectors.
+  ;; Build map pk -> sc/note-search-text for rows so branch swaps preserve unchanged dense vectors.
   (def- bb-row-text-map ((rows (list dbt/DbRow)) (acc (map i64 str))) -> (map i64 str)
     (if (null rows)
       acc
       (let ((nt (sch/row->note (car rows))))
-        (bb-row-text-map (cdr rows) (put acc (sch/noterec-pk nt) (note-search-text nt))))))
+        (bb-row-text-map (cdr rows) (put acc (sch/noterec-pk nt) (sc/note-search-text nt))))))
 
   ;; Collect dense-mem PKs whose row was deleted or modified during a blackboard replacement.
   (def- collect-stale-dense-pks ((pks (list i64)) (old-m (map i64 str)) (new-m (map i64 str))
@@ -2313,7 +1468,7 @@
     (let* ((bs (storestate-branches s))
            (act (mext/branchset-active bs))
            (brows (st/db-snap-all-rows (stor/diskdb-snap (storestate-db s)) (sch/TBL-BLACKBOARD)))
-           (live-snap (make-blackboard-snap brows)))
+           (live-snap (sc/make-blackboard-snap brows)))
       (if (not (mext/branchset-snap-dirty-p bs act live-snap))
         (res/Ok (cons bs nil))
         (match (mext/branchset-checkpoint bs act live-snap now-ms)
@@ -2330,7 +1485,7 @@
       (if (not (equal name act))
         (cons s (RespErr (cat "checkpoint targets active branch '" act "'; /switch " name " first")))
         (let* ((brows (st/db-snap-all-rows (stor/diskdb-snap (storestate-db s)) (sch/TBL-BLACKBOARD)))
-               (bb-snap (make-blackboard-snap brows)))
+               (bb-snap (sc/make-blackboard-snap brows)))
           (match (mext/branchset-checkpoint bs act bb-snap now-ms)
             ((res/Err e) (cons s (RespErr e)))
             ((res/Ok pr)
@@ -2364,7 +1519,7 @@
                         (head-lsn (if (null head-snap) 0 (st/dbsnap-lsn head-snap)))
                         (anc2 (put (storestate-branch-ancestry s) new-name (cons parent head-lsn)))
                         ;; Ensure parent has a persisted revision at head-lsn even when forked at clean LSN 0!
-                        (existing-par (branch-rev-lsns
+                        (existing-par (sc/branch-rev-lsns
                                         (st/db-snap-all-rows (stor/diskdb-snap (storestate-db s)) (sch/TBL-BRANCH-REVS))
                                         parent (map) nil))
                         (par-in-auto (and (not (null auto-revs)) (equal (at (car auto-revs) 0) parent)
@@ -2418,10 +1573,10 @@
               ((br/Merged snap)
                (let ((mrows (st/db-snap-all-rows snap (sch/TBL-BLACKBOARD))))
                  (cond
-                   ((fx> (len mrows) (MAX-NOTES))
-                    (cons s (RespErr (cat "merged blackboard exceeds MAX-NOTES (" (str (MAX-NOTES)) " notes)"))))
-                   ((fx> (sum-board-bytes mrows 0) (MAX-BOARD-BYTES))
-                    (cons s (RespErr (cat "merged blackboard exceeds byte budget (" (str (MAX-BOARD-BYTES)) " bytes)"))))
+                   ((fx> (len mrows) (sc/MAX-NOTES))
+                    (cons s (RespErr (cat "merged blackboard exceeds sc/MAX-NOTES (" (str (sc/MAX-NOTES)) " notes)"))))
+                   ((fx> (sc/sum-board-bytes mrows 0) (sc/MAX-BOARD-BYTES))
+                    (cons s (RespErr (cat "merged blackboard exceeds byte budget (" (str (sc/MAX-BOARD-BYTES)) " bytes)"))))
                    (t
                     (match (mext/branchset-checkpoint bs1 target-n snap now-ms)
                       ((res/Err e) (cons s (RespErr e)))
@@ -2458,7 +1613,7 @@
                         (rows (if (null head-snap) nil (st/db-snap-all-rows head-snap (sch/TBL-BLACKBOARD))))
                         (head-lsn (if (null head-snap) 0 (st/dbsnap-lsn head-snap)))
                         (anc2 (put (storestate-branch-ancestry s) new-name (cons parent head-lsn)))
-                        (existing-par (branch-rev-lsns
+                        (existing-par (sc/branch-rev-lsns
                                         (st/db-snap-all-rows (stor/diskdb-snap (storestate-db s)) (sch/TBL-BRANCH-REVS))
                                         parent (map) nil))
                         (par-in-auto (and (not (null auto-revs)) (equal (at (car auto-revs) 0) parent)
@@ -2479,22 +1634,22 @@
         (let ((head-snap (mext/branchset-get-head bs0 branch)))
           (if (null head-snap)
             (cons s (RespErr (cat "unknown branch: " branch)))
-            (let* ((npk-pr (alloc-pk (storestate-next-pks s) (sch/TBL-BLACKBOARD)))
+            (let* ((npk-pr (sc/alloc-pk (storestate-next-pks s) (sch/TBL-BLACKBOARD)))
                    (npk (car npk-pr))
                    (pks1 (cdr npk-pr))
                    (note (sch/make-noterec npk ns author kind kname content now-ms))
-                   (nb (note-byte-size note)))
-              (if (fx> nb (MAX-NOTE-BYTES))
-                (cons s (RespErr (cat "note exceeds maximum encoded size (" (str (MAX-NOTE-BYTES)) " bytes)")))
+                   (nb (sc/note-byte-size note)))
+              (if (fx> nb (sc/MAX-NOTE-BYTES))
+                (cons s (RespErr (cat "note exceeds maximum encoded size (" (str (sc/MAX-NOTE-BYTES)) " bytes)")))
                 (let* ((old-rows (st/db-snap-all-rows head-snap (sch/TBL-BLACKBOARD)))
                        (rows2 (append old-rows (list (sch/note->row note)))))
                   (cond
-                    ((fx> (len rows2) (MAX-NOTES))
-                     (cons s (RespErr (cat "branch blackboard exceeds MAX-NOTES (" (str (MAX-NOTES)) ")"))))
-                    ((fx> (sum-board-bytes rows2 0) (MAX-BOARD-BYTES))
-                     (cons s (RespErr (cat "branch blackboard exceeds byte budget (" (str (MAX-BOARD-BYTES)) ")"))))
+                    ((fx> (len rows2) (sc/MAX-NOTES))
+                     (cons s (RespErr (cat "branch blackboard exceeds sc/MAX-NOTES (" (str (sc/MAX-NOTES)) ")"))))
+                    ((fx> (sc/sum-board-bytes rows2 0) (sc/MAX-BOARD-BYTES))
+                     (cons s (RespErr (cat "branch blackboard exceeds byte budget (" (str (sc/MAX-BOARD-BYTES)) ")"))))
                     (t
-                     (let ((snap2 (make-blackboard-snap rows2)))
+                     (let ((snap2 (sc/make-blackboard-snap rows2)))
                        (match (mext/branchset-checkpoint bs0 branch snap2 now-ms)
                          ((res/Err e) (cons s (RespErr e)))
                          ((res/Ok cpr)
@@ -2523,10 +1678,10 @@
       -> (pair StoreState StoreResp) (!fs !try)
     (let ((mrows (st/db-snap-all-rows snap (sch/TBL-BLACKBOARD))))
       (cond
-        ((fx> (len mrows) (MAX-NOTES))
-         (cons s (RespErr (cat "merged blackboard exceeds MAX-NOTES (" (str (MAX-NOTES)) ")"))))
-        ((fx> (sum-board-bytes mrows 0) (MAX-BOARD-BYTES))
-         (cons s (RespErr (cat "merged blackboard exceeds byte budget (" (str (MAX-BOARD-BYTES)) ")"))))
+        ((fx> (len mrows) (sc/MAX-NOTES))
+         (cons s (RespErr (cat "merged blackboard exceeds sc/MAX-NOTES (" (str (sc/MAX-NOTES)) ")"))))
+        ((fx> (sc/sum-board-bytes mrows 0) (sc/MAX-BOARD-BYTES))
+         (cons s (RespErr (cat "merged blackboard exceeds byte budget (" (str (sc/MAX-BOARD-BYTES)) ")"))))
         (t
          (match (mext/branchset-checkpoint bs1 target snap now-ms)
            ((res/Err e) (cons s (RespErr e)))
@@ -2739,7 +1894,7 @@
   (def- handle-reconcile-boot ((s StoreState) (now-ms i64)) -> (pair StoreState StoreResp) (!fs !try)
     (let* ((snap (stor/diskdb-snap (storestate-db s)))
            (wrows (st/db-snap-all-rows snap (sch/TBL-WORKERS)))
-           (epk-pr (alloc-pk (storestate-next-pks s) (sch/TBL-EVENTS)))
+           (epk-pr (sc/alloc-pk (storestate-next-pks s) (sch/TBL-EVENTS)))
            (epk (car epk-pr))
            (pks2 (cdr epk-pr)))
       (match (stor/disk-db-exec-txn-checked (storestate-db s)
@@ -2782,7 +1937,7 @@
   ;; Append a single bounded audit event row durably.
   (def- handle-log-event ((s StoreState) (actor str) (kind str) (detail str) (now-ms i64))
       -> (pair StoreState StoreResp) (!fs !try)
-    (let* ((epk-pr (alloc-pk (storestate-next-pks s) (sch/TBL-EVENTS)))
+    (let* ((epk-pr (sc/alloc-pk (storestate-next-pks s) (sch/TBL-EVENTS)))
            (epk (car epk-pr))
            (pks2 (cdr epk-pr)))
       (match (stor/disk-db-exec-txn-checked (storestate-db s)
@@ -2983,7 +2138,7 @@
   (def store-start-memory ((ladder (list sch/ProviderEntry)))
       -> (res/Result StorePid str) (!io !fs !fs-ro !exec !actors !try)
     (let ((eff (if (null ladder) (sch/default-provider-ladder) ladder)))
-      (match (stor/disk-db-create "" "alien-harness-v1" (stor/DurableMemory) (MAX-MEM-ROWS) (CKPT-THRESH))
+      (match (stor/disk-db-create "" "alien-harness-v1" (stor/DurableMemory) (sc/MAX-MEM-ROWS) (sc/CKPT-THRESH))
         ((res/Err e) (res/Err (cat "create memory db failed: " (dbt/db-err-msg e))))
         ((res/Ok ddb0)
          (match (hydrate-store-state ddb0 eff)

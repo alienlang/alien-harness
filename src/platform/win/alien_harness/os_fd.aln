@@ -1,0 +1,96 @@
+;;; src/platform/win/alien_harness/os_fd.aln -- Native Win64 ACR OS primitives (zero unsupported POSIX fd-*).
+;;; Implements the alien_harness.os_fd interface over Win64-ACR-supported fd-open/fd-pwrite/fd-size/
+;;; sys-stat/sys-lstat/sys-readdir/sys-mkdir/sys-rename/sys-rename-noreplace/sys-unlink.
+
+(module alien_harness.os_fd
+  (export
+    windows-p
+    os-openat os-fstat os-fstatat os-unlinkat os-fchmod
+    os-renameat2 os-mkdirat os-flock os-write-append os-readdir os-fsync-dir)
+
+  ;; True on Windows x86-64 targets.
+  (def windows-p () -> bool t)
+
+  ;; Convert sys-stat/sys-lstat 3-element list (size mtime mode) into a 6-slot stat vector #(0 0 0 mode size mtime).
+  (def- stat-list->vec ((st (? (list i64)))) -> (or i64 (vec i64))
+    (if (null st)
+      -2
+      (let ((sz (nth 0 st))
+            (mt (nth 1 st))
+            (md (nth 2 st)))
+        (vec 0 0 0 md sz mt))))
+
+  ;; Mask out POSIX-only open flags (O_NOFOLLOW=64, O_REGONLY=384, O_DIRECTORY=512) unsupported by Win64 ACR fd-open.
+  (def- win-open-flags ((flags i64)) -> i64
+    (fxand flags 63))
+
+  ;; Open file relative to CWD (dfd == -100) using Win64 ACR fd-open, rejecting symlinks when O_NOFOLLOW bit is set.
+  (def os-openat ((dfd i64) (name str) (flags i64) (mode i64)) -> i64 (!fs !fs-ro)
+    (if (not (fx= dfd -100))
+      -38
+      (let* ((want-nof (not (fx= (fxand flags 64) 0)))
+             (want-dir (not (fx= (fxand flags 512) 0))))
+        (if want-dir
+          -38
+          (let ((lst (if want-nof (sys-lstat name) nil)))
+            (if (and want-nof (not (null lst)) (fx= (fxand (nth 2 lst) 61440) 40960))
+              -40
+              (fd-open name (win-open-flags flags) mode)))))))
+
+  ;; Return synthetic regular-file stat vector (mode 0600) from fd-size on Win64 ACR (refuses inherited 0..2).
+  (def os-fstat ((fd i64)) -> (or i64 (vec i64)) !fs-ro
+    (if (fx< fd 3)
+      -38
+      (let ((sz (fd-size fd)))
+        (if (fx< sz 0)
+          sz
+          (vec 0 0 0 33152 sz 0)))))
+
+  ;; Stat path relative to CWD (dfd == -100); honors Alien AT_SYMLINK_NOFOLLOW (1) via sys-lstat.
+  (def os-fstatat ((dfd i64) (name str) (flags i64)) -> (or i64 (vec i64)) !fs-ro
+    (cond
+      ((not (fx= dfd -100)) -38)
+      ((not (fx= (fxand flags 1) 0)) (stat-list->vec (sys-lstat name)))
+      (t (stat-list->vec (sys-stat name)))))
+
+  ;; Unlink file relative to CWD (dfd == -100) via sys-unlink.
+  (def os-unlinkat ((dfd i64) (name str) (flags i64)) -> i64 !fs
+    (cond
+      ((or (not (fx= dfd -100)) (not (fx= flags 0))) -38)
+      ((sys-unlink name) 0)
+      (t -2)))
+
+  ;; Mode-bit fchmod is a documented no-op on Windows NTFS (returns 0).
+  (def os-fchmod ((fd i64) (mode i64)) -> i64 !fs
+    (if (and (fx>= fd 0) (fx>= mode 0)) 0 -9))
+
+  ;; Rename file relative to CWD (dfd == -100); honors RENAME_NOREPLACE (1) via sys-rename-noreplace.
+  (def os-renameat2 ((odfd i64) (oname str) (ndfd i64) (nname str) (flags i64)) -> i64 !fs
+    (cond
+      ((or (not (fx= odfd -100)) (not (fx= ndfd -100))) -38)
+      ((fx= flags 1) (if (sys-rename-noreplace oname nname) 0 -17))
+      ((sys-rename oname nname) 0)
+      (t -5)))
+
+  ;; Create directory relative to CWD (dfd == -100) via sys-mkdir.
+  (def os-mkdirat ((dfd i64) (name str) (mode i64)) -> i64 !fs
+    (cond
+      ((or (not (fx= dfd -100)) (fx< mode 0)) -38)
+      ((sys-mkdir name) 0)
+      (t -17)))
+
+  ;; Advisory flock is unavailable on Win64 ACR; returns -38 (-ENOSYS) matching upstream db/pager convention.
+  (def os-flock ((fd i64) (op i64)) -> i64 !fs
+    (if (and (fx>= fd 0) (fx>= op 0)) -38 -9))
+
+  ;; Append data to an append-opened Win64 ACR descriptor via fd-pwrite (kernel appends at EOF).
+  (def os-write-append ((fd i64) (data str)) -> i64 !fs
+    (fd-pwrite fd data 0))
+
+  ;; Descriptor-based readdir is unavailable on Win64 ACR (use sys-readdir with path on Windows).
+  (def os-readdir ((dfd i64)) -> (or i64 (list str)) !fs-ro
+    (if (fx>= dfd 0) -38 -9))
+
+  ;; Directory fsync is a no-op on Windows NTFS (returns 0).
+  (def os-fsync-dir ((dir str)) -> i64 !fs
+    (if (fx> (len dir) 0) 0 -22)))

@@ -1,0 +1,542 @@
+;;; src/alien_harness/selftest_v08.aln -- Self-tests T26..T30 for alien-harness v0.8.0.
+;;; Covers:
+;;;   T26: Zero-Python native Typed Alien-S Linux sandbox (socketpair allow + writable helper never probed/executed)
+;;;   T27: SSRF-guarded web_fetch (IPv4/IPv6/::/96/fec0/3fff CIDR + ?query redirect + Content-Length & 128 KiB chunk truncation)
+;;;   T28: Multimodal raster images (canonical encode-tool-image-json + RFC 4648 pad bits + parallel OpenAI tool ordering)
+;;;   T29: Hardened git worktrees (.git write deny, real hook sentinel, 0755 exec preservation, committed+UTF8-z merge)
+;;;   T30: Portable Linux/macOS double-restart durable ACP session/load (prompt #1 -> load -> prompt #2 -> load) + cwd mismatch deny
+
+(module alien_harness.selftest_v08
+  (export
+    run-v08-self-tests
+    t26-zero-python-sandbox
+    t27-ssrf-web-fetch
+    t28-multimodal-images
+    t29-worktree-subagents
+    t30-acp-durable-load-and-platform)
+
+  (import result :as res)
+  (import sh :as sh)
+  (import acr_net :as net)
+  (import alien_harness.os_fd :as osfd)
+  (import alien_harness.sandbox :as sb)
+  (import alien_harness.web_fetch :as wf)
+  (import alien_harness.multimodal :as mm)
+  (import alien_harness.worktree :as wt)
+  (import alien_harness.tools :as tools)
+  (import alien_harness.llm :as llm)
+  (import alien_harness.acp :as acp)
+  (import alien_harness.cli_opts :as co)
+  (import alien_harness.session_io :as sio)
+
+  ;; True when haystack contains substring needle.
+  (def- has-sub-p ((haystack str) (needle str)) -> bool
+    (fx>= (string-find haystack needle 0) 0))
+
+  ;; Print one [PASS]/[FAIL] line and return 0 on pass or 1 on fail.
+  (def- report-one ((r (pair bool str))) -> i64 !io
+    (print (cat (if (car r) "[PASS] " "[FAIL] ") (cdr r)))
+    (if (car r) 0 1))
+
+  ;; Repeat string s n times via linear-time strbuf accumulation.
+  (def- repeat-str ((s str) (n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0)
+      (strbuf-to-str sb)
+      (repeat-str s (fx- n 1) (strbuf-push-str! sb s))))
+
+  ;; Portable self executable discovery (Linux /proc/self/exe first, falling back to argv[0] on macOS/Darwin).
+  (def- discover-self-bin () -> str (!io !fs-ro !exec !try)
+    (let* ((r (xa-try (lambda () -> (? str) (sys-readlink "/proc/self/exe"))))
+           (p0 (if (eq (at r 0) 'ok) (at r 1) nil)))
+      (if (and (not (null p0)) (sh/exists-p p0))
+        p0
+        (let ((av (sys-argv)))
+          (if (null av)
+            ""
+            (let ((a0 (car av)))
+              (cond
+                ((and (fx> (len a0) 0) (fx= (byte a0 0) 47) (sh/exists-p a0)) a0)
+                ((fx>= (string-find a0 "/" 0) 0)
+                 (let ((c (sb/canonicalize-path a0))) (if (sh/exists-p c) c "")))
+                (t
+                 (let ((w (sh/exec-cmd (list "/bin/sh" "-c" "command -v \"$1\"" "_" a0) "")))
+                   (if (and (fx= (at w 0) 0) (fx> (len (at w 1)) 0))
+                     (let* ((s (at w 1)) (n (len s))
+                            (p (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 10)) (sub s 0 (fx- n 1)) s)))
+                       (if (sh/exists-p p) p ""))
+                     ""))))))))))
+
+  ;; T26: Verify zero-Python native Typed Alien-S Linux sandbox (alien-sandbox) probes, exec-afunix
+  ;; (allowing anonymous local socketpair(AF_UNIX, SOCK_STREAM) for Node/asyncio while denying AF_UNIX socket()),
+  ;; and verify a fake helper inside a writable workspace is refused AND NEVER executed during probing!
+  (def t26-zero-python-sandbox () -> (pair bool str) (!io !fs !fs-ro !exec !try)
+    (let* ((pr (sb/probe-sandbox-backend "auto" nil))
+           (os (sb/sandboxprobe-os pr))
+           (det (sb/sandboxprobe-detail pr))
+           (no-py (not (has-sub-p (string-downcase det) "python3")))
+           (ok-os
+             (cond
+               ((equal os "linux")
+                (let* ((self-bin (discover-self-bin))
+                       (sbx (if (fx> (len self-bin) 0) (cat (sh/dirname self-bin) "/alien-sandbox") ""))
+                       (has-sbx (and (fx> (len sbx) 0) (sh/exists-p sbx)))
+                       (r-afu (if has-sbx (sh/exec-cmd (list sbx "probe-afunix") "") (vec 1 "" "")))
+                       (r-net (if has-sbx (sh/exec-cmd (list sbx "probe-allnet") "") (vec 1 "" "")))
+                       (r-ex (if has-sbx (sh/exec-cmd (list sbx "exec-afunix" "echo NATIVE_SBX_OK") "") (vec 1 "" "")))
+                       (r-ll (if has-sbx (sh/exec-cmd (list sbx "probe-landlock") "") (vec 1 "" "")))
+                       (py-chk "python3 -c 'import asyncio,socket; a,b=socket.socketpair(socket.AF_UNIX,socket.SOCK_STREAM); a.close(); b.close(); assert asyncio.run(asyncio.sleep(0, 7))==7; ok=False\ntry:\n s=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); s.close()\nexcept PermissionError:\n ok=True\nassert ok; print(\"ASYNCIO_OK\")'")
+                       (r-py (if (and has-sbx (sh/exists-p "/usr/bin/python3"))
+                               (sh/exec-cmd (list sbx "exec-afunix" py-chk) "")
+                               (vec 0 "ASYNCIO_OK" "")))
+                       ;; Verify a tampered helper inside the writable workspace is refused AND NEVER PROBED!
+                       (ftmp (cat "/tmp/ah-t26f-" (sh/rand-hex 6)))
+                       (fmark (cat ftmp "-PROBED"))
+                       (_mk (osfd/os-mkdirat -100 ftmp 448))
+                       (fbin (cat ftmp "/alien-sandbox"))
+                       (_wf (write-file fbin (cat "#!/bin/sh\ntouch '" fmark "'\nexit 0\n")))
+                       (_ch (sh/exec-cmd (list "/bin/sh" "-c" "chmod 0755 \"$1\"" "_" fbin) ""))
+                       (r-probe-block
+                         (let ((rr (sh/exec-cmd (list "/bin/sh" "-c"
+                                                  "ALIEN_SANDBOX_BIN=\"$1\" \"$2\" --mode rpc --no-session --allow-bash --sandbox auto --workspace \"$3\""
+                                                  "_" fbin self-bin ftmp)
+                                     "{\"id\":\"1\",\"type\":\"prompt\",\"message\":\"/sandbox\"}\n")))
+                           (and (fx= (at rr 0) 0) (not (sh/exists-p fmark)))))
+                       (sbx-dir (if has-sbx (sh/dirname sbx) ""))
+                       (in-ws-pol (sb/make-sandboxpolicy "auto" nil nil nil nil))
+                       (r-inws (if has-sbx
+                                 (match (sb/prepare-sandbox-plan in-ws-pol sbx-dir "echo hi")
+                                   ((res/Err e) (has-sub-p e "writable"))
+                                   (_ nil))
+                                 nil))
+                       (_rmf (sh/rm-rf ftmp))
+                       (_rmm (if (sh/exists-p fmark) (osfd/os-unlinkat -100 fmark 0) 0)))
+                  (and has-sbx
+                       (fx= (at r-afu 0) 0)
+                       (fx= (at r-net 0) 0)
+                       (fx= (at r-ex 0) 0)
+                       (has-sub-p (at r-ex 1) "NATIVE_SBX_OK")
+                       (fx= (at r-ll 0) 0)
+                       (fx= (at r-py 0) 0)
+                       (has-sub-p (at r-py 1) "ASYNCIO_OK")
+                       r-probe-block
+                       r-inws
+                       (sb/sandboxprobe-available pr)
+                       (sb/sandboxprobe-net-enforced pr))))
+               ((equal os "darwin")
+                (and (equal (sb/sandboxprobe-backend pr) "seatbelt")
+                     (sb/sandboxprobe-available pr)))
+               (t t))))
+      (cons (and no-py ok-os)
+            "T26: Zero-Python native Typed Alien-S Linux sandbox (probes/asyncio-socketpair/writable-helper-never-probed)")))
+
+  ;; Serve up to rem HTTP/1.1 test requests (redir, ?query redir, loop, HTML, 4 KiB CL, and 128 KiB single chunk).
+  (def- wf-test-server-loop ((lfd i64) (port i64) (rem i64)) -> bool (!io !try)
+    (if (fx<= rem 0)
+      (progn (net/acr-tcp-close lfd) t)
+      (let ((cfd (net/acr-tcp-accept-opt lfd 4000)))
+        (if (null cfd)
+          (progn (net/acr-tcp-close lfd) t)
+          (let* ((req (net/acr-tcp-read-opt cfd 2048 2000))
+                 (rs (if (null req) "" req))
+                 (resp
+                   (cond
+                     ((has-sub-p rs "GET /redir ")
+                      "HTTP/1.1 302 Found\r\nLocation: /page\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                     ((has-sub-p rs "GET /a//b?old=1 ")
+                      "HTTP/1.1 302 Found\r\nLocation: ?page=2#sec\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                     ((has-sub-p rs "GET /a//b?page=2 ")
+                      "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 8\r\nConnection: close\r\n\r\nQUERY_OK")
+                     ((has-sub-p rs "GET /absred ")
+                      (cat "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:" (str port) "/a/../b//c?x=1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+                     ((has-sub-p rs "GET /netred ")
+                      (cat "HTTP/1.1 302 Found\r\nLocation: //127.0.0.1:" (str port) "/a/../b//c?x=1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+                     ((has-sub-p rs "GET /b//c?x=1 ")
+                      "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 7\r\nConnection: close\r\n\r\nNORM_OK")
+                     ((has-sub-p rs "GET /tr1 ")
+                      "HTTP/1.1 302 Found\r\nLocation: /dir/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                     ((has-sub-p rs "GET /dir/ ")
+                      "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 6\r\nConnection: close\r\n\r\nTR1_OK")
+                     ((has-sub-p rs "GET /tr2 ")
+                      "HTTP/1.1 302 Found\r\nLocation: /dir//?x=1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                     ((has-sub-p rs "GET /dir//?x=1 ")
+                      "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 6\r\nConnection: close\r\n\r\nTR2_OK")
+                     ((has-sub-p rs "GET /loop1 ")
+                      "HTTP/1.1 302 Found\r\nLocation: /loop2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                     ((has-sub-p rs "GET /loop2 ")
+                      "HTTP/1.1 302 Found\r\nLocation: /page\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                     ((has-sub-p rs "GET /big ")
+                      (let ((big (repeat-str "ABCD1234" 512 (strbuf-new 4096))))
+                        (cat "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: "
+                          (str (len big)) "\r\nConnection: close\r\n\r\n" big)))
+                     ((has-sub-p rs "GET /bigchunk ")
+                      (let ((chk (repeat-str "ZZZZ9999" 16384 (strbuf-new 131072))))
+                        (cat "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                          "20000\r\n" chk "\r\n0\r\n\r\n")))
+                     (t
+                      (let ((body "<html><head><style>p{color:red}</style><script>alert(1)</script></head><body><h1>Hello &amp; Welcome</h1><p>Alien &lt;v0.8&gt;</p></body></html>"))
+                        (cat "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: "
+                          (str (len body)) "\r\nConnection: close\r\n\r\n" body))))))
+            (net/acr-tcp-write-opt cfd resp 2000)
+            (net/acr-tcp-close cfd)
+            (wf-test-server-loop lfd port (fx- rem 1)))))))
+
+  ;; T27: Verify fail-closed SSRF IPv4/IPv6 (::/96, fec0::/10, 3fff::/20) CIDR denial, RFC 3986 ?query redirect,
+  ;; redirect hop cap, HTML sanitization, and graceful truncation of both Content-Length AND 128 KiB chunked pages.
+  (def t27-ssrf-web-fetch () -> (pair bool str) (!io !fs-ro !actors !try)
+    (let* ((blk-all
+             (and (fx> (len (wf/ip-ssrf-blocked-reason "127.0.0.1")) 0)
+                  (fx> (len (wf/ip-ssrf-blocked-reason "10.0.0.1")) 0)
+                  (fx> (len (wf/ip-ssrf-blocked-reason "172.16.0.1")) 0)
+                  (fx> (len (wf/ip-ssrf-blocked-reason "192.168.1.1")) 0)
+                  (fx> (len (wf/ip-ssrf-blocked-reason "169.254.169.254")) 0)
+                  (fx> (len (wf/ip-ssrf-blocked-reason "100.64.0.1")) 0)
+                  (fx> (len (wf/ip-ssrf-blocked-reason "0.0.0.0")) 0)
+                  (fx> (len (wf/ip-ssrf-blocked-reason "224.0.0.1")) 0)
+                  (fx> (len (wf/ip-ssrf-blocked-reason "::1")) 0)
+                  (fx> (len (wf/ip-ssrf-blocked-reason "::127.0.0.1")) 0)
+                  (fx> (len (wf/ip-ssrf-blocked-reason "fec0::1")) 0)
+                  (fx> (len (wf/ip-ssrf-blocked-reason "3fff::1")) 0)
+                  (fx> (len (wf/ip-ssrf-blocked-reason "::ffff:127.0.0.1")) 0)
+                  (fx> (len (wf/ip-ssrf-blocked-reason "::ffff:7f00:1")) 0)
+                  (fx> (len (wf/ip-ssrf-blocked-reason "64:ff9b::169.254.169.254")) 0)
+                  (fx> (len (wf/ip-ssrf-blocked-reason "fc00::1")) 0)
+                  (fx> (len (wf/ip-ssrf-blocked-reason "fe80::1")) 0)
+                  (fx> (len (wf/host-ssrf-blocked-reason "localhost")) 0)
+                  (fx> (len (wf/host-ssrf-blocked-reason "a.localhost")) 0)
+                  (fx> (len (wf/host-ssrf-blocked-reason "metadata.google.internal")) 0)
+                  (fx> (len (wf/host-ssrf-blocked-reason "2130706433")) 0)
+                  (fx> (len (wf/host-ssrf-blocked-reason "0x7f000001")) 0)
+                  (fx> (len (wf/host-ssrf-blocked-reason "0177.0.0.1")) 0)
+                  (fx> (len (wf/host-ssrf-blocked-reason "127.1")) 0)))
+           (pub-ok
+             (and (fx= (len (wf/ip-ssrf-blocked-reason "93.184.216.34")) 0)
+                  (fx= (len (wf/ip-ssrf-blocked-reason "2606:2800:220:1:248:1893:25c8:1946")) 0)))
+           (opt-def (co/parse-cli-args (list "--mode" "rpc")))
+           (opt-on (co/parse-cli-args (list "--mode" "rpc" "--allow-web-fetch")))
+           (flag-ok (and (not (co/v07opts-allow-web-fetch (co/extopts-v07 (co/cliopts-ext opt-def))))
+                         (co/v07opts-allow-web-fetch (co/extopts-v07 (co/cliopts-ext opt-on)))))
+           (lp (net/acr-tcp-listen-opt 0))
+           (ok-live
+             (if (null lp)
+               nil
+               (let* ((lfd (car lp))
+                      (port (cdr lp))
+                      (_srv (spawn (lambda () -> bool (wf-test-server-loop lfd port 16)) nil))
+                      (base (cat "http://127.0.0.1:" (str port)))
+                      (r-blk (wf/web-fetch (cat base "/page")))
+                      (blk-ok (match r-blk ((res/Err e) (has-sub-p e "SSRF")) (_ nil)))
+                      (topts (wf/make-webfetchopts 5000 32768 3 t t))
+                      (r-ok (wf/web-fetch-ex (cat base "/redir") topts (lambda () -> bool nil)))
+                      (get-ok (match r-ok
+                                ((res/Ok res0)
+                                 (and (fx= (wf/webfetchresult-status res0) 200)
+                                      (has-sub-p (wf/webfetchresult-final-url res0) "/page")
+                                      (has-sub-p (wf/webfetchresult-text res0) "Hello & Welcome")
+                                      (not (has-sub-p (wf/webfetchresult-text res0) "alert(1)"))))
+                                (_ nil)))
+                      ;; RFC 3986 query-only redirect (?page=2#sec preserves /a//b verbatim)!
+                      (r-q (wf/web-fetch-ex (cat base "/a//b?old=1") topts (lambda () -> bool nil)))
+                      (q-ok (match r-q
+                              ((res/Ok rq)
+                               (and (fx= (wf/webfetchresult-status rq) 200)
+                                    (has-sub-p (wf/webfetchresult-final-url rq) "/a//b?page=2")
+                                    (equal (wf/webfetchresult-text rq) "QUERY_OK")))
+                              (_ nil)))
+                      ;; Absolute AND network-path redirects normalize /a/../b//c?x=1 -> /b//c?x=1!
+                      (r-abs (wf/web-fetch-ex (cat base "/absred") topts (lambda () -> bool nil)))
+                      (abs-ok (match r-abs
+                                ((res/Ok ra) (and (fx= (wf/webfetchresult-status ra) 200)
+                                                  (has-sub-p (wf/webfetchresult-final-url ra) "/b//c?x=1")
+                                                  (equal (wf/webfetchresult-text ra) "NORM_OK")))
+                                (_ nil)))
+                      (r-net (wf/web-fetch-ex (cat base "/netred") topts (lambda () -> bool nil)))
+                      (net-ok (match r-net
+                                ((res/Ok rn) (and (fx= (wf/webfetchresult-status rn) 200)
+                                                  (has-sub-p (wf/webfetchresult-final-url rn) "/b//c?x=1")
+                                                  (equal (wf/webfetchresult-text rn) "NORM_OK")))
+                                (_ nil)))
+                      ;; Trailing slashes (/dir/ and /dir//?x=1) MUST be preserved verbatim!
+                      (r-tr1 (wf/web-fetch-ex (cat base "/tr1") topts (lambda () -> bool nil)))
+                      (tr1-ok (match r-tr1
+                                ((res/Ok rt1) (and (fx= (wf/webfetchresult-status rt1) 200)
+                                                   (has-sub-p (wf/webfetchresult-final-url rt1) "/dir/")
+                                                   (equal (wf/webfetchresult-text rt1) "TR1_OK")))
+                                (_ nil)))
+                      (r-tr2 (wf/web-fetch-ex (cat base "/tr2") topts (lambda () -> bool nil)))
+                      (tr2-ok (match r-tr2
+                                ((res/Ok rt2) (and (fx= (wf/webfetchresult-status rt2) 200)
+                                                   (has-sub-p (wf/webfetchresult-final-url rt2) "/dir//?x=1")
+                                                   (equal (wf/webfetchresult-text rt2) "TR2_OK")))
+                                (_ nil)))
+                      (cap-opts (wf/make-webfetchopts 5000 32768 1 t t))
+                      (r-cap (wf/web-fetch-ex (cat base "/loop1") cap-opts (lambda () -> bool nil)))
+                      (cap-ok (match r-cap ((res/Err e) (has-sub-p e "redirect")) (_ nil)))
+                      ;; Oversized Content-Length AND 128 KiB single HTTP chunk both cleanly truncate at 256 B!
+                      (tr-opts (wf/make-webfetchopts 5000 256 1 t t))
+                      (r-tr (wf/web-fetch-ex (cat base "/big") tr-opts (lambda () -> bool nil)))
+                      (tr-ok (match r-tr
+                               ((res/Ok res1)
+                                (and (fx= (wf/webfetchresult-status res1) 200)
+                                     (wf/webfetchresult-truncated res1)
+                                     (fx= (len (wf/webfetchresult-text res1)) 256)))
+                               (_ nil)))
+                      (r-ck (wf/web-fetch-ex (cat base "/bigchunk") tr-opts (lambda () -> bool nil)))
+                      (ck-ok (match r-ck
+                               ((res/Ok res2)
+                                (and (fx= (wf/webfetchresult-status res2) 200)
+                                     (wf/webfetchresult-truncated res2)
+                                     (fx= (len (wf/webfetchresult-text res2)) 256)))
+                               (_ nil))))
+                 (and blk-ok get-ok q-ok abs-ok net-ok tr1-ok tr2-ok cap-ok tr-ok ck-ok)))))
+      (cons (and blk-all pub-ok flag-ok ok-live)
+            "T27: SSRF-guarded web_fetch (IPv4/IPv6/::/96/fec0/3fff + ?query redir + CL & 128K chunk truncation)")))
+
+  ;; Construct a minimal valid 1x1 PNG byte sequence (magic header + IHDR bytes) for multimodal tests.
+  (def- sample-png-bytes () -> str
+    (let* (((sb !strbuf) (strbuf-new 24))
+           ((sb1 !strbuf) (strbuf-push-byte! sb 137))
+           ((sb2 !strbuf) (strbuf-push-byte! sb1 80))
+           ((sb3 !strbuf) (strbuf-push-byte! sb2 78))
+           ((sb4 !strbuf) (strbuf-push-byte! sb3 71))
+           ((sb5 !strbuf) (strbuf-push-byte! sb4 13))
+           ((sb6 !strbuf) (strbuf-push-byte! sb5 10))
+           ((sb7 !strbuf) (strbuf-push-byte! sb6 26))
+           ((sb8 !strbuf) (strbuf-push-byte! sb7 10))
+           ((sb9 !strbuf) (strbuf-push-str! sb8 "IHDRDATA")))
+      (strbuf-to-str sb9)))
+
+  ;; T28: Verify multimodal raster validation (including canonical RFC 4648 padding bits), canonical
+  ;; encode-tool-image-json -> extract-tool-image-block round-trip, and parallel 2-tool-call OpenAI ordering.
+  (def t28-multimodal-images () -> (pair bool str) (!io !fs !fs-ro !exec !try)
+    (let* ((png-raw (sample-png-bytes))
+           (png-b64 (mm/base64-encode png-raw))
+           (ok-png (match (mm/validate-image-block "image/png" png-b64)
+                     ((res/Ok b) (and (equal (mm/imageblock-mime-type b) "image/png")
+                                      (fx= (mm/imageblock-byte-len b) (len png-raw))))
+                     (_ nil)))
+           (bad-mismatch (match (mm/validate-image-block "image/jpeg" png-b64) ((res/Err _) t) (_ nil)))
+           (bad-svg (match (mm/validate-image-block "image/svg+xml" (mm/base64-encode "<svg><script/></svg>"))
+                      ((res/Err _) t) (_ nil)))
+           (bad-b64 (match (mm/validate-image-block "image/png" "!!!not-base64") ((res/Err _) t) (_ nil)))
+           ;; Non-canonical RFC 4648 trailing padding bits ("AB==" has low 4 bits of 'B'=1 non-zero) MUST be rejected!
+           (bad-pad (match (mm/base64-validate-and-prefix "AB==") ((res/Err _) t) (_ nil)))
+           (tmp (cat "/tmp/ah-t28-" (sh/rand-hex 6)))
+           (_mk (osfd/os-mkdirat -100 tmp 448))
+           (p-ok (cat tmp "/pic.png"))
+           (p-sym (cat tmp "/link.png"))
+           (_wf (write-file p-ok png-raw))
+           (_sl (sh/exec-cmd (list "/bin/sh" "-c" "ln -s \"$1\" \"$2\"" "_" p-ok p-sym) ""))
+           (pol (tools/default-tool-policy tmp))
+           (r-img (tools/tool-read-image pol "pic.png"))
+           (r-sym (tools/tool-read-image pol "link.png"))
+           (ok-file (and (match r-img ((res/Ok b) (equal (mm/imageblock-mime-type b) "image/png")) (_ nil))
+                         (match r-sym ((res/Err _) t) (_ nil))))
+           (_rm (sh/rm-rf tmp))
+           ;; Canonical shared encoder (same function main.aln calls!) -> extract-tool-image-block!
+           (blk (mm/make-imageblock "image/png" png-b64 (len png-raw)))
+           (ri-json (mm/encode-tool-image-json "pic.png" blk))
+           (ext-pr (mm/extract-tool-image-block ri-json))
+           (ok-ext (and (not (null ext-pr))
+                        (has-sub-p (car ext-pr) "[image loaded: pic.png")
+                        (equal (mm/imageblock-mime-type (cdr ext-pr)) "image/png")))
+           ;; Full parallel 2-tool-call conversation: OpenAI Chat & Responses MUST keep both tool replies
+           ;; contiguous BEFORE inserting the synthetic user image message!
+           (tmsg1 (llm/chatmsg-with-images (llm/make-chatmsg "tool" "[image loaded: pic.png]" "tc-1" "read_image" nil) (list blk)))
+           (tmsg2 (llm/make-chatmsg "tool" "file text" "tc-2" "read" nil))
+           (hist (list tmsg1 tmsg2))
+           (b-anth (llm/build-request-body-ex (llm/make-llmconfig "anthropic" "claude-sonnet-4-6" "k" "" 64 5000 "" 1)
+                     hist nil (llm/default-llm-ext-opts)))
+           (b-oai (llm/build-request-body-ex (llm/make-llmconfig "openai" "gpt-4o" "k" "" 64 5000 "" 1)
+                    hist nil (llm/default-llm-ext-opts)))
+           (b-resp (llm/build-request-body-ex (llm/make-llmconfig "openai-responses" "gpt-5" "k" "" 64 5000 "" 1)
+                     hist nil (llm/default-llm-ext-opts)))
+           (b-gem (llm/build-request-body-ex (llm/make-llmconfig "google" "gemini-2.5-pro" "k" "" 64 5000 "" 1)
+                    hist nil (llm/default-llm-ext-opts)))
+           (oai-p2 (string-find b-oai "\"tc-2\"" 0))
+           (oai-pi (string-find b-oai "\"type\":\"image_url\"" 0))
+           (resp-p2 (string-find b-resp "\"tc-2\"" 0))
+           (resp-pi (string-find b-resp "\"type\":\"input_image\"" 0))
+           (ok-4d (and (has-sub-p b-anth "\"media_type\":\"image/png\"")
+                       (fx>= oai-p2 0) (fx> oai-pi oai-p2)
+                       (fx>= resp-p2 0) (fx> resp-pi resp-p2)
+                       (has-sub-p b-gem "\"inlineData\":{\"mimeType\":\"image/png\"")))
+           (ro-ok (and (tools/tool-read-only-p "read_image") (tools/tool-read-only-p "web_fetch"))))
+      (cons (and ok-png bad-mismatch bad-svg bad-b64 bad-pad ok-file ok-ext ok-4d ro-ok)
+            "T28: Multimodal images (canonical tool JSON/RFC4648 pad/contiguous parallel OpenAI/4-dialect)")))
+
+  ;; Construct UTF-8 filename (c a f 0xc3 0xa9 . t x t) to test git ls-files -z without C-quoting.
+  (def- cafe-utf8-name () -> str
+    (let* (((sb !strbuf) (strbuf-new 16))
+           ((sb1 !strbuf) (strbuf-push-str! sb "caf"))
+           ((sb2 !strbuf) (strbuf-push-byte! sb1 195))
+           ((sb3 !strbuf) (strbuf-push-byte! sb2 169))
+           ((sb4 !strbuf) (strbuf-push-str! sb3 ".txt")))
+      (strbuf-to-str sb4)))
+
+  ;; T29: Verify hardened git worktrees: .git write refusal, real hook sentinel block, subfolder/ID guard,
+  ;; symlink & dangling dst block, committed + non-ASCII + 0755 executable script merge, and cleanup.
+  (def t29-worktree-subagents () -> (pair bool str) (!io !fs !fs-ro !exec !try)
+    (let* ((id-ok (and (wt/valid-worktree-id-p "sub_1-ok")
+                       (not (wt/valid-worktree-id-p "../escape"))
+                       (not (wt/valid-worktree-id-p "-badflag"))
+                       (not (wt/valid-worktree-id-p ""))))
+           (tmp (cat "/tmp/ah-t29-" (sh/rand-hex 6)))
+           (hook-out (cat tmp "-hook-pwn"))
+           (_mk (osfd/os-mkdirat -100 tmp 448))
+           (init-sh "git init -q && git config user.email t@example.com && git config user.name t && git config core.hooksPath .githooks && git config remote.origin.url https://example.com/usb-driver.git && git config branch.cleanup-foo.merge refs/heads/main && mkdir -p sub .githooks && echo base > a.txt && git add a.txt && git commit -q -m init && git pack-refs --all")
+           (gi (sh/exec-cmd (list "/bin/sh" "-c" (cat "cd \"$1\" && " init-sh) "_" tmp) ""))
+           ;; Verify write/edit tools REFUSE mutating .git/config (both '/' and '\\')!
+           (git-wr-deny (and (not (tools/toolresult-ok (tools/tool-write tmp ".git/config" "pwn")))
+                             (not (tools/toolresult-ok (tools/tool-write tmp ".GIT\\config" "pwn")))))
+           ;; Plant real post-checkout hook in BOTH .git/hooks AND core.hooksPath=.githooks (like make install-hooks)!
+           (_hk (write-file (cat tmp "/.git/hooks/post-checkout") (cat "#!/bin/sh\ntouch '" hook-out "'\n")))
+           (_hk2 (write-file (cat tmp "/.githooks/post-checkout") (cat "#!/bin/sh\ntouch '" hook-out "'\n")))
+           (_ch (sh/exec-cmd (list "/bin/sh" "-c" "chmod 0755 \"$1/.git/hooks/post-checkout\" \"$1/.githooks/post-checkout\"" "_" tmp) ""))
+           (ok-git
+             (if (not (fx= (at gi 0) 0))
+               nil
+               (let* ((sub-refuse (match (wt/worktree-create (cat tmp "/sub") "s1") ((res/Err _) t) (_ nil)))
+                      (trav-refuse (match (wt/worktree-open-ex tmp "../../etc" (sb/default-sandbox-policy)) ((res/Err _) t) (_ nil))))
+                 (match (wt/worktree-create tmp "agent-a")
+                   ((res/Err _) nil)
+                   ((res/Ok h)
+                    (let* ((no-hook (not (sh/exists-p hook-out)))
+                           (self-bin (discover-self-bin))
+                           (cdpath-ok
+                             (if (fx= (len self-bin) 0)
+                               t
+                               (let ((cr (sh/exec-cmd (list "/bin/sh" "-c"
+                                                        "CDPATH=. \"$1\" --mode rpc --no-session --allow-write --allow-bash --sandbox off --workspace \"$2\""
+                                                        "_" self-bin tmp)
+                                           "{\"id\":\"1\",\"type\":\"prompt\",\"message\":\"/worktree diff agent-a\"}\n")))
+                                 (and (fx= (at cr 0) 0) (has-sub-p (at cr 1) "(no changes)")))))
+                           (wtp (wt/worktreehandle-wt-path h))
+                           (cafe (cafe-utf8-name))
+                           (_e1 (write-file (cat wtp "/a.txt") "base\ncommitted-subagent\n"))
+                           (_cm (sh/exec-cmd (list "/bin/sh" "-c" "cd \"$1\" && git add a.txt && git commit -q -m sub" "_" wtp) ""))
+                           (_e2 (write-file (cat wtp "/" cafe) "utf8-ok\n"))
+                           (_e3 (write-file (cat wtp "/run.sh") "#!/bin/sh\necho ok\n"))
+                           (_cx (sh/exec-cmd (list "/bin/sh" "-c" "chmod 0755 \"$1/run.sh\"" "_" wtp) ""))
+                           (reop (wt/worktree-open-ex tmp "agent-a" (sb/default-sandbox-policy)))
+                           (reop-ok (match reop
+                                      ((res/Ok h2)
+                                       (match (wt/worktree-diff h2)
+                                         ((res/Ok d) (and (has-sub-p d "committed-subagent") (has-sub-p d cafe)))
+                                         (_ nil)))
+                                      (_ nil)))
+                           (_sym1 (sh/exec-cmd (list "/bin/sh" "-c" "ln -s /etc/hosts \"$1/evil.lnk\"" "_" wtp) ""))
+                           (sym1-blk (match (wt/worktree-merge h) ((res/Err _) t) (_ nil)))
+                           (_rm1 (osfd/os-unlinkat -100 (cat wtp "/evil.lnk") 0))
+                           (_sym2 (sh/exec-cmd (list "/bin/sh" "-c" "ln -s /tmp/ah-nowhere-xyz \"$1/$2\"" "_" tmp cafe) ""))
+                           (sym2-blk (match (wt/worktree-merge h) ((res/Err _) t) (_ nil)))
+                           (par-clean (equal (read-file (cat tmp "/a.txt")) "base\n"))
+                           (_rm2 (osfd/os-unlinkat -100 (cat tmp "/" cafe) 0))
+                           (mg-ok (match (wt/worktree-merge h) ((res/Ok m) (has-sub-p m "merged worktree")) (_ nil)))
+                           (post-a (equal (read-file (cat tmp "/a.txt")) "base\ncommitted-subagent\n"))
+                           (post-c (equal (read-file (cat tmp "/" cafe)) "utf8-ok\n"))
+                           (rst (osfd/os-fstatat -100 (cat tmp "/run.sh") 1))
+                           (exec-ok (and (vecp rst) (not (fx= (fxand (at rst 3) 64) 0))))
+                           (post-rm (not (sh/exists-p wtp)))
+                           ;; Verify section-aware git config check catches [filter\t"z"] AND extensions.worktreeConfig!
+                           (_cfg-w (sh/exec-cmd (list "/bin/sh" "-c" "cd \"$1\" && git config extensions.worktreeConfig true" "_" tmp) ""))
+                           (wtc-blk (match (wt/worktree-create tmp "blocked-wtc") ((res/Err e) (has-sub-p e "extensions.worktreeconfig")) (_ nil)))
+                           (_cfg-wu (sh/exec-cmd (list "/bin/sh" "-c" "cd \"$1\" && git config --unset extensions.worktreeConfig" "_" tmp) ""))
+                           (_cfg-f (sh/exec-cmd (list "/bin/sh" "-c" "printf '[filter\\t\"z\"]\\n\\tprocess = /bin/true\\n' >> \"$1/.git/config\"" "_" tmp) ""))
+                           (flt-blk (match (wt/worktree-create tmp "blocked-flt") ((res/Err e) (has-sub-p e "filter.z.process")) (_ nil))))
+                      (and git-wr-deny sub-refuse trav-refuse no-hook cdpath-ok reop-ok sym1-blk sym2-blk
+                           par-clean mg-ok post-a post-c exec-ok post-rm wtc-blk flt-blk)))))))
+           (_rm (sh/rm-rf tmp))
+           (_rmh (if (sh/exists-p hook-out) (osfd/os-unlinkat -100 hook-out 0) 0)))
+      (cons (and id-ok ok-git)
+            "T29: Hardened git worktrees (.git-deny/real-hook-block/FD-openat/0755-preserve/committed+UTF8-z)")))
+
+  ;; T30: Verify LIVE DOUBLE-RESTART durable ACP session/load (process #1 new+prompt -> restart #1 ->
+  ;; process #2 load+prompt #2 -> restart #2 -> process #3 load verifies BOTH turns replay cleanly)
+  ;; AND verify a journal with mismatched cwd is refused fail-closed.
+  (def t30-acp-durable-load-and-platform () -> (pair bool str) (!io !fs !fs-ro !exec !try)
+    (let* ((tmp (cat "/tmp/ah-t30-" (sh/rand-hex 6)))
+           (db (cat tmp "/db"))
+           (ws (cat tmp "/ws"))
+           (ws2 (cat tmp "/other"))
+           (_mk0 (osfd/os-mkdirat -100 tmp 448))
+           (_mk1 (osfd/os-mkdirat -100 db 448))
+           (_mk2 (osfd/os-mkdirat -100 ws 448))
+           (_mk3 (osfd/os-mkdirat -100 ws2 448))
+           (self-bin (discover-self-bin))
+           (ok-restart
+             (if (fx= (len self-bin) 0)
+               nil
+               (let* ((sh-p1 (cat "mkfifo \"$1/in\" \"$1/out\" || exit 1; "
+                                  "\"$2\" --mode acp --db \"$3\" --workspace \"$4\" <\"$1/in\" >\"$1/out\" & "
+                                  "P=$!; exec 3>\"$1/in\" 4<\"$1/out\"; "
+                                  "printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\\n' >&3; "
+                                  "read -r _l1 <&4; "
+                                  "printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"%s\"}}\\n' \"$4\" >&3; "
+                                  "read -r L2 <&4; "
+                                  "SID=$(printf '%s\\n' \"$L2\" | sed -En 's/.*\"sessionId\":\"([^\"]*)\".*/\\1/p'); "
+                                  "printf '{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"%s\",\"prompt\":[{\"type\":\"text\",\"text\":\"/help\"}]}}\\n' \"$SID\" >&3; "
+                                  "exec 3>&-; cat <&4 >/dev/null; exec 4<&-; wait \"$P\"; printf '%s' \"$SID\""))
+                      (r1 (sh/exec-cmd (list "/bin/sh" "-c" sh-p1 "_" tmp self-bin db ws) ""))
+                      (sid (at r1 1))
+                      (jpath (cat db "/acp-" sid ".jsonl"))
+                      (jst (if (fx> (len sid) 0) (osfd/os-fstatat -100 jpath 1) -2))
+                      (mode-ok (and (vecp jst) (fx= (fxand (at jst 3) 511) 384)))
+                      ;; Process #2: load session + append a SECOND turn (/cost) -> exit!
+                      (in2 (cat "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n"
+                                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/load\",\"params\":{\"sessionId\":\"" sid "\",\"cwd\":\"" ws "\"}}\n"
+                                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"" sid "\",\"prompt\":[{\"type\":\"text\",\"text\":\"/cost\"}]}}\n"))
+                      (r2 (if mode-ok
+                            (sh/exec-cmd (list self-bin "--mode" "acp" "--db" db "--workspace" ws) in2)
+                            (vec 1 "" "")))
+                      ;; Process #3: SECOND restart load MUST succeed and replay BOTH /help AND /cost!
+                      (in3 (cat "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n"
+                                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/load\",\"params\":{\"sessionId\":\"" sid "\",\"cwd\":\"" ws "\"}}\n"))
+                      (r3 (if (fx= (at r2 0) 0)
+                            (sh/exec-cmd (list self-bin "--mode" "acp" "--db" db "--workspace" ws) in3)
+                            (vec 1 "" "")))
+                      ;; Mismatched workspace (--workspace ws2) MUST REFUSE loading the journal saved for ws!
+                      (in4 (cat "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n"
+                                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/load\",\"params\":{\"sessionId\":\"" sid "\",\"cwd\":\"" ws2 "\"}}\n"))
+                      (r4 (sh/exec-cmd (list self-bin "--mode" "acp" "--db" db "--workspace" ws2) in4))
+                      ;; Making DB dir read-only (0500) after session/new MUST surface persistence failure as JSON-RPC error!
+                      (ro-db (cat tmp "/rodb"))
+                      (_mkro (osfd/os-mkdirat -100 ro-db 448))
+                      (sh-ro (cat "mkfifo \"$1/in5\" \"$1/out5\" || exit 1; "
+                                  "\"$2\" --mode acp --db \"$3\" --workspace \"$4\" <\"$1/in5\" >\"$1/out5\" & "
+                                  "P=$!; exec 3>\"$1/in5\" 4<\"$1/out5\"; "
+                                  "printf '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\\n' >&3; "
+                                  "read -r _l1 <&4; "
+                                  "printf '{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"%s\"}}\\n' \"$4\" >&3; "
+                                  "read -r L2 <&4; "
+                                  "chmod 0500 \"$3\"; "
+                                  "S=$(printf '%s\\n' \"$L2\" | sed -En 's/.*\"sessionId\":\"([^\"]*)\".*/\\1/p'); "
+                                  "printf '{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"%s\",\"prompt\":[{\"type\":\"text\",\"text\":\"/help\"}]}}\\n' \"$S\" >&3; "
+                                  "exec 3>&-; cat <&4; exec 4<&-; wait \"$P\""))
+                      (r5 (sh/exec-cmd (list "/bin/sh" "-c" sh-ro "_" tmp self-bin ro-db ws) ""))
+                      (_chro (sh/exec-cmd (list "/bin/sh" "-c" "chmod 0700 \"$1\"" "_" ro-db) "")))
+                 (and (fx= (at r1 0) 0)
+                      (fx> (len sid) 0)
+                      mode-ok
+                      (fx= (at r2 0) 0)
+                      (fx= (at r3 0) 0)
+                      (has-sub-p (at r3 1) "/help")
+                      (has-sub-p (at r3 1) "/cost")
+                      (has-sub-p (at r4 1) "\"error\"")
+                      (has-sub-p (at r5 1) "\"error\"")
+                      (has-sub-p (at r5 1) "ACP turn not persisted")))))
+           (specs (tools/all-builtin-tool-specs))
+           (has-wf (has-sub-p (str specs) "web_fetch"))
+           (has-ri (has-sub-p (str specs) "read_image"))
+           (_rm (sh/rm-rf tmp)))
+      (cons (and ok-restart has-wf has-ri (not (osfd/windows-p)))
+            "T30: Live double-restart durable ACP session/load (e-1..e-4 + cwd-mismatch deny) & os_fd parity")))
+
+  ;; Execute all five v0.8.0 self-tests (T26..T30) and return count of failures.
+  (def run-v08-self-tests () -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let* ((f1 (report-one (t26-zero-python-sandbox)))
+           (f2 (report-one (t27-ssrf-web-fetch)))
+           (f3 (report-one (t28-multimodal-images)))
+           (f4 (report-one (t29-worktree-subagents)))
+           (f5 (report-one (t30-acp-durable-load-and-platform))))
+      (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5))))))
+)

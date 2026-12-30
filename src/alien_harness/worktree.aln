@@ -1,0 +1,1093 @@
+;;; src/alien_harness/worktree.aln -- Isolated git worktree lifecycle for parallel coding subagents.
+;;; Creates detached worktrees under <repo-root>/.alien-worktrees/<id>, persists base SHA for full
+;;; committed + uncommitted diffs, runs git inside the active kernel sandbox (or checks exact local
+;;; config key names via `git config --local --list --name-only -z` when unsandboxed), retains pinned
+;;; workspace and worktree directory FDs opened component-by-component via openat(O_DIRECTORY|O_NOFOLLOW)
+;;; across verification, staging, writing, and rollback, preserves executable bits, and reports any
+;;; incomplete rollback explicitly.
+
+(module alien_harness.worktree
+  (export
+    WorktreeHandle make-worktreehandle worktreehandle-id worktreehandle-repo-root
+    worktreehandle-wt-path worktreehandle-base-sha
+    valid-worktree-id-p
+    worktree-create worktree-diff worktree-merge worktree-remove worktree-list
+    worktree-create-ex worktree-open-ex worktree-diff-ex worktree-merge-ex
+    worktree-remove-ex worktree-list-ex)
+
+  (import result :as res)
+  (import alien_harness.os_fd :as osfd)
+  (import alien_harness.sandbox :as sbx)
+  (import sh :as sh)
+
+  ;; Metadata handle for an isolated git worktree backing a parallel coding subagent.
+  (struct WorktreeHandle
+    (id str)
+    (repo-root str)
+    (wt-path str)
+    (base-sha str))
+
+  ;; Result of committing staged untracked files with created files and newly created directories tracked.
+  (struct UntrCommitErr
+    (msg str)
+    (files (list str))
+    (dirs (list str)))
+
+  ;; Check that every character of s[i..n) is ASCII [A-Za-z0-9_-].
+  (def- valid-id-chars-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((c (byte s i)))
+        (if (or (and (fx>= c 48) (fx<= c 57))
+                (and (fx>= c 65) (fx<= c 90))
+                (and (fx>= c 97) (fx<= c 122))
+                (fx= c 45) (fx= c 95))
+          (valid-id-chars-p s (fx+ i 1) n)
+          nil))))
+
+  ;; Return true iff id is a safe worktree identifier ([A-Za-z0-9_-]{1,40}, no leading '-').
+  (def valid-worktree-id-p ((id str)) -> bool
+    (let ((n (len id)))
+      (and (fx>= n 1) (fx<= n 40)
+           (not (fx= (byte id 0) 45))
+           (valid-id-chars-p id 0 n))))
+
+  ;; Return true iff s is a valid 40-char hex git commit SHA.
+  (def- valid-hex-sha-p ((s str) (i i64)) -> bool
+    (cond
+      ((not (fx= (len s) 40)) nil)
+      ((fx>= i 40) t)
+      (t
+       (let ((c (byte s i)))
+         (if (or (and (fx>= c 48) (fx<= c 57))
+                 (and (fx>= c 65) (fx<= c 70))
+                 (and (fx>= c 97) (fx<= c 102)))
+           (valid-hex-sha-p s (fx+ i 1))
+           nil)))))
+
+  ;; Strip trailing LF/CR whitespace from command stdout.
+  (def- trim-end-nl ((s str)) -> str
+    (let ((n (len s)))
+      (if (and (fx> n 0) (or (fx= (byte s (fx- n 1)) 10) (fx= (byte s (fx- n 1)) 13)))
+        (trim-end-nl (sub s 0 (fx- n 1)))
+        s)))
+
+  ;; Locate git executable from standard system paths (never untrusted relative PATH).
+  (def- find-git-exe () -> str !fs-ro
+    (cond
+      ((sh/exists-p "/usr/bin/git") "/usr/bin/git")
+      ((sh/exists-p "/usr/local/bin/git") "/usr/local/bin/git")
+      ((sh/exists-p "/opt/homebrew/bin/git") "/opt/homebrew/bin/git")
+      ((sh/exists-p "/bin/git") "/bin/git")
+      (t "")))
+
+  ;; Locate trusted absolute system utility binary (never relying on inherited PATH).
+  (def- find-sys-bin ((name str)) -> str !fs-ro
+    (let ((p1 (cat "/usr/bin/" name))
+          (p2 (cat "/bin/" name)))
+      (cond
+        ((sh/exists-p p1) p1)
+        ((sh/exists-p p2) p2)
+        (t ""))))
+
+  ;; POSIX single-quote one argument for safe shell invocation inside kernel sandbox.
+  (def- sh-quote-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str (strbuf-push-str! sb "'"))
+      (let ((c (byte s i)))
+        (if (fx= c 39)
+          (sh-quote-loop s (fx+ i 1) n (strbuf-push-str! sb "'\\''"))
+          (sh-quote-loop s (fx+ i 1) n (strbuf-push-byte! sb c))))))
+
+  ;; Single-quote argv list into a safe /bin/sh command string.
+  (def- argv->sh-cmd ((av (list str)) (first bool) (sb !strbuf)) -> str
+    (if (null av)
+      (strbuf-to-str sb)
+      (let* ((q (sh-quote-loop (car av) 0 (len (car av)) (strbuf-push-str! (strbuf-new 32) "'")))
+             ((sb1 !strbuf) (if first sb (strbuf-push-str! sb " "))))
+        (argv->sh-cmd (cdr av) nil (strbuf-push-str! sb1 q)))))
+
+  ;; Build hardened git argv disabling hooks, fsmonitor, attributes, external diff, textconv, ssh, and ext protocol.
+  (def- build-hardened-git-argv ((git str) (dir str) (args (list str))) -> (list str)
+    (append
+      (list git
+            "-c" "core.hooksPath=/dev/null"
+            "-c" "core.fsmonitor=false"
+            "-c" "core.attributesFile=/dev/null"
+            "-c" "diff.external="
+            "-c" "core.sshCommand=/bin/false"
+            "-c" "credential.helper="
+            "-c" "protocol.ext.allow=never"
+            "-C" dir)
+      args))
+
+  ;; Return true iff string s starts with prefix pfx.
+  (def- str-starts-p ((s str) (pfx str)) -> bool
+    (and (fx>= (len s) (len pfx)) (equal (sub s 0 (len pfx)) pfx)))
+
+  ;; Return true iff string s ends with suffix sfx.
+  (def- str-ends-p ((s str) (sfx str)) -> bool
+    (and (fx>= (len s) (len sfx)) (equal (sub s (fx- (len s) (len sfx)) (len s)) sfx)))
+
+  ;; Return true iff a canonical lowercase git config key name can trigger command execution or external includes.
+  (def- risky-git-config-key-p ((k str)) -> bool
+    (or (str-starts-p k "filter.")
+        (str-starts-p k "include.")
+        (str-starts-p k "includeif.")
+        (str-starts-p k "alias.")
+        (str-starts-p k "difftool.")
+        (str-starts-p k "mergetool.")
+        (str-starts-p k "uploadpack.")
+        (str-starts-p k "credential.")
+        (and (str-starts-p k "diff.")
+             (or (equal k "diff.external") (str-ends-p k ".textconv")
+                 (str-ends-p k ".command") (str-ends-p k ".external")))
+        (and (str-starts-p k "merge.") (str-ends-p k ".driver"))
+        (and (str-starts-p k "remote.")
+             (or (str-ends-p k ".uploadpack") (str-ends-p k ".receivepack")))
+        (and (str-starts-p k "browser.") (str-ends-p k ".cmd"))
+        (equal k "core.fsmonitor")
+        (equal k "core.sshcommand")
+        (equal k "core.editor")
+        (equal k "core.pager")
+        (equal k "core.askpass")
+        (equal k "core.attributesfile")
+        (equal k "extensions.worktreeconfig")
+        (equal k "http.proxy")
+        (equal k "gpg.program")
+        (equal k "sequence.editor")))
+
+  ;; Find first risky git config key in a parsed list of lowercase key names ("" if none).
+  (def- first-risky-config-key ((ks (list str))) -> str
+    (cond
+      ((null ks) "")
+      ((risky-git-config-key-p (string-downcase (car ks))) (car ks))
+      (t (first-risky-config-key (cdr ks)))))
+
+  ;; Verify local .git/config via `git config --local --list --name-only -z` when unsandboxed so exact
+  ;; risky keys (including filter.*.process / [filter\t"z"] / [filter.z]) are rejected without false
+  ;; positives on harmless branch names or remote URLs.
+  (def- check-git-config-safe ((git str) (root str) (pol sbx/SandboxPolicy)) -> (res/Result bool str) (!fs !fs-ro !exec !try)
+    (if (sbx/sandbox-enabled-p pol)
+      (res/Ok t)
+      (let ((cfg-p (cat root "/.git/config")))
+        (if (not (path-real-reg-p cfg-p))
+          (res/Err "refusing missing or symlinked .git/config")
+          (let* ((av (list git "-c" "core.hooksPath=/dev/null" "-c" "core.fsmonitor=false"
+                       "-c" "protocol.ext.allow=never" "-C" root
+                       "config" "--local" "--list" "--name-only" "-z"))
+                 (ex (xa-try (lambda () -> (tuple i64 str str) (sh/exec-cmd av "")))))
+            (if (or (not (eq (at ex 0) 'ok)) (not (fx= (at (at ex 1) 0) 0)))
+              (res/Err "refusing unreadable or invalid .git/config")
+              (let* ((raw (at (at ex 1) 1))
+                     (keys (split-nul-paths raw 0 (len raw) nil))
+                     (bad (first-risky-config-key keys)))
+                (if (fx> (len bad) 0)
+                  (res/Err (cat "refusing unsandboxed worktree git due to local config key '" bad "' (enable --sandbox)"))
+                  (res/Ok t)))))))))
+
+  ;; Execute hardened git directly or inside the active kernel sandbox.
+  (def- run-git-pol ((git str) (dir str) (args (list str)) (stdin-s str)
+                     (pol sbx/SandboxPolicy) (ws str)) -> (res/Result str str) (!fs !fs-ro !exec !try)
+    (let ((av (build-hardened-git-argv git dir args)))
+      (if (sbx/sandbox-enabled-p pol)
+        (let ((cmd (cat "GIT_CONFIG_NOSYSTEM=1 exec " (argv->sh-cmd av t (strbuf-new 128)))))
+          (match (sbx/prepare-sandbox-plan pol ws cmd)
+            ((res/Err e) (res/Err (cat "sandboxed git plan failed: " e)))
+            ((res/Ok plan)
+             (let* ((ex (xa-try (lambda () -> (tuple i64 str str)
+                                  (sh/exec-cmd (sbx/sandboxplan-argv plan) stdin-s))))
+                    (_cl (sbx/cleanup-sandbox-plan plan)))
+               (if (not (eq (at ex 0) 'ok))
+                 (res/Err (cat "sandboxed git exec fault: " (str (at ex 1))))
+                 (let* ((t3 (at ex 1)) (rc (at t3 0)) (out (at t3 1)) (err (at t3 2)))
+                   (if (fx= rc 0)
+                     (res/Ok out)
+                     (res/Err (let ((m (trim-end-nl err)))
+                                (if (fx> (len m) 0) m (cat "git exited " (str rc))))))))))))
+        (let ((ex (xa-try (lambda () -> (tuple i64 str str) (sh/exec-cmd av stdin-s)))))
+          (if (not (eq (at ex 0) 'ok))
+            (res/Err (cat "git exec fault: " (str (at ex 1))))
+            (let* ((t3 (at ex 1)) (rc (at t3 0)) (out (at t3 1)) (err (at t3 2)))
+              (if (fx= rc 0)
+                (res/Ok out)
+                (res/Err (let ((m (trim-end-nl err)))
+                           (if (fx> (len m) 0) m (cat "git exited " (str rc))))))))))))
+
+  ;; Return true iff path p does not exist (strictly -ENOENT; rejects existing files AND dangling symlinks).
+  (def- path-strictly-absent-p ((p str)) -> bool !fs-ro
+    (let ((st (osfd/os-fstatat -100 p 1)))
+      (and (not (vecp st)) (fx= st -2))))
+
+  ;; Return true iff path p exists as a real non-symlink directory (AT_SYMLINK_NOFOLLOW = 1).
+  (def- path-real-dir-p ((p str)) -> bool !fs-ro
+    (let ((st (osfd/os-fstatat -100 p 1)))
+      (and (vecp st) (fx= (fxand (at st 3) 61440) 16384))))
+
+  ;; Return true iff path p is either strictly absent (-ENOENT) or a real non-symlink directory.
+  (def- path-absent-or-real-dir-p ((p str)) -> bool !fs-ro
+    (let ((st (osfd/os-fstatat -100 p 1)))
+      (if (vecp st)
+        (fx= (fxand (at st 3) 61440) 16384)
+        (fx= st -2))))
+
+  ;; Return true iff path p exists as a real non-symlink regular file (S_IFREG via flag 1).
+  (def- path-real-reg-p ((p str)) -> bool !fs-ro
+    (let ((st (osfd/os-fstatat -100 p 1)))
+      (and (vecp st) (fx= (fxand (at st 3) 61440) 32768))))
+
+  ;; Read regular file relative to dirfd dfd with O_RDONLY | O_NOFOLLOW (64), returning (bytes . mode).
+  (def- read-reg-at-with-mode ((dfd i64) (leaf str) (max-bytes i64)) -> (res/Result (pair str i64) str) (!fs !fs-ro)
+    (let ((fd (osfd/os-openat dfd leaf 64 0)))
+      (if (fx< fd 0)
+        (res/Err (cat "failed opening regular file without following symlinks: " leaf))
+        (let ((st (osfd/os-fstat fd)))
+          (cond
+            ((or (not (vecp st)) (not (fx= (fxand (at st 3) 61440) 32768)))
+             (let ((_c (fd-close fd))) (res/Err (cat "refusing non-regular file: " leaf))))
+            ((fx> (at st 4) max-bytes)
+             (let ((_c (fd-close fd))) (res/Err (cat "file exceeds merge size limit: " leaf))))
+            (t
+             (let* ((mode (fxand (at st 3) 511))
+                    (sz (at st 4))
+                    (data (if (fx= sz 0) "" (fd-pread fd sz 0)))
+                    (_c (fd-close fd)))
+               (if (fx= (len data) sz)
+                 (res/Ok (cons data mode))
+                 (res/Err (cat "short read on file: " leaf))))))))))
+
+  ;; Write all bytes of data to fd starting at offset off via fd-pwrite.
+  (def- write-all-pwrite ((fd i64) (data str) (off i64) (n i64)) -> bool !fs
+    (if (fx>= off n)
+      t
+      (let* ((chunk (if (fx= off 0) data (sub data off n)))
+             (w (fd-pwrite fd chunk off)))
+        (if (fx<= w 0) nil (write-all-pwrite fd data (fx+ off w) n)))))
+
+  ;; Write file exclusively relative to dirfd dfd via O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW (77) + exact mode.
+  ;; Returns (Ok t) or (Err (msg . file-may-remain-p)) so a failed write whose unlink also fails is
+  ;; tracked in rollback and NEVER reported as a clean rollback!
+  (def- write-file-excl-at ((dfd i64) (leaf str) (data str) (perm i64)) -> (res/Result bool (pair str bool)) (!fs !fs-ro)
+    (let ((fd (osfd/os-openat dfd leaf 77 perm)))
+      (if (fx< fd 0)
+        (res/Err (cons (cat "refusing existing, unwritable, or symlinked destination: " leaf) nil))
+        (let* ((ok-w (write-all-pwrite fd data 0 (len data)))
+               (_cm (if ok-w (osfd/os-fchmod fd perm) -1))
+               (_c (fd-close fd)))
+          (if ok-w
+            (res/Ok t)
+            (let ((urc (osfd/os-unlinkat dfd leaf 0)))
+              (res/Err (cons (cat "write failed for: " leaf)
+                         (not (or (fx= urc 0) (fx= urc -2)))))))))))
+
+  ;; Write/replace base-sha metadata file via O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW (85, mode 0600) relative to base-fd.
+  (def- write-base-sha-at ((base-fd i64) (id str) (sha str)) -> (res/Result bool str) (!fs !fs-ro)
+    (let ((fd (osfd/os-openat base-fd (cat ".base-" id) 85 384)))
+      (if (fx< fd 0)
+        (res/Err "failed persisting worktree base SHA metadata")
+        (let* ((ok (write-all-pwrite fd sha 0 (len sha)))
+               (_c (fd-close fd)))
+          (if ok (res/Ok t) (res/Err "failed writing worktree base SHA metadata"))))))
+
+  ;; Canonicalize workspace, verify .git/config safety when unsandboxed, and require workspace == repo root.
+  (def- resolve-repo-root ((git str) (ws str) (pol sbx/SandboxPolicy)) -> (res/Result str str) (!fs !fs-ro !exec !try)
+    (let ((cws (sbx/canonicalize-path ws)))
+      (match (check-git-config-safe git cws pol)
+        ((res/Err e) (res/Err e))
+        ((res/Ok _)
+         (match (run-git-pol git cws (list "rev-parse" "--show-toplevel") "" pol cws)
+           ((res/Err e) (res/Err (cat "workspace is not a git repository: " e)))
+           ((res/Ok raw-root)
+            (let ((croot (sbx/canonicalize-path (trim-end-nl raw-root))))
+              (if (equal croot cws)
+                (res/Ok croot)
+                (res/Err (cat "worktree requires workspace to be the git repository root (root="
+                              croot ", workspace=" cws ")"))))))))))
+
+  ;; Check whether porcelain output from `git worktree list --porcelain` registers exact path target.
+  (def- porcelain-has-wt-p ((s str) (target str) (pos i64) (n i64)) -> bool
+    (if (fx>= pos n)
+      nil
+      (let* ((nl (string-find s "\n" pos))
+             (end (if (fx< nl 0) n nl))
+             (line (trim-end-nl (sub s pos end)))
+             (nxt (if (fx< nl 0) n (fx+ nl 1))))
+        (if (equal line (cat "worktree " target))
+          t
+          (porcelain-has-wt-p s target nxt n)))))
+
+  ;; Open and retain pinned #(ws-fd wt-fd gitdir-name) component-by-component via openat(O_DIRECTORY|O_NOFOLLOW),
+  ;; verify .git gitfile on the pinned wt-fd, verify root/.git/worktrees/<gitdir-name> is a real dir via ws-fd,
+  ;; and verify registration in `git worktree list --porcelain`.
+  (def- open-and-verify-wt-fds ((git str) (root str) (id str) (wtp str) (pol sbx/SandboxPolicy))
+      -> (res/Result (tuple i64 i64 str) str) (!fs !fs-ro !exec !try)
+    (let ((ws-fd (osfd/os-openat -100 root 576 0)))
+      (if (fx< ws-fd 0)
+        (res/Err (cat "refusing symlinked or inaccessible workspace root: " root))
+        (let ((base-fd (osfd/os-openat ws-fd ".alien-worktrees" 576 0)))
+          (if (fx< base-fd 0)
+            (let ((_c (fd-close ws-fd))) (res/Err "refusing missing or symlinked .alien-worktrees directory"))
+            (let* ((wt-fd (osfd/os-openat base-fd id 576 0))
+                   (_cb (fd-close base-fd)))
+              (if (fx< wt-fd 0)
+                (let ((_c (fd-close ws-fd))) (res/Err (cat "worktree directory missing or symlinked: " wtp)))
+                (let ((want-pfx (cat "gitdir: " root "/.git/worktrees/")))
+                  (match (read-reg-at-with-mode wt-fd ".git" 4096)
+                    ((res/Err e)
+                     (let ((_c1 (fd-close wt-fd)) (_c2 (fd-close ws-fd)))
+                       (res/Err (cat "worktree .git must be a regular gitfile: " e))))
+                    ((res/Ok pr)
+                     (let* ((gf (trim-end-nl (car pr)))
+                            (gname (if (and (fx> (len gf) (len want-pfx))
+                                            (equal (sub gf 0 (len want-pfx)) want-pfx))
+                                     (sub gf (len want-pfx) (len gf))
+                                     "")))
+                       (if (not (valid-worktree-id-p gname))
+                         (let ((_c1 (fd-close wt-fd)) (_c2 (fd-close ws-fd)))
+                           (res/Err "worktree .git points outside parent repository .git/worktrees"))
+                         (match (walk-from-pinned-fd ws-fd nil (list ".git" "worktrees" gname) nil "" nil)
+                           ((res/Err _)
+                            (let ((_c1 (fd-close wt-fd)) (_c2 (fd-close ws-fd)))
+                              (res/Err "worktree gitdir inside .git/worktrees is missing or symlinked")))
+                           ((res/Ok tv)
+                            (let* ((pdfd (at tv 0))
+                                   (cl-p (at tv 1))
+                                   (gfd (osfd/os-openat pdfd (at tv 2) 576 0))
+                                   (_cp (if cl-p (fd-close pdfd) 0)))
+                              (if (fx< gfd 0)
+                                (let ((_c1 (fd-close wt-fd)) (_c2 (fd-close ws-fd)))
+                                  (res/Err "worktree gitdir is not a real directory"))
+                                (let ((_cg (fd-close gfd)))
+                                  (match (run-git-pol git root (list "worktree" "list" "--porcelain") "" pol root)
+                                    ((res/Err e)
+                                     (let ((_c1 (fd-close wt-fd)) (_c2 (fd-close ws-fd)))
+                                       (res/Err (cat "git worktree list failed: " e))))
+                                    ((res/Ok plist)
+                                     (if (porcelain-has-wt-p plist wtp 0 (len plist))
+                                       (res/Ok (vec ws-fd wt-fd gname))
+                                       (let ((_c1 (fd-close wt-fd)) (_c2 (fd-close ws-fd)))
+                                         (res/Err (cat "path is not a registered git worktree of this repository: " wtp)))))))))))))))))))))))
+
+  ;; Validate id, verify pinned worktree registration & .git integrity, and load persisted base-sha via pinned FD.
+  (def worktree-open-ex ((ws str) (id str) (pol sbx/SandboxPolicy)) -> (res/Result WorktreeHandle str) (!fs !fs-ro !exec !try)
+    (if (not (valid-worktree-id-p id))
+      (res/Err (cat "invalid worktree id: " id))
+      (let ((git (find-git-exe)))
+        (if (fx= (len git) 0)
+          (res/Err "git binary not found")
+          (match (resolve-repo-root git ws pol)
+            ((res/Err e) (res/Err e))
+            ((res/Ok root)
+             (let ((wtp (cat root "/.alien-worktrees/" id)))
+               (match (open-and-verify-wt-fds git root id wtp pol)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok fds)
+                  (let* ((ws-fd (at fds 0))
+                         (wt-fd (at fds 1))
+                         (_cw (fd-close wt-fd))
+                         (base-fd (osfd/os-openat ws-fd ".alien-worktrees" 576 0))
+                         (_cr (fd-close ws-fd)))
+                    (if (fx< base-fd 0)
+                      (res/Err "failed reopening .alien-worktrees metadata dir")
+                      (let* ((rd (read-reg-at-with-mode base-fd (cat ".base-" id) 128))
+                             (_cb (fd-close base-fd)))
+                        (match rd
+                          ((res/Err _)
+                           (res/Err (cat "missing or invalid base SHA metadata for worktree: " id)))
+                          ((res/Ok pr)
+                           (let ((sha (trim-end-nl (car pr))))
+                             (if (valid-hex-sha-p sha 0)
+                               (res/Ok (make-worktreehandle id root wtp sha))
+                               (res/Err (cat "corrupt base SHA metadata for worktree: " id))))))))))))))))))
+
+  ;; Create an isolated detached-HEAD git worktree at <repo-root>/.alien-worktrees/<id>.
+  (def worktree-create-ex ((ws str) (id str) (pol sbx/SandboxPolicy)) -> (res/Result WorktreeHandle str) (!fs !fs-ro !exec !try)
+    (if (not (valid-worktree-id-p id))
+      (res/Err (cat "invalid worktree id: " id))
+      (let ((git (find-git-exe)))
+        (if (fx= (len git) 0)
+          (res/Err "git binary not found in standard paths (/usr/bin/git, /usr/local/bin/git)")
+          (match (resolve-repo-root git ws pol)
+            ((res/Err e) (res/Err e))
+            ((res/Ok root)
+             (match (run-git-pol git root (list "rev-parse" "--verify" "HEAD") "" pol root)
+               ((res/Err e) (res/Err (cat "git repository has no HEAD commit: " e)))
+               ((res/Ok raw-sha)
+                (let* ((sha (trim-end-nl raw-sha))
+                       (base-dir (cat root "/.alien-worktrees"))
+                       (wt-path (cat base-dir "/" id)))
+                  (cond
+                    ((not (valid-hex-sha-p sha 0))
+                     (res/Err "invalid HEAD commit SHA"))
+                    ((not (path-absent-or-real-dir-p base-dir))
+                     (res/Err "refusing symlinked or non-directory .alien-worktrees"))
+                    ((not (path-strictly-absent-p wt-path))
+                     (res/Err (cat "worktree path already exists: " wt-path)))
+                    (t
+                     (let ((ws-fd (osfd/os-openat -100 root 576 0)))
+                       (if (fx< ws-fd 0)
+                         (res/Err "failed pinning workspace root fd")
+                         (let* ((_mk (osfd/os-mkdirat ws-fd ".alien-worktrees" 448))
+                                (base-fd (osfd/os-openat ws-fd ".alien-worktrees" 576 0))
+                                (_cw (fd-close ws-fd)))
+                           (if (fx< base-fd 0)
+                             (res/Err "failed to prepare .alien-worktrees directory")
+                             (match (run-git-pol git root (list "worktree" "add" "--detach" wt-path sha) "" pol root)
+                               ((res/Err e)
+                                (let ((_cb (fd-close base-fd))) (res/Err (cat "git worktree add failed: " e))))
+                               ((res/Ok _)
+                                (let* ((wb (write-base-sha-at base-fd id sha))
+                                       (_cb (fd-close base-fd)))
+                                  (match wb
+                                    ((res/Err e) (res/Err e))
+                                    ((res/Ok _) (res/Ok (make-worktreehandle id root wt-path sha))))))))))))))))))))))
+
+  ;; Find first NUL byte in s[i..n), returning n if absent.
+  (def- find-nul-byte ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((fx= (byte s i) 0) i)
+      (t (find-nul-byte s (fx+ i 1) n))))
+
+  ;; Split NUL-delimited strings (from `git ls-files -z` / `git config -z`) without C-quoting mangling.
+  (def- split-nul-paths ((s str) (pos i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= pos n)
+      (reverse acc)
+      (let* ((z (find-nul-byte s pos n))
+             (item (sub s pos z))
+             (nxt (fx+ z 1)))
+        (split-nul-paths s nxt n (if (fx> (len item) 0) (cons item acc) acc)))))
+
+  ;; Split a relative path on '/' into non-empty components.
+  (def- split-rel-segs ((rel str) (pos i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= pos n)
+      (reverse acc)
+      (let ((sl (string-find rel "/" pos)))
+        (if (fx< sl 0)
+          (reverse (cons (sub rel pos n) acc))
+          (split-rel-segs rel (fx+ sl 1) n (cons (sub rel pos sl) acc))))))
+
+  ;; Validate every segment of a worktree-relative path (no empty, '.', '..', '.git', or NUL).
+  (def- valid-rel-segs-p ((segs (list str))) -> bool
+    (if (null segs)
+      t
+      (let ((s (car segs)))
+        (if (or (fx= (len s) 0) (equal s ".") (equal s "..")
+                (equal (string-downcase s) ".git")
+                (not (fx= (find-nul-byte s 0 (len s)) (len s))))
+          nil
+          (valid-rel-segs-p (cdr segs))))))
+
+  ;; Walk from pinned root-fd (never closing root-fd itself!) via O_DIRECTORY|O_NOFOLLOW (576),
+  ;; optionally creating missing dirs and recording newly created relative dirs in created-dirs (deepest first).
+  ;; Returns #(parent-dfd close-parent? leaf created-dirs) or (Err #(msg created-dirs)).
+  (def- walk-from-pinned-fd ((dfd i64) (close-cur bool) (segs (list str)) (create-p bool)
+                             (pfx str) (cdirs (list str)))
+      -> (res/Result (tuple i64 bool str (list str)) (pair str (list str))) (!fs !fs-ro)
+    (cond
+      ((null segs)
+       (if close-cur (fd-close dfd) 0)
+       (res/Err (cons "empty relative path" cdirs)))
+      ((null (cdr segs))
+       (res/Ok (vec dfd close-cur (car segs) cdirs)))
+      (t
+       (let* ((seg (car segs))
+              (rel-dir (if (fx= (len pfx) 0) seg (cat pfx "/" seg)))
+              (nxt0 (osfd/os-openat dfd seg 576 0))
+              (mk-rc (if (and create-p (fx= nxt0 -2)) (osfd/os-mkdirat dfd seg 493) -1))
+              (cdirs1 (if (fx= mk-rc 0) (cons rel-dir cdirs) cdirs))
+              (nxt (if (and create-p (fx= nxt0 -2)) (osfd/os-openat dfd seg 576 0) nxt0))
+              (_c (if close-cur (fd-close dfd) 0)))
+         (if (fx< nxt 0)
+           (res/Err (cons (cat "refusing symlinked or inaccessible directory component: " seg) cdirs1))
+           (walk-from-pinned-fd nxt t (cdr segs) create-p rel-dir cdirs1))))))
+
+  ;; Check destination rel does not exist (and has no symlink ancestors) from pinned ws-fd (never closes ws-fd).
+  (def- check-dst-absent-walk ((dfd i64) (close-cur bool) (segs (list str))) -> (res/Result bool str) (!fs !fs-ro)
+    (let ((seg (car segs)))
+      (if (null (cdr segs))
+        (let* ((st (osfd/os-fstatat dfd seg 1))
+               (_c (if close-cur (fd-close dfd) 0)))
+          (if (and (not (vecp st)) (fx= st -2))
+            (res/Ok t)
+            (res/Err (cat "merge conflict: destination already exists or is a symlink: " seg))))
+        (let ((st (osfd/os-fstatat dfd seg 1)))
+          (cond
+            ((and (not (vecp st)) (fx= st -2))
+             (let ((_c (if close-cur (fd-close dfd) 0))) (res/Ok t)))
+            ((or (not (vecp st)) (not (fx= (fxand (at st 3) 61440) 16384)))
+             (let ((_c (if close-cur (fd-close dfd) 0)))
+               (res/Err (cat "refusing symlinked or non-directory destination ancestor: " seg))))
+            (t
+             (let* ((nxt (osfd/os-openat dfd seg 576 0))
+                    (_c (if close-cur (fd-close dfd) 0)))
+               (if (fx< nxt 0)
+                 (res/Err (cat "failed opening destination directory ancestor: " seg))
+                 (check-dst-absent-walk nxt t (cdr segs))))))))))
+
+  ;; Pre-validate and pre-read every untracked regular file strictly via pinned ws-fd & wt-fd (preserving exec bit).
+  (def- stage-untracked-files ((ws-fd i64) (wt-fd i64) (rels (list str)) (acc (list (tuple str str i64))))
+      -> (res/Result (list (tuple str str i64)) str) (!fs !fs-ro)
+    (if (null rels)
+      (res/Ok (reverse acc))
+      (let* ((rel (car rels))
+             (segs (split-rel-segs rel 0 (len rel) nil)))
+        (if (or (null segs) (fx= (byte rel 0) 47) (not (valid-rel-segs-p segs)))
+          (res/Err (cat "unsafe untracked relative path: " rel))
+          (match (check-dst-absent-walk ws-fd nil segs)
+            ((res/Err e) (res/Err e))
+            ((res/Ok _)
+             (match (walk-from-pinned-fd wt-fd nil segs nil "" nil)
+               ((res/Err ep) (res/Err (cat "refusing untracked source '" rel "': " (car ep))))
+               ((res/Ok tv)
+                (let* ((pdfd (at tv 0))
+                       (cl-p (at tv 1))
+                       (leaf (at tv 2))
+                       (res-rd (read-reg-at-with-mode pdfd leaf 16777216))
+                       (_c (if cl-p (fd-close pdfd) 0)))
+                  (match res-rd
+                    ((res/Err e) (res/Err (cat "refusing untracked source '" rel "': " e)))
+                    ((res/Ok pr)
+                     (let* ((src-m (cdr pr))
+                            (perm (if (not (fx= (fxand src-m 64) 0)) 493 384)))
+                       (stage-untracked-files ws-fd wt-fd (cdr rels)
+                         (cons (vec rel (car pr) perm) acc))))))))))))))
+
+  ;; Unlink created untracked files from pinned ws-fd, collecting any failures honestly.
+  (def- rollback-created-files ((ws-fd i64) (created (list str)) (errs (list str))) -> (list str) (!fs !fs-ro)
+    (if (null created)
+      (reverse errs)
+      (let* ((rel (car created))
+             (segs (split-rel-segs rel 0 (len rel) nil)))
+        (match (walk-from-pinned-fd ws-fd nil segs nil "" nil)
+          ((res/Err ep)
+           (rollback-created-files ws-fd (cdr created) (cons (cat "unlink-walk " rel ": " (car ep)) errs)))
+          ((res/Ok tv)
+           (let* ((pdfd (at tv 0))
+                  (cl-p (at tv 1))
+                  (leaf (at tv 2))
+                  (rc (osfd/os-unlinkat pdfd leaf 0))
+                  (_c (if cl-p (fd-close pdfd) 0))
+                  (errs1 (if (or (fx= rc 0) (fx= rc -2))
+                           errs
+                           (cons (cat "unlink " rel " errno=" (str (fx* rc -1))) errs))))
+             (rollback-created-files ws-fd (cdr created) errs1)))))))
+
+  ;; Remove newly created directories deepest-first via unlinkat(..., AT_REMOVEDIR=512), collecting any failures.
+  (def- rollback-created-dirs ((ws-fd i64) (cdirs (list str)) (errs (list str))) -> (list str) (!fs !fs-ro)
+    (if (null cdirs)
+      (reverse errs)
+      (let* ((rel (car cdirs))
+             (segs (split-rel-segs rel 0 (len rel) nil)))
+        (match (walk-from-pinned-fd ws-fd nil segs nil "" nil)
+          ((res/Err ep)
+           (rollback-created-dirs ws-fd (cdr cdirs) (cons (cat "rmdir-walk " rel ": " (car ep)) errs)))
+          ((res/Ok tv)
+           (let* ((pdfd (at tv 0))
+                  (cl-p (at tv 1))
+                  (leaf (at tv 2))
+                  (rc (osfd/os-unlinkat pdfd leaf 512))
+                  (_c (if cl-p (fd-close pdfd) 0))
+                  (errs1 (if (or (fx= rc 0) (fx= rc -2))
+                           errs
+                           (cons (cat "rmdir " rel " errno=" (str (fx* rc -1))) errs))))
+             (rollback-created-dirs ws-fd (cdr cdirs) errs1)))))))
+
+  ;; Verify pinned ws-fd and wt-fd still match the (dev, ino) identities at root and root/.alien-worktrees/id.
+  (def- verify-pinned-identities ((ws-fd i64) (wt-fd i64) (root str) (id str)) -> (res/Result bool str) (!fs !fs-ro)
+    (let ((st-ws0 (osfd/os-fstat ws-fd))
+          (st-wt0 (osfd/os-fstat wt-fd))
+          (st-ws1 (osfd/os-fstatat -100 root 1)))
+      (cond
+        ((or (not (vecp st-ws0)) (not (vecp st-wt0)) (not (vecp st-ws1)))
+         (res/Err "worktree identity stat failed"))
+        ((or (not (equal (at st-ws0 0) (at st-ws1 0)))
+             (not (equal (at st-ws0 1) (at st-ws1 1))))
+         (res/Err "workspace root directory identity changed during worktree operation"))
+        (t
+         (let ((bfd (osfd/os-openat ws-fd ".alien-worktrees" 576 0)))
+           (if (fx< bfd 0)
+             (res/Err ".alien-worktrees directory disappeared or became a symlink")
+             (let* ((st-wt1 (osfd/os-fstatat bfd id 1))
+                    (_cb (fd-close bfd)))
+               (if (and (vecp st-wt1)
+                        (equal (at st-wt0 0) (at st-wt1 0))
+                        (equal (at st-wt0 1) (at st-wt1 1)))
+                 (res/Ok t)
+                 (res/Err "worktree directory identity changed during operation")))))))))
+
+  ;; Build hardened git argv with explicit --work-tree and --git-dir inside a private mount view
+  ;; so Git's internal setup_work_tree() chdir() stays strictly inside the private 0700 mountpoint.
+  (def- build-bound-git-argv ((git str) (work-tree str) (git-dir str) (args (list str))) -> (list str)
+    (append
+      (list git
+            "--work-tree" work-tree
+            "--git-dir" git-dir
+            "-c" "core.hooksPath=/dev/null"
+            "-c" "core.fsmonitor=false"
+            "-c" "core.attributesFile=/dev/null"
+            "-c" "core.warnAmbiguousRefs=false"
+            "-c" "diff.external="
+            "-c" "core.sshCommand=/bin/false"
+            "-c" "credential.helper="
+            "-c" "protocol.ext.allow=never")
+      args))
+
+  ;; Safely remove an empty private 0700 mount-view directory (AT_REMOVEDIR=512 only; never rm -rf).
+  (def- cleanup-priv-mnt-dir ((priv str)) -> bool !fs
+    (let* ((_u1 (osfd/os-unlinkat -100 (cat priv "/ws") 512))
+           (_u2 (osfd/os-unlinkat -100 (cat priv "/wt") 512))
+           (_u3 (osfd/os-unlinkat -100 priv 512)))
+      t))
+
+  ;; Decode child exit status (rc, out, err) from stable-view git runner.
+  (def- decode-git-triple ((rc i64) (out str) (err str)) -> (res/Result str str)
+    (cond
+      ((fx= rc 0) (res/Ok out))
+      ((fx= rc 98) (res/Err "directory inode changed before git mount/exec (refused)"))
+      ((fx= rc 97) (res/Err "target directory inaccessible before git mount/exec"))
+      (t (res/Err (let ((m (trim-end-nl err)))
+                    (if (fx> (len m) 0) m (cat "git exited " (str rc))))))))
+
+  ;; Run exec-cmd inside xa-try and decode exit status cleanly.
+  (def- run-cmd-decoded ((av (list str)) (stdin-s str)) -> (res/Result str str) (!exec !try)
+    (let ((ex (xa-try (lambda () -> (tuple i64 str str) (sh/exec-cmd av stdin-s)))))
+      (if (not (eq (at ex 0) 'ok))
+        (res/Err (cat "git exec fault: " (str (at ex 1))))
+        (let ((t3 (at ex 1)))
+          (decode-git-triple (at t3 0) (at t3 1) (at t3 2))))))
+
+  ;; Probe whether unprivileged Linux user+mount namespaces (`unshare --user --map-root-user --mount`) work.
+  (def- unshare-mount-works-p ((unsh str)) -> bool (!exec !try)
+    (if (fx= (len unsh) 0)
+      nil
+      (let ((ex (xa-try (lambda () -> (tuple i64 str str)
+                          (sh/exec-cmd (list unsh "--user" "--map-root-user" "--mount" "--" "/bin/true") "")))))
+        (and (eq (at ex 0) 'ok) (fx= (at (at ex 1) 0) 0)))))
+
+  ;; Execute git inside a private Linux mount namespace (bind-mounting verified ws-fd and wt-fd inodes
+  ;; via `mount --no-canonicalize --bind .` onto a private 0700 directory with post-mount stat checks).
+  (def- run-git-linux-mounted ((st-ws (vec i64)) (ws-id str) (wt-id str) (in-wt bool) (git str)
+                               (root str) (wtp str) (gname str) (args (list str)) (stdin-s str)
+                               (pol sbx/SandboxPolicy) (unsh str) (mnt str) (stat-bin str))
+      -> (res/Result str str) (!fs !fs-ro !exec !try)
+    (let* ((priv (cat "/tmp/ah-wtv-" (sh/rand-hex 8)))
+           (m0 (osfd/os-mkdirat -100 priv 448))
+           (pws (cat priv "/ws"))
+           (pwt (cat priv "/wt"))
+           (m1 (if (fx= m0 0) (osfd/os-mkdirat -100 pws 448) -1))
+           (m2 (if (fx= m1 0) (osfd/os-mkdirat -100 pwt 448) -1)))
+      (if (not (and (fx= m0 0) (fx= m1 0) (fx= m2 0)))
+        (progn (cleanup-priv-mnt-dir priv) (res/Err "failed creating private 0700 mount view"))
+        (let* ((wt-arg (if in-wt pwt pws))
+               (gd-arg (if in-wt (cat pws "/.git/worktrees/" gname) (cat pws "/.git")))
+               (git-av (build-bound-git-argv git wt-arg gd-arg args))
+               (git-cmd (cat "unset CDPATH; export PATH=/usr/bin:/bin GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1; cd "
+                          (sh-quote-loop wt-arg 0 (len wt-arg) (strbuf-push-str! (strbuf-new 32) "'"))
+                          " && exec " (argv->sh-cmd git-av t (strbuf-new 128))))
+               (qroot (sh-quote-loop root 0 (len root) (strbuf-push-str! (strbuf-new 32) "'")))
+               (qwtp (sh-quote-loop wtp 0 (len wtp) (strbuf-push-str! (strbuf-new 32) "'")))
+               (qpws (sh-quote-loop pws 0 (len pws) (strbuf-push-str! (strbuf-new 32) "'")))
+               (qpwt (sh-quote-loop pwt 0 (len pwt) (strbuf-push-str! (strbuf-new 32) "'")))
+               (qwsid (sh-quote-loop ws-id 0 (len ws-id) (strbuf-push-str! (strbuf-new 24) "'")))
+               (qwtid (sh-quote-loop wt-id 0 (len wt-id) (strbuf-push-str! (strbuf-new 24) "'")))
+               (qstat (sh-quote-loop stat-bin 0 (len stat-bin) (strbuf-push-str! (strbuf-new 24) "'")))
+               (qmnt (sh-quote-loop mnt 0 (len mnt) (strbuf-push-str! (strbuf-new 24) "'")))
+               (bind-pfx
+                 (cat "set -eu; unset CDPATH; export PATH=/usr/bin:/bin; "
+                      "cd -P -- " qroot " || exit 97; "
+                      "[ \"$(" qstat " -c '%d:%i' .)\" = " qwsid " ] || exit 98; "
+                      qmnt " --no-canonicalize --bind . " qpws "; "
+                      "[ \"$(" qstat " -c '%d:%i' " qpws ")\" = " qwsid " ] || exit 98; "
+                      "cd -P -- " qwtp " || exit 97; "
+                      "[ \"$(" qstat " -c '%d:%i' .)\" = " qwtid " ] || exit 98; "
+                      qmnt " --no-canonicalize --bind . " qpwt "; "
+                      "[ \"$(" qstat " -c '%d:%i' " qpwt ")\" = " qwtid " ] || exit 98; "))
+               (res-run
+                 (if (sbx/sandbox-enabled-p pol)
+                   (let ((priv-pol (sbx/make-sandboxpolicy
+                                     (sbx/sandboxpolicy-mode pol)
+                                     (sbx/sandboxpolicy-net-allow pol)
+                                     (cons pwt (sbx/sandboxpolicy-extra-rw pol))
+                                     (sbx/sandboxpolicy-extra-ro pol)
+                                     (sbx/sandboxpolicy-deny-paths pol)))
+                         (aliases (list (cons root pws) (cons wtp pwt))))
+                     (match (sbx/prepare-sandbox-plan-aliased priv-pol pws (at st-ws 0) (at st-ws 1) aliases git-cmd)
+                       ((res/Err e) (res/Err (cat "sandboxed git plan failed: " e)))
+                       ((res/Ok plan)
+                        (let* ((outer (cat bind-pfx "cd " qpws " && exec "
+                                        (argv->sh-cmd (sbx/sandboxplan-argv plan) t (strbuf-new 128))))
+                               (r (run-cmd-decoded (list unsh "--user" "--map-root-user" "--mount"
+                                                     "--" "/bin/sh" "-c" outer) stdin-s))
+                               (_cl (sbx/cleanup-sandbox-plan plan)))
+                          r))))
+                   (run-cmd-decoded (list unsh "--user" "--map-root-user" "--mount"
+                                      "--" "/bin/sh" "-c" (cat bind-pfx git-cmd)) stdin-s))))
+          (cleanup-priv-mnt-dir priv)
+          res-run))))
+
+  ;; Snapshot pinned (dev:ino) identities for <ws-fd>/.git and <ws-fd>/.git/worktrees/<gname> via O_NOFOLLOW.
+  (def- stat-pinned-git-ids ((ws-fd i64) (gname str)) -> (res/Result (pair str str) str) (!fs !fs-ro)
+    (let ((git-fd (osfd/os-openat ws-fd ".git" 576 0)))
+      (if (fx< git-fd 0)
+        (res/Err "refusing missing or symlinked workspace .git directory")
+        (let ((st-git (osfd/os-fstat git-fd))
+              (wts-fd (osfd/os-openat git-fd "worktrees" 576 0)))
+          (if (or (not (vecp st-git)) (fx< wts-fd 0))
+            (let ((_c1 (if (fx>= wts-fd 0) (fd-close wts-fd) 0)) (_c2 (fd-close git-fd)))
+              (res/Err "refusing missing or symlinked .git/worktrees directory"))
+            (let* ((gdir-fd (osfd/os-openat wts-fd gname 576 0))
+                   (st-gdir (if (fx>= gdir-fd 0) (osfd/os-fstat gdir-fd) nil))
+                   (_c1 (if (fx>= gdir-fd 0) (fd-close gdir-fd) 0))
+                   (_c2 (fd-close wts-fd))
+                   (_c3 (fd-close git-fd)))
+              (if (not (vecp st-gdir))
+                (res/Err "refusing missing or symlinked worktree gitdir")
+                (res/Ok (cons (cat (str (at st-git 0)) ":" (str (at st-git 1)))
+                              (cat (str (at st-gdir 0)) ":" (str (at st-gdir 1))))))))))))
+
+  ;; Execute git in a verified-CWD directory anchored to verified workspace & metadata identities:
+  ;; clears CDPATH, disables replace-ref & ambiguous-ref scans (preventing host-path packed-refs/refs
+  ;; opens), binds .git / .git/worktrees/<gname> / worktree via /proc/self/fd/{3,4,5} on Linux when
+  ;; /proc/self/fd is accessible, and falls back to verified CWD-relative GIT_COMMON_DIR + --git-dir
+  ;; when /proc is hidden (Linux Landlock under --sandbox auto) or on macOS.
+  (def- run-git-verified-cwd ((st-ws (vec i64)) (ws-id str) (wt-id str) (git-id str) (gdir-id str)
+                              (in-wt bool) (is-linux bool) (git str) (root str) (id str) (gname str)
+                              (args (list str)) (stdin-s str) (pol sbx/SandboxPolicy) (stat-bin str))
+      -> (res/Result str str) (!fs !fs-ro !exec !try)
+    (let* ((qroot (sh-quote-loop root 0 (len root) (strbuf-push-str! (strbuf-new 32) "'")))
+           (qwsid (sh-quote-loop ws-id 0 (len ws-id) (strbuf-push-str! (strbuf-new 24) "'")))
+           (qwtid (sh-quote-loop wt-id 0 (len wt-id) (strbuf-push-str! (strbuf-new 24) "'")))
+           (qgitid (sh-quote-loop git-id 0 (len git-id) (strbuf-push-str! (strbuf-new 24) "'")))
+           (qgdirid (sh-quote-loop gdir-id 0 (len gdir-id) (strbuf-push-str! (strbuf-new 24) "'")))
+           (qstat (sh-quote-loop stat-bin 0 (len stat-bin) (strbuf-push-str! (strbuf-new 24) "'")))
+           (wt-rel (cat "./.alien-worktrees/" id))
+           (gdir-rel (cat "./.git/worktrees/" gname))
+           (qwtrel (sh-quote-loop wt-rel 0 (len wt-rel) (strbuf-push-str! (strbuf-new 32) "'")))
+           (qgdirrel (sh-quote-loop gdir-rel 0 (len gdir-rel) (strbuf-push-str! (strbuf-new 32) "'")))
+           (rel-common (if in-wt "../../.git" ".git"))
+           (rel-gdir (if in-wt (cat "../../.git/worktrees/" gname) ".git"))
+           (rel-av (build-bound-git-argv git "." rel-gdir args))
+           (cmd
+             (if is-linux
+               (let ((fd-av (build-bound-git-argv git "/proc/self/fd/5"
+                              (if in-wt "/proc/self/fd/4" "/proc/self/fd/3") args)))
+                 (cat "set -eu; unset CDPATH; export PATH=/usr/bin:/bin GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1; "
+                      "cd -P -- " qroot " || exit 97; "
+                      "[ \"$(" qstat " -c '%d:%i' .)\" = " qwsid " ] || exit 98; "
+                      "if [ -d /proc/self/fd ] && [ -r /proc/self/fd ]; then "
+                      "exec 3<./.git; "
+                      "[ \"$(" qstat " -L -c '%d:%i' /proc/self/fd/3)\" = " qgitid " ] || exit 98; "
+                      (if in-wt
+                        (cat "exec 4<" qgdirrel "; "
+                             "[ \"$(" qstat " -L -c '%d:%i' /proc/self/fd/4)\" = " qgdirid " ] || exit 98; "
+                             "cd -P -- " qwtrel " || exit 97; "
+                             "[ \"$(" qstat " -c '%d:%i' .)\" = " qwtid " ] || exit 98; "
+                             "exec 5<.; "
+                             "[ \"$(" qstat " -L -c '%d:%i' /proc/self/fd/5)\" = " qwtid " ] || exit 98; ")
+                        (cat "exec 5<.; "
+                             "[ \"$(" qstat " -L -c '%d:%i' /proc/self/fd/5)\" = " qwsid " ] || exit 98; "))
+                      "GIT_COMMON_DIR=/proc/self/fd/3 exec " (argv->sh-cmd fd-av t (strbuf-new 128)) "; "
+                      "else "
+                      "[ \"$(" qstat " -L -c '%d:%i' ./.git)\" = " qgitid " ] || exit 98; "
+                      (if in-wt
+                        (cat "[ \"$(" qstat " -L -c '%d:%i' " qgdirrel ")\" = " qgdirid " ] || exit 98; "
+                             "cd -P -- " qwtrel " || exit 97; "
+                             "[ \"$(" qstat " -c '%d:%i' .)\" = " qwtid " ] || exit 98; ")
+                        "")
+                      "GIT_COMMON_DIR=" rel-common " exec " (argv->sh-cmd rel-av t (strbuf-new 128)) "; "
+                      "fi"))
+               (cat "set -eu; unset CDPATH; export PATH=/usr/bin:/bin GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1; "
+                    "cd -P -- " qroot " || exit 97; "
+                    "[ \"$(" qstat " -f '%d:%i' .)\" = " qwsid " ] || exit 98; "
+                    "[ \"$(" qstat " -L -f '%d:%i' ./.git)\" = " qgitid " ] || exit 98; "
+                    (if in-wt
+                      (cat "[ \"$(" qstat " -L -f '%d:%i' " qgdirrel ")\" = " qgdirid " ] || exit 98; "
+                           "cd -P -- " qwtrel " || exit 97; "
+                           "[ \"$(" qstat " -f '%d:%i' .)\" = " qwtid " ] || exit 98; ")
+                      "")
+                    "GIT_COMMON_DIR=" rel-common " exec " (argv->sh-cmd rel-av t (strbuf-new 128))))))
+      (if (sbx/sandbox-enabled-p pol)
+        (match (sbx/prepare-sandbox-plan-pinned pol root (at st-ws 0) (at st-ws 1) cmd)
+          ((res/Err e) (res/Err (cat "sandboxed git plan failed: " e)))
+          ((res/Ok plan)
+           (let* ((r (run-cmd-decoded (sbx/sandboxplan-argv plan) stdin-s))
+                  (_cl (sbx/cleanup-sandbox-plan plan)))
+             r)))
+        (run-cmd-decoded (list "/bin/sh" "-c" cmd) stdin-s))))
+
+  ;; Execute git bound to verified (ws-fd, wt-fd) identities: uses a private Linux mount namespace
+  ;; whenever user+mount namespaces are available, fails closed under --sandbox strict when unavailable,
+  ;; and falls back to FD-anchored verified-CWD execution on macOS or userns-restricted Linux under
+  ;; --sandbox off/auto. Re-checks identities on both Ok and Err outcomes.
+  (def- run-git-verified ((ws-fd i64) (wt-fd i64) (in-wt bool) (git str) (root str) (id str)
+                          (wtp str) (gname str) (args (list str)) (stdin-s str) (pol sbx/SandboxPolicy))
+      -> (res/Result str str) (!fs !fs-ro !exec !try)
+    (match (verify-pinned-identities ws-fd wt-fd root id)
+      ((res/Err e) (res/Err e))
+      ((res/Ok _)
+       (let ((st-ws (osfd/os-fstat ws-fd))
+             (st-wt (osfd/os-fstat wt-fd))
+             (stat-bin (find-sys-bin "stat")))
+         (cond
+           ((or (not (vecp st-ws)) (not (vecp st-wt)))
+            (res/Err "failed stat on pinned directory descriptors"))
+           ((fx= (len stat-bin) 0)
+            (res/Err "trusted system stat binary not found in /usr/bin or /bin"))
+           (t
+            (match (stat-pinned-git-ids ws-fd gname)
+              ((res/Err ge) (res/Err ge))
+              ((res/Ok gids)
+               (let* ((ws-id (cat (str (at st-ws 0)) ":" (str (at st-ws 1))))
+                      (wt-id (cat (str (at st-wt 0)) ":" (str (at st-wt 1))))
+                      (git-id (car gids))
+                      (gdir-id (cdr gids))
+                      (is-linux (sh/exists-p "/proc/self/exe"))
+                      (raw-res
+                        (if is-linux
+                          (let ((unsh (find-sys-bin "unshare"))
+                                (mnt (find-sys-bin "mount")))
+                            (cond
+                              ((and (fx> (len unsh) 0) (fx> (len mnt) 0) (unshare-mount-works-p unsh))
+                               (run-git-linux-mounted st-ws ws-id wt-id in-wt git root wtp gname args stdin-s pol unsh mnt stat-bin))
+                              ((equal (sbx/sandboxpolicy-mode pol) "strict")
+                               (res/Err "sandbox strict worktree requires Linux user+mount namespaces (unshare --user --mount unavailable)"))
+                              (t
+                               (run-git-verified-cwd st-ws ws-id wt-id git-id gdir-id in-wt t git root id gname args stdin-s pol stat-bin))))
+                          (run-git-verified-cwd st-ws ws-id wt-id git-id gdir-id in-wt nil git root id gname args stdin-s pol stat-bin)))
+                      (post-chk (verify-pinned-identities ws-fd wt-fd root id)))
+                 (match raw-res
+                   ((res/Ok out)
+                    (match post-chk
+                      ((res/Err pe) (res/Err (cat "directory identity changed during git exec: " pe)))
+                      ((res/Ok _) (res/Ok out))))
+                   ((res/Err ge)
+                    (match post-chk
+                      ((res/Err pe) (res/Err (cat ge " (and directory identity changed: " pe ")")))
+                      ((res/Ok _) (res/Err ge))))))))))))))
+
+  ;; Write pre-buffered untracked files strictly via pinned ws-fd, tracking created files AND newly created dirs.
+  (def- commit-staged-untracked ((ws-fd i64) (staged (list (tuple str str i64)))
+                                 (cfiles (list str)) (cdirs (list str)))
+      -> (res/Result i64 UntrCommitErr) (!fs !fs-ro)
+    (if (null staged)
+      (res/Ok (len cfiles))
+      (let* ((item (car staged))
+             (rel (at item 0))
+             (data (at item 1))
+             (perm (at item 2))
+             (segs (split-rel-segs rel 0 (len rel) nil)))
+        (match (walk-from-pinned-fd ws-fd nil segs t "" cdirs)
+          ((res/Err ep)
+           (res/Err (make-untrcommiterr (car ep) cfiles (cdr ep))))
+          ((res/Ok tv)
+           (let* ((pdfd (at tv 0))
+                  (cl-p (at tv 1))
+                  (leaf (at tv 2))
+                  (cdirs1 (at tv 3))
+                  (wr (write-file-excl-at pdfd leaf data perm))
+                  (_c (if cl-p (fd-close pdfd) 0)))
+             (match wr
+               ((res/Err ep)
+                (let ((cfiles1 (if (cdr ep) (cons rel cfiles) cfiles)))
+                  (res/Err (make-untrcommiterr (car ep) cfiles1 cdirs1))))
+               ((res/Ok _) (commit-staged-untracked ws-fd (cdr staged) (cons rel cfiles) cdirs1)))))))))
+
+  ;; Compute full diff (committed + uncommitted since base-sha) plus untracked files summary.
+  (def worktree-diff-ex ((wt WorktreeHandle) (pol sbx/SandboxPolicy)) -> (res/Result str str) (!fs !fs-ro !exec !try)
+    (let ((git (find-git-exe))
+          (id (worktreehandle-id wt))
+          (root (worktreehandle-repo-root wt))
+          (wtp (worktreehandle-wt-path wt))
+          (sha (worktreehandle-base-sha wt)))
+      (cond
+        ((not (valid-worktree-id-p id)) (res/Err (cat "invalid worktree id: " id)))
+        ((not (valid-hex-sha-p sha 0)) (res/Err "invalid worktree base SHA"))
+        ((fx= (len git) 0) (res/Err "git binary not found"))
+        (t
+         (match (check-git-config-safe git root pol)
+           ((res/Err e) (res/Err e))
+           ((res/Ok _)
+            (match (open-and-verify-wt-fds git root id wtp pol)
+              ((res/Err e) (res/Err e))
+              ((res/Ok fds)
+               (let* ((ws-fd (at fds 0))
+                      (wt-fd (at fds 1))
+                      (gname (at fds 2))
+                      (out
+                        (match (run-git-verified ws-fd wt-fd t git root id wtp gname
+                                 (list "diff" "--no-ext-diff" "--no-textconv" sha) "" pol)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok diff-s)
+                           (match (run-git-verified ws-fd wt-fd t git root id wtp gname
+                                    (list "ls-files" "--others" "--exclude-standard" "-z") "" pol)
+                             ((res/Err e) (res/Err e))
+                             ((res/Ok untr-z)
+                              (let ((untr (split-nul-paths untr-z 0 (len untr-z) nil)))
+                                (res/Ok (if (not (null untr))
+                                          (cat diff-s (if (fx> (len diff-s) 0) "\n" "")
+                                               "Untracked files:\n" (string-join untr "\n") "\n")
+                                          diff-s))))))))
+                      (_c1 (fd-close wt-fd))
+                      (_c2 (fd-close ws-fd)))
+                 out)))))))))
+
+  ;; Format an honest merge rollback error reporting whether file/dir/patch rollback succeeded or was incomplete.
+  (def- format-rollback-err ((cause str) (ferrs (list str)) (derrs (list str)) (perr str)) -> str
+    (let* ((all0 (append ferrs derrs))
+           (all (if (fx> (len perr) 0) (append all0 (list (cat "reverse-apply: " perr))) all0)))
+      (if (null all)
+        (cat "worktree merge rolled back cleanly after untracked write error: " cause)
+        (cat "worktree merge failed and rollback was INCOMPLETE (" (string-join all "; ") "): " cause))))
+
+  ;; Merge committed + uncommitted tracked diff and pre-buffered untracked regular files using retained
+  ;; pinned ws-fd & wt-fd, rolling back files, created dirs, and tracked patch honestly on late error.
+  (def worktree-merge-ex ((wt WorktreeHandle) (pol sbx/SandboxPolicy)) -> (res/Result str str) (!fs !fs-ro !exec !try)
+    (let ((git (find-git-exe))
+          (id (worktreehandle-id wt))
+          (root (worktreehandle-repo-root wt))
+          (wtp (worktreehandle-wt-path wt))
+          (sha (worktreehandle-base-sha wt)))
+      (cond
+        ((not (valid-worktree-id-p id)) (res/Err (cat "invalid worktree id: " id)))
+        ((not (valid-hex-sha-p sha 0)) (res/Err "invalid worktree base SHA"))
+        ((fx= (len git) 0) (res/Err "git binary not found"))
+        (t
+         (match (check-git-config-safe git root pol)
+           ((res/Err e) (res/Err e))
+           ((res/Ok _)
+            (match (open-and-verify-wt-fds git root id wtp pol)
+              ((res/Err e) (res/Err e))
+              ((res/Ok fds)
+               (let* ((ws-fd (at fds 0))
+                      (wt-fd (at fds 1))
+                      (gname (at fds 2))
+                      (out
+                        (match (run-git-verified ws-fd wt-fd t git root id wtp gname
+                                 (list "diff" "--binary" "--no-ext-diff" "--no-textconv" sha) "" pol)
+                          ((res/Err e) (res/Err (cat "worktree diff failed: " e)))
+                          ((res/Ok patch)
+                           (match (run-git-verified ws-fd wt-fd t git root id wtp gname
+                                    (list "ls-files" "--others" "--exclude-standard" "-z") "" pol)
+                             ((res/Err e) (res/Err (cat "worktree untracked scan failed: " e)))
+                             ((res/Ok untr-z)
+                              (let ((untr (split-nul-paths untr-z 0 (len untr-z) nil)))
+                                (match (stage-untracked-files ws-fd wt-fd untr nil)
+                                  ((res/Err e) (res/Err e))
+                                  ((res/Ok staged)
+                                   (let ((chk (if (fx> (len patch) 0)
+                                                (run-git-verified ws-fd wt-fd nil git root id wtp gname
+                                                  (list "apply" "--check" "-") patch pol)
+                                                (verify-pinned-identities ws-fd wt-fd root id))))
+                                     (match chk
+                                       ((res/Err e) (res/Err (cat "worktree merge conflict (dry-run failed): " e)))
+                                       ((res/Ok _)
+                                        (let ((app (if (fx> (len patch) 0)
+                                                     (run-git-verified ws-fd wt-fd nil git root id wtp gname
+                                                       (list "apply" "-") patch pol)
+                                                     (verify-pinned-identities ws-fd wt-fd root id))))
+                                          (match app
+                                            ((res/Err e)
+                                             (res/Err (cat "worktree apply failed (workspace may have partial tracked changes): " e)))
+                                            ((res/Ok _)
+                                             (match (commit-staged-untracked ws-fd staged nil nil)
+                                               ((res/Err uerr)
+                                                (let* ((ferrs (rollback-created-files ws-fd (untrcommiterr-files uerr) nil))
+                                                       (derrs (rollback-created-dirs ws-fd (untrcommiterr-dirs uerr) nil))
+                                                       (perr (if (fx> (len patch) 0)
+                                                               (match (run-git-verified ws-fd wt-fd nil git root id wtp gname
+                                                                        (list "apply" "-R" "-") patch pol)
+                                                                 ((res/Ok _) "")
+                                                                 ((res/Err re) re))
+                                                               "")))
+                                                  (res/Err (format-rollback-err (untrcommiterr-msg uerr) ferrs derrs perr))))
+                                               ((res/Ok nnew)
+                                                (res/Ok (cat "merged worktree '" id
+                                                          "' (patch_bytes=" (str (len patch))
+                                                          ", new_files=" (str nnew) ")"))))))))))))))))))
+                      (_c1 (fd-close wt-fd))
+                      (_c2 (fd-close ws-fd)))
+                 (match out
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok msg)
+                    (let ((_rm (worktree-remove-ex wt pol)))
+                      (res/Ok msg)))))))))))))
+
+  ;; Force-remove a validated, registered worktree, unlink .base-<id> via pinned FD, and prune git metadata.
+  (def worktree-remove-ex ((wt WorktreeHandle) (pol sbx/SandboxPolicy)) -> (res/Result bool str) (!fs !fs-ro !exec !try)
+    (let ((git (find-git-exe))
+          (id (worktreehandle-id wt))
+          (root (worktreehandle-repo-root wt))
+          (wtp (worktreehandle-wt-path wt)))
+      (cond
+        ((not (valid-worktree-id-p id)) (res/Err (cat "invalid worktree id: " id)))
+        ((fx= (len git) 0) (res/Err "git binary not found"))
+        (t
+         (match (check-git-config-safe git root pol)
+           ((res/Err e) (res/Err e))
+           ((res/Ok _)
+            (match (open-and-verify-wt-fds git root id wtp pol)
+              ((res/Err e) (res/Err e))
+              ((res/Ok fds)
+               (let* ((ws-fd (at fds 0))
+                      (_c1 (fd-close (at fds 1)))
+                      (base-fd (osfd/os-openat ws-fd ".alien-worktrees" 576 0))
+                      (_c2 (fd-close ws-fd))
+                      (r1 (run-git-pol git root (list "worktree" "remove" "--force" wtp) "" pol root))
+                      (_r2 (run-git-pol git root (list "worktree" "prune") "" pol root))
+                      (_ub (if (fx>= base-fd 0)
+                             (let* ((_u (osfd/os-unlinkat base-fd (cat ".base-" id) 0)) (_cb (fd-close base-fd))) _u)
+                             -1)))
+                 (match r1
+                   ((res/Ok _) (res/Ok t))
+                   ((res/Err e)
+                    (if (path-strictly-absent-p wtp)
+                      (res/Ok t)
+                      (res/Err (cat "git worktree remove failed: " e))))))))))))))
+
+  ;; Filter out hidden .base-* metadata entries when listing worktrees.
+  (def- filter-worktree-names ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs)
+      (reverse acc)
+      (let ((x (car xs)))
+        (filter-worktree-names (cdr xs)
+          (if (and (valid-worktree-id-p x) (not (fx= (byte x 0) 46)))
+            (cons x acc)
+            acc)))))
+
+  ;; List active subagent worktree IDs under <repo-root>/.alien-worktrees.
+  (def worktree-list-ex ((ws str) (pol sbx/SandboxPolicy)) -> (res/Result (list str) str) (!fs !fs-ro !exec !try)
+    (let ((git (find-git-exe)))
+      (if (fx= (len git) 0)
+        (res/Err "git binary not found")
+        (match (resolve-repo-root git ws pol)
+          ((res/Err e) (res/Err e))
+          ((res/Ok root)
+           (let ((base-dir (cat root "/.alien-worktrees")))
+             (if (not (path-real-dir-p base-dir))
+               (res/Ok nil)
+               (let ((rd (xa-try (lambda () -> (list str) (sys-readdir base-dir)))))
+                 (if (eq (at rd 0) 'ok)
+                   (res/Ok (filter-worktree-names (at rd 1) nil))
+                   (res/Err "failed listing .alien-worktrees"))))))))))
+
+  ;; Default-policy convenience wrappers (used by self-tests without an active sandbox policy).
+  (def worktree-create ((ws str) (id str)) -> (res/Result WorktreeHandle str) (!fs !fs-ro !exec !try)
+    (worktree-create-ex ws id (sbx/default-sandbox-policy)))
+
+  ;; Compute diff using default (non-sandboxed) policy.
+  (def worktree-diff ((wt WorktreeHandle)) -> (res/Result str str) (!fs !fs-ro !exec !try)
+    (worktree-diff-ex wt (sbx/default-sandbox-policy)))
+
+  ;; Merge worktree using default (non-sandboxed) policy.
+  (def worktree-merge ((wt WorktreeHandle)) -> (res/Result str str) (!fs !fs-ro !exec !try)
+    (worktree-merge-ex wt (sbx/default-sandbox-policy)))
+
+  ;; Remove worktree using default (non-sandboxed) policy.
+  (def worktree-remove ((wt WorktreeHandle)) -> (res/Result bool str) (!fs !fs-ro !exec !try)
+    (worktree-remove-ex wt (sbx/default-sandbox-policy)))
+
+  ;; List worktrees using default (non-sandboxed) policy.
+  (def worktree-list ((ws str)) -> (res/Result (list str) str) (!fs !fs-ro !exec !try)
+    (worktree-list-ex ws (sbx/default-sandbox-policy)))
+)

@@ -1,0 +1,1313 @@
+;;; src/alien_harness/llm_http.aln -- Hardened HTTP/1.1 + TLS 1.3 + SSE & Embeddings Transport.
+;;; Provides LlmError, StreamConn, ReadChunk, cooperative abortable DNS/TCP/TLS connect/read/write,
+;;; strict RFC 7230 framing, chunked decoding, MCP SSE matching, and dense embeddings client.
+
+(module alien_harness.llm_http
+  (export
+    LlmError LlmRateLimited LlmHttpErr LlmNetErr LlmParseErr LlmMidStreamErr LlmAborted
+    llm-error-msg llm-error-retryable-p
+    StreamConn ConnPlain ConnTls ConnTlsDuplex ConnClosed
+    ReadChunk ReadData ReadEof ReadAborted ReadErr
+    ChunkStep make-chunkstep chunkstep-decoded chunkstep-rem chunkstep-done
+    ms-left try-check-abort trim-ows
+    conn-open-abort conn-open-pinned-abort conn-close conn-abort-idle! conn-write-all-abort conn-read-chunk-abort
+    tls-write-all-abort format-http-post format-http-get
+    parse-http-status parse-resp-headers te-has-chunked-p decode-chunked-buf
+    read-http-head-abort read-http-body-all read-http-body-all-abort read-http-body-bounded-abort
+    http-post-json http-post-json-ex http-post-sse-until http-post-sse-until-abort
+    embed-url-safe-p parse-embedding-json fetch-embedding-vec)
+
+  (import result :as res)
+  (import json :as js)
+  (import acr_net :as net)
+  (import acr_tls :as tls)
+  (import acr_supervisor :as sup)
+  (import alien_harness.llm_cost :as lcost)
+
+  ;; Typed LLM transport and protocol error domain.
+  (data LlmError
+    (LlmRateLimited (status i64) (msg str))
+    (LlmHttpErr (status i64) (msg str))
+    (LlmNetErr (msg str))
+    (LlmParseErr (msg str))
+    (LlmMidStreamErr (msg str) (partial-text str) (partial-thinking str))
+    (LlmAborted (partial-text str) (partial-thinking str)))
+
+  ;; Unified plain TCP, single-owner TLS 1.3, duplex-split TLS 1.3, or closed connection handle.
+  (data StreamConn
+    (ConnPlain (fd i64))
+    (ConnTls (conn tls/TLSConnection))
+    (ConnTlsDuplex (tx tls/TLSConnection) (rx tls/TLSConnection))
+    (ConnClosed))
+
+  ;; Explicit 4-way read outcome distinguishing data, clean EOF, cooperative abort, and error.
+  (data ReadChunk
+    (ReadData (conn StreamConn) (bytes str))
+    (ReadEof (conn StreamConn))
+    (ReadAborted (conn StreamConn))
+    (ReadErr (conn StreamConn) (msg str)))
+
+  ;; Result of one chunked-encoding decode step.
+  (struct ChunkStep (decoded str) (rem str) (done bool))
+
+  ;; Format a concise human-readable message for any LlmError.
+  (def llm-error-msg ((e LlmError)) -> str
+    (match e
+      ((LlmRateLimited st m) (cat "HTTP " (str st) " rate-limited: " m))
+      ((LlmHttpErr st m) (cat "HTTP " (str st) ": " m))
+      ((LlmNetErr m) (cat "network error: " m))
+      ((LlmParseErr m) (cat "parse error: " m))
+      ((LlmMidStreamErr m _ _) (cat "mid-stream error: " m))
+      ((LlmAborted _ _) "aborted")))
+
+  ;; True when an LlmError should trigger AIMD provider failover (never after visible output).
+  (def llm-error-retryable-p ((e LlmError)) -> bool
+    (match e
+      ((LlmRateLimited _ _) t)
+      ((LlmHttpErr st _) (or (fx= st 429) (fx= st 500) (fx= st 502) (fx= st 503) (fx= st 529)))
+      ((LlmNetErr _) t)
+      (_ nil)))
+
+  ;; ================================================================
+  ;; Native DNS + TCP (IPv4/IPv6) + TLS 1.3 Connection Helpers
+  ;; ================================================================
+
+  ;; Remaining milliseconds until absolute monotonic deadline dl-ns (0 when expired).
+  (def ms-left ((dl-ns i64)) -> i64 !io
+    (let ((rem (fx/ (fx- dl-ns (sys-time-ns)) 1000000)))
+      (if (fx> rem 0) rem 0)))
+
+  ;; Pick the first IPv4 address from DNS answers, falling back to first IPv6 answer if none.
+  (def- pick-dial-ip ((ips (list str)) (fallback str)) -> str
+    (cond
+      ((null ips) fallback)
+      ((fx< (string-find (car ips) ":" 0) 0) (car ips))
+      (t (pick-dial-ip (cdr ips) (if (fx= (len fallback) 0) (car ips) fallback)))))
+
+  ;; Resolve hostname via acr-dns-resolve (returns literal IPv4/IPv6 unchanged) within deadline.
+  (def- resolve-host-ip ((host str) (dl-ns i64)) -> (res/Result str LlmError) (!io !fs-ro !try)
+    (if (net/acr-ipv6-literal-p host)
+      (res/Ok host)
+      (let ((rem (ms-left dl-ns)))
+        (if (fx<= rem 0)
+          (res/Err (LlmNetErr "request deadline expired before DNS resolution"))
+          (let* ((dns-tmo (if (fx< rem 5000) rem 5000))
+                 (ips (net/acr-dns-resolve host dns-tmo)))
+            (if (null ips)
+              (res/Err (LlmNetErr (cat "DNS resolution failed for host: " host)))
+              (res/Ok (pick-dial-ip ips (car ips)))))))))
+
+  ;; Open plain TCP (IPv4 or IPv6) or verified TLS 1.3 connection to an explicit pre-resolved dial-ip
+  ;; (eliminating DNS rebinding TOCTOU while preserving TLS SNI verification against host).
+  (def- conn-open-pinned ((is-tls bool) (dial-ip str) (host str) (port i64) (dl-ns i64))
+      -> (res/Result StreamConn LlmError) (!io !fs-ro !try)
+    (let ((rem (ms-left dl-ns)))
+      (cond
+        ((fx<= rem 0)
+         (res/Err (LlmNetErr "request deadline expired before connect")))
+        (is-tls
+         (let ((ca (tls/acr-tls-load-system-ca)))
+           (if (fx= (len ca) 0)
+             (res/Err (LlmNetErr "TLS system CA trust store unavailable"))
+             (let* ((opts (put (put (map) 'ca-pem ca) 'timeout-ms (str rem)))
+                    (c (tls/acr-tls-connect-opts dial-ip port host opts)))
+               (if (null c)
+                 (res/Err (LlmNetErr (cat "TLS connect failed: " host ":" (str port))))
+                 (res/Ok (ConnTls c)))))))
+        ((net/acr-ipv6-literal-p dial-ip)
+         (let ((fd (net/acr-tcp6-connect-opt dial-ip port rem)))
+           (if (null fd)
+             (res/Err (LlmNetErr (cat "TCP6 connect failed: [" host "]:" (str port))))
+             (res/Ok (ConnPlain fd)))))
+        (t
+         (let ((fd (net/acr-tcp-connect-opt dial-ip port rem)))
+           (if (null fd)
+             (res/Err (LlmNetErr (cat "TCP connect failed: " host ":" (str port))))
+             (res/Ok (ConnPlain fd))))))))
+
+  ;; Open plain TCP (IPv4 or IPv6) or verified TLS 1.3 connection to resolved IP, keeping SNI host.
+  (def- conn-open ((is-tls bool) (host str) (port i64) (dl-ns i64)) -> (res/Result StreamConn LlmError) (!io !fs-ro !try)
+    (match (resolve-host-ip host dl-ns)
+      ((res/Err e) (res/Err e))
+      ((res/Ok dial-ip) (conn-open-pinned is-tls dial-ip host port dl-ns))))
+
+  ;; Write complete request bytes over TCP or TLS connection under absolute deadline dl-ns,
+  ;; returning (Ok next-conn) or (Err (latest-conn . err)) so callers always close latest state.
+  (def- conn-write-all ((conn StreamConn) (data str) (off i64) (dl-ns i64))
+      -> (res/Result StreamConn (pair StreamConn LlmError)) !io
+    (let ((rem (ms-left dl-ns)))
+      (if (fx<= rem 0)
+        (res/Err (cons conn (LlmNetErr "request write deadline exceeded")))
+        (match conn
+          ((ConnClosed) (res/Err (cons conn (LlmNetErr "connection already closed"))))
+          ((ConnTls tc)
+           (let ((tc2 (tls/acr-tls-write-deadline tc (if (fx= off 0) data (sub data off (len data))) dl-ns)))
+             (if (null tc2)
+               (res/Err (cons conn (LlmNetErr "TLS write failed or timed out")))
+               (res/Ok (ConnTls tc2)))))
+          ((ConnTlsDuplex txc rxc)
+           (let ((tx2 (tls/acr-tls-write-deadline txc (if (fx= off 0) data (sub data off (len data))) dl-ns)))
+             (if (null tx2)
+               (res/Err (cons conn (LlmNetErr "TLS write failed or timed out")))
+               (res/Ok (ConnTlsDuplex tx2 rxc)))))
+          ((ConnPlain fd)
+           (if (fx>= off (len data))
+             (res/Ok conn)
+             (let ((nw (net/acr-tcp-write-opt fd (sub data off (len data)) rem)))
+               (if (or (null nw) (fx<= nw 0))
+                 (res/Err (cons conn (LlmNetErr "TCP write failed or timed out")))
+                 (conn-write-all conn data (fx+ off nw) dl-ns)))))))))
+
+  ;; Upgrade a single-owner ConnTls into ConnTlsDuplex for clean concurrent abort wakeup.
+  (def- conn-to-duplex ((conn StreamConn)) -> StreamConn !io
+    (match conn
+      ((ConnTls tc)
+       (let ((dup (tls/acr-tls-handoff-duplex tc)))
+         (if (null dup) conn (ConnTlsDuplex (car dup) (cdr dup)))))
+      (_ conn)))
+
+  ;; Read one chunk of bytes under absolute deadline dl-ns, strictly distinguishing Data, EOF, and Err.
+  (def- conn-read-chunk ((conn StreamConn) (dl-ns i64)) -> ReadChunk !io
+    (let ((rem (ms-left dl-ns)))
+      (if (fx<= rem 0)
+        (ReadErr conn "request read deadline exceeded")
+        (match conn
+          ((ConnClosed) (ReadErr conn "connection closed"))
+          ((ConnPlain fd)
+           (let ((s (net/acr-tcp-read-opt fd 16384 rem)))
+             (cond
+               ((null s) (ReadErr conn "TCP read failed or timed out"))
+               ((fx= (len s) 0) (ReadEof conn))
+               (t (ReadData conn s)))))
+          ((ConnTls tc)
+           (let ((pr (tls/acr-tls-read tc rem)))
+             (if (null pr)
+               (ReadErr conn "TLS read failed or timed out")
+               (let ((tc2 (car pr))
+                     (payload (cdr pr)))
+                 (cond
+                   ((eq payload 'eof) (ReadEof (ConnTls tc2)))
+                   ((and (stringp payload) (fx> (len payload) 0)) (ReadData (ConnTls tc2) payload))
+                   (t (ReadEof (ConnTls tc2))))))))
+          ((ConnTlsDuplex txc rxc)
+           (let ((pr (tls/acr-tls-read-duplex rxc rem (lambda () -> bool t))))
+             (if (null pr)
+               (ReadErr (ConnTlsDuplex txc (tls/acr-tls-scrub rxc)) "TLS read failed or timed out")
+               (let ((rx2 (car pr))
+                     (payload (cdr pr)))
+                 (cond
+                   ((eq payload 'eof) (ReadEof (ConnTlsDuplex txc rx2)))
+                   ((and (stringp payload) (fx> (len payload) 0)) (ReadData (ConnTlsDuplex txc rx2) payload))
+                   (t (ReadEof (ConnTlsDuplex txc rx2))))))))))))
+
+  ;; Abort an in-flight read without protocol I/O (no close_notify, no SecretSlot wipe from caller).
+  ;; Caller MUST call conn-scrub-all! only after the reader worker actor has joined.
+  (def- conn-abort-read! ((conn StreamConn)) -> StreamConn !io
+    (match conn
+      ((ConnClosed) (ConnClosed))
+      ((ConnPlain fd)
+       (if (fx>= fd 0) (net/acr-tcp-close fd) t)
+       (ConnClosed))
+      ((ConnTls tc)
+       (let ((_ (tls/acr-tls-abort! tc))) (ConnClosed)))
+      ((ConnTlsDuplex txc rxc)
+       (let ((_ (tls/acr-tls-duplex-abort! (cons txc rxc)))) (ConnClosed)))))
+
+  ;; Abort an idle connection immediately (zero close_notify wait) and scrub all SecretSlots.
+  (def- conn-abort-idle! ((conn StreamConn)) -> StreamConn !io
+    (match conn
+      ((ConnClosed) (ConnClosed))
+      ((ConnPlain fd)
+       (if (fx>= fd 0) (net/acr-tcp-close fd) t)
+       (ConnClosed))
+      ((ConnTls tc)
+       (let ((_1 (tls/acr-tls-abort! tc))
+             (_2 (tls/acr-tls-scrub tc)))
+         (ConnClosed)))
+      ((ConnTlsDuplex txc rxc)
+       (let ((_1 (tls/acr-tls-duplex-abort! (cons txc rxc)))
+             (_2 (tls/acr-tls-scrub txc))
+             (_3 (tls/acr-tls-scrub rxc)))
+         (ConnClosed)))))
+
+  ;; Scrub all SecretSlots on a connection ONLY after any worker actor using it has joined.
+  (def- conn-scrub-all! ((conn StreamConn)) -> bool
+    (match conn
+      ((ConnTls tc) (let ((_ (tls/acr-tls-scrub tc))) t))
+      ((ConnTlsDuplex txc rxc)
+       (let ((_1 (tls/acr-tls-scrub txc))
+             (_2 (tls/acr-tls-scrub rxc)))
+         t))
+      (_ t)))
+
+  ;; Scrub all SecretSlots on the StreamConn carried by a ReadChunk.
+  (def- scrub-read-chunk! ((ch ReadChunk)) -> bool
+    (match ch
+      ((ReadData c _) (conn-scrub-all! c))
+      ((ReadEof c) (conn-scrub-all! c))
+      ((ReadErr c _) (conn-scrub-all! c))
+      ((ReadAborted c) (conn-scrub-all! c))))
+
+  ;; Evaluate check-abort under xa-try so caller-side faults still abort sockets and scrub keys.
+  (def (try-check-abort !e) ((check-abort (fn () bool !e))) -> (res/Result bool str) (!try !e)
+    (let ((r (xa-try (lambda () -> bool (check-abort)))))
+      (if (eq (at r 0) 'ok) (res/Ok (at r 1)) (res/Err (str (at r 1))))))
+
+  ;; Consume the guaranteed monitor 'down notice for a worker that already sent its final reply.
+  ;; Prevents stale 'down notices from accumulating in caller or main-actor RPC mailboxes.
+  (def- drain-worker-down ((wpid (pid bool))) -> bool !actors
+    (recv-match
+      ((list 'down from _) :when (equal from wpid) t)))
+
+  ;; Abort an in-flight reader socket, tell worker to drop, wait for actor exit ('down), then scrub.
+  (def- abort-join-reader! ((conn StreamConn) (rdr (pid bool)) (cref i64)) -> StreamConn (!io !actors)
+    (let* ((closed (conn-abort-read! conn))
+           (_join (recv-match
+                    ((vec 'llm-chk r ch wpid) :when (fx= r cref)
+                     (send wpid (vec 'llm-chk-ack cref 'drop))
+                     (drain-worker-down rdr)
+                     (scrub-read-chunk! ch)
+                     (conn-scrub-all! conn))
+                    ((list 'down from _) :when (equal from rdr)
+                     (conn-scrub-all! conn)))))
+      closed))
+
+  ;; Wait for an isolated monitored reader actor's chunk while polling cooperative abort every 50 ms.
+  ;; Handles reader crash and check-abort faults cleanly, always joining before scrubbing slots.
+  (def- (wait-chunk-or-abort !e) ((conn StreamConn) (rdr (pid bool)) (cref i64)
+                                  (check-abort (fn () bool !e))) -> ReadChunk (!io !actors !try !e)
+    (match (try-check-abort check-abort)
+      ((res/Err emsg)
+       (ReadErr (abort-join-reader! conn rdr cref) (cat "abort check fault: " emsg)))
+      ((res/Ok ab)
+       (if ab
+         (ReadAborted (abort-join-reader! conn rdr cref))
+         (recv-match
+           ((vec 'llm-chk r ch wpid) :when (fx= r cref)
+            (send wpid (vec 'llm-chk-ack cref 'take))
+            (drain-worker-down rdr)
+            ch)
+           ((list 'down from _) :when (equal from rdr)
+            (ReadErr (conn-abort-idle! conn) "stream reader exited unexpectedly"))
+           ((:after 50) (wait-chunk-or-abort conn rdr cref check-abort)))))))
+
+  ;; Read one chunk cooperatively with bidirectional monitor + acknowledged ownership handoff.
+  ;; If reply enqueue fails or caller dies before taking ownership, the worker scrubs all slots.
+  (def (conn-read-chunk-abort !e) ((conn StreamConn) (dl-ns i64)
+                                    (check-abort (fn () bool !e))) -> ReadChunk (!io !actors !try !e)
+    (match (try-check-abort check-abort)
+      ((res/Err emsg)
+       (ReadErr (conn-abort-idle! conn) (cat "abort check fault: " emsg)))
+      ((res/Ok ab)
+       (if ab
+         (ReadAborted (conn-abort-idle! conn))
+         (let* ((caller (self))
+                (cref (sys-time-ns))
+                (rdr (spawn
+                       (lambda () -> bool
+                         (monitor caller)
+                         (let* ((me (self))
+                                (r (xa-try (lambda () -> ReadChunk (conn-read-chunk conn dl-ns))))
+                                (ch (if (eq (at r 0) 'ok)
+                                      (at r 1)
+                                      (ReadErr (conn-abort-idle! conn)
+                                        (cat "stream read fault: " (str (at r 1))))))
+                                (sr (xa-try (lambda () -> bool
+                                              (not (null (send caller (vec 'llm-chk cref ch me))))))))
+                           (if (and (eq (at sr 0) 'ok) (at sr 1))
+                             (recv-match
+                               ((vec 'llm-chk-ack rr 'take) :when (fx= rr cref) t)
+                               ((vec 'llm-chk-ack rr 'drop) :when (fx= rr cref)
+                                (scrub-read-chunk! ch)
+                                (conn-scrub-all! conn)
+                                t)
+                               ((list 'down from _) :when (equal from caller)
+                                (scrub-read-chunk! ch)
+                                (conn-abort-idle! conn)
+                                t))
+                             (progn
+                               (scrub-read-chunk! ch)
+                               (conn-abort-idle! conn)
+                               t))))
+                       nil)))
+           (monitor rdr)
+           (wait-chunk-or-abort conn rdr cref check-abort))))))
+
+  ;; Abort and scrub an opened StreamConn result safely when ownership is not transferred.
+  (def- close-open-res! ((r (res/Result StreamConn LlmError))) -> bool !io
+    (match r
+      ((res/Ok c) (conn-abort-idle! c) t)
+      ((res/Err _) t)))
+
+  ;; Best-effort non-raising 'drop notification to an open worker (safe even under mailbox cap 1).
+  (def- safe-send-open-drop! ((wrk (pid (tuple sym i64 sym))) (cref i64)) -> bool (!actors !try)
+    (let ((_ (xa-try (lambda () -> bool (progn (send wrk (vec 'llm-open-ack cref 'drop)) t)))))
+      t))
+
+  ;; Drain any stale secret-free llm-open-ready notices from earlier aborted/timed-out opens.
+  ;; Does not re-send 'drop (each abandoned worker already received its single 'drop on wait exit).
+  (def- drain-stale-open-ready () -> bool !actors
+    (recv-match
+      ((vec 'llm-open-ready _ _) (drain-stale-open-ready))
+      ((:after 0) t)))
+
+  ;; Poll an in-flight conn-open worker with secret-free 2-phase pull handoff and bounded wait-dl.
+  ;; The worker never enqueues TLS state into caller's mailbox until caller commits with 'take.
+  (def- (wait-open-or-abort !e) ((wrk (pid (tuple sym i64 sym))) (cref i64) (wait-dl i64)
+                                 (check-abort (fn () bool !e)))
+      -> (res/Result StreamConn LlmError) (!io !actors !try !e)
+    (match (try-check-abort check-abort)
+      ((res/Err emsg)
+       (safe-send-open-drop! wrk cref)
+       (drain-stale-open-ready)
+       (res/Err (LlmNetErr (cat "abort check fault: " emsg))))
+      ((res/Ok ab)
+       (cond
+         (ab
+          (safe-send-open-drop! wrk cref)
+          (drain-stale-open-ready)
+          (res/Err (LlmAborted "" "")))
+         ((fx<= (ms-left wait-dl) 0)
+          (safe-send-open-drop! wrk cref)
+          (drain-stale-open-ready)
+          (res/Err (LlmNetErr "connection open timed out")))
+         (t
+          (recv-match
+            ((vec 'llm-open-ready r wpid) :when (fx= r cref)
+             (monitor wpid)
+             (send wpid (vec 'llm-open-ack cref 'take))
+             (recv-match
+               ((vec 'llm-open-conn rr res0) :when (fx= rr cref)
+                (send wpid (vec 'llm-open-ack cref 'got))
+                (drain-worker-down wpid)
+                res0)
+               ((list 'down from _) :when (equal from wpid)
+                (res/Err (LlmNetErr "connection open worker exited unexpectedly")))))
+            ((vec 'llm-open-ready _ _)
+             (wait-open-or-abort wrk cref wait-dl check-abort))
+            ((:after 50) (wait-open-or-abort wrk cref wait-dl check-abort))))))))
+
+  ;; Open TCP/TLS connection cooperatively using optional pinned dial-ip (empty = resolve via DNS).
+  (def- (conn-open-abort-ex !e) ((is-tls bool) (dial-ip str) (host str) (port i64) (dl-ns i64)
+                                 (check-abort (fn () bool !e)))
+      -> (res/Result StreamConn LlmError) (!io !fs-ro !actors !try !e)
+    (drain-stale-open-ready)
+    (match (try-check-abort check-abort)
+      ((res/Err emsg) (res/Err (LlmNetErr (cat "abort check fault: " emsg))))
+      ((res/Ok ab)
+       (if ab
+         (res/Err (LlmAborted "" ""))
+         (let* ((caller (self))
+                (cref (sys-time-ns))
+                (cap-dl (fx+ (sys-time-ns) 5000000000))
+                (open-dl (if (fx< dl-ns cap-dl) dl-ns cap-dl))
+                (wait-dl (fx+ open-dl 500000000))
+                (wrk (spawn
+                       (lambda () -> bool
+                         (monitor caller)
+                         (let* ((me (self))
+                                (raw (xa-try (lambda () -> (res/Result StreamConn LlmError)
+                                               (if (fx> (len dial-ip) 0)
+                                                 (conn-open-pinned is-tls dial-ip host port open-dl)
+                                                 (conn-open is-tls host port open-dl)))))
+                                (r (if (eq (at raw 0) 'ok)
+                                     (at raw 1)
+                                     (res/Err (LlmNetErr (cat "connect fault: " (str (at raw 1)))))))
+                                (early-drop (recv-match
+                                              ((vec 'llm-open-ack rr 'drop) :when (fx= rr cref) t)
+                                              ((list 'down from _) :when (equal from caller) t)
+                                              ((:after 0) nil))))
+                           (if early-drop
+                             (close-open-res! r)
+                             (let ((sr (xa-try (lambda () -> bool
+                                                 (not (null (send caller (vec 'llm-open-ready cref me))))))))
+                               (if (and (eq (at sr 0) 'ok) (at sr 1))
+                                 (recv-match
+                                   ((vec 'llm-open-ack rr 'take) :when (fx= rr cref)
+                                    (let ((sc (xa-try (lambda () -> bool
+                                                        (not (null (send caller (vec 'llm-open-conn cref r))))))))
+                                      (if (and (eq (at sc 0) 'ok) (at sc 1))
+                                        (recv-match
+                                          ((vec 'llm-open-ack r2 'got) :when (fx= r2 cref) t)
+                                          ((list 'down from _) :when (equal from caller)
+                                           (close-open-res! r)))
+                                        (close-open-res! r))))
+                                   ((vec 'llm-open-ack rr 'drop) :when (fx= rr cref)
+                                    (close-open-res! r))
+                                   ((list 'down from _) :when (equal from caller)
+                                    (close-open-res! r))
+                                   ((:after 1000) (close-open-res! r)))
+                                 (close-open-res! r))))))
+                       nil)))
+           (wait-open-or-abort wrk cref wait-dl check-abort))))))
+
+  ;; Wait for a monitored plain-TCP full-deadline writer actor while polling abort every 50 ms.
+  ;; Open TCP/TLS connection cooperatively resolving host via DNS.
+  (def (conn-open-abort !e) ((is-tls bool) (host str) (port i64) (dl-ns i64)
+                              (check-abort (fn () bool !e)))
+      -> (res/Result StreamConn LlmError) (!io !fs-ro !actors !try !e)
+    (conn-open-abort-ex is-tls "" host port dl-ns check-abort))
+
+  ;; Open TCP/TLS connection cooperatively dialing a pre-resolved pinned IP (zero DNS rebinding).
+  (def (conn-open-pinned-abort !e) ((is-tls bool) (dial-ip str) (host str) (port i64) (dl-ns i64)
+                                     (check-abort (fn () bool !e)))
+      -> (res/Result StreamConn LlmError) (!io !fs-ro !actors !try !e)
+    (conn-open-abort-ex is-tls dial-ip host port dl-ns check-abort))
+
+  ;; Always drains monitor 'down on reply so no stale notice remains in the caller mailbox.
+  (def- (wait-plain-write-abort !e) ((fd i64) (wrk (pid bool)) (cref i64)
+                                     (check-abort (fn () bool !e)))
+      -> (res/Result StreamConn (pair StreamConn LlmError)) (!io !actors !try !e)
+    (match (try-check-abort check-abort)
+      ((res/Err emsg)
+       (let* ((_cl (if (fx>= fd 0) (net/acr-tcp-close fd) t))
+              (_join (recv-match
+                       ((vec 'llm-pwr r _) :when (fx= r cref) (drain-worker-down wrk))
+                       ((list 'down from _) :when (equal from wrk) t))))
+         (res/Err (cons (ConnClosed) (LlmNetErr (cat "abort check fault: " emsg))))))
+      ((res/Ok ab)
+       (if ab
+         (let* ((_cl (if (fx>= fd 0) (net/acr-tcp-close fd) t))
+                (_join (recv-match
+                         ((vec 'llm-pwr r _) :when (fx= r cref) (drain-worker-down wrk))
+                         ((list 'down from _) :when (equal from wrk) t))))
+           (res/Err (cons (ConnClosed) (LlmAborted "" ""))))
+         (recv-match
+           ((vec 'llm-pwr r ok) :when (fx= r cref)
+            (drain-worker-down wrk)
+            (if ok
+              (res/Ok (ConnPlain fd))
+              (let ((_cl (if (fx>= fd 0) (net/acr-tcp-close fd) t)))
+                (res/Err (cons (ConnClosed)
+                           (match (try-check-abort check-abort)
+                             ((res/Err emsg) (LlmNetErr (cat "abort check fault: " emsg)))
+                             ((res/Ok ab2)
+                              (if ab2 (LlmAborted "" "")
+                                (LlmNetErr "TCP write failed or timed out")))))))))
+           ((list 'down from _) :when (equal from wrk)
+            (let ((_cl (if (fx>= fd 0) (net/acr-tcp-close fd) t)))
+              (res/Err (cons (ConnClosed) (LlmNetErr "TCP write worker exited unexpectedly")))))
+           ((:after 50) (wait-plain-write-abort fd wrk cref check-abort)))))))
+
+  ;; Write all bytes on plain TCP using the FULL remaining deadline rem in a monitored worker
+  ;; (zero fatal short slice timeout under backpressure, instant <50 ms abort via acr-tcp-close).
+  (def- (conn-write-plain-abort !e) ((fd i64) (data str) (dl-ns i64)
+                                     (check-abort (fn () bool !e)))
+      -> (res/Result StreamConn (pair StreamConn LlmError)) (!io !actors !try !e)
+    (let ((rem (ms-left dl-ns)))
+      (match (try-check-abort check-abort)
+        ((res/Err emsg)
+         (if (fx>= fd 0) (net/acr-tcp-close fd) t)
+         (res/Err (cons (ConnClosed) (LlmNetErr (cat "abort check fault: " emsg)))))
+        ((res/Ok ab)
+         (cond
+           (ab
+            (if (fx>= fd 0) (net/acr-tcp-close fd) t)
+            (res/Err (cons (ConnClosed) (LlmAborted "" ""))))
+           ((fx<= rem 0)
+            (if (fx>= fd 0) (net/acr-tcp-close fd) t)
+            (res/Err (cons (ConnClosed) (LlmNetErr "HTTP request write timed out"))))
+           (t
+            (let* ((caller (self))
+                   (cref (sys-time-ns))
+                   (wrk (spawn
+                          (lambda () -> bool
+                            (let ((r (xa-try (lambda () -> bool
+                                               (let ((w (net/acr-tcp-write-opt fd data rem)))
+                                                 (and (not (null w)) (fx= w (len data))))))))
+                              (send caller (vec 'llm-pwr cref (and (eq (at r 0) 'ok) (at r 1))))
+                              t))
+                          nil)))
+              (monitor wrk)
+              (wait-plain-write-abort fd wrk cref check-abort))))))))
+
+  ;; Scrub an optional idle RX duplex TLS connection safely.
+  (def- scrub-opt-tls! ((c (? tls/TLSConnection))) -> bool
+    (if (null c) t (let ((_ (tls/acr-tls-scrub c))) t)))
+
+  ;; Abort an in-flight TLS writer socket, tell worker to drop, wait for actor exit ('down), then scrub.
+  (def- abort-join-tls-writer! ((txc tls/TLSConnection) (rxc-opt (? tls/TLSConnection))
+                                (wrk (pid bool)) (cref i64)) -> bool (!io !actors)
+    (let* ((_cl (tls/acr-tls-abort! txc))
+           (_join (recv-match
+                    ((vec 'llm-twr r tx-opt wpid) :when (fx= r cref)
+                     (send wpid (vec 'llm-twr-ack cref 'drop))
+                     (drain-worker-down wrk)
+                     (scrub-opt-tls! tx-opt))
+                    ((list 'down from _) :when (equal from wrk) t)))
+           (_st0 (tls/acr-tls-scrub txc))
+           (_sr (scrub-opt-tls! rxc-opt)))
+      t))
+
+  ;; Wait for a monitored TLS full-deadline writer actor while polling cooperative abort every 50 ms.
+  ;; On abort or check-abort fault, acr-tls-abort! wakes wrk immediately (<50 ms) without wiping keys
+  ;; while wrk runs; caller drains 'down first and only then scrubs both TX and RX SecretSlots.
+  (def- (wait-tls-write-abort !e) ((txc tls/TLSConnection) (rxc-opt (? tls/TLSConnection))
+                                   (wrk (pid bool)) (cref i64) (check-abort (fn () bool !e)))
+      -> (res/Result StreamConn (pair StreamConn LlmError)) (!io !actors !try !e)
+    (match (try-check-abort check-abort)
+      ((res/Err emsg)
+       (abort-join-tls-writer! txc rxc-opt wrk cref)
+       (res/Err (cons (ConnClosed) (LlmNetErr (cat "abort check fault: " emsg)))))
+      ((res/Ok ab)
+       (if ab
+         (progn
+           (abort-join-tls-writer! txc rxc-opt wrk cref)
+           (res/Err (cons (ConnClosed) (LlmAborted "" ""))))
+         (recv-match
+           ((vec 'llm-twr r tx-opt wpid) :when (fx= r cref)
+            (if (not (null tx-opt))
+              (progn
+                (send wpid (vec 'llm-twr-ack cref 'take))
+                (drain-worker-down wrk)
+                (res/Ok (if (null rxc-opt) (ConnTls tx-opt) (ConnTlsDuplex tx-opt rxc-opt))))
+              (progn
+                (send wpid (vec 'llm-twr-ack cref 'drop))
+                (drain-worker-down wrk)
+                (let ((_cl (tls/acr-tls-abort! txc))
+                      (_st (tls/acr-tls-scrub txc))
+                      (_sr (scrub-opt-tls! rxc-opt)))
+                  (res/Err (cons (ConnClosed)
+                             (match (try-check-abort check-abort)
+                               ((res/Err emsg) (LlmNetErr (cat "abort check fault: " emsg)))
+                               ((res/Ok ab2)
+                                (if ab2
+                                  (LlmAborted "" "")
+                                  (LlmNetErr "TLS write failed or timed out"))))))))))
+           ((list 'down from _) :when (equal from wrk)
+            (let ((_cl (tls/acr-tls-abort! txc))
+                  (_st (tls/acr-tls-scrub txc))
+                  (_sr (scrub-opt-tls! rxc-opt)))
+              (res/Err (cons (ConnClosed) (LlmNetErr "TLS write worker exited unexpectedly")))))
+           ((:after 50) (wait-tls-write-abort txc rxc-opt wrk cref check-abort)))))))
+
+  ;; Write all TLS bytes under the FULL remaining deadline dl-ns in a monitored worker actor,
+  ;; guaranteeing zero short-slice backpressure failures AND <50 ms cooperative abort via acr-tls-abort!.
+  ;; Uses bidirectional monitor + 'take/'drop handoff so caller death or send failure never orphans slots.
+  (def- (conn-write-tls-abort !e) ((txc tls/TLSConnection) (rxc-opt (? tls/TLSConnection))
+                                   (data str) (dl-ns i64) (check-abort (fn () bool !e)))
+      -> (res/Result StreamConn (pair StreamConn LlmError)) (!io !actors !try !e)
+    (let ((rem (ms-left dl-ns)))
+      (match (try-check-abort check-abort)
+        ((res/Err emsg)
+         (let ((_1 (tls/acr-tls-abort! txc))
+               (_2 (tls/acr-tls-scrub txc))
+               (_3 (scrub-opt-tls! rxc-opt)))
+           (res/Err (cons (ConnClosed) (LlmNetErr (cat "abort check fault: " emsg))))))
+        ((res/Ok ab)
+         (cond
+           (ab
+            (let ((_1 (tls/acr-tls-abort! txc))
+                  (_2 (tls/acr-tls-scrub txc))
+                  (_3 (scrub-opt-tls! rxc-opt)))
+              (res/Err (cons (ConnClosed) (LlmAborted "" "")))))
+           ((fx<= rem 0)
+            (let ((_1 (tls/acr-tls-abort! txc))
+                  (_2 (tls/acr-tls-scrub txc))
+                  (_3 (scrub-opt-tls! rxc-opt)))
+              (res/Err (cons (ConnClosed) (LlmNetErr "HTTP request write timed out")))))
+           (t
+            (let* ((caller (self))
+                   (cref (sys-time-ns))
+                   (wrk (spawn
+                          (lambda () -> bool
+                            (monitor caller)
+                            (let* ((me (self))
+                                   (r (xa-try (lambda () -> (? tls/TLSConnection)
+                                                (tls/acr-tls-write-deadline txc data dl-ns))))
+                                   (tx2 (if (eq (at r 0) 'ok) (at r 1) nil))
+                                   (sr (xa-try (lambda () -> bool
+                                                 (not (null (send caller (vec 'llm-twr cref tx2 me))))))))
+                              (if (and (eq (at sr 0) 'ok) (at sr 1))
+                                (recv-match
+                                  ((vec 'llm-twr-ack rr 'take) :when (fx= rr cref) t)
+                                  ((vec 'llm-twr-ack rr 'drop) :when (fx= rr cref)
+                                   (let ((_1 (tls/acr-tls-abort! txc))
+                                         (_2 (scrub-opt-tls! tx2))
+                                         (_3 (tls/acr-tls-scrub txc))
+                                         (_4 (scrub-opt-tls! rxc-opt)))
+                                     t))
+                                  ((list 'down from _) :when (equal from caller)
+                                   (let ((_1 (tls/acr-tls-abort! txc))
+                                         (_2 (scrub-opt-tls! tx2))
+                                         (_3 (tls/acr-tls-scrub txc))
+                                         (_4 (scrub-opt-tls! rxc-opt)))
+                                     t)))
+                                (let ((_1 (tls/acr-tls-abort! txc))
+                                      (_2 (scrub-opt-tls! tx2))
+                                      (_3 (tls/acr-tls-scrub txc))
+                                      (_4 (scrub-opt-tls! rxc-opt)))
+                                  t))))
+                          nil)))
+              (monitor wrk)
+              (wait-tls-write-abort txc rxc-opt wrk cref check-abort))))))))
+
+  ;; Write complete HTTP request bytes cooperatively under the FULL remaining deadline dl-ns:
+  ;; both plain TCP and TLS run in monitored full-deadline workers woken immediately on abort.
+  (def (conn-write-all-abort !e) ((conn StreamConn) (data str) (dl-ns i64)
+                                   (check-abort (fn () bool !e)))
+      -> (res/Result StreamConn (pair StreamConn LlmError)) (!io !actors !try !e)
+    (match (try-check-abort check-abort)
+      ((res/Err emsg)
+       (res/Err (cons (conn-abort-idle! conn) (LlmNetErr (cat "abort check fault: " emsg)))))
+      ((res/Ok ab)
+       (if ab
+         (res/Err (cons (conn-abort-idle! conn) (LlmAborted "" "")))
+         (let ((c2 (conn-to-duplex conn)))
+           (match c2
+             ((ConnClosed) (res/Err (cons (ConnClosed) (LlmNetErr "connection closed"))))
+             ((ConnPlain fd) (conn-write-plain-abort fd data dl-ns check-abort))
+             ((ConnTls tc) (conn-write-tls-abort tc nil data dl-ns check-abort))
+             ((ConnTlsDuplex txc rxc) (conn-write-tls-abort txc rxc data dl-ns check-abort))))))))
+
+  ;; Public helper: write full payload over a TLSConnection under dl-ns with 50 ms cooperative abort.
+  ;; On Ok returns the updated TX/duplex connection closed cleanly after flush; on Err returns LlmError.
+  (def (tls-write-all-abort !e) ((tc tls/TLSConnection) (data str) (dl-ns i64)
+                                 (check-abort (fn () bool !e)))
+      -> (res/Result bool LlmError) (!io !actors !try !e)
+    (match (conn-write-all-abort (ConnTls tc) data dl-ns check-abort)
+      ((res/Ok c) (conn-close c) (res/Ok t))
+      ((res/Err pr) (conn-close (car pr)) (res/Err (cdr pr)))))
+
+  ;; Close the LATEST TCP or TLS connection state safely (no-op when already closed/scrubbed).
+  (def conn-close ((conn StreamConn)) -> bool !io
+    (match conn
+      ((ConnClosed) t)
+      ((ConnPlain fd) (if (fx>= fd 0) (net/acr-tcp-close fd) t))
+      ((ConnTls tc) (let ((_ (tls/acr-tls-close-scrub tc))) t))
+      ((ConnTlsDuplex txc rxc)
+       (let ((_1 (tls/acr-tls-close-scrub txc))
+             (_2 (tls/acr-tls-scrub rxc)))
+         t))))
+
+  ;; Format HTTP/1.1 GET request head rejecting unsafe RFC 7230 path or header names/values.
+  (def format-http-get ((host str) (port i64) (is-tls bool) (path str)
+                         (headers (list (pair str str)))) -> (res/Result str LlmError)
+    (if (lcost/has-ctl-byte-loop path 0 (len path))
+      (res/Err (LlmNetErr "unsafe control characters in HTTP request target"))
+      (let* ((host-lit (if (fx>= (string-find host ":" 0) 0) (cat "[" host "]") host))
+             (host-hdr (if (or (and is-tls (fx= port 443)) (and (not is-tls) (fx= port 80)))
+                         host-lit (cat host-lit ":" (str port))))
+             (hdr-res (format-hdr-lines headers (strbuf-new 512))))
+        (match hdr-res
+          ((res/Err msg) (res/Err (LlmNetErr msg)))
+          ((res/Ok hdrs-str)
+           (res/Ok
+             (cat "GET " path " HTTP/1.1\r\n"
+               "Host: " host-hdr "\r\n"
+               "Connection: close\r\n"
+               hdrs-str "\r\n")))))))
+
+  ;; Format HTTP/1.1 POST request head + body rejecting unsafe RFC 7230 header names or values.
+  (def format-http-post ((host str) (port i64) (is-tls bool) (path str)
+                          (headers (list (pair str str))) (body str)) -> (res/Result str LlmError)
+    (let* ((host-lit (if (fx>= (string-find host ":" 0) 0) (cat "[" host "]") host))
+           (host-hdr (if (or (and is-tls (fx= port 443)) (and (not is-tls) (fx= port 80)))
+                       host-lit (cat host-lit ":" (str port))))
+           (hdr-res (format-hdr-lines headers (strbuf-new 512))))
+      (match hdr-res
+        ((res/Err msg) (res/Err (LlmNetErr msg)))
+        ((res/Ok hdrs-str)
+         (res/Ok
+           (cat "POST " path " HTTP/1.1\r\n"
+             "Host: " host-hdr "\r\n"
+             "Connection: close\r\n"
+             "Content-Length: " (str (len body)) "\r\n"
+             hdrs-str "\r\n" body))))))
+
+  ;; Validate RFC 7230 header token names and CTL-free values before serializing.
+  (def- format-hdr-lines ((hs (list (pair str str))) (sb !strbuf)) -> (res/Result str str)
+    (if (null hs)
+      (res/Ok (strbuf-to-str sb))
+      (let* ((k (car (car hs)))
+             (v (cdr (car hs))))
+        (if (or (not (lcost/valid-header-name-loop k 0 (len k))) (lcost/has-ctl-byte-loop v 0 (len v)))
+          (res/Err (cat "unsafe HTTP header rejected: " k))
+          (let* (((sb1 !strbuf) (strbuf-push-str! sb k))
+                 ((sb2 !strbuf) (strbuf-push-str! sb1 ": "))
+                 ((sb3 !strbuf) (strbuf-push-str! sb2 v))
+                 ((sb4 !strbuf) (strbuf-push-str! sb3 "\r\n")))
+            (format-hdr-lines (cdr hs) sb4))))))
+
+  ;; Trim leading and trailing ASCII spaces/tabs from a string.
+  (def trim-ows ((s str)) -> str
+    (let* ((n (len s))
+           (lo (trim-ows-left s 0 n))
+           (hi (trim-ows-right s lo n)))
+      (sub s lo hi)))
+
+  ;; Find first non-OWS byte index.
+  (def trim-ows-left ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (let ((b (byte s i))) (or (fx= b 32) (fx= b 9))))
+      (trim-ows-left s (fx+ i 1) n)
+      i))
+
+  ;; Find end index past last non-OWS byte.
+  (def trim-ows-right ((s str) (lo i64) (hi i64)) -> i64
+    (if (and (fx> hi lo) (let ((b (byte s (fx- hi 1)))) (or (fx= b 32) (fx= b 9))))
+      (trim-ows-right s lo (fx- hi 1))
+      hi))
+
+  ;; Parse HTTP response headers (after status line) into lowercase-key map.
+  (def parse-resp-headers ((head str) (pos i64) (n i64) (acc (map str str))) -> (map str str)
+    (if (fx>= pos n)
+      acc
+      (let* ((eol0 (string-find head "\r\n" pos))
+             (eol (if (fx< eol0 0) n eol0))
+             (ln (sub head pos eol))
+             (col (string-find ln ":" 0))
+             (acc2 (if (fx> col 0)
+                     (let* ((k (string-downcase (trim-ows (sub ln 0 col))))
+                            (v (trim-ows (sub ln (fx+ col 1) (len ln))))
+                            (prev (get acc k)))
+                       (put acc k (if (null prev) v (cat prev ", " v))))
+                     acc)))
+        (if (fx< eol0 0) acc2 (parse-resp-headers head (fx+ eol0 2) n acc2)))))
+
+  ;; True when comma-separated Transfer-Encoding header contains token "chunked".
+  (def te-has-chunked-p ((te-val str) (pos i64) (n i64)) -> bool
+    (if (fx>= pos n)
+      nil
+      (let* ((com (string-find te-val "," pos))
+             (end (if (fx< com 0) n com))
+             (tok (string-downcase (trim-ows (sub te-val pos end)))))
+        (cond
+          ((equal tok "chunked") t)
+          ((fx< com 0) nil)
+          (t (te-has-chunked-p te-val (fx+ com 1) n))))))
+
+  ;; Extract 3-digit HTTP status code from "HTTP/1.x NNN ...".
+  (def parse-http-status ((head str)) -> i64
+    (let ((sp1 (string-find head " " 0)))
+      (if (or (fx< sp1 0) (fx> (fx+ sp1 4) (len head)))
+        -1
+        (lcost/parse-uint-loop (sub head (fx+ sp1 1) (fx+ sp1 4)) 0 3 0))))
+
+  ;; Read HTTP response head (skipping 1xx interim responses), returning
+  ;; (Ok (conn, status, headers, chunked?, content-length, body-prefix)) or (Err (conn . LlmError)).
+  (def- read-http-head ((conn StreamConn) (buf str) (dl-ns i64) (interim-left i64))
+      -> (res/Result (tuple StreamConn i64 (map str str) bool i64 str) (pair StreamConn LlmError)) !io
+    (let ((sep (string-find buf "\r\n\r\n" 0)))
+      (cond
+        ((fx>= sep 0)
+         (let* ((head (sub buf 0 sep))
+                (rest (sub buf (fx+ sep 4) (len buf)))
+                (status (parse-http-status head)))
+           (cond
+             ((fx< status 100)
+              (res/Err (cons conn (LlmParseErr "malformed HTTP status line"))))
+             ((and (fx>= status 100) (fx< status 200))
+              (if (fx<= interim-left 0)
+                (res/Err (cons conn (LlmParseErr "too many HTTP 1xx interim responses")))
+                (read-http-head conn rest dl-ns (fx- interim-left 1))))
+             (t
+              (let* ((nl (string-find head "\r\n" 0))
+                     (hdrs (if (fx>= nl 0)
+                             (parse-resp-headers head (fx+ nl 2) (len head) (map))
+                             (map)))
+                     (te (get-or hdrs "transfer-encoding" ""))
+                     (chunked (te-has-chunked-p te 0 (len te)))
+                     (cl-raw (get-or hdrs "content-length" ""))
+                     (cl (if (and (not chunked) (fx> (len cl-raw) 0))
+                           (lcost/parse-uint-loop cl-raw 0 (len cl-raw) 0)
+                           -1)))
+                (if (and (not chunked) (fx> (len cl-raw) 0) (fx< cl 0))
+                  (res/Err (cons conn (LlmParseErr "invalid Content-Length header")))
+                  (res/Ok (vec conn status hdrs chunked cl rest))))))))
+        ((fx> (len buf) 65536)
+         (res/Err (cons conn (LlmParseErr "HTTP response header exceeded 64 KiB"))))
+        (t
+         (match (conn-read-chunk conn dl-ns)
+           ((ReadAborted c2) (res/Err (cons c2 (LlmAborted "" ""))))
+           ((ReadErr c2 msg) (res/Err (cons c2 (LlmNetErr msg))))
+           ((ReadEof c2) (res/Err (cons c2 (LlmNetErr "EOF before HTTP response headers"))))
+           ((ReadData c2 bytes) (read-http-head c2 (cat buf bytes) dl-ns interim-left)))))))
+
+  ;; Decode complete HTTP/1.1 chunked frames strictly.
+  ;; Returns (Ok ChunkStep) or (Err msg) on malformed size or missing CRLF.
+  (def decode-chunked-buf ((raw str) (acc !strbuf) (cap i64))
+      -> (res/Result ChunkStep str)
+    (let ((crlf (string-find raw "\r\n" 0)))
+      (cond
+        ((fx< crlf 0)
+         (if (fx> (len raw) 1024)
+           (res/Err "HTTP chunk header exceeded 1 KiB")
+           (res/Ok (make-chunkstep (strbuf-to-str acc) raw nil))))
+        (t
+         (let ((sz (lcost/parse-hex-loop (sub raw 0 crlf) 0 crlf 0 0)))
+           (cond
+             ((fx< sz 0) (res/Err "malformed HTTP chunk size"))
+             ((fx= sz 0)
+              (let ((trail-end (string-find raw "\r\n\r\n" crlf)))
+                (if (or (fx>= trail-end 0) (and (fx>= (len raw) (fx+ crlf 4)) (string-eq-at raw (fx+ crlf 2) "\r\n")))
+                  (res/Ok (make-chunkstep (strbuf-to-str acc) "" t))
+                  (res/Ok (make-chunkstep (strbuf-to-str acc) raw nil)))))
+             ((fx> sz cap) (res/Err "HTTP chunk size exceeds body cap"))
+             (t
+              (let ((body-start (fx+ crlf 2))
+                    (term-start (fx+ (fx+ crlf 2) sz))
+                    (frame-end (fx+ (fx+ crlf 2) (fx+ sz 2))))
+                (cond
+                  ((fx> frame-end (len raw))
+                   (res/Ok (make-chunkstep (strbuf-to-str acc) raw nil)))
+                  ((not (string-eq-at raw term-start "\r\n"))
+                   (res/Err "missing CRLF after HTTP chunk payload"))
+                  (t
+                   (decode-chunked-buf (sub raw frame-end (len raw))
+                     (strbuf-push-str! acc (sub raw body-start term-start)) cap)))))))))))
+
+  ;; Read remaining HTTP body bytes respecting chunked framing, Content-Length, cap-bytes, and deadline,
+  ;; returning (Ok (latest-conn . body)) or (Err (latest-conn . LlmError)).
+  (def read-http-body-all ((conn StreamConn) (chunked bool) (cl i64) (raw str) (out str)
+                            (cap-bytes i64) (dl-ns i64))
+      -> (res/Result (pair StreamConn str) (pair StreamConn LlmError)) !io
+    (cond
+      ((fx> (fx+ (len out) (len raw)) (fx+ cap-bytes 65536))
+       (res/Err (cons conn (LlmParseErr "HTTP response body exceeded size limit"))))
+      (chunked
+       (match (decode-chunked-buf raw (strbuf-new 512) cap-bytes)
+         ((res/Err msg) (res/Err (cons conn (LlmParseErr msg))))
+         ((res/Ok step)
+          (let* ((dec (chunkstep-decoded step))
+                 (rem (chunkstep-rem step))
+                 (done (chunkstep-done step))
+                 (out2 (if (fx> (len dec) 0) (cat out dec) out)))
+            (cond
+              ((fx> (len out2) cap-bytes)
+               (res/Err (cons conn (LlmParseErr "HTTP response body exceeded size limit"))))
+              (done (res/Ok (cons conn out2)))
+              (t
+               (match (conn-read-chunk conn dl-ns)
+                 ((ReadAborted c2) (res/Err (cons c2 (LlmAborted "" ""))))
+                 ((ReadErr c2 msg) (res/Err (cons c2 (LlmNetErr msg))))
+                 ((ReadEof c2) (res/Err (cons c2 (LlmNetErr "premature EOF in chunked HTTP response"))))
+                 ((ReadData c2 bytes)
+                  (read-http-body-all c2 t -1 (cat rem bytes) out2 cap-bytes dl-ns)))))))))
+      ((fx>= cl 0)
+       (let ((tot (cat out raw)))
+         (cond
+           ((fx> cl cap-bytes)
+            (res/Err (cons conn (LlmParseErr "HTTP Content-Length exceeds size limit"))))
+           ((fx>= (len tot) cl)
+            (res/Ok (cons conn (sub tot 0 cl))))
+           (t
+            (match (conn-read-chunk conn dl-ns)
+              ((ReadAborted c2) (res/Err (cons c2 (LlmAborted "" ""))))
+              ((ReadErr c2 msg) (res/Err (cons c2 (LlmNetErr msg))))
+              ((ReadEof c2) (res/Err (cons c2 (LlmNetErr "premature EOF before Content-Length"))))
+              ((ReadData c2 bytes)
+               (read-http-body-all c2 nil cl "" (cat tot bytes) cap-bytes dl-ns)))))))
+      (t
+       (let ((tot (cat out raw)))
+         (if (fx> (len tot) cap-bytes)
+           (res/Err (cons conn (LlmParseErr "HTTP response body exceeded size limit")))
+           (match (conn-read-chunk conn dl-ns)
+             ((ReadAborted c2) (res/Err (cons c2 (LlmAborted "" ""))))
+             ((ReadErr c2 msg) (res/Err (cons c2 (LlmNetErr msg))))
+             ((ReadEof c2) (res/Ok (cons c2 tot)))
+             ((ReadData c2 bytes)
+              (read-http-body-all c2 nil -1 "" (cat tot bytes) cap-bytes dl-ns))))))))
+
+  ;; Perform a synchronous HTTP/HTTPS POST JSON request returning (status, lowercase-headers-map, body).
+  ;; Always closes the latest StreamConn state on every exit path.
+  (def http-post-json-ex ((url str) (headers (list (pair str str))) (body str) (timeout-ms i64))
+      -> (res/Result (tuple i64 (map str str) str) LlmError) (!io !fs-ro !try)
+    (match (lcost/parse-url url)
+      ((res/Err msg) (res/Err (LlmNetErr msg)))
+      ((res/Ok u)
+       (let* ((is-tls (at u 0)) (host (at u 1)) (port (at u 2)) (path (at u 3))
+              (tmo (if (fx<= timeout-ms 0) 30000 timeout-ms))
+              (dl-ns (fx+ (sys-time-ns) (fx* tmo 1000000))))
+         (match (format-http-post host port is-tls path headers body)
+           ((res/Err e) (res/Err e))
+           ((res/Ok req-bytes)
+            (match (conn-open is-tls host port dl-ns)
+              ((res/Err e) (res/Err e))
+              ((res/Ok c0)
+               (match (conn-write-all c0 req-bytes 0 dl-ns)
+                 ((res/Err ce) (conn-close (car ce)) (res/Err (cdr ce)))
+                 ((res/Ok c1)
+                  (match (read-http-head c1 "" dl-ns 4)
+                    ((res/Err ce) (conn-close (car ce)) (res/Err (cdr ce)))
+                    ((res/Ok hd)
+                     (let ((c2 (at hd 0)) (st (at hd 1)) (hdrs (at hd 2))
+                           (chkd (at hd 3)) (cl (at hd 4)) (pref (at hd 5)))
+                       (match (read-http-body-all c2 chkd cl pref "" 4194304 dl-ns)
+                         ((res/Err ce) (conn-close (car ce)) (res/Err (cdr ce)))
+                         ((res/Ok pr) (conn-close (car pr)) (res/Ok (vec st hdrs (cdr pr))))))))))))))))))
+
+  ;; Perform a synchronous HTTP/HTTPS POST JSON request returning (status . body).
+  (def http-post-json ((url str) (headers (list (pair str str))) (body str) (timeout-ms i64))
+      -> (res/Result (pair i64 str) LlmError) (!io !fs-ro !try)
+    (match (http-post-json-ex url headers body timeout-ms)
+      ((res/Err e) (res/Err e))
+      ((res/Ok t3) (res/Ok (cons (at t3 0) (at t3 2))))))
+
+  ;; Extract complete SSE events (multi-line data: joined by '\n', delimited by blank line) from lbuf,
+  ;; stopping early as soon as match-event returns a non-nil string.
+  (def- (drain-mcp-sse-events !e) ((lbuf str) (cur-data (list str))
+                                   (match-event (fn (str) (? str) !e)))
+      -> (tuple (? str) str (list str)) !e
+    (let ((nl (string-find lbuf "\n" 0)))
+      (if (fx< nl 0)
+        (vec nil lbuf cur-data)
+        (let* ((ln0 (sub lbuf 0 nl))
+               (ln (if (and (fx> (len ln0) 0) (fx= (byte ln0 (fx- (len ln0) 1)) 13))
+                     (sub ln0 0 (fx- (len ln0) 1))
+                     ln0))
+               (rest (sub lbuf (fx+ nl 1) (len lbuf))))
+          (cond
+            ((fx= (len ln) 0)
+             (if (null cur-data)
+               (drain-mcp-sse-events rest nil match-event)
+               (let* ((ev-text (string-join (reverse cur-data) "\n"))
+                      (hit (match-event ev-text)))
+                 (if (not (null hit))
+                   (vec hit rest nil)
+                   (drain-mcp-sse-events rest nil match-event)))))
+            ((and (fx>= (len ln) 5) (string-eq-at ln 0 "data:"))
+             (let* ((p0 (sub ln 5 (len ln)))
+                    (p (if (and (fx> (len p0) 0) (fx= (byte p0 0) 32)) (sub p0 1 (len p0)) p0)))
+               (drain-mcp-sse-events rest (cons p cur-data) match-event)))
+            (t
+             (drain-mcp-sse-events rest cur-data match-event)))))))
+
+  ;; Decoded chunked-prefix step for bounded streaming HTTP reads.
+  (struct ChunkBoundStep
+    (decoded str)
+    (rem str)
+    (done bool)
+    (truncated bool))
+
+  ;; Decode HTTP chunked framing up to rem-need bytes, returning ChunkBoundStep so
+  ;; even a single chunk larger than rem-need streams its prefix cleanly instead of erroring.
+  (def- decode-chunked-bounded ((raw str) (acc !strbuf) (rem-need i64)) -> (res/Result ChunkBoundStep str)
+    (if (fx<= rem-need 0)
+      (res/Ok (make-chunkboundstep (strbuf-to-str acc) "" t t))
+      (let ((crlf (string-find raw "\r\n" 0)))
+        (if (fx< crlf 0)
+          (if (fx> (len raw) 64)
+            (res/Err "malformed HTTP chunk size header")
+            (res/Ok (make-chunkboundstep (strbuf-to-str acc) raw nil nil)))
+          (let* ((hdr (sub raw 0 crlf))
+                 (semi (string-find hdr ";" 0))
+                 (hex-s (trim-ows (if (fx>= semi 0) (sub hdr 0 semi) hdr)))
+                 (sz (lcost/parse-hex-loop hex-s 0 (len hex-s) 0 0)))
+            (cond
+              ((fx< sz 0) (res/Err "invalid hex HTTP chunk size"))
+              ((fx= sz 0)
+               (let ((trail-end (string-find raw "\r\n\r\n" crlf)))
+                 (if (or (fx>= trail-end 0) (and (fx>= (len raw) (fx+ crlf 4)) (string-eq-at raw (fx+ crlf 2) "\r\n")))
+                   (res/Ok (make-chunkboundstep (strbuf-to-str acc) "" t nil))
+                   (res/Ok (make-chunkboundstep (strbuf-to-str acc) raw nil nil)))))
+              ((fx> sz rem-need)
+               (let* ((body-start (fx+ crlf 2))
+                      (avail (fx- (len raw) body-start)))
+                 (if (fx>= avail rem-need)
+                   (res/Ok (make-chunkboundstep
+                             (strbuf-to-str (strbuf-push-str! acc (sub raw body-start (fx+ body-start rem-need))))
+                             "" t t))
+                   (res/Ok (make-chunkboundstep (strbuf-to-str acc) raw nil nil)))))
+              (t
+               (let ((body-start (fx+ crlf 2))
+                     (term-start (fx+ (fx+ crlf 2) sz))
+                     (frame-end (fx+ (fx+ crlf 2) (fx+ sz 2))))
+                 (cond
+                   ((fx> frame-end (len raw))
+                    (res/Ok (make-chunkboundstep (strbuf-to-str acc) raw nil nil)))
+                   ((not (string-eq-at raw term-start "\r\n"))
+                    (res/Err "missing CRLF after HTTP chunk payload"))
+                   (t
+                    (decode-chunked-bounded (sub raw frame-end (len raw))
+                      (strbuf-push-str! acc (sub raw body-start term-start)) (fx- rem-need sz))))))))))))
+
+  ;; Read HTTP body cooperatively up to max-b bytes, returning #(conn body truncated-bool) cleanly
+  ;; even for oversized single HTTP chunks or Content-Length > max-b.
+  (def (read-http-body-bounded-abort !e) ((conn StreamConn) (chunked bool) (cl i64) (raw str)
+                                           (acc str) (max-b i64) (dl-ns i64)
+                                           (check-abort (fn () bool !e)))
+      -> (res/Result (tuple StreamConn str bool) (pair StreamConn LlmError)) (!io !actors !try !e)
+    (match (try-check-abort check-abort)
+      ((res/Err emsg)
+       (res/Err (cons (conn-abort-idle! conn) (LlmNetErr (cat "abort check fault: " emsg)))))
+      ((res/Ok ab)
+       (cond
+         (ab (res/Err (cons (conn-abort-idle! conn) (LlmAborted "" ""))))
+         ((fx> (len acc) max-b) (res/Ok (vec conn (sub acc 0 max-b) t)))
+         (t
+          (let* ((rem-need (fx- max-b (len acc)))
+                 (step-res (if chunked
+                             (decode-chunked-bounded raw (strbuf-new 512) (fx+ rem-need 1))
+                             (res/Ok (make-chunkboundstep raw "" nil nil)))))
+            (match step-res
+              ((res/Err msg) (res/Err (cons conn (LlmParseErr msg))))
+              ((res/Ok step)
+               (let* ((acc2 (cat acc (chunkboundstep-decoded step)))
+                      (rem (chunkboundstep-rem step))
+                      (done (chunkboundstep-done step))
+                      (trunc-c (chunkboundstep-truncated step)))
+                 (cond
+                   ((or trunc-c (fx> (len acc2) max-b))
+                    (res/Ok (vec conn (if (fx> (len acc2) max-b) (sub acc2 0 max-b) acc2) t)))
+                   (done (res/Ok (vec conn acc2 nil)))
+                   ((and (not chunked) (fx>= cl 0) (fx>= (len acc2) cl))
+                    (res/Ok (vec conn (sub acc2 0 cl) nil)))
+                   (t
+                    (match (conn-read-chunk-abort conn dl-ns check-abort)
+                      ((ReadAborted c2) (res/Err (cons c2 (LlmAborted "" ""))))
+                      ((ReadErr c2 msg) (res/Err (cons c2 (LlmNetErr msg))))
+                      ((ReadEof c2)
+                       (cond
+                         (chunked (res/Err (cons c2 (LlmNetErr "premature EOF in chunked HTTP response"))))
+                         ((and (fx>= cl 0) (fx< (len acc2) cl))
+                          (res/Err (cons c2 (LlmNetErr "premature EOF before Content-Length"))))
+                         (t (res/Ok (vec conn acc2 nil)))))
+                      ((ReadData c2 bytes)
+                       (read-http-body-bounded-abort c2 chunked cl (cat rem bytes) acc2 max-b dl-ns check-abort))))))))))))))
+
+  ;; Read complete HTTP body cooperatively checking abort every 50 ms.
+  (def (read-http-body-all-abort !e) ((conn StreamConn) (chunked bool) (cl i64) (raw str)
+                                       (acc str) (max-b i64) (dl-ns i64)
+                                       (check-abort (fn () bool !e)))
+      -> (res/Result (pair StreamConn str) (pair StreamConn LlmError)) (!io !actors !try !e)
+    (match (try-check-abort check-abort)
+      ((res/Err emsg)
+       (res/Err (cons (conn-abort-idle! conn) (LlmNetErr (cat "abort check fault: " emsg)))))
+      ((res/Ok ab)
+       (cond
+         (ab (res/Err (cons (conn-abort-idle! conn) (LlmAborted "" ""))))
+         ((fx> (len acc) max-b) (res/Err (cons conn (LlmParseErr "HTTP response body exceeded byte limit"))))
+         (t
+          (let ((step-res (if chunked
+                            (decode-chunked-buf raw (strbuf-new 512) max-b)
+                            (res/Ok (make-chunkstep raw "" nil)))))
+            (match step-res
+              ((res/Err msg) (res/Err (cons conn (LlmParseErr msg))))
+              ((res/Ok step)
+               (let* ((acc2 (cat acc (chunkstep-decoded step)))
+                      (rem (chunkstep-rem step)))
+                 (cond
+                   ((fx> (len acc2) max-b) (res/Err (cons conn (LlmParseErr "HTTP response body exceeded byte limit"))))
+                   ((chunkstep-done step) (res/Ok (cons conn acc2)))
+                   ((and (not chunked) (fx>= cl 0) (fx>= (len acc2) cl))
+                    (res/Ok (cons conn (sub acc2 0 cl))))
+                   (t
+                    (match (conn-read-chunk-abort conn dl-ns check-abort)
+                      ((ReadAborted c2) (res/Err (cons c2 (LlmAborted "" ""))))
+                      ((ReadErr c2 msg) (res/Err (cons c2 (LlmNetErr msg))))
+                      ((ReadEof c2)
+                       (cond
+                         (chunked (res/Err (cons c2 (LlmNetErr "premature EOF in chunked HTTP response"))))
+                         ((and (fx>= cl 0) (fx< (len acc2) cl))
+                          (res/Err (cons c2 (LlmNetErr "premature EOF before Content-Length"))))
+                         (t (res/Ok (cons c2 acc2)))))
+                      ((ReadData c2 bytes)
+                       (read-http-body-all-abort c2 chunked cl (cat rem bytes) acc2 max-b dl-ns check-abort))))))))))))))
+
+  ;; Stream an HTTP SSE response incrementally until match-event returns a match, abort fires, or stream ends.
+  (def- (stream-mcp-sse-loop !e1 !e2) ((conn StreamConn) (chunked bool) (cl i64) (raw str) (lbuf str)
+                                       (cur-data (list str)) (seen i64) (dl-ns i64)
+                                       (match-event (fn (str) (? str) !e1))
+                                       (check-abort (fn () bool !e2)))
+      -> (res/Result (pair StreamConn str) (pair StreamConn LlmError)) (!io !actors !try !e1 !e2)
+    (match (try-check-abort check-abort)
+      ((res/Err emsg)
+       (res/Err (cons (conn-abort-idle! conn) (LlmNetErr (cat "abort check fault: " emsg)))))
+      ((res/Ok ab)
+       (cond
+         (ab (res/Err (cons (conn-abort-idle! conn) (LlmAborted "" ""))))
+         ((fx> seen 4194304)
+          (res/Err (cons conn (LlmParseErr "HTTP SSE body exceeded 4 MiB limit"))))
+         (t
+          (let ((step-res (if chunked
+                            (decode-chunked-buf raw (strbuf-new 512) 4194304)
+                            (res/Ok (make-chunkstep raw "" nil)))))
+            (match step-res
+              ((res/Err msg) (res/Err (cons conn (LlmParseErr msg))))
+              ((res/Ok step)
+               (let* ((dec (chunkstep-decoded step))
+                      (rem-raw (chunkstep-rem step))
+                      (eof-chunk (chunkstep-done step))
+                      (dr (drain-mcp-sse-events (if (fx> (len dec) 0) (cat lbuf dec) lbuf) cur-data match-event))
+                      (hit (at dr 0))
+                      (lbuf2 (at dr 1))
+                      (cur2 (at dr 2))
+                      (cl-done (and (not chunked) (fx>= cl 0) (fx>= seen cl))))
+                 (cond
+                   ((not (null hit)) (res/Ok (cons conn hit)))
+                   ((or eof-chunk cl-done)
+                    (let ((fin (if (null cur2) nil (match-event (string-join (reverse cur2) "\n")))))
+                      (if (not (null fin))
+                        (res/Ok (cons conn fin))
+                        (res/Err (cons conn (LlmParseErr "SSE stream ended without matching JSON-RPC reply"))))))
+                   (t
+                    (match (conn-read-chunk-abort conn dl-ns check-abort)
+                      ((ReadErr c2 msg) (res/Err (cons c2 (LlmNetErr msg))))
+                      ((ReadAborted c2) (res/Err (cons c2 (LlmAborted "" ""))))
+                      ((ReadEof c2)
+                       (let* ((dr2 (drain-mcp-sse-events (cat lbuf2 rem-raw "\n\n") cur2 match-event))
+                              (hit2 (at dr2 0)))
+                         (if (not (null hit2))
+                           (res/Ok (cons c2 hit2))
+                           (res/Err (cons c2 (LlmParseErr "SSE stream ended without matching JSON-RPC reply"))))))
+                      ((ReadData c2 bytes)
+                       (stream-mcp-sse-loop c2 chunked cl (cat rem-raw bytes) lbuf2 cur2
+                         (fx+ seen (len bytes)) dl-ns match-event check-abort))))))))))))))
+
+  ;; Perform abortable HTTP/HTTPS POST JSON with incremental multi-line SSE matching.
+  (def (http-post-sse-until-abort !e1 !e2) ((url str) (headers (list (pair str str))) (body str)
+                                            (timeout-ms i64)
+                                            (match-event (fn (str) (? str) !e1))
+                                            (check-abort (fn () bool !e2)))
+      -> (res/Result (tuple i64 (map str str) str) LlmError) (!io !fs-ro !actors !try !e1 !e2)
+    (match (try-check-abort check-abort)
+      ((res/Err emsg) (res/Err (LlmNetErr (cat "abort check fault: " emsg))))
+      ((res/Ok ab)
+       (if ab
+         (res/Err (LlmAborted "" ""))
+         (match (lcost/parse-url url)
+           ((res/Err msg) (res/Err (LlmNetErr msg)))
+           ((res/Ok u)
+            (let* ((is-tls (at u 0)) (host (at u 1)) (port (at u 2)) (path (at u 3))
+                   (tmo (if (fx<= timeout-ms 0) 30000 timeout-ms))
+                   (dl-ns (fx+ (sys-time-ns) (fx* tmo 1000000))))
+           (match (format-http-post host port is-tls path headers body)
+             ((res/Err e) (res/Err e))
+             ((res/Ok req-bytes)
+              (match (conn-open-abort is-tls host port dl-ns check-abort)
+                ((res/Err e) (res/Err e))
+                ((res/Ok c0)
+                 (match (conn-write-all-abort c0 req-bytes dl-ns check-abort)
+                   ((res/Err ce) (conn-close (car ce)) (res/Err (cdr ce)))
+                   ((res/Ok c1)
+                    (match (read-http-head-abort c1 "" dl-ns 4 check-abort)
+                      ((res/Err ce) (conn-close (car ce)) (res/Err (cdr ce)))
+                      ((res/Ok hd)
+                       (let* ((c2 (at hd 0)) (st (at hd 1)) (hdrs (at hd 2))
+                              (chkd (at hd 3)) (cl (at hd 4)) (pref (at hd 5))
+                              (ct (let ((v (get hdrs "content-type"))) (if (null v) "" (string-downcase v))))
+                              (is-sse (and (fx>= st 200) (fx< st 300) (fx>= (string-find ct "text/event-stream" 0) 0))))
+                         (if is-sse
+                           (match (stream-mcp-sse-loop c2 chkd cl pref "" nil (len pref) dl-ns match-event check-abort)
+                             ((res/Err ce) (conn-close (car ce)) (res/Err (cdr ce)))
+                             ((res/Ok pr) (conn-close (car pr)) (res/Ok (vec st hdrs (cdr pr)))))
+                           (match (read-http-body-all-abort c2 chkd cl pref "" 4194304 dl-ns check-abort)
+                             ((res/Err ce) (conn-close (car ce)) (res/Err (cdr ce)))
+                             ((res/Ok pr) (conn-close (car pr)) (res/Ok (vec st hdrs (cdr pr))))))))))))))))))))))
+
+  ;; Perform HTTP/HTTPS POST JSON with incremental multi-line SSE matching (no abort callback).
+  (def (http-post-sse-until !e) ((url str) (headers (list (pair str str))) (body str) (timeout-ms i64)
+                                 (match-event (fn (str) (? str) !e)))
+      -> (res/Result (tuple i64 (map str str) str) LlmError) (!io !fs-ro !actors !try !e)
+    (http-post-sse-until-abort url headers body timeout-ms match-event (lambda () -> bool nil)))
+
+  ;; Read HTTP/1.1 response head cooperatively checking abort every 50 ms.
+  (def (read-http-head-abort !e) ((conn StreamConn) (buf str) (dl-ns i64) (skips-left i64)
+                                   (check-abort (fn () bool !e)))
+      -> (res/Result (tuple StreamConn i64 (map str str) bool i64 str) (pair StreamConn LlmError)) (!io !actors !try !e)
+    (let ((sep (string-find buf "\r\n\r\n" 0)))
+      (match (try-check-abort check-abort)
+        ((res/Err emsg)
+         (res/Err (cons (conn-abort-idle! conn) (LlmNetErr (cat "abort check fault: " emsg)))))
+        ((res/Ok ab)
+         (cond
+           (ab (res/Err (cons (conn-abort-idle! conn) (LlmAborted "" ""))))
+           ((fx>= sep 0)
+            (let* ((head-str (sub buf 0 sep))
+                   (rest (sub buf (fx+ sep 4) (len buf)))
+                   (status (parse-http-status head-str)))
+              (cond
+                ((fx< status 100) (res/Err (cons conn (LlmParseErr "malformed HTTP status line"))))
+                ((and (fx>= status 100) (fx< status 200))
+                 (if (fx<= skips-left 0)
+                   (res/Err (cons conn (LlmParseErr "too many HTTP 1xx interim responses")))
+                   (read-http-head-abort conn rest dl-ns (fx- skips-left 1) check-abort)))
+                (t
+                 (let* ((nl (string-find head-str "\r\n" 0))
+                        (hdrs (if (fx>= nl 0)
+                                (parse-resp-headers head-str (fx+ nl 2) (len head-str) (map))
+                                (map)))
+                        (te (get-or hdrs "transfer-encoding" ""))
+                        (chunked (te-has-chunked-p te 0 (len te)))
+                        (cl-raw (get-or hdrs "content-length" ""))
+                        (cl (if (and (not chunked) (fx> (len cl-raw) 0))
+                              (lcost/parse-uint-loop cl-raw 0 (len cl-raw) 0)
+                              -1)))
+                   (if (and (not chunked) (fx> (len cl-raw) 0) (fx< cl 0))
+                     (res/Err (cons conn (LlmParseErr "invalid Content-Length header")))
+                     (res/Ok (vec conn status hdrs chunked cl rest))))))))
+           ((fx> (len buf) 65536) (res/Err (cons conn (LlmParseErr "HTTP response header exceeded 64 KiB"))))
+           (t
+            (match (conn-read-chunk-abort conn dl-ns check-abort)
+              ((ReadAborted c2) (res/Err (cons c2 (LlmAborted "" ""))))
+              ((ReadErr c2 msg) (res/Err (cons c2 (LlmNetErr msg))))
+              ((ReadEof c2) (res/Err (cons c2 (LlmNetErr "EOF before HTTP response headers"))))
+              ((ReadData c2 bytes) (read-http-head-abort c2 (cat buf bytes) dl-ns skips-left check-abort)))))))))
+
+  ;; ================================================================
+  ;; Hardened Dense Embeddings HTTP Client & Pure SIMD Vector Parser
+  ;; ================================================================
+
+  ;; Parse OpenAI (data[0].embedding), Ollama (embedding / embeddings[0]), or bare JSON float array
+  ;; into an L2-normalized f32-vec of validated dimension 1..8192.
+  (def parse-embedding-json ((body str)) -> (res/Result f32-vec str)
+    (lcost/parse-embedding-json body))
+
+  ;; True when host is a numeric local loopback IP literal (127.0.0.1 or ::1; rejects DNS names like localhost).
+  (def- loopback-host-p ((host str)) -> bool
+    (let ((h (string-downcase (trim-ows host))))
+      (or (equal h "127.0.0.1") (equal h "::1") (equal h "[::1]"))))
+
+  ;; True when an embeddings URL uses https:// or targets an explicit local loopback address.
+  (def embed-url-safe-p ((url str)) -> bool
+    (match (lcost/parse-url url)
+      ((res/Err _) nil)
+      ((res/Ok u) (or (at u 0) (loopback-host-p (at u 1))))))
+
+  ;; Fetch and L2-normalize a dense embedding vector over hardened abortable HTTP/1.1 + TLS 1.3
+  ;; requiring HTTPS for all non-loopback hosts and zero leaked SecretSlots on timeout/abort.
+  (def (fetch-embedding-vec !e) ((url str) (model str) (api-key str) (text str)
+                                 (timeout-ms i64) (check-abort (fn () bool !e)))
+      -> (res/Result f32-vec str) (!io !fs-ro !actors !try !e)
+    (match (try-check-abort check-abort)
+      ((res/Err emsg) (res/Err (cat "abort check fault: " emsg)))
+      ((res/Ok ab)
+       (if ab
+         (res/Err "aborted")
+         (match (lcost/parse-url url)
+           ((res/Err msg) (res/Err msg))
+           ((res/Ok u)
+            (let* ((is-tls (at u 0)) (host (at u 1)) (port (at u 2)) (path (at u 3)))
+              (if (and (not is-tls) (not (loopback-host-p host)))
+                (res/Err "embeddings URL requires https:// for non-loopback hosts")
+                (let* ((tmo (if (fx<= timeout-ms 0) 30000 timeout-ms))
+                       (dl-ns (fx+ (sys-time-ns) (fx* tmo 1000000)))
+                       (base-hdrs (list (cons "content-type" "application/json")
+                                    (cons "accept" "application/json")))
+                       (hdrs (if (fx> (len api-key) 0)
+                               (cons (cons "authorization" (cat "Bearer " api-key)) base-hdrs)
+                               base-hdrs))
+                       (body (cat "{\"model\":" (js/json-quote-str model)
+                               ",\"input\":" (js/json-quote-str text) "}")))
+                  (match (format-http-post host port is-tls path hdrs body)
+                    ((res/Err e) (res/Err (llm-error-msg e)))
+                    ((res/Ok req-bytes)
+                     (match (conn-open-abort is-tls host port dl-ns check-abort)
+                       ((res/Err e) (res/Err (llm-error-msg e)))
+                       ((res/Ok c0)
+                        (match (conn-write-all-abort c0 req-bytes dl-ns check-abort)
+                          ((res/Err ce) (conn-close (car ce)) (res/Err (llm-error-msg (cdr ce))))
+                          ((res/Ok c1)
+                           (match (read-http-head-abort c1 "" dl-ns 4 check-abort)
+                             ((res/Err ce) (conn-close (car ce)) (res/Err (llm-error-msg (cdr ce))))
+                             ((res/Ok hd)
+                              (let ((c2 (at hd 0)) (st (at hd 1)) (chkd (at hd 3))
+                                    (cl (at hd 4)) (pref (at hd 5)))
+                                (match (read-http-body-all-abort c2 chkd cl pref "" 8388608 dl-ns check-abort)
+                                  ((res/Err ce) (conn-close (car ce)) (res/Err (llm-error-msg (cdr ce))))
+                                  ((res/Ok pr)
+                                   (conn-close (car pr))
+                                   (if (or (fx< st 200) (fx>= st 300))
+                                     (res/Err (cat "HTTP " (str st) ": " (cdr pr)))
+                                     (parse-embedding-json (cdr pr)))))))))))))))))))))))
+)

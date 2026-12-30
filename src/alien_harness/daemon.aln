@@ -18,6 +18,7 @@
     daemon-http-request daemon-http-get daemon-http-post daemon-http-delete)
 
   (import json :as js)
+  (import alien_harness.os_fd :as osfd)
   (import result :as res)
   (import sh :as sh)
   (import acr_net :as net)
@@ -35,60 +36,105 @@
   (import alien_harness.llm :as llm)
   (import alien_harness.context :as ctxmod)
   (import alien_harness.session_io :as sio)
-
-  ;; Per-(provider, model) AIMD state with generation tag and active in-flight window accounting.
-  (struct AimdEntry
-    (provider str)
-    (model str)
-    (cwnd i64)
-    (in-flight i64)
-    (gen i64)
-    (cool-until-ms i64)
-    (hits-429 i64))
-
-  ;; Active one-time AIMD slot lease with req-ref back-link and renewable heartbeat timestamp.
-  (struct AimdLease
-    (prov str)
-    (mod str)
-    (gen i64)
-    (req-ref i64)
-    (last-active-ms i64))
-
-  ;; Messages accepted by the global AIMD rate-limit coordinator actor.
-  (data AimdMsg
-    (AimdAcquire (ref i64) (ladder (list (pair str str)))
-                 (reply (pid (tuple sym i64 (res/Result (tuple str str i64) i64)))))
-    (AimdRelease (prov str) (mod str) (lease-id i64) (outcome sym) (retry-ms i64))
-    (AimdHeartbeat (lease-id i64))
-    (AimdCancelRef (ref i64))
-    (AimdPick (ref i64) (ladder (list (pair str str))) (reply (pid (tuple sym i64 str str))))
-    (AimdReport429 (prov str) (mod str) (retry-ms i64))
-    (AimdReportOk (prov str) (mod str) (gen i64))
-    (AimdSnapshot (ref i64) (reply (pid (tuple sym i64 (list AimdEntry)))))
-    (AimdStop))
-
-  ;; Opaque actor handle to the daemon's global AIMD coordinator.
-  (type GlobalAimdPid (pid AimdMsg))
-
-  ;; Messages for a per-turn abort actor that immediately kills active subprocess PGID on cancel.
-  (data AbortMsg
-    (AbSet)
-    (AbSetPgid (pgid i64))
-    (AbGet (reply (pid (tuple sym bool))))
-    (AbStop))
-
-  ;; Opaque handle to a per-turn abort actor.
-  (type AbortPid (pid AbortMsg))
-
-  ;; Discovery metadata persisted atomically in mode-0600 daemon.json.
-  (struct DaemonInfo
-    (port i64)
-    (token str)
-    (pid i64)
-    (started-ms i64)
-    (version str))
+  (import alien_harness.daemon_aimd :as da)
 
   ;; Pending interactive tool approval with unique id, turn generation fence, and optional waiter.
+
+  ;; Public alias for AimdEntry defined in daemon_aimd.
+  (type AimdEntry da/AimdEntry)
+  ;; Public alias for GlobalAimdPid defined in daemon_aimd.
+  (type GlobalAimdPid da/GlobalAimdPid)
+  ;; Public alias for DaemonInfo defined in daemon_aimd.
+  (type DaemonInfo da/DaemonInfo)
+  ;; Construct AimdEntry (delegates to daemon_aimd).
+  (def make-aimdentry ((p str) (m str) (c i64) (inf i64) (g i64) (cool i64) (h i64)) -> AimdEntry
+    (da/make-aimdentry p m c inf g cool h))
+  ;; Read provider from AimdEntry.
+  (def aimdentry-provider ((e AimdEntry)) -> str (da/aimdentry-provider e))
+  ;; Read model from AimdEntry.
+  (def aimdentry-model ((e AimdEntry)) -> str (da/aimdentry-model e))
+  ;; Read cwnd from AimdEntry.
+  (def aimdentry-cwnd ((e AimdEntry)) -> i64 (da/aimdentry-cwnd e))
+  ;; Read in-flight count from AimdEntry.
+  (def aimdentry-in-flight ((e AimdEntry)) -> i64 (da/aimdentry-in-flight e))
+  ;; Read generation counter from AimdEntry.
+  (def aimdentry-gen ((e AimdEntry)) -> i64 (da/aimdentry-gen e))
+  ;; Read cooldown deadline from AimdEntry.
+  (def aimdentry-cool-until-ms ((e AimdEntry)) -> i64 (da/aimdentry-cool-until-ms e))
+  ;; Read 429 hit count from AimdEntry.
+  (def aimdentry-hits-429 ((e AimdEntry)) -> i64 (da/aimdentry-hits-429 e))
+  ;; Construct DaemonInfo (delegates to daemon_aimd).
+  (def make-daemoninfo ((port i64) (tok str) (pid i64) (st i64) (ver str)) -> DaemonInfo
+    (da/make-daemoninfo port tok pid st ver))
+  ;; Read port from DaemonInfo.
+  (def daemoninfo-port ((i DaemonInfo)) -> i64 (da/daemoninfo-port i))
+  ;; Read token from DaemonInfo.
+  (def daemoninfo-token ((i DaemonInfo)) -> str (da/daemoninfo-token i))
+  ;; Read PID from DaemonInfo.
+  (def daemoninfo-pid ((i DaemonInfo)) -> i64 (da/daemoninfo-pid i))
+  ;; Read start timestamp from DaemonInfo.
+  (def daemoninfo-started-ms ((i DaemonInfo)) -> i64 (da/daemoninfo-started-ms i))
+  ;; Read version from DaemonInfo.
+  (def daemoninfo-version ((i DaemonInfo)) -> str (da/daemoninfo-version i))
+  ;; Validate daemon bearer token syntax.
+  (def valid-daemon-token-p ((tok str)) -> bool (da/valid-daemon-token-p tok))
+  ;; Validate daemon session ID syntax.
+  (def valid-session-id-p ((sid str)) -> bool (da/valid-session-id-p sid))
+  ;; Start global AIMD coordinator actor.
+  (def start-global-aimd () -> GlobalAimdPid (!io !actors) (da/start-global-aimd))
+  ;; Stop global AIMD coordinator actor.
+  (def stop-global-aimd ((ap GlobalAimdPid)) -> bool !actors (da/stop-global-aimd ap))
+  ;; Acquire AIMD lease on best available provider/model pair.
+  (def aimd-acquire ((ap GlobalAimdPid) (ladder (list (pair str str))))
+      -> (res/Result (tuple str str i64) i64) (!io !actors)
+    (da/aimd-acquire ap ladder))
+  ;; Release AIMD lease with typed outcome symbol.
+  (def aimd-release-outcome ((ap GlobalAimdPid) (prov str) (mod str) (lease-id i64)
+                             (kind sym) (retry-ms i64)) -> bool !actors
+    (da/aimd-release-outcome ap prov mod lease-id kind retry-ms))
+  ;; Release AIMD lease with boolean ok flag.
+  (def aimd-release ((ap GlobalAimdPid) (prov str) (mod str) (lease-id i64)
+                     (ok-p bool) (retry-ms i64)) -> bool !actors
+    (da/aimd-release ap prov mod lease-id ok-p retry-ms))
+  ;; Pick best provider/model without taking a lease.
+  (def aimd-pick ((ap GlobalAimdPid) (ladder (list (pair str str)))) -> (pair str str) (!io !actors)
+    (da/aimd-pick ap ladder))
+  ;; Record an HTTP 429 rate-limit event in the AIMD coordinator.
+  (def aimd-report-429 ((ap GlobalAimdPid) (prov str) (mod str) (retry-ms i64)) -> bool !actors
+    (da/aimd-report-429 ap prov mod retry-ms))
+  ;; Record a successful turn in the AIMD coordinator.
+  (def aimd-report-ok ((ap GlobalAimdPid) (prov str) (mod str)) -> bool !actors
+    (da/aimd-report-ok ap prov mod))
+  ;; Snapshot current AIMD table entries.
+  (def aimd-snapshot ((ap GlobalAimdPid)) -> (list AimdEntry) (!io !actors)
+    (da/aimd-snapshot ap))
+  ;; Return default mode-0600 daemon discovery file path.
+  (def default-daemon-file () -> str !exec (da/default-daemon-file))
+  ;; Atomically write mode-0600 daemon discovery file.
+  (def write-daemon-info ((path str) (info DaemonInfo)) -> (res/Result bool str) (!fs !fs-ro !exec !try)
+    (da/write-daemon-info path info))
+  ;; Read and verify mode-0600 daemon discovery file.
+  (def read-daemon-info ((raw-path str)) -> (res/Result DaemonInfo str) (!fs !fs-ro !exec !try)
+    (da/read-daemon-info raw-path))
+  ;; Remove daemon discovery file only if token matches expected owner.
+  (def remove-daemon-info-owned ((path str) (expected-tok str)) -> bool (!fs !fs-ro !exec !try)
+    (da/remove-daemon-info-owned path expected-tok))
+  ;; Remove daemon discovery file unconditionally.
+  (def remove-daemon-info ((path str)) -> bool (!fs !try) (da/remove-daemon-info path))
+  ;; Send authenticated HTTP/1.1 request to loopback daemon.
+  (def daemon-http-request ((port i64) (token str) (method str) (path str) (body str))
+      -> (res/Result (pair i64 str) str) (!io !try)
+    (da/daemon-http-request port token method path body))
+  ;; Send authenticated HTTP GET to loopback daemon.
+  (def daemon-http-get ((port i64) (token str) (path str)) -> (res/Result (pair i64 str) str) (!io !try)
+    (da/daemon-http-get port token path))
+  ;; Send authenticated HTTP POST to loopback daemon.
+  (def daemon-http-post ((port i64) (token str) (path str) (body str)) -> (res/Result (pair i64 str) str) (!io !try)
+    (da/daemon-http-post port token path body))
+  ;; Send authenticated HTTP DELETE to loopback daemon.
+  (def daemon-http-delete ((port i64) (token str) (path str)) -> (res/Result (pair i64 str) str) (!io !try)
+    (da/daemon-http-delete port token path))
+
   (struct PendingApproval
     (approval-id str)
     (turn-gen i64)
@@ -142,7 +188,7 @@
     (turn-running bool)
     (draining bool)
     (turn-gen i64)
-    (abort-pid (? AbortPid))
+    (abort-pid (? da/AbortPid))
     (drain-waiters (list (pid (tuple sym bool))))
     (branch str)
     (last-summary str)
@@ -219,752 +265,6 @@
     (shut-coord (pid ShutMsg)))
 
   ;; Constants for caps and limits (HTTP client deadline exceeds max 15s SSE wait_ms).
-  (def- AIMD-MAX-ENTRIES () -> i64 64)
-  (def- DAEMON-MAX-SESSIONS () -> i64 64)
-  (def- DAEMON-MAX-SSE-WAITERS () -> i64 128)
-  (def- DAEMON-MAX-HTTP-CONNS () -> i64 64)
-  (def- HTTP-CLIENT-MAX-BYTES () -> i64 8388608)
-  (def- HTTP-CLIENT-DEADLINE-MS () -> i64 20000)
-
-  ;; Generate a fresh monotonic positive reference ID.
-  (def- next-ref () -> i64 (!io !actors)
-    (let ((r (aref/acr-make-ref))) (if (null r) (sys-time-ns) r)))
-
-  ;; Current monotonic/epoch milliseconds helper.
-  (def- now-ms () -> i64 !io
-    (fx/ (sys-time-ns) 1000000))
-
-  ;; Return t iff tok contains only printable non-whitespace ASCII (33..126) and length 16..256.
-  (def valid-daemon-token-p ((tok str)) -> bool
-    (and (fx>= (len tok) 16) (fx<= (len tok) 256) (check-ascii-range-p tok 0 (len tok) 33 126)))
-
-  ;; Return t iff sid is a safe session ID (1..64 bytes of [A-Za-z0-9._-]).
-  (def valid-session-id-p ((sid str)) -> bool
-    (and (fx>= (len sid) 1) (fx<= (len sid) 64) (check-id-bytes-p sid 0 (len sid))))
-
-  ;; Check bytes [i..n) lie within [lo..hi].
-  (def- check-ascii-range-p ((s str) (i i64) (n i64) (lo i64) (hi i64)) -> bool
-    (if (fx>= i n)
-      t
-      (let ((c (byte s i)))
-        (if (or (fx< c lo) (fx> c hi)) nil (check-ascii-range-p s (fx+ i 1) n lo hi)))))
-
-  ;; Check bytes [i..n) are strictly [A-Za-z0-9._-].
-  (def- check-id-bytes-p ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      t
-      (let ((c (byte s i)))
-        (if (or (and (fx>= c 48) (fx<= c 57))
-                (and (fx>= c 65) (fx<= c 90))
-                (and (fx>= c 97) (fx<= c 122))
-                (fx= c 45) (fx= c 46) (fx= c 95))
-          (check-id-bytes-p s (fx+ i 1) n)
-          nil))))
-
-  ;; Return t iff HTTP request path starts with '/' and has no CR/LF/control/whitespace bytes.
-  (def- valid-http-path-p ((p str)) -> bool
-    (and (fx>= (len p) 1) (fx= (byte p 0) 47) (check-ascii-range-p p 0 (len p) 33 126)))
-
-  ;; Portable current user UID (Linux /proc/self fast path; macOS /usr/bin/id -u fallback).
-  (def- current-uid () -> i64 (!fs-ro !exec !try)
-    (let ((st0 (fd-fstatat -100 "/proc/self" 0)))
-      (if (vecp st0)
-        (at st0 2)
-        (let* ((id-bin (if (sh/exists-p "/usr/bin/id") "/usr/bin/id" "/bin/id"))
-               (ex (xa-try (lambda () -> (tuple i64 str str) (sh/exec-cmd (list id-bin "-u") "")))))
-          (if (and (eq (at ex 0) 'ok) (fx= (at (at ex 1) 0) 0))
-            (parse-nonneg-int (at (at ex 1) 1) 0 0)
-            -1)))))
-
-  ;; Parse leading non-negative ASCII decimal digits; returns -1 if none.
-  (def- parse-nonneg-int ((s str) (i i64) (acc i64)) -> i64
-    (if (fx>= i (len s))
-      (if (fx> i 0) acc -1)
-      (let ((c (byte s i)))
-        (cond
-          ((and (fx>= c 48) (fx<= c 57)) (parse-nonneg-int s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48))))
-          ((and (fx> i 0) (or (fx= c 10) (fx= c 13) (fx= c 32))) acc)
-          (t -1)))))
-
-  ;; Abort flag actor loop: kills active subprocess PGID immediately on AbSet and stays alive
-  ;; until the worker exits and sends AbStop.
-  (def- abort-actor-loop ((aborted bool) (pgid i64)) -> bool (!fs-ro !exec !actors !try)
-    (recv-match
-      ((AbSet)
-       (if (fx> pgid 1) (tools/kill-pgrp! pgid) t)
-       (abort-actor-loop t 0))
-      ((AbSetPgid pg)
-       (if aborted
-         (progn (if (fx> pg 1) (tools/kill-pgrp! pg) t) (abort-actor-loop t 0))
-         (abort-actor-loop nil pg)))
-      ((AbGet r) (send r (vec 'ab aborted)) (abort-actor-loop aborted pgid))
-      ((AbStop) t)))
-
-  ;; Query abort actor cleanly (fail-closed: timeout or dead actor counts as aborted!).
-  (def- abort-check-pid ((ap AbortPid)) -> bool !actors
-    (send ap (AbGet (self)))
-    (recv-match ((vec 'ab b) b) ((:after 200) t)))
-
-  ;; Extract string field k from JSON object string raw (fallback "").
-  (def- json-raw-str ((raw str) (k str)) -> str
-    (let ((pr (js/parse raw)))
-      (if (and (car pr) (mapp (cdr pr))) (js/json-get-str (cdr pr) k "") "")))
-
-  ;; Extract integer field k from JSON object string raw (fallback 0).
-  (def- json-raw-int ((raw str) (k str)) -> i64
-    (let ((pr (js/parse raw)))
-      (if (and (car pr) (mapp (cdr pr))) (js/json-get-int (cdr pr) k 0) 0)))
-
-  ;; Extract boolean field k from JSON object string raw (fallback nil).
-  (def- json-raw-bool ((raw str) (k str)) -> bool
-    (let ((pr (js/parse raw)))
-      (if (and (car pr) (mapp (cdr pr))) (js/json-get-bool (cdr pr) k nil) nil)))
-
-  ;; === 1. Global AIMD Rate-Limit Coordinator Actor (generation-tagged + cwnd enforced) ===
-
-  ;; Build map key for a (provider, model) pair.
-  (def- aimd-key ((p str) (m str)) -> str (cat p "/" m))
-
-  ;; Lookup or synthesize default AimdEntry (initial cwnd = 4).
-  (def- aimd-get-entry ((tbl (map str AimdEntry)) (p str) (m str)) -> AimdEntry
-    (let ((k (aimd-key p m)))
-      (if (has tbl k) (get tbl k) (make-aimdentry p m 4 0 1 0 0))))
-
-  ;; Find first idle (in-flight == 0) key in order for LRU eviction at 64-entry cap, or "".
-  (def- aimd-find-evictable ((order (list str)) (tbl (map str AimdEntry))) -> str
-    (cond
-      ((null order) "")
-      ((and (has tbl (car order)) (fx<= (aimdentry-in-flight (get tbl (car order))) 0)) (car order))
-      (t (aimd-find-evictable (cdr order) tbl))))
-
-  ;; Remove key k from order list cleanly.
-  (def- aimd-drop-key ((ks (list str)) (k str) (acc (list str))) -> (list str)
-    (cond
-      ((null ks) (reverse acc))
-      ((equal (car ks) k) (aimd-drop-key (cdr ks) k acc))
-      (t (aimd-drop-key (cdr ks) k (cons (car ks) acc)))))
-
-  ;; Put entry into tbl/order enforcing AIMD-MAX-ENTRIES strictly (evicts an idle key or refuses).
-  (def- aimd-put-strict ((tbl (map str AimdEntry)) (order (list str)) (k str) (e AimdEntry))
-      -> (? (pair (map str AimdEntry) (list str)))
-    (cond
-      ((has tbl k) (cons (put tbl k e) order))
-      ((fx< (len order) (AIMD-MAX-ENTRIES)) (cons (put tbl k e) (append order (list k))))
-      (t
-       (let ((ev (aimd-find-evictable order tbl)))
-         (if (fx= (len ev) 0)
-           nil
-           (cons (put (del tbl ev) k e) (append (aimd-drop-key order ev nil) (list k))))))))
-
-  ;; Reclaim zombie AIMD leases inactive > 120s (removing BOTH leases and ref-to-lease entries).
-  (def- aimd-reap-zombies ((lids (list i64)) (tbl (map str AimdEntry))
-                           (leases (map i64 AimdLease)) (r2l (map i64 i64)) (now i64))
-      -> (tuple (map str AimdEntry) (map i64 AimdLease) (map i64 i64))
-    (if (null lids)
-      (vec tbl leases r2l)
-      (let* ((lid (car lids))
-             (ls (get leases lid)))
-        (if (fx>= (fx- now (aimdlease-last-active-ms ls)) 120000)
-          (let* ((k (aimd-key (aimdlease-prov ls) (aimdlease-mod ls)))
-                 (tbl2 (if (has tbl k)
-                         (let* ((c (get tbl k))
-                                (inf2 (if (fx> (aimdentry-in-flight c) 0) (fx- (aimdentry-in-flight c) 1) 0)))
-                           (put tbl k (make-aimdentry (aimdentry-provider c) (aimdentry-model c)
-                                        (aimdentry-cwnd c) inf2 (aimdentry-gen c)
-                                        (aimdentry-cool-until-ms c) (aimdentry-hits-429 c))))
-                         tbl))
-                 (rr (aimdlease-req-ref ls))
-                 (r2l2 (if (has r2l rr) (del r2l rr) r2l)))
-            (aimd-reap-zombies (cdr lids) tbl2 (del leases lid) r2l2 now))
-          (aimd-reap-zombies (cdr lids) tbl leases r2l now)))))
-
-  ;; Find first ladder candidate with cool-until <= now AND in-flight < cwnd (and capacity available).
-  (def- aimd-find-slot ((tbl (map str AimdEntry)) (order (list str))
-                        (ladder (list (pair str str))) (now i64) (min-wait i64))
-      -> (res/Result (tuple str str AimdEntry) i64)
-    (if (null ladder)
-      (res/Err (if (fx> min-wait 0) min-wait 250))
-      (let* ((cand (car ladder))
-             (k (aimd-key (car cand) (cdr cand)))
-             (e (aimd-get-entry tbl (car cand) (cdr cand)))
-             (cool-rem (fx- (aimdentry-cool-until-ms e) now))
-             (cap-ok (fx< (aimdentry-in-flight e) (aimdentry-cwnd e)))
-             (table-ok (or (has tbl k) (fx< (len order) (AIMD-MAX-ENTRIES))
-                           (fx> (len (aimd-find-evictable order tbl)) 0))))
-        (if (and (fx<= cool-rem 0) cap-ok table-ok)
-          (res/Ok (vec (car cand) (cdr cand) e))
-          (let* ((w (if (fx> cool-rem 0) cool-rem 150))
-                 (nw (if (or (fx<= min-wait 0) (fx< w min-wait)) w min-wait)))
-            (aimd-find-slot tbl order (cdr ladder) now nw))))))
-
-  ;; Collect AimdEntry values in insertion order.
-  (def- collect-aimd-entries ((ks (list str)) (tbl (map str AimdEntry)) (acc (list AimdEntry)))
-      -> (list AimdEntry)
-    (if (null ks)
-      (reverse acc)
-      (let ((k (car ks)))
-        (if (has tbl k)
-          (collect-aimd-entries (cdr ks) tbl (cons (get tbl k) acc))
-          (collect-aimd-entries (cdr ks) tbl acc)))))
-
-  ;; Apply one-time lease release ('ok | 'hit429 | 'cancel), atomically cleaning BOTH leases & ref-to-lease.
-  (def- apply-aimd-lease-release ((tbl (map str AimdEntry)) (order (list str))
-                                  (leases (map i64 AimdLease)) (r2l (map i64 i64)) (lease-id i64)
-                                  (outcome sym) (retry-ms i64) (now i64))
-      -> (tuple (map str AimdEntry) (list str) (map i64 AimdLease) (map i64 i64))
-    (if (not (has leases lease-id))
-      (vec tbl order leases r2l)
-      (let* ((ls (get leases lease-id))
-             (leases2 (del leases lease-id))
-             (rr (aimdlease-req-ref ls))
-             (r2l2 (if (has r2l rr) (del r2l rr) r2l))
-             (p (aimdlease-prov ls))
-             (m (aimdlease-mod ls))
-             (lgen (aimdlease-gen ls))
-             (k (aimd-key p m))
-             (cur (aimd-get-entry tbl p m))
-             (inf2 (if (fx> (aimdentry-in-flight cur) 0) (fx- (aimdentry-in-flight cur) 1) 0))
-             (ne
-               (cond
-                 ((eq outcome 'hit429)
-                  (let* ((half (fx/ (aimdentry-cwnd cur) 2))
-                         (ncwnd (if (fx< half 1) 1 half))
-                         (wait-ms (cond ((fx> retry-ms 0) retry-ms)
-                                        ((fx> (aimdentry-hits-429 cur) 4) 15000)
-                                        (t (fx* 1000 (fx+ (aimdentry-hits-429 cur) 1))))))
-                    (make-aimdentry p m ncwnd inf2 (fx+ (aimdentry-gen cur) 1)
-                      (fx+ now wait-ms) (fx+ (aimdentry-hits-429 cur) 1))))
-                 ((or (eq outcome 'cancel) (not (fx= lgen (aimdentry-gen cur))))
-                  (make-aimdentry p m (aimdentry-cwnd cur) inf2 (aimdentry-gen cur)
-                    (aimdentry-cool-until-ms cur) (aimdentry-hits-429 cur)))
-                 (t
-                  (let* ((ncwnd (if (fx< (aimdentry-cwnd cur) 16) (fx+ (aimdentry-cwnd cur) 1) 16))
-                         (cool2 (if (fx<= (aimdentry-cool-until-ms cur) now) 0 (aimdentry-cool-until-ms cur))))
-                    (make-aimdentry p m ncwnd inf2 (aimdentry-gen cur) cool2 (aimdentry-hits-429 cur))))))
-             (pr (aimd-put-strict tbl order k ne)))
-        (if (null pr) (vec tbl order leases2 r2l2) (vec (car pr) (cdr pr) leases2 r2l2)))))
-
-  ;; Global AIMD coordinator actor loop enforcing strict capacity, renewable leases, and zero index leaks.
-  (def- global-aimd-loop ((tbl (map str AimdEntry)) (order (list str))
-                          (leases (map i64 AimdLease)) (ref-to-lease (map i64 i64))
-                          (next-lid i64)) -> bool (!io !actors)
-    (recv-match
-      ((AimdAcquire r ladder reply)
-       (let* ((now (now-ms))
-              (reaped (aimd-reap-zombies (map-keys leases) tbl leases ref-to-lease now))
-              (tbl0 (at reaped 0))
-              (leases0 (at reaped 1))
-              (r2l0 (at reaped 2)))
-         (if (null ladder)
-           (progn (send reply (vec 'aimd-acq r (res/Err 250)))
-                  (global-aimd-loop tbl0 order leases0 r2l0 next-lid))
-           (match (aimd-find-slot tbl0 order ladder now 0)
-             ((res/Err wait-ms)
-              (send reply (vec 'aimd-acq r (res/Err wait-ms)))
-              (global-aimd-loop tbl0 order leases0 r2l0 next-lid))
-             ((res/Ok hit)
-              (let* ((p (at hit 0)) (m (at hit 1)) (e (at hit 2)) (k (aimd-key p m))
-                     (e2 (make-aimdentry p m (aimdentry-cwnd e) (fx+ (aimdentry-in-flight e) 1)
-                           (aimdentry-gen e) (aimdentry-cool-until-ms e) (aimdentry-hits-429 e)))
-                     (pr (aimd-put-strict tbl0 order k e2)))
-                (if (null pr)
-                  (progn (send reply (vec 'aimd-acq r (res/Err 500)))
-                         (global-aimd-loop tbl0 order leases0 r2l0 next-lid))
-                  (let* ((lid next-lid)
-                         (ls (make-aimdlease p m (aimdentry-gen e2) r now))
-                         (leases1 (put leases0 lid ls))
-                         (r2l1 (put r2l0 r lid)))
-                    (send reply (vec 'aimd-acq r (res/Ok (vec p m lid))))
-                    (global-aimd-loop (car pr) (cdr pr) leases1 r2l1 (fx+ lid 1))))))))))
-      ((AimdHeartbeat lid)
-       (if (has leases lid)
-         (let* ((ls (get leases lid))
-                (ls2 (make-aimdlease (aimdlease-prov ls) (aimdlease-mod ls)
-                       (aimdlease-gen ls) (aimdlease-req-ref ls) (now-ms))))
-           (global-aimd-loop tbl order (put leases lid ls2) ref-to-lease next-lid))
-         (global-aimd-loop tbl order leases ref-to-lease next-lid)))
-      ((AimdRelease _p _m lid outcome retry-ms)
-       (let ((res4 (apply-aimd-lease-release tbl order leases ref-to-lease lid outcome retry-ms (now-ms))))
-         (global-aimd-loop (at res4 0) (at res4 1) (at res4 2) (at res4 3) next-lid)))
-      ((AimdCancelRef r)
-       (if (has ref-to-lease r)
-         (let* ((lid (get ref-to-lease r))
-                (res4 (apply-aimd-lease-release tbl order leases ref-to-lease lid 'cancel 0 (now-ms))))
-           (global-aimd-loop (at res4 0) (at res4 1) (at res4 2) (at res4 3) next-lid))
-         (global-aimd-loop tbl order leases ref-to-lease next-lid)))
-      ((AimdPick r ladder reply)
-       (if (null ladder)
-         (progn (send reply (vec 'aimd-pick r "" ""))
-                (global-aimd-loop tbl order leases ref-to-lease next-lid))
-         (match (aimd-find-slot tbl order ladder (now-ms) 0)
-           ((res/Ok hit) (send reply (vec 'aimd-pick r (at hit 0) (at hit 1)))
-                         (global-aimd-loop tbl order leases ref-to-lease next-lid))
-           ((res/Err _) (send reply (vec 'aimd-pick r "" ""))
-                        (global-aimd-loop tbl order leases ref-to-lease next-lid)))))
-      ((AimdReport429 p m retry-ms)
-       (let* ((k (aimd-key p m))
-              (cur (aimd-get-entry tbl p m))
-              (half (fx/ (aimdentry-cwnd cur) 2))
-              (ncwnd (if (fx< half 1) 1 half))
-              (wait-ms (cond ((fx> retry-ms 0) retry-ms)
-                             ((fx> (aimdentry-hits-429 cur) 4) 15000)
-                             (t (fx* 1000 (fx+ (aimdentry-hits-429 cur) 1)))))
-              (ne (make-aimdentry p m ncwnd (aimdentry-in-flight cur) (fx+ (aimdentry-gen cur) 1)
-                    (fx+ (now-ms) wait-ms) (fx+ (aimdentry-hits-429 cur) 1)))
-              (pr (aimd-put-strict tbl order k ne)))
-         (if (null pr)
-           (global-aimd-loop tbl order leases ref-to-lease next-lid)
-           (global-aimd-loop (car pr) (cdr pr) leases ref-to-lease next-lid))))
-      ((AimdReportOk p m gen)
-       (let* ((k (aimd-key p m)) (cur (aimd-get-entry tbl p m)) (now (now-ms)))
-         (if (and (fx> gen 0) (not (fx= gen (aimdentry-gen cur))))
-           (global-aimd-loop tbl order leases ref-to-lease next-lid)
-           (let* ((ncwnd (if (fx< (aimdentry-cwnd cur) 16) (fx+ (aimdentry-cwnd cur) 1) 16))
-                  (cool2 (if (fx<= (aimdentry-cool-until-ms cur) now) 0 (aimdentry-cool-until-ms cur)))
-                  (ne (make-aimdentry p m ncwnd (aimdentry-in-flight cur) (aimdentry-gen cur)
-                        cool2 (aimdentry-hits-429 cur)))
-                  (pr (aimd-put-strict tbl order k ne)))
-             (if (null pr)
-               (global-aimd-loop tbl order leases ref-to-lease next-lid)
-               (global-aimd-loop (car pr) (cdr pr) leases ref-to-lease next-lid))))))
-      ((AimdSnapshot r reply)
-       (send reply (vec 'aimd-snap r (collect-aimd-entries order tbl nil)))
-       (global-aimd-loop tbl order leases ref-to-lease next-lid))
-      ((AimdStop) t)))
-
-  ;; Start a new GlobalAimdPid coordinator actor.
-  (def start-global-aimd () -> GlobalAimdPid (!io !actors)
-    (spawn (lambda () -> bool (global-aimd-loop (map) nil (map) (map) 1)) nil))
-
-  ;; Stop a GlobalAimdPid coordinator actor.
-  (def stop-global-aimd ((ap GlobalAimdPid)) -> bool !actors (send ap (AimdStop)) t)
-
-  ;; Acquire a one-time concurrency slot from the shared AIMD window (Ok (prov, mod, lease-id) or Err backoff-ms).
-  (def aimd-acquire ((ap GlobalAimdPid) (ladder (list (pair str str))))
-      -> (res/Result (tuple str str i64) i64) (!io !actors)
-    (let ((r (next-ref)))
-      (send ap (AimdAcquire r ladder (self)))
-      (recv-match
-        ((vec 'aimd-acq r2 rv) :when (fx= r2 r) rv)
-        ((:after 1000) (send ap (AimdCancelRef r)) (res/Err 250)))))
-
-  ;; Release an acquired one-time lease with explicit outcome ('ok | 'hit429 | 'cancel).
-  (def aimd-release-outcome ((ap GlobalAimdPid) (prov str) (mod str) (lease-id i64)
-                             (outcome sym) (retry-ms i64)) -> bool !actors
-    (send ap (AimdRelease prov mod lease-id outcome retry-ms)) t)
-
-  ;; Release an acquired one-time lease with boolean ok-p (nil records 429).
-  (def aimd-release ((ap GlobalAimdPid) (prov str) (mod str) (lease-id i64) (ok-p bool) (retry-ms i64))
-      -> bool !actors
-    (send ap (AimdRelease prov mod lease-id (if ok-p 'ok 'hit429) retry-ms)) t)
-
-  ;; Pick the best available (provider, model) pair, or ("" . "") when every entry is cooled/full.
-  (def aimd-pick ((ap GlobalAimdPid) (ladder (list (pair str str)))) -> (pair str str) (!io !actors)
-    (let ((r (next-ref)))
-      (send ap (AimdPick r ladder (self)))
-      (recv-match ((vec 'aimd-pick r2 p m) :when (fx= r2 r) (cons p m)) ((:after 1000) (cons "" "")))))
-
-  ;; Report HTTP 429 on (prov, mod), bumping generation and setting cooldown across all sessions.
-  (def aimd-report-429 ((ap GlobalAimdPid) (prov str) (mod str) (retry-ms i64)) -> bool !actors
-    (send ap (AimdReport429 prov mod retry-ms)) t)
-
-  ;; Report success on (prov, mod).
-  (def aimd-report-ok ((ap GlobalAimdPid) (prov str) (mod str)) -> bool !actors
-    (send ap (AimdReportOk prov mod 0)) t)
-
-  ;; Snapshot current global AIMD entries across all providers.
-  (def aimd-snapshot ((ap GlobalAimdPid)) -> (list AimdEntry) (!io !actors)
-    (let ((r (next-ref)))
-      (send ap (AimdSnapshot r (self)))
-      (recv-match ((vec 'aimd-snap r2 xs) :when (fx= r2 r) xs) ((:after 1000) nil))))
-
-  ;; === 2. Mode-0600 Discovery File, 0700 Private Dirs & Exclusive fd-flock ===
-
-  ;; Return default discovery file path (~/.alien-harness/daemon.json), or "" if HOME is unset.
-  (def default-daemon-file () -> str !exec
-    (let ((h (sh/getenv "HOME")))
-      (if (or (null h) (fx= (len h) 0)) "" (cat h "/.alien-harness/daemon.json"))))
-
-  ;; Split an absolute path into clean non-empty segments (rejecting "." and "..").
-  (def- split-abs-segments ((p str) (i i64) (n i64) (acc (list str))) -> (res/Result (list str) str)
-    (cond
-      ((fx>= i n) (res/Ok (reverse acc)))
-      ((fx= (byte p i) 47) (split-abs-segments p (fx+ i 1) n acc))
-      (t
-       (let* ((sl (string-find p "/" i))
-              (end (if (fx< sl 0) n sl))
-              (seg (sub p i end)))
-         (if (or (equal seg ".") (equal seg ".."))
-           (res/Err (cat "refusing relative traversal segment in daemon path: " p))
-           (split-abs-segments p end n (cons seg acc)))))))
-
-  ;; Lexically normalize "." and ".." segments of an absolute path into canonical slash-joined form.
-  (def- norm-abs-segs ((p str) (i i64) (n i64) (acc (list str))) -> (list str)
-    (cond
-      ((fx>= i n) (reverse acc))
-      ((fx= (byte p i) 47) (norm-abs-segs p (fx+ i 1) n acc))
-      (t
-       (let* ((sl (string-find p "/" i))
-              (end (if (fx< sl 0) n sl))
-              (seg (sub p i end)))
-         (cond
-           ((equal seg ".") (norm-abs-segs p end n acc))
-           ((equal seg "..") (norm-abs-segs p end n (if (null acc) nil (cdr acc))))
-           (t (norm-abs-segs p end n (cons seg acc))))))))
-
-  ;; Join normalized path segments back into an absolute path.
-  (def- join-abs-segs ((segs (list str)) (sb !strbuf)) -> str
-    (if (null segs)
-      (let ((s (strbuf-to-str sb))) (if (fx= (len s) 0) "/" s))
-      (join-abs-segs (cdr segs) (strbuf-push-str! (strbuf-push-str! sb "/") (car segs)))))
-
-  ;; Resolve a relative or dot-containing daemon path cleanly against current working directory.
-  (def- absolutize-daemon-path ((p str)) -> (res/Result str str) (!fs-ro !try)
-    (if (fx= (len p) 0)
-      (res/Err "empty daemon path")
-      (let ((raw-abs
-              (if (fx= (byte p 0) 47)
-                p
-                (let ((c (sh/cwd)))
-                  (cond
-                    ((or (null c) (fx= (len c) 0) (not (fx= (byte c 0) 47)))
-                     "")
-                    ((equal c "/") (cat "/" p))
-                    (t (cat c "/" p)))))))
-        (if (fx= (len raw-abs) 0)
-          (res/Err (cat "cannot resolve relative daemon path without absolute cwd: " p))
-          (res/Ok (join-abs-segs (norm-abs-segs raw-abs 0 (len raw-abs) nil) (strbuf-new (len raw-abs))))))))
-
-  ;; Walk ancestor segments from cur-fd using O_DIRECTORY|O_NOFOLLOW, verifying every ancestor
-  ;; is a real directory owned by root or uid and not group/other-writable unless sticky (01000).
-  ;; Permits root-owned (uid=0) system symlink ancestors (e.g. /home -> /data/home, /var -> /private/var),
-  ;; while refusing any user-owned symlink or leaf symlink fail-closed.
-  (def- walk-verified-dir ((cur-fd i64) (segs (list str)) (uid i64)
-                           (strict-leaf bool) (create-p bool) (full str))
-      -> (res/Result i64 str) (!fs !fs-ro !try)
-    (if (null segs)
-      (res/Ok cur-fd)
-      (let* ((seg (car segs))
-             (is-leaf (null (cdr segs)))
-             (fd0 (fd-openat cur-fd seg 576 0))
-             (root-sym-fd
-               (if (and (fx< fd0 0) (not is-leaf))
-                 (let ((lst (fd-fstatat cur-fd seg 1)))
-                   (if (and (vecp lst)
-                            (fx= (fxand (at lst 3) 61440) 40960)
-                            (fx= (at lst 2) 0))
-                     (fd-openat cur-fd seg 512 0)
-                     fd0))
-                 fd0))
-             (created (and (fx< root-sym-fd 0) create-p (fx= (fd-mkdirat cur-fd seg 448) 0)))
-             (nfd (if created (fd-openat cur-fd seg 576 0) root-sym-fd))
-             (_cc (fd-close cur-fd)))
-        (if (fx< nfd 0)
-          (res/Err (cat "cannot open verified daemon dir '" full "' at '" seg "' (errno " (str nfd) ")"))
-          (let* ((_fc (if created (fd-fchmod nfd 448) 0))
-                 (st2 (fd-fstat nfd)))
-            (if (not (vecp st2))
-              (progn (fd-close nfd) (res/Err (cat "cannot stat daemon dir: " full)))
-              (let* ((mode (at st2 3))
-                     (owner (at st2 2))
-                     (is-dir (fx= (fxand mode 61440) 16384))
-                     (gw-ow (not (fx= (fxand mode 18) 0)))
-                     (sticky (not (fx= (fxand mode 512) 0))))
-                (cond
-                  ((not is-dir) (fd-close nfd) (res/Err (cat "path component is not a directory: " full)))
-                  (is-leaf
-                   (cond
-                     ((or (fx< uid 0) (not (fx= owner uid)))
-                      (fd-close nfd) (res/Err (cat "dir not owned by current user: " full)))
-                     ((and strict-leaf (not (fx= (fxand mode 63) 0)))
-                      (fd-close nfd) (res/Err (cat "private dir must be mode 0700: " full)))
-                     (gw-ow (fd-close nfd) (res/Err (cat "dir is group/other writable: " full)))
-                     (t (res/Ok nfd))))
-                  (t
-                   (cond
-                     ((and (not (fx= owner 0)) (not (fx= owner uid)))
-                      (fd-close nfd) (res/Err (cat "unsafe foreign-owned ancestor in path: " full)))
-                     ((and gw-ow (not sticky))
-                      (fd-close nfd) (res/Err (cat "unsafe non-sticky writable ancestor in path: " full)))
-                     (t (walk-verified-dir nfd (cdr segs) uid strict-leaf create-p full))))))))))))
-
-  ;; Open/verify or create a child directory directly under ALREADY-PINNED dir fd parent-fd (mode 0700).
-  (def- open-private-subdir-at ((parent-fd i64) (name str) (label str)) -> (res/Result i64 str) (!fs !fs-ro !exec !try)
-    (let* ((fd0 (fd-openat parent-fd name 576 0))
-           (created (and (fx< fd0 0) (fx= (fd-mkdirat parent-fd name 448) 0)))
-           (nfd (if created (fd-openat parent-fd name 576 0) fd0))
-           (uid (current-uid)))
-      (if (fx< nfd 0)
-        (res/Err (cat "cannot open pinned subdir '" label "' (errno " (str nfd) ")"))
-        (let* ((_fc (if created (fd-fchmod nfd 448) 0))
-               (st (fd-fstat nfd)))
-          (cond
-            ((not (vecp st)) (fd-close nfd) (res/Err (cat "cannot stat pinned subdir: " label)))
-            ((not (fx= (fxand (at st 3) 61440) 16384))
-             (fd-close nfd) (res/Err (cat "pinned subdir is not a directory: " label)))
-            ((or (fx< uid 0) (not (fx= (at st 2) uid)))
-             (fd-close nfd) (res/Err (cat "pinned subdir not owned by current user: " label)))
-            ((not (fx= (fxand (at st 3) 63) 0))
-             (fd-close nfd) (res/Err (cat "pinned subdir must be mode 0700: " label)))
-            (t (res/Ok nfd)))))))
-
-  ;; Safely read directory entry names from an open dir fd via fd-readdir, returning nil on error.
-  (def- safe-readdir-fd ((dfd i64)) -> (list str) (!fs !fs-ro !try)
-    (let ((dup (fd-openat dfd "." 576 0)))
-      (if (fx< dup 0)
-        nil
-        (let* ((r (xa-try (lambda () -> (or i64 (list str)) (fd-readdir dup))))
-               (_cd (fd-close dup)))
-          (if (eq (at r 0) 'ok)
-            (let ((v (at r 1)))
-              (if (or (null v) (numberp v)) nil v))
-            nil)))))
-
-  ;; Return t iff two stat vectors name the exact same (dev, ino) directory inode.
-  (def- same-dev-ino-p ((a (or i64 (vec i64))) (b (or i64 (vec i64)))) -> bool
-    (and (vecp a) (vecp b) (fx= (at a 0) (at b 0)) (fx= (at a 1) (at b 1))))
-
-  ;; Recursively unlink every entry inside an open directory fd (without following symlinks),
-  ;; propagating any non-ENOENT failure.
-  (def- clear-dir-fd-entries ((dfd i64) (ents (list str)) (depth i64)) -> (res/Result bool str) (!fs !fs-ro !try)
-    (cond
-      ((null ents) (res/Ok t))
-      ((fx> depth 16) (res/Err "session directory nesting exceeded safety limit"))
-      (t
-       (let ((nm (car ents)))
-         (if (or (equal nm ".") (equal nm ".."))
-           (clear-dir-fd-entries dfd (cdr ents) depth)
-           (let ((st (fd-fstatat dfd nm 1)))
-             (if (and (vecp st) (fx= (fxand (at st 3) 61440) 16384))
-               (let ((cfd (fd-openat dfd nm 576 0)))
-                 (if (fx< cfd 0)
-                   (if (fx= cfd -2)
-                     (clear-dir-fd-entries dfd (cdr ents) depth)
-                     (res/Err (cat "failed to open session subdir '" nm "' for cleanup (errno " (str cfd) ")")))
-                   (match (clear-dir-fd-entries cfd (safe-readdir-fd cfd) (fx+ depth 1))
-                     ((res/Err e) (fd-close cfd) (res/Err e))
-                     ((res/Ok _)
-                      (let* ((st-c (fd-fstat cfd))
-                             (st-p (fd-fstatat dfd nm 1))
-                             (_cl (fd-close cfd)))
-                        (if (not (same-dev-ino-p st-c st-p))
-                          (res/Err (cat "session subdir identity changed before unlink: " nm))
-                          (let ((rc (fd-unlinkat dfd nm 512)))
-                            (if (or (fx= rc 0) (fx= rc -2))
-                              (clear-dir-fd-entries dfd (cdr ents) depth)
-                              (res/Err (cat "unlink session subdir '" nm "' failed (errno " (str rc) ")"))))))))))
-               (let ((rc (fd-unlinkat dfd nm 0)))
-                 (if (or (fx= rc 0) (fx= rc -2))
-                   (clear-dir-fd-entries dfd (cdr ents) depth)
-                   (res/Err (cat "unlink session file '" nm "' failed (errno " (str rc) ")")))))))))))
-
-  ;; Delete a child directory strictly through ALREADY-PINNED parent-fd: verifies (dev, ino) identity
-  ;; against open-child-fd before clearing AND before unlinking, propagates cleanup failures, and
-  ;; keeps caller-supplied open-child-fd open on error so DELETE can be safely retried on the same FD.
-  (def- rm-subdir-at-fd ((parent-fd i64) (child-name str) (open-child-fd i64))
-      -> (res/Result bool str) (!fs !fs-ro !try)
-    (if (fx< parent-fd 0)
-      (res/Err "parent sessions directory descriptor unavailable")
-      (let* ((owned (fx< open-child-fd 0))
-             (cfd (if owned (fd-openat parent-fd child-name 576 0) open-child-fd)))
-        (cond
-          ((fx= cfd -2) (res/Ok t))
-          ((fx< cfd 0) (res/Err (cat "cannot open session dir '" child-name "' for cleanup (errno " (str cfd) ")")))
-          (t
-           (let ((st-c (fd-fstat cfd)) (st-p (fd-fstatat parent-fd child-name 1)))
-             (if (not (same-dev-ino-p st-c st-p))
-               (progn (if owned (fd-close cfd) 0)
-                      (res/Err (cat "refusing cleanup: session directory identity changed for " child-name)))
-               (match (clear-dir-fd-entries cfd (safe-readdir-fd cfd) 0)
-                 ((res/Err e) (if owned (fd-close cfd) 0) (res/Err e))
-                 ((res/Ok _)
-                  (let ((st-p2 (fd-fstatat parent-fd child-name 1)))
-                    (if (not (same-dev-ino-p st-c st-p2))
-                      (progn (if owned (fd-close cfd) 0)
-                             (res/Err (cat "refusing unlink: session directory swapped during cleanup: " child-name)))
-                      (let ((rc (fd-unlinkat parent-fd child-name 512)))
-                        (if (or (fx= rc 0) (fx= rc -2))
-                          (progn (fd-close cfd) (res/Ok t))
-                          (progn (if owned (fd-close cfd) 0)
-                                 (res/Err (cat "unlink session dir '" child-name "' failed (errno " (str rc) ")"))))))))))))))))
-
-  ;; Open/verify an absolute directory via full O_NOFOLLOW ancestor walk from "/" (returning pinned fd).
-  ;; Resolves macOS /tmp -> /private/tmp symlink prefix cleanly before walking.
-  (def- open-verified-dir-mode ((dir str) (strict-0700 bool) (create-p bool)) -> (res/Result i64 str) (!fs !fs-ro !exec !try)
-    (let* ((cdir
-             (cond
-               ((and (fx>= (len dir) 5) (equal (sub dir 0 5) "/tmp/") (sh/dir-p "/private/tmp"))
-                (cat "/private" dir))
-               ((and (equal dir "/tmp") (sh/dir-p "/private/tmp"))
-                "/private/tmp")
-               (t dir)))
-           (uid (current-uid)))
-      (cond
-        ((or (fx<= (len cdir) 1) (not (fx= (byte cdir 0) 47)))
-         (res/Err (cat "refusing unsafe daemon dir: " dir)))
-        ((fx< uid 0) (res/Err "cannot determine current user UID"))
-        (t
-         (match (split-abs-segments cdir 0 (len cdir) nil)
-           ((res/Err e) (res/Err e))
-           ((res/Ok segs)
-            (let ((rfd (fd-open "/" 576 0)))
-              (if (fx< rfd 0)
-                (res/Err "cannot open root directory")
-                (walk-verified-dir rfd segs uid strict-0700 create-p cdir)))))))))
-
-  ;; Open/verify or create a directory via full ancestor walk, returning pinned dir fd.
-  (def- open-verified-dir ((dir str) (strict-0700 bool)) -> (res/Result i64 str) (!fs !fs-ro !exec !try)
-    (open-verified-dir-mode dir strict-0700 t))
-
-  ;; Ensure a daemon-owned private mode-0700 directory exists (returns Ok t or Err).
-  (def- ensure-private-dir ((dir str)) -> (res/Result bool str) (!fs !fs-ro !exec !try)
-    (match (open-verified-dir dir t)
-      ((res/Err e) (res/Err e))
-      ((res/Ok dfd) (fd-close dfd) (res/Ok t))))
-
-  ;; Acquire an exclusive non-blocking fd-flock on base relative to an ALREADY-PINNED dir fd dfd.
-  (def- acquire-lock-at ((dfd i64) (base str) (label str)) -> (res/Result i64 str) (!fs !fs-ro !exec !try)
-    (let ((fd (fd-openat dfd base 326 384)))
-      (if (fx< fd 0)
-        (res/Err (cat "cannot open daemon lock file '" label "' (errno " (str fd) ")"))
-        (let* ((st0 (fd-fstat fd)) (uid (current-uid)) (fl (fd-flock fd 6)))
-          (cond
-            ((or (not (vecp st0)) (fx< uid 0) (not (fx= (at st0 2) uid)))
-             (fd-close fd)
-             (res/Err (cat "daemon lock file not owned by current user: " label)))
-            ((not (fx= fl 0))
-             (fd-close fd)
-             (res/Err (cat "another daemon already holds lock: " label)))
-            (t (res/Ok fd)))))))
-
-  ;; Acquire an exclusive non-blocking fd-flock on lock-path via verified ancestor walk.
-  (def- acquire-lock-file ((lock-path str)) -> (res/Result i64 str) (!fs !fs-ro !exec !try)
-    (match (open-verified-dir (sh/dirname lock-path) nil)
-      ((res/Err e) (res/Err e))
-      ((res/Ok dfd)
-       (let* ((r (acquire-lock-at dfd (sh/basename lock-path) lock-path))
-              (_cd (fd-close dfd)))
-         r))))
-
-  ;; Write all bytes of data to fd cleanly.
-  (def- fd-write-all ((fd i64) (data str) (off i64)) -> bool !fs
-    (if (fx>= off (len data))
-      t
-      (let ((n (fd-pwrite fd (sub data off (len data)) off)))
-        (if (fx> n 0) (fd-write-all fd data (fx+ off n)) nil))))
-
-  ;; Read fd up to max-b bytes cleanly.
-  (def- fd-read-all ((fd i64) (off i64) (max-b i64) (sb !strbuf)) -> (res/Result str str) (!fs-ro !try)
-    (let* ((rem (fx- (fx+ max-b 1) off))
-           (nread (if (fx< rem 4096) rem 4096))
-           (chunk (fd-pread fd nread off)))
-      (cond
-        ((not (stringp chunk)) (res/Err "daemon info read error"))
-        ((fx= (len chunk) 0) (res/Ok (strbuf-to-str sb)))
-        ((fx> (fx+ off (len chunk)) max-b) (res/Err "daemon info exceeds 64 KiB limit"))
-        (t (fd-read-all fd (fx+ off (len chunk)) max-b (strbuf-push-str! sb chunk))))))
-
-  ;; Atomically write mode-0600 DaemonInfo JSON directly inside ALREADY-PINNED dir fd dfd.
-  (def- write-daemon-info-at ((dfd i64) (base str) (info DaemonInfo)) -> (res/Result bool str) (!fs !fs-ro !exec !try)
-    (if (not (valid-daemon-token-p (daemoninfo-token info)))
-      (res/Err "refusing to persist invalid daemon bearer token")
-      (let* ((tmp-base (cat base ".tmp." (sh/rand-hex 6)))
-             (payload (cat "{\"port\":" (str (daemoninfo-port info))
-                           ",\"token\":" (js/json-quote-str (daemoninfo-token info))
-                           ",\"pid\":" (str (daemoninfo-pid info))
-                           ",\"started_ms\":" (str (daemoninfo-started-ms info))
-                           ",\"version\":" (js/json-quote-str (daemoninfo-version info)) "}\n"))
-             (fd (fd-openat dfd tmp-base 77 384)))
-        (if (fx< fd 0)
-          (res/Err (cat "failed to create mode-0600 temp daemon file: " tmp-base))
-          (let* ((_fc (fd-fchmod fd 384))
-                 (okw (fd-write-all fd payload 0))
-                 (_fs (fd-fsync fd))
-                 (_cl (fd-close fd)))
-            (if (not okw)
-              (progn (fd-unlinkat dfd tmp-base 0) (res/Err "failed writing daemon.json"))
-              (let* ((rn (fd-renameat2 dfd tmp-base dfd base 0))
-                     (_u (if (fx= rn 0) 0 (fd-unlinkat dfd tmp-base 0))))
-                (if (fx= rn 0)
-                  (res/Ok t)
-                  (res/Err (cat "failed atomic rename of daemon.json (rc=" (str rn) ")"))))))))))
-
-  ;; Atomically write mode-0600 DaemonInfo JSON via full ancestor walk + pinned parent dir fd.
-  (def write-daemon-info ((path str) (info DaemonInfo)) -> (res/Result bool str) (!fs !fs-ro !exec !try)
-    (if (fx= (len path) 0)
-      (res/Err "daemon state path is empty (HOME unset; pass --daemon-file)")
-      (match (open-verified-dir (sh/dirname path) nil)
-        ((res/Err e) (res/Err e))
-        ((res/Ok dfd)
-         (let* ((r (write-daemon-info-at dfd (sh/basename path) info))
-                (_cd (fd-close dfd)))
-           r)))))
-
-  ;; Read and strictly verify ancestor chain, mode-0600, current-UID ownership, regular-file, and valid token.
-  ;; Resolves relative --daemon-file paths against cwd before walking.
-  (def read-daemon-info ((raw-path str)) -> (res/Result DaemonInfo str) (!fs !fs-ro !exec !try)
-    (if (fx= (len raw-path) 0)
-      (res/Err "HOME unset and --daemon-file not provided")
-      (match (absolutize-daemon-path raw-path)
-        ((res/Err e) (res/Err e))
-        ((res/Ok path)
-         (match (open-verified-dir-mode (sh/dirname path) nil nil)
-           ((res/Err e) (res/Err (cat "daemon discovery dir unavailable: " e)))
-           ((res/Ok dfd)
-            (let* ((fd (fd-openat dfd (sh/basename path) 448 0))
-                   (_cd (fd-close dfd)))
-              (if (fx< fd 0)
-                (res/Err (cat "daemon discovery file unavailable: " path " (errno " (str fd) ")"))
-                (let* ((st0 (fd-fstat fd)) (uid (current-uid)))
-                  (cond
-                    ((not (vecp st0)) (fd-close fd) (res/Err "cannot stat daemon discovery file"))
-                    ((not (fx= (fxand (at st0 3) 61440) 32768))
-                     (fd-close fd) (res/Err "daemon discovery file is not a regular file"))
-                    ((or (fx< uid 0) (not (fx= (at st0 2) uid)))
-                     (fd-close fd) (res/Err "daemon discovery file is not owned by current user"))
-                    ((not (fx= (fxand (at st0 3) 63) 0))
-                     (fd-close fd) (res/Err "daemon discovery file has unsafe group/other permissions (must be 0600)"))
-                    (t
-                     (let* ((r (fd-read-all fd 0 65536 (strbuf-new 256)))
-                            (_ (fd-close fd)))
-                       (match r
-                         ((res/Err e) (res/Err e))
-                         ((res/Ok raw)
-                          (let ((pr (js/parse-unique raw)))
-                            (if (or (not (car pr)) (not (mapp (cdr pr))))
-                              (res/Err "invalid daemon discovery JSON")
-                              (let* ((v (cdr pr)) (port (js/json-get-int v "port" 0))
-                                     (tok (js/json-get-str v "token" "")) (pid (js/json-get-int v "pid" 0))
-                                     (sms (js/json-get-int v "started_ms" 0)) (ver (js/json-get-str v "version" "")))
-                                (cond
-                                  ((or (fx<= port 0) (fx> port 65535)) (res/Err "daemon discovery file has invalid port"))
-                                  ((not (valid-daemon-token-p tok)) (res/Err "daemon discovery file has invalid token"))
-                                  (t (res/Ok (make-daemoninfo port tok pid sms ver)))))))))))))))))))))
-
-  ;; Remove daemon discovery file inside ALREADY-PINNED dir fd dfd ONLY if token still matches expected-tok.
-  (def- remove-daemon-info-owned-at ((dfd i64) (base str) (expected-tok str)) -> bool (!fs !fs-ro !try)
-    (let* ((fd (fd-openat dfd base 448 0))
-           (match-p
-             (if (fx< fd 0)
-               nil
-               (let* ((r (fd-read-all fd 0 65536 (strbuf-new 256))) (_c (fd-close fd)))
-                 (match r ((res/Err _) nil) ((res/Ok raw) (equal (json-raw-str raw "token") expected-tok))))))
-           (_u (if match-p (fd-unlinkat dfd base 0) 0)))
-      match-p))
-
-  ;; Remove daemon discovery file via verified ancestor walk + pinned parent dir fd ONLY if owned.
-  (def remove-daemon-info-owned ((path str) (expected-tok str)) -> bool (!fs !fs-ro !exec !try)
-    (match (open-verified-dir-mode (sh/dirname path) nil nil)
-      ((res/Err _) nil)
-      ((res/Ok dfd)
-       (let* ((ok (remove-daemon-info-owned-at dfd (sh/basename path) expected-tok))
-              (_cd (fd-close dfd)))
-         ok))))
-
-  ;; Best-effort remove daemon discovery file unconditionally.
-  (def remove-daemon-info ((path str)) -> bool (!fs !try)
-    (let ((_ (xa-try (lambda () -> i64 (fd-unlinkat -100 path 0))))) t))
-
   ;; === 3. Hardened Loopback HTTP Security Helpers & JSON Encoders ===
 
   ;; Constant-time byte equality preventing timing side channels on bearer tokens.
@@ -1116,7 +416,7 @@
 
   ;; Update mutable fields of DaemonSession cleanly while preserving chat-hist, storage-mode & sess-dir-fd.
   (def- sess-with ((s DaemonSession) (status str) (pinned bool) (unread bool)
-                   (running bool) (draining bool) (tgen i64) (ap (? AbortPid))
+                   (running bool) (draining bool) (tgen i64) (ap (? da/AbortPid))
                    (dws (list (pid (tuple sym bool)))) (branch str) (summary str)
                    (cost i64) (ums i64) (appr (? PendingApproval))) -> DaemonSession
     (make-daemonsession (daemonsession-sid s) (daemonsession-name s) (daemonsession-workspace s)
@@ -1128,7 +428,7 @@
 
   ;; Update DaemonSession mutable fields AND replace its conversation history.
   (def- sess-with-hist ((s DaemonSession) (status str) (pinned bool) (unread bool)
-                        (running bool) (draining bool) (tgen i64) (ap (? AbortPid))
+                        (running bool) (draining bool) (tgen i64) (ap (? da/AbortPid))
                         (dws (list (pid (tuple sym bool)))) (branch str) (summary str)
                         (cost i64) (ums i64) (appr (? PendingApproval))
                         (hist (list llm/ChatMsg))) -> DaemonSession
@@ -1143,11 +443,11 @@
   (def- notify-drain-waiters ((ws (list (pid (tuple sym bool))))) -> bool !actors
     (if (null ws) t (progn (send (car ws) (vec 'turn-drained t)) (notify-drain-waiters (cdr ws)))))
 
-  ;; Signal a session's active turn to abort (kills PGID immediately; NEVER sends AbStop here!)
+  ;; Signal a session's active turn to abort (kills PGID immediately; NEVER sends da/AbStop here!)
   ;; and deny any pending approval waiter cleanly.
   (def- signal-session-cancel ((s DaemonSession)) -> bool !actors
     (let* ((ap (daemonsession-abort-pid s))
-           (_a (if (null ap) t (progn (send ap (AbSet)) t)))
+           (_a (if (null ap) t (progn (send ap (da/AbSet)) t)))
            (pr (daemonsession-approval s))
            (_p (if (null pr)
                  t
@@ -1164,10 +464,10 @@
            (_tp (if already-closed (vec 'ok t) (xa-try (lambda () -> bool (tools/close-tool-policy (daemonsession-tool-pol s))))))
            (sfd (daemonsession-sess-dir-fd s)))
       (if rm-dir
-        (rm-subdir-at-fd sess-root-fd (daemonsession-sid s) sfd)
+        (da/rm-subdir-at-fd sess-root-fd (daemonsession-sid s) sfd)
         (progn (close-fd-if-open sfd) (res/Ok t)))))
 
-  ;; Cancel every active session's worker (sending AbSet + denying approvals).
+  ;; Cancel every active session's worker (sending da/AbSet + denying approvals).
   (def- cancel-all-sessions ((ks (list str)) (ss (map str DaemonSession))) -> bool !actors
     (if (null ks)
       t
@@ -1187,7 +487,7 @@
   (def- wait-shutdown-drain ((ss (map str DaemonSession)) (order (list str)) (dl-ms i64))
       -> (map str DaemonSession) (!io !actors)
     (let ((rem-n (count-running-sessions order ss 0))
-          (rem-ms (fx- dl-ms (now-ms))))
+          (rem-ms (fx- dl-ms (da/now-ms))))
       (if (or (fx<= rem-n 0) (fx<= rem-ms 0))
         ss
         (let ((step (if (fx< rem-ms 100) rem-ms 100)))
@@ -1197,7 +497,7 @@
                (let* ((s (get ss sid))
                       (_n (notify-drain-waiters (daemonsession-drain-waiters s)))
                       (s2 (sess-with s "idle" (daemonsession-pinned s) nil nil nil gen nil nil
-                            (daemonsession-branch s) "stopped" (daemonsession-cost-micro-usd s) (now-ms) nil)))
+                            (daemonsession-branch s) "stopped" (daemonsession-cost-micro-usd s) (da/now-ms) nil)))
                  (wait-shutdown-drain (put ss sid s2) order dl-ms))
                (wait-shutdown-drain ss order dl-ms)))
             ((MgrBranchDone sid gen nb nsum _mut)
@@ -1205,7 +505,7 @@
                (let* ((s (get ss sid))
                       (_n (notify-drain-waiters (daemonsession-drain-waiters s)))
                       (s2 (sess-with s "idle" (daemonsession-pinned s) nil nil nil gen nil nil
-                            nb nsum (daemonsession-cost-micro-usd s) (now-ms) nil)))
+                            nb nsum (daemonsession-cost-micro-usd s) (da/now-ms) nil)))
                  (wait-shutdown-drain (put ss sid s2) order dl-ms))
                (wait-shutdown-drain ss order dl-ms)))
             ((:after step) (wait-shutdown-drain ss order dl-ms)))))))
@@ -1232,16 +532,16 @@
   ;; Record one durable turn message note in the session's AlienDB Store (only if turn not aborted).
   (def- store-record-msg ((store st/StorePid) (sid str) (role str) (body str)) -> bool (!io !actors)
     (let ((_ (st/store-call store
-               (st/ReqPutNote "session" role "turn" (cat sid "-" (str (now-ms))) body (now-ms))
+               (st/ReqPutNote "session" role "turn" (cat sid "-" (str (da/now-ms))) body (da/now-ms))
                3000)))
       t))
 
   ;; Request blocking approval through DaemonMgr fenced by turn-gen and await correlated decision.
   (def- await-daemon-approval ((mgr DaemonMgrPid) (sid str) (gen i64) (tool str) (summary str)
-                               (diff str) (ab AbortPid)) -> str (!io !actors)
-    (if (abort-check-pid ab)
+                               (diff str) (ab da/AbortPid)) -> str (!io !actors)
+    (if (da/abort-check-pid ab)
       "deny"
-      (let ((r (next-ref))
+      (let ((r (da/next-ref))
             (me (self)))
         (send mgr (MgrRequestApproval r sid gen tool summary diff me me))
         (let ((ar (recv-match
@@ -1250,15 +550,15 @@
           (match ar
             ((res/Err _) "deny")
             ((res/Ok raw)
-             (let ((aid (json-raw-str raw "approval_id")))
-               (if (fx= (len aid) 0) "deny" (await-approval-poll mgr sid aid ab (fx+ (now-ms) 60000))))))))))
+             (let ((aid (da/json-raw-str raw "approval_id")))
+               (if (fx= (len aid) 0) "deny" (await-approval-poll mgr sid aid ab (fx+ (da/now-ms) 60000))))))))))
 
   ;; Poll for correlated approval decision while honoring turn abort and 60s timeout.
-  (def- await-approval-poll ((mgr DaemonMgrPid) (sid str) (aid str) (ab AbortPid) (dl-ms i64))
+  (def- await-approval-poll ((mgr DaemonMgrPid) (sid str) (aid str) (ab da/AbortPid) (dl-ms i64))
       -> str (!io !actors)
     (cond
-      ((abort-check-pid ab) (send mgr (MgrCancelApproval sid aid)) "deny")
-      ((fx>= (now-ms) dl-ms) (send mgr (MgrCancelApproval sid aid)) "deny")
+      ((da/abort-check-pid ab) (send mgr (MgrCancelApproval sid aid)) "deny")
+      ((fx>= (da/now-ms) dl-ms) (send mgr (MgrCancelApproval sid aid)) "deny")
       (t
        (recv-match
          ((vec 'appr-dec id2 dec) :when (equal id2 aid) dec)
@@ -1267,7 +567,7 @@
   ;; Execute one tool call inside a daemon session through the shared authorization pipeline:
   ;; PreToolUse -> policy + approval (re-checking abort) -> MCP or FD-pinned sandboxed core tool -> PostToolUse.
   (def- run-daemon-tool-call ((mgr DaemonMgrPid) (hub (? mcp/McpHubPid)) (s DaemonSession)
-                              (gen i64) (tc tools/ToolCall) (ab AbortPid))
+                              (gen i64) (tc tools/ToolCall) (ab da/AbortPid))
       -> tools/ToolResult (!io !fs !fs-ro !exec !actors !try)
     (let* ((cid (tools/toolcall-id tc))
            (nm (tools/toolcall-name tc))
@@ -1275,7 +575,7 @@
            (pol (daemonsession-tool-pol s))
            (ws (tools/toolpolicy-workspace pol))
            (hs (daemonsession-hook-set s))
-           (pre (hooks/run-pre-hooks-ex hs ws nm args (lambda () -> bool (abort-check-pid ab)))))
+           (pre (hooks/run-pre-hooks-ex hs ws nm args (lambda () -> bool (da/abort-check-pid ab)))))
       (match pre
         ((hooks/PreDeny reason _ns)
          (tools/make-toolresult cid nil (cat "PreToolUse denied: " reason) nil))
@@ -1289,7 +589,7 @@
                ((res/Ok _)
                 (let ((dec (await-daemon-approval mgr (daemonsession-sid s) gen nm
                              (cat reason " | " nargs) nargs ab)))
-                  (if (or (abort-check-pid ab) (not (or (equal dec "allow") (equal dec "always"))))
+                  (if (or (da/abort-check-pid ab) (not (or (equal dec "allow") (equal dec "always"))))
                     (tools/make-toolresult cid nil "approval denied, cancelled, or timed out" nil)
                     (run-daemon-tool-body hub s (tools/make-toolcall cid nm nargs) t ab))))))))
         ((hooks/PreAllow nargs _ns)
@@ -1310,14 +610,14 @@
                   (ask-p
                    (let ((dec (await-daemon-approval mgr (daemonsession-sid s) gen nm
                                 (cat nm " " nargs) nargs ab)))
-                     (if (or (abort-check-pid ab) (not (or (equal dec "allow") (equal dec "always"))))
+                     (if (or (da/abort-check-pid ab) (not (or (equal dec "allow") (equal dec "always"))))
                        (tools/make-toolresult cid nil "approval denied, cancelled, or timed out" nil)
                        (run-daemon-tool-body hub s (tools/make-toolcall cid nm nargs) t ab))))
                   (t (run-daemon-tool-body hub s (tools/make-toolcall cid nm nargs) nil ab)))))))))))
 
   ;; Run underlying MCP or FD-pinned sandboxed core tool + PostToolUse hooks cleanly.
   (def- run-daemon-tool-body ((hub (? mcp/McpHubPid)) (s DaemonSession) (tc tools/ToolCall)
-                              (pre-approved bool) (ab AbortPid))
+                              (pre-approved bool) (ab da/AbortPid))
       -> tools/ToolResult (!io !fs !fs-ro !exec !actors !try)
     (let* ((pol (daemonsession-tool-pol s))
            (ws (tools/toolpolicy-workspace pol))
@@ -1327,24 +627,24 @@
            (args (tools/toolcall-args-json tc))
            (tr0
              (cond
-               ((abort-check-pid ab) (tools/make-toolresult cid nil "aborted" nil))
+               ((da/abort-check-pid ab) (tools/make-toolresult cid nil "aborted" nil))
                ((and (not (null hub)) (mcp/mcp-hub-has-tool hub nm))
-                (mcp/mcp-hub-call-abort hub cid nm args (lambda () -> bool (abort-check-pid ab))))
+                (mcp/mcp-hub-call-abort hub cid nm args (lambda () -> bool (da/abort-check-pid ab))))
                (t
                 (tools/execute-core-tool-sandboxed pol (daemonsession-sandbox-pol s) tc
                   (lambda ((_tn str) (_sm str)) -> bool pre-approved)
-                  (lambda ((pg i64)) -> bool (send ab (AbSetPgid pg)) t)
-                  (lambda () -> bool (abort-check-pid ab))))))
+                  (lambda ((pg i64)) -> bool (send ab (da/AbSetPgid pg)) t)
+                  (lambda () -> bool (da/abort-check-pid ab))))))
            (post (hooks/run-post-hooks-ex hs ws nm args
                    (tools/toolresult-ok tr0) (tools/toolresult-output tr0)
-                   (lambda () -> bool (abort-check-pid ab))))
+                   (lambda () -> bool (da/abort-check-pid ab))))
            (ok (and (tools/toolresult-ok tr0) (not (hooks/posthookoutcome-force-error post)))))
       (tools/make-toolresult cid ok (hooks/posthookoutcome-output post) (tools/toolresult-truncated tr0))))
 
   ;; Execute `/exec <cmd>` inside a daemon session through run-daemon-tool-call (enforcing bash policy,
   ;; hooks, strict rewritten-command schema, FD-pinned workspace, sandbox, PGID kill & PostToolUse).
   (def- run-daemon-exec-cmd ((mgr DaemonMgrPid) (hub (? mcp/McpHubPid)) (s DaemonSession)
-                             (gen i64) (cmd str) (ab AbortPid)) -> (pair bool str) (!io !fs !fs-ro !exec !actors !try)
+                             (gen i64) (cmd str) (ab da/AbortPid)) -> (pair bool str) (!io !fs !fs-ro !exec !actors !try)
     (let* ((args-j (cat "{\"command\":" (js/json-quote-str cmd) "}"))
            (tc (tools/make-toolcall (cat "exec-" (str gen)) "bash" args-j))
            (tr (run-daemon-tool-call mgr hub s gen tc ab)))
@@ -1359,7 +659,7 @@
   ;; + hooked/sandboxed tools + persistent compacted conversation history.
   ;; Strictly scopes --api-base and --api-key-env to daemon's primary provider (never leaks cross-provider).
   (def- run-daemon-live-turn ((mgr DaemonMgrPid) (cfg DaemonCfg) (s DaemonSession) (gen i64)
-                              (text str) (ab AbortPid))
+                              (text str) (ab da/AbortPid))
       -> (tuple bool str i64 (list llm/ChatMsg)) (!io !fs !fs-ro !exec !actors !try)
     (let* ((p (daemonsession-provider s))
            (m (daemonsession-model s))
@@ -1411,7 +711,7 @@
                               (lambda ((tc tools/ToolCall)) -> tools/ToolResult
                                 (run-daemon-tool-call mgr hub s gen tc ab))
                               (lambda () -> (list str) nil)
-                              (lambda () -> bool (abort-check-pid ab))
+                              (lambda () -> bool (da/abort-check-pid ab))
                               (lambda ((_p str) (_m str) (_r str)) -> (? llm/LlmConfig) nil)))))
                       (_hbs (send hb (vec 'hb-stop t))))
                  (if (not (eq (at tr-out 0) 'ok))
@@ -1421,7 +721,7 @@
                    (let* ((out (at tr-out 1))
                           (ok-p (llm/agentturnoutcome-ok out))
                           (err-s (llm/agentturnoutcome-err out))
-                          (aborted (or (abort-check-pid ab) (equal (llm/agentturnoutcome-stop-reason out) "aborted")))
+                          (aborted (or (da/abort-check-pid ab) (equal (llm/agentturnoutcome-stop-reason out) "aborted")))
                           (is-429 (structured-rate-limit-err-p err-s))
                           (rel-sym (cond (aborted 'cancel) (is-429 'hit429) (t 'ok)))
                           (_rel (aimd-release-outcome aimd sp sm lid rel-sym 0))
@@ -1442,7 +742,7 @@
 
   ;; Execute one real daemon turn asynchronously under xa-try so MgrTurnFinish is ALWAYS delivered.
   (def- run-daemon-turn-worker ((mgr DaemonMgrPid) (cfg DaemonCfg) (s DaemonSession) (gen i64)
-                                (text str) (ab AbortPid)) -> bool (!io !fs !fs-ro !exec !actors !try)
+                                (text str) (ab da/AbortPid)) -> bool (!io !fs !fs-ro !exec !actors !try)
     (let* ((sid (daemonsession-sid s))
            (store (daemonsession-store s))
            (hub (daemoncfg-hub cfg))
@@ -1452,7 +752,7 @@
            (wrapped
              (xa-try
                (lambda () -> (tuple bool str i64 (list llm/ChatMsg))
-                 (if (abort-check-pid ab)
+                 (if (da/abort-check-pid ab)
                    (vec nil "turn aborted" 0 cur-hist)
                    (progn
                      (xa-try (lambda () -> bool (store-record-msg store sid "user" text)))
@@ -1465,7 +765,8 @@
                             ((st/RespHits hits) (vec t (cat "recall matches=" (str (len hits))) 0 cur-hist))
                             (_ (vec nil "recall failed" 0 cur-hist)))))
                        ((equal text "/hooks") (vec t (hooks/format-hooks-summary hs) 0 cur-hist))
-                       ((equal text "/sandbox") (vec t (sb/sandbox-summary-line (daemonsession-sandbox-pol s)) 0 cur-hist))
+                       ((equal text "/sandbox")
+                        (vec t (sb/sandbox-summary-line-for-ws (daemonsession-sandbox-pol s) (daemonsession-workspace s)) 0 cur-hist))
                        ((equal text "/mcp")
                         (vec t (cat "shared MCP hub servers=" (str (if (null hub) 0 (mcp/mcp-hub-count hub)))) 0 cur-hist))
                        ((equal text "/aimd")
@@ -1477,9 +778,9 @@
            (res4 (if (eq (at wrapped 0) 'ok)
                    (at wrapped 1)
                    (vec nil (cat "worker error: " (str (at wrapped 1))) 0 cur-hist)))
-           (aborted (abort-check-pid ab))
+           (aborted (da/abort-check-pid ab))
            (_a (if aborted t (xa-try (lambda () -> bool (store-record-msg store sid "assistant" (at res4 1))))))
-           (_ab (send ab (AbStop))))
+           (_ab (send ab (da/AbStop))))
       (send mgr (MgrTurnFinish sid gen (and (not aborted) (at res4 0))
                   (if aborted "aborted" (at res4 1)) (at res4 2)
                   (if aborted cur-hist (at res4 3))))
@@ -1490,7 +791,7 @@
     (recv-match
       ((vec 'hb-stop _) t)
       ((:after 15000)
-       (send aimd (AimdHeartbeat lid))
+       (send aimd (da/AimdHeartbeat lid))
        (aimd-hb-loop aimd lid))))
 
   ;; Fsync parent srfd (failing closed on error) and open AlienDB with ZERO silent durability downgrade:
@@ -1529,7 +830,7 @@
 
   ;; Roll back a freshly created session subdir, closing sfd exactly once whether unlink succeeds or fails.
   (def- rollback-subdir-fd ((srfd i64) (sid str) (sfd i64)) -> bool (!fs !fs-ro !try)
-    (match (rm-subdir-at-fd srfd sid sfd)
+    (match (da/rm-subdir-at-fd srfd sid sfd)
       ((res/Ok _) t)
       ((res/Err _) (close-fd-if-open sfd))))
 
@@ -1551,7 +852,7 @@
            (pm-res (sio/resolve-provider-model-selection prov mod-in (daemoncfg-primary-provider cfg)
                      (daemoncfg-primary-provider cfg) (daemoncfg-api-base cfg) t)))
       (cond
-        ((fx>= (len order) (DAEMON-MAX-SESSIONS))
+        ((fx>= (len order) (da/DAEMON-MAX-SESSIONS))
          (vec ss order seq (res/Err "daemon session limit reached (64)")))
         ((not (sb/valid-sandbox-mode-p eff-sb))
          (vec ss order seq (res/Err (cat "invalid sandbox mode (off|auto|strict): " eff-sb))))
@@ -1571,7 +872,7 @@
                 ((res/Err e) (vec ss order seq (res/Err e)))
                 ((res/Ok _)
                  (let ((sid (cat "sess-" (sh/rand-hex 4))))
-                   (match (open-private-subdir-at srfd sid (cat (daemoncfg-sess-root cfg) "/" sid))
+                   (match (da/open-private-subdir-at srfd sid (cat (daemoncfg-sess-root cfg) "/" sid))
                      ((res/Err e) (vec ss order seq (res/Err e)))
                      ((res/Ok sfd)
                       (match (tools/open-anchored-tool-policy workspace
@@ -1612,7 +913,7 @@
                                           (s (make-daemonsession sid nm workspace db-dir st-mode sfd store tpol sess-hs
                                                p m eff-sb spol (hooks/hook-set-count sess-hs)
                                                "idle" nil nil nil nil 0 nil nil cur-b "created"
-                                               0 (now-ms) nil nil))
+                                               0 (da/now-ms) nil nil))
                                           (ss2 (put ss sid s))
                                           (ord2 (append order (list sid))))
                                      (vec ss2 ord2 (fx+ seq 1)
@@ -1669,7 +970,7 @@
                         ((st/RespErr e) (vec cur-b cur-sum nil (res/Err e)))
                         (_ (vec cur-b cur-sum nil (res/Err "branch create failed"))))))
                    ((equal op "switch")
-                    (match (st/store-call store (st/ReqBranchSwitch bname (now-ms)) 3000)
+                    (match (st/store-call store (st/ReqBranchSwitch bname (da/now-ms)) 3000)
                       ((st/RespOk _)
                        (let ((nb (store-active-branch store)))
                          (vec nb (cat "switched branch -> " nb) t
@@ -1677,7 +978,7 @@
                       ((st/RespErr e) (vec cur-b cur-sum nil (res/Err e)))
                       (_ (vec cur-b cur-sum nil (res/Err "branch switch failed")))))
                    ((equal op "merge")
-                    (match (st/store-call store (st/ReqBranchMergeFork bname cur-b (now-ms)) 3000)
+                    (match (st/store-call store (st/ReqBranchMergeFork bname cur-b (da/now-ms)) 3000)
                       ((st/RespMerge _ _ _)
                        (vec (store-active-branch store) (cat "merged branch " bname) t
                             (res/Ok (cat "{\"ok\":true,\"merged\":" (js/json-quote-str bname) "}"))))
@@ -1775,7 +1076,7 @@
                          (daemonsession-turn-gen s) (daemonsession-abort-pid s)
                          (daemonsession-drain-waiters s) (daemonsession-branch s)
                          (cat "approval " appr-id " -> " dec) (daemonsession-cost-micro-usd s)
-                         (now-ms) nil)))
+                         (da/now-ms) nil)))
               (vec (put ss sid s2) (fx+ seq 1)
                    (res/Ok (cat "{\"ok\":true,\"approval_id\":" (js/json-quote-str appr-id)
                                 ",\"decision\":" (js/json-quote-str dec) "}"))))))))))
@@ -1793,7 +1094,7 @@
               (s2 (sess-with s "working" (daemonsession-pinned s) nil t t
                     (daemonsession-turn-gen s) (daemonsession-abort-pid s)
                     (daemonsession-drain-waiters s) (daemonsession-branch s)
-                    "aborting before delete" (daemonsession-cost-micro-usd s) (now-ms) nil)))
+                    "aborting before delete" (daemonsession-cost-micro-usd s) (da/now-ms) nil)))
          (vec (put ss sid s2) order (fx+ seq 1)
               (res/Err "conflict: session turn aborting; retry delete once drained"))))
       (t
@@ -1807,11 +1108,11 @@
            ((res/Err e)
             (let ((s2 (sess-with s "cleanup_pending" (daemonsession-pinned s) nil nil nil
                         (daemonsession-turn-gen s) nil nil (daemonsession-branch s)
-                        (cat "cleanup pending: " e) (daemonsession-cost-micro-usd s) (now-ms) nil)))
+                        (cat "cleanup pending: " e) (daemonsession-cost-micro-usd s) (da/now-ms) nil)))
               (vec (put ss sid s2) order (fx+ seq 1)
                    (res/Err (cat "session closed but directory cleanup failed (retry DELETE): " e))))))))))
 
-  ;; Handle MgrAbort: signal AbSet (kills PGID immediately), keep session busy/draining until worker
+  ;; Handle MgrAbort: signal da/AbSet (kills PGID immediately), keep session busy/draining until worker
   ;; sends MgrTurnFinish, and register a waiter to reply once drained (refuses cleanup_pending).
   (def- handle-mgr-abort ((ss (map str DaemonSession)) (seq i64) (sid str)
                           (ref i64) (reply (pid (tuple sym i64 (res/Result str str)))))
@@ -1827,7 +1128,7 @@
            (let* ((_c (signal-session-cancel s))
                   (s2 (sess-with s "idle" (daemonsession-pinned s) nil nil nil
                         (daemonsession-turn-gen s) nil nil
-                        (daemonsession-branch s) "aborted" (daemonsession-cost-micro-usd s) (now-ms) nil)))
+                        (daemonsession-branch s) "aborted" (daemonsession-cost-micro-usd s) (da/now-ms) nil)))
              (send reply (vec 'mgr-res ref (res/Ok "{\"ok\":true,\"aborted\":true}")))
              (vec (put ss sid s2) (fx+ seq 1)))
            (let* ((_c (signal-session-cancel s))
@@ -1842,7 +1143,7 @@
                   (s2 (sess-with s "working" (daemonsession-pinned s) nil t t
                         (daemonsession-turn-gen s) (daemonsession-abort-pid s)
                         (cons w (daemonsession-drain-waiters s)) (daemonsession-branch s)
-                        "aborting..." (daemonsession-cost-micro-usd s) (now-ms) nil)))
+                        "aborting..." (daemonsession-cost-micro-usd s) (da/now-ms) nil)))
              (vec (put ss sid s2) (fx+ seq 1))))))))
 
   ;; Handle MgrRequestApproval: fence by turn-gen (when gen > 0), enforce single pending approval.
@@ -1867,7 +1168,7 @@
                     (daemonsession-turn-running s) (daemonsession-draining s)
                     (daemonsession-turn-gen s) (daemonsession-abort-pid s)
                     (daemonsession-drain-waiters s) (daemonsession-branch s)
-                    (cat "needs approval: " tool) (daemonsession-cost-micro-usd s) (now-ms) ap)))
+                    (cat "needs approval: " tool) (daemonsession-cost-micro-usd s) (da/now-ms) ap)))
          (vec (put ss sid s2) (fx+ seq 1)
               (res/Ok (cat "{\"ok\":true,\"approval_id\":" (js/json-quote-str aid) "}")))))))
 
@@ -1884,10 +1185,10 @@
       (t
        (let* ((s (get ss sid))
               (ngen (fx+ (daemonsession-turn-gen s) 1))
-              (ab (spawn (lambda () -> bool (abort-actor-loop nil 0)) nil))
+              (ab (spawn (lambda () -> bool (da/abort-actor-loop nil 0)) nil))
               (s2 (sess-with s "working" (daemonsession-pinned s) nil t nil ngen ab nil
                     (daemonsession-branch s) (cat "running: " text)
-                    (daemonsession-cost-micro-usd s) (now-ms) nil)))
+                    (daemonsession-cost-micro-usd s) (da/now-ms) nil)))
          (spawn (lambda () -> bool (run-daemon-turn-worker me cfg s2 ngen text ab)) nil)
          (vec (put ss sid s2) (fx+ seq 1)
               (res/Ok (cat "{\"ok\":true,\"accepted\":true,\"turn_gen\":" (str ngen) "}")))))))
@@ -1916,7 +1217,7 @@
               (s2 (sess-with s (daemonsession-status s) (daemonsession-pinned s)
                     (daemonsession-unread s) t nil ngen nil nil
                     (daemonsession-branch s) (daemonsession-last-summary s)
-                    (daemonsession-cost-micro-usd s) (now-ms) (daemonsession-approval s))))
+                    (daemonsession-cost-micro-usd s) (da/now-ms) (daemonsession-approval s))))
          (spawn (lambda () -> bool
                   (run-branch-op-worker me sid ngen (daemonsession-store s)
                     (daemonsession-branch s) (daemonsession-last-summary s)
@@ -1934,7 +1235,7 @@
              (_n (notify-drain-waiters (daemonsession-drain-waiters s)))
              (s2 (sess-with s (daemonsession-status s) (daemonsession-pinned s)
                    (daemonsession-unread s) nil nil gen nil nil
-                   nb nsum (daemonsession-cost-micro-usd s) (now-ms) (daemonsession-approval s)))
+                   nb nsum (daemonsession-cost-micro-usd s) (da/now-ms) (daemonsession-approval s)))
              (nseq (if mutated (fx+ seq 1) seq))
              (ss2 (if stopping (progn (close-session-resources s2 sess-root-fd nil) (del ss sid)) (put ss sid s2))))
         (vec ss2 nseq))
@@ -1956,7 +1257,7 @@
                     (daemonsession-turn-gen s) (daemonsession-abort-pid s)
                     (daemonsession-drain-waiters s) (daemonsession-branch s)
                     (daemonsession-last-summary s) (daemonsession-cost-micro-usd s)
-                    (now-ms) (daemonsession-approval s)))
+                    (da/now-ms) (daemonsession-approval s)))
               (js (if is-pin (cat "{\"ok\":true,\"pinned\":" (if pin-val "true" "false") "}") "{\"ok\":true}")))
          (vec (put ss sid s2) (fx+ seq 1) (res/Ok js))))))
 
@@ -1975,7 +1276,7 @@
              (sum-s (if was-draining "aborted" summary))
              (s2 (sess-with-hist s st-s (daemonsession-pinned s) (not was-draining) nil nil gen nil nil
                    (daemonsession-branch s) sum-s
-                   (fx+ (daemonsession-cost-micro-usd s) cost-add) (now-ms) nil new-hist)))
+                   (fx+ (daemonsession-cost-micro-usd s) cost-add) (da/now-ms) nil new-hist)))
         (if stopping
           (progn (close-session-resources s2 sess-root-fd nil) (vec (del ss sid) (fx+ seq 1)))
           (vec (put ss sid s2) (fx+ seq 1))))
@@ -1991,7 +1292,7 @@
     (if (and stopping (fx<= (count-running-sessions order ss 0) 0))
       (progn (close-idle-sessions order ss (daemoncfg-sess-dir-fd cfg)) (notify-shut-waiters waiters) t)
       (let ((seq-ws2 (if (and (fx> seq old-seq) (not (null seq-ws)))
-                       (wake-seq-waiters seq-ws seq (now-ms) (build-list-json ss order seq port cfg) nil)
+                       (wake-seq-waiters seq-ws seq (da/now-ms) (build-list-json ss order seq port cfg) nil)
                        seq-ws)))
         (daemon-mgr-loop ss order seq port started-ms cfg stopping waiters seq-ws2))))
 
@@ -2012,24 +1313,24 @@
         ((MgrHealth r reply)
          (let* ((hub (daemoncfg-hub cfg))
                 (mcp-n (if (null hub) 0 (mcp/mcp-hub-count hub)))
-                (raw (cat "{\"ok\":true,\"version\":\"0.7.2\",\"port\":" (str port)
+                (raw (cat "{\"ok\":true,\"version\":\"0.8.0\",\"port\":" (str port)
                           ",\"sessions\":" (str (len order))
                           ",\"mcp_servers\":" (str mcp-n)
                           ",\"hooks_active\":" (str (hooks/hook-set-count (daemoncfg-base-hs cfg)))
                           ",\"bash_policy\":" (js/json-quote-str (daemoncfg-bash-mode cfg))
-                          ",\"uptime_ms\":" (str (fx- (now-ms) started-ms)) "}")))
+                          ",\"uptime_ms\":" (str (fx- (da/now-ms) started-ms)) "}")))
            (send reply (vec 'mgr-json r raw))
            (daemon-mgr-loop ss order seq port started-ms cfg stopping waiters seq-ws)))
         ((MgrList r reply)
          (send reply (vec 'mgr-json r (build-list-json ss order seq port cfg)))
          (daemon-mgr-loop ss order seq port started-ms cfg stopping waiters seq-ws))
         ((MgrWaitSeq r since dl-ms reply)
-         (let ((ws1 (prune-seq-waiters seq-ws (now-ms) -1 nil)))
+         (let ((ws1 (prune-seq-waiters seq-ws (da/now-ms) -1 nil)))
            (cond
              ((fx> seq since)
               (send reply (vec 'mgr-json r (build-list-json ss order seq port cfg)))
               (daemon-mgr-loop ss order seq port started-ms cfg stopping waiters ws1))
-             ((fx>= (len ws1) (DAEMON-MAX-SSE-WAITERS))
+             ((fx>= (len ws1) (da/DAEMON-MAX-SSE-WAITERS))
               (send reply (vec 'mgr-json r ""))
               (daemon-mgr-loop ss order seq port started-ms cfg stopping waiters ws1))
              (t
@@ -2037,7 +1338,7 @@
                 (cons (vec r since dl-ms reply) ws1))))))
         ((MgrCancelWaitSeq r)
          (daemon-mgr-loop ss order seq port started-ms cfg stopping waiters
-           (prune-seq-waiters seq-ws (now-ms) r nil)))
+           (prune-seq-waiters seq-ws (da/now-ms) r nil)))
         ((MgrGet r sid reply)
          (if (has ss sid)
            (send reply (vec 'mgr-res r (res/Ok (cat "{\"ok\":true,\"session\":" (encode-session-json (get ss sid)) "}"))))
@@ -2077,7 +1378,7 @@
                             (daemonsession-turn-running s) (daemonsession-draining s)
                             (daemonsession-turn-gen s) (daemonsession-abort-pid s)
                             (daemonsession-drain-waiters s) (daemonsession-branch s)
-                            "approval cancelled" (daemonsession-cost-micro-usd s) (now-ms) nil)))
+                            "approval cancelled" (daemonsession-cost-micro-usd s) (da/now-ms) nil)))
                  (daemon-mgr-next (put ss sid s2) order (fx+ seq 1) seq port started-ms cfg stopping waiters seq-ws))
                (daemon-mgr-loop ss order seq port started-ms cfg stopping waiters seq-ws)))
            (daemon-mgr-loop ss order seq port started-ms cfg stopping waiters seq-ws)))
@@ -2101,7 +1402,7 @@
            (daemon-mgr-next (at bd 0) order (at bd 1) seq port started-ms cfg stopping waiters seq-ws)))
         ((MgrShutdown r reply)
          (cancel-all-sessions order ss)
-         (let* ((ss1 (wait-shutdown-drain ss order (fx+ (now-ms) 6000)))
+         (let* ((ss1 (wait-shutdown-drain ss order (fx+ (da/now-ms) 6000)))
                 (ss2 (close-idle-sessions order ss1 (daemoncfg-sess-dir-fd cfg)))
                 (rem-n (count-running-sessions order ss2 0)))
            (if (fx<= rem-n 0)
@@ -2136,7 +1437,7 @@
   (def- mgr-call-res-ms ((mgr DaemonMgrPid) (tmo-ms i64)
                          (msg-fn (fn (i64 (pid (tuple sym i64 (res/Result str str)))) MgrMsg)))
       -> wt/WebResp (!io !actors)
-    (let ((r (next-ref)))
+    (let ((r (da/next-ref)))
       (send mgr (msg-fn r (self)))
       (recv-match
         ((vec 'mgr-res r2 res) :when (fx= r2 r) (mgr-res-to-http res))
@@ -2167,12 +1468,12 @@
         (let* ((v0 (fx+ idx (len pat)))
                (amp (string-find q "&" v0))
                (v1 (if (fx< amp 0) (len q) amp))
-               (n (parse-nonneg-int (sub q v0 v1) 0 0)))
+               (n (da/parse-nonneg-int (sub q v0 v1) 0 0)))
           (if (fx< n 0) def-v n)))))
 
   ;; Format an SSE snapshot event WebResp from raw sessions JSON.
   (def- encode-sse-snapshot-resp ((raw str)) -> wt/WebResp
-    (let ((seq-s (str (json-raw-int raw "seq"))))
+    (let ((seq-s (str (da/json-raw-int raw "seq"))))
       (match (wsse/sse-retry-bytes 500)
         ((res/Err e) (err-resp 500 e))
         ((res/Ok rframe)
@@ -2189,7 +1490,7 @@
     (let* ((since (parse-query-int raw-query "since" -1))
            (w0 (parse-query-int raw-query "wait_ms" 0))
            (wait-ms (cond ((fx< w0 0) 0) ((fx> w0 15000) 15000) (t w0)))
-           (r (next-ref)))
+           (r (da/next-ref)))
       (if (or (fx< since 0) (fx<= wait-ms 0))
         (progn
           (send mgr (MgrList r (self)))
@@ -2197,13 +1498,13 @@
             ((vec 'mgr-json r2 raw) :when (fx= r2 r) (encode-sse-snapshot-resp raw))
             ((:after 3000) (err-resp 503 "daemon manager busy"))))
         (progn
-          (send mgr (MgrWaitSeq r since (fx+ (now-ms) (fx+ wait-ms 500)) (self)))
+          (send mgr (MgrWaitSeq r since (fx+ (da/now-ms) (fx+ wait-ms 500)) (self)))
           (recv-match
             ((vec 'mgr-json r2 raw) :when (fx= r2 r)
              (if (fx= (len raw) 0) (err-resp 503 "too many concurrent SSE streams") (encode-sse-snapshot-resp raw)))
             ((:after wait-ms)
              (send mgr (MgrCancelWaitSeq r))
-             (let ((r3 (next-ref)))
+             (let ((r3 (da/next-ref)))
                (send mgr (MgrList r3 (self)))
                (recv-match
                  ((vec 'mgr-json r4 raw) :when (fx= r4 r3) (encode-sse-snapshot-resp raw))
@@ -2214,13 +1515,13 @@
       -> wt/WebResp (!io !actors)
     (cond
       ((equal path "/v1/health")
-       (let ((r (next-ref)))
+       (let ((r (da/next-ref)))
          (send mgr (MgrHealth r (self)))
          (recv-match
            ((vec 'mgr-json r2 raw) :when (fx= r2 r) (json-raw-resp 200 raw))
            ((:after 3000) (err-resp 503 "daemon manager busy")))))
       ((equal path "/v1/sessions")
-       (let ((r (next-ref)))
+       (let ((r (da/next-ref)))
          (send mgr (MgrList r (self)))
          (recv-match
            ((vec 'mgr-json r2 raw) :when (fx= r2 r) (json-raw-resp 200 raw))
@@ -2247,21 +1548,21 @@
       -> wt/WebResp (!io !actors)
     (cond
       ((equal path "/v1/sessions")
-       (let ((nm (json-raw-str raw "name")) (ws (json-raw-str raw "workspace"))
-             (pv (json-raw-str raw "provider")) (md (json-raw-str raw "model"))
-             (sbm (json-raw-str raw "sandbox")))
+       (let ((nm (da/json-raw-str raw "name")) (ws (da/json-raw-str raw "workspace"))
+             (pv (da/json-raw-str raw "provider")) (md (da/json-raw-str raw "model"))
+             (sbm (da/json-raw-str raw "sandbox")))
          (mgr-call-res mgr (lambda ((r i64) (rp (pid (tuple sym i64 (res/Result str str)))))
                              (MgrCreate r nm ws pv md sbm rp)))))
       ((equal path "/v1/aimd/report")
-       (let ((p (json-raw-str raw "provider")) (m (json-raw-str raw "model"))
-             (kind (json-raw-str raw "kind")) (rms (json-raw-int raw "retry_ms")))
+       (let ((p (da/json-raw-str raw "provider")) (m (da/json-raw-str raw "model"))
+             (kind (da/json-raw-str raw "kind")) (rms (da/json-raw-int raw "retry_ms")))
          (cond
            ((or (fx= (len p) 0) (fx= (len m) 0)) (err-resp 400 "provider and model required"))
            ((equal kind "429") (aimd-report-429 aimd p m rms) (json-raw-resp 200 "{\"ok\":true}"))
            ((equal kind "ok") (aimd-report-ok aimd p m) (json-raw-resp 200 "{\"ok\":true}"))
            (t (err-resp 400 "kind must be '429' or 'ok'")))))
       ((equal path "/v1/shutdown")
-       (let ((r (next-ref)))
+       (let ((r (da/next-ref)))
          (send mgr (MgrShutdown r (self)))
          (let ((res-st (recv-match
                          ((vec 'mgr-shut r2 drained) :when (fx= r2 r) (if drained 'drained 'draining))
@@ -2274,7 +1575,7 @@
              (t (err-resp 503 "daemon shutdown timed out waiting for manager"))))))
       ((fx> (len (extract-path-id path "/v1/sessions/" "/prompt")) 0)
        (let ((sid (extract-path-id path "/v1/sessions/" "/prompt"))
-             (txt (json-raw-str raw "prompt")))
+             (txt (da/json-raw-str raw "prompt")))
          (if (fx= (len txt) 0)
            (err-resp 400 "prompt text must be non-empty")
            (mgr-call-res mgr (lambda ((r i64) (rp (pid (tuple sym i64 (res/Result str str)))))
@@ -2285,22 +1586,22 @@
                              (MgrAbort r sid rp)))))
       ((fx> (len (extract-path-id path "/v1/sessions/" "/approval-req")) 0)
        (let ((sid (extract-path-id path "/v1/sessions/" "/approval-req"))
-             (tool (json-raw-str raw "tool")) (sum (json-raw-str raw "summary"))
-             (diff (json-raw-str raw "diff")))
+             (tool (da/json-raw-str raw "tool")) (sum (da/json-raw-str raw "summary"))
+             (diff (da/json-raw-str raw "diff")))
          (if (fx= (len tool) 0)
            (err-resp 400 "tool required")
            (mgr-call-res mgr (lambda ((r i64) (rp (pid (tuple sym i64 (res/Result str str)))))
                                (MgrRequestApproval r sid 0 tool sum diff nil rp))))))
       ((fx> (len (extract-path-id path "/v1/sessions/" "/approve")) 0)
        (let ((sid (extract-path-id path "/v1/sessions/" "/approve"))
-             (aid (json-raw-str raw "approval_id")) (dec (json-raw-str raw "decision")))
+             (aid (da/json-raw-str raw "approval_id")) (dec (da/json-raw-str raw "decision")))
          (if (fx= (len aid) 0)
            (err-resp 400 "approval_id required")
            (mgr-call-res mgr (lambda ((r i64) (rp (pid (tuple sym i64 (res/Result str str)))))
                                (MgrResolveApproval r sid aid dec rp))))))
       ((fx> (len (extract-path-id path "/v1/sessions/" "/pin")) 0)
        (let ((sid (extract-path-id path "/v1/sessions/" "/pin"))
-             (pin-p (json-raw-bool raw "pinned")))
+             (pin-p (da/json-raw-bool raw "pinned")))
          (mgr-call-res mgr (lambda ((r i64) (rp (pid (tuple sym i64 (res/Result str str)))))
                              (MgrPin r sid pin-p rp)))))
       ((fx> (len (extract-path-id path "/v1/sessions/" "/read")) 0)
@@ -2309,8 +1610,8 @@
                              (MgrMarkRead r sid rp)))))
       ((fx> (len (extract-path-id path "/v1/sessions/" "/branch")) 0)
        (let ((sid (extract-path-id path "/v1/sessions/" "/branch"))
-             (op (json-raw-str raw "op")) (bn (json-raw-str raw "name"))
-             (lsn (json-raw-int raw "lsn")))
+             (op (da/json-raw-str raw "op")) (bn (da/json-raw-str raw "name"))
+             (lsn (da/json-raw-int raw "lsn")))
          (mgr-call-res-ms mgr 7000 (lambda ((r i64) (rp (pid (tuple sym i64 (res/Result str str)))))
                                      (MgrBranchOp r sid op bn lsn rp)))))
       (t (err-resp 404 (cat "unknown POST route: " path)))))
@@ -2357,11 +1658,11 @@
     (let ((_r
             (xa-try
               (lambda () -> bool
-                (let ((dl-ms (fx+ (now-ms) 5000)))
-                  (match (tcp-read-headers cfd dl-ms "")
+                (let ((dl-ms (fx+ (da/now-ms) 5000)))
+                  (match (da/tcp-read-headers cfd dl-ms "")
                     ((res/Err _) (net/acr-tcp-close cfd) nil)
                     ((res/Ok raw0)
-                     (let ((sep (find-crlfcrlf raw0 0 (len raw0))))
+                     (let ((sep (da/find-crlfcrlf raw0 0 (len raw0))))
                        (match (h1/web-parse-h1-request raw0 sep)
                          ((res/Err code) (excl-write-resp cfd (err-resp code "malformed HTTP request")))
                          ((res/Ok hd)
@@ -2373,7 +1674,7 @@
                                         (if (fx> (len b0) 0) (res/Err "unexpected body without Content-Length") (res/Ok "")))
                                        ((fx> cl 1048576) (res/Err "request body exceeds 1 MiB limit"))
                                        ((fx> (len b0) cl) (res/Err "unexpected trailing bytes after Content-Length"))
-                                       (t (tcp-read-exact cfd cl (len b0) dl-ms
+                                       (t (da/tcp-read-exact cfd cl (len b0) dl-ms
                                             (strbuf-push-str! (strbuf-new (if (fx< cl 65536) (if (fx> cl 64) cl 64) 65536)) b0))))))
                             (match br
                               ((res/Err e) (excl-write-resp cfd (err-resp 400 e)))
@@ -2399,7 +1700,7 @@
           (if (null cfd)
             (excl-accept-loop lfd mgr aimd tok bound-port act0)
             (let ((act1 (excl-drain-done act0)))
-              (if (fx>= act1 (DAEMON-MAX-HTTP-CONNS))
+              (if (fx>= act1 (da/DAEMON-MAX-HTTP-CONNS))
                 (progn
                   (excl-write-resp cfd (err-resp 503 "daemon busy: too many concurrent connections"))
                   (excl-accept-loop lfd mgr aimd tok bound-port act1))
@@ -2464,7 +1765,7 @@
       (let ((h (sh/getenv "HOME")))
         (if (or (null h) (fx= (len h) 0))
           (res/Ok -1)
-          (acquire-lock-file (cat h "/.alien-harness/locks/port-" (str port) ".lock"))))))
+          (da/acquire-lock-file (cat h "/.alien-harness/locks/port-" (str port) ".lock"))))))
 
   ;; Close an optional fd if >= 0.
   (def- close-fd-if-open ((fd i64)) -> bool !fs
@@ -2473,7 +1774,7 @@
   ;; Roll back partial daemon startup resources cleanly.
   (def- rollback-daemon-start ((mgr DaemonMgrPid) (pbox (pid PortBoxMsg)) (aimd GlobalAimdPid)
                                (srfd i64) (plfd i64) (lfd i64) (sdfd i64)) -> bool (!io !fs !actors)
-    (let ((rr (next-ref)))
+    (let ((rr (da/next-ref)))
       (send mgr (MgrShutdown rr (self)))
       (recv-match ((vec 'mgr-shut r2 _) :when (fx= r2 rr) t) ((:after 1000) nil))
       (send pbox (PortStop)) (stop-global-aimd aimd)
@@ -2502,25 +1803,25 @@
         ((and (fx> (len api-base) 0) (not (llm/valid-api-base-url-p api-base))) (res/Err (cat "invalid --api-base URL: " api-base)))
         ((port-already-listening-p port) (res/Err (cat "daemon port 127.0.0.1:" (str port) " is already in use")))
         (t
-         (match (absolutize-daemon-path raw-sf)
+         (match (da/absolutize-daemon-path raw-sf)
            ((res/Err e) (res/Err e))
            ((res/Ok sfile)
             (let ((sbase (sh/basename sfile)))
-              (match (open-verified-dir (sh/dirname sfile) nil)
+              (match (da/open-verified-dir (sh/dirname sfile) nil)
                 ((res/Err e) (res/Err e))
                 ((res/Ok sdfd)
-                 (match (acquire-lock-at sdfd (cat sbase ".lock") (cat sfile ".lock"))
+                 (match (da/acquire-lock-at sdfd (cat sbase ".lock") (cat sfile ".lock"))
                    ((res/Err e) (close-fd-if-open sdfd) (res/Err e))
                    ((res/Ok lfd)
                     (match (acquire-port-lock port)
                       ((res/Err e) (close-fd-if-open lfd) (close-fd-if-open sdfd) (res/Err e))
                       ((res/Ok plfd)
                        (let ((sess-root (cat (sh/dirname sfile) "/sessions")))
-                         (match (open-private-subdir-at sdfd "sessions" sess-root)
+                         (match (da/open-private-subdir-at sdfd "sessions" sess-root)
                            ((res/Err e)
                             (close-fd-if-open plfd) (close-fd-if-open lfd) (close-fd-if-open sdfd) (res/Err e))
                            ((res/Ok srfd)
-                            (let* ((started (now-ms))
+                            (let* ((started (da/now-ms))
                                    (aimd (start-global-aimd))
                                    (cfg (make-daemoncfg sess-root srfd aimd hub hs hooks-files trust-repo-hooks
                                           base-sb bash-mode write-mode pprov pmod api-base api-key-env
@@ -2542,8 +1843,8 @@
                                  (let* ((bp (exclhttpserver-port srv))
                                         (_ps (send pbox (PortSet bp)))
                                         (_mp (send mgr (MgrSetPort bp)))
-                                        (info (make-daemoninfo bp tok 0 started "0.7.2")))
-                                   (match (write-daemon-info-at sdfd sbase info)
+                                        (info (make-daemoninfo bp tok 0 started "0.8.0")))
+                                   (match (da/write-daemon-info-at sdfd sbase info)
                                      ((res/Err e)
                                       (excl-http-stop srv)
                                       (rollback-daemon-start mgr pbox aimd srfd plfd lfd sdfd)
@@ -2578,12 +1879,12 @@
            (already-done (recv-match ((vec 'shut-done b) b) ((:after 200) nil)))
            (_ms (if already-done
                   t
-                  (let ((r (next-ref)))
+                  (let ((r (da/next-ref)))
                     (send (daemonhandle-mgr dh) (MgrShutdown r (self)))
                     (recv-match ((vec 'mgr-shut r2 _) :when (fx= r2 r) t) ((:after 1000) nil)))))
            (_pb (send (daemonhandle-pbox dh) (PortStop)))
            (_sa (stop-global-aimd (daemonhandle-aimd dh)))
-           (_rm (remove-daemon-info-owned-at (daemonhandle-state-dir-fd dh)
+           (_rm (da/remove-daemon-info-owned-at (daemonhandle-state-dir-fd dh)
                   (sh/basename (daemonhandle-state-file dh)) (daemonhandle-token dh)))
            (_cs (close-fd-if-open (daemonhandle-sess-dir-fd dh)))
            (_c0 (close-fd-if-open (daemonhandle-state-dir-fd dh)))
@@ -2595,13 +1896,13 @@
   (def- daemon-lock-free-p ((sf str)) -> bool (!fs !fs-ro !try)
     (if (fx= (len sf) 0)
       t
-      (match (absolutize-daemon-path sf)
+      (match (da/absolutize-daemon-path sf)
         ((res/Err _) t)
         ((res/Ok abs-sf)
          (let ((fd (fd-open (cat abs-sf ".lock") 448 0)))
            (if (fx< fd 0)
              (fx= fd -2)
-             (let* ((fl (fd-flock fd 6))
+             (let* ((fl (osfd/os-flock fd 6))
                     (_c (fd-close fd)))
                (fx= fl 0))))))))
 
@@ -2624,371 +1925,4 @@
   (def daemon-aimd ((dh DaemonHandle)) -> GlobalAimdPid (daemonhandle-aimd dh))
   (def daemon-mcp-hub ((dh DaemonHandle)) -> (? mcp/McpHubPid) (daemonhandle-mcp-hub dh))
 
-  ;; === 7. Exact-Framed Loopback HTTP/1.1 Client (Content-Length + Chunked + Deadline) ===
-
-  ;; Find CRLFCRLF (\r\n\r\n) header separator index in s, or -1.
-  (def- find-crlfcrlf ((s str) (i i64) (n i64)) -> i64
-    (cond
-      ((fx> (fx+ i 4) n) -1)
-      ((and (fx= (byte s i) 13) (fx= (byte s (fx+ i 1)) 10)
-            (fx= (byte s (fx+ i 2)) 13) (fx= (byte s (fx+ i 3)) 10)) i)
-      (t (find-crlfcrlf s (fx+ i 1) n))))
-
-  ;; Find CRLF (\r\n) index in s at or after i, or -1.
-  (def- find-crlf ((s str) (i i64) (n i64)) -> i64
-    (cond
-      ((fx> (fx+ i 2) n) -1)
-      ((and (fx= (byte s i) 13) (fx= (byte s (fx+ i 1)) 10)) i)
-      (t (find-crlf s (fx+ i 1) n))))
-
-  ;; Lowercase ASCII byte.
-  (def- ascii-lower ((c i64)) -> i64
-    (if (and (fx>= c 65) (fx<= c 90)) (fx+ c 32) c))
-
-  ;; Case-insensitive prefix match of s[i..) against lowercase prefix pat.
-  (def- ci-prefix-at-p ((s str) (i i64) (pat str) (j i64) (pn i64)) -> bool
-    (cond
-      ((fx>= j pn) t)
-      ((fx>= (fx+ i j) (len s)) nil)
-      ((fx= (ascii-lower (byte s (fx+ i j))) (byte pat j)) (ci-prefix-at-p s i pat (fx+ j 1) pn))
-      (t nil)))
-
-  ;; Skip ASCII spaces/tabs starting at i.
-  (def- skip-hsp ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (or (fx= (byte s i) 32) (fx= (byte s i) 9))) (skip-hsp s (fx+ i 1) n) i))
-
-  ;; Scan ALL Content-Length headers strictly: returns -1 if absent, -2 if malformed/conflicting, or >= 0.
-  (def- extract-content-length-strict ((hdrs str) (i i64) (n i64) (seen i64)) -> i64
-    (if (fx>= i n)
-      seen
-      (let* ((eol (let ((c (find-crlf hdrs i n))) (if (fx< c 0) n c)))
-             (next (if (fx< eol n) (fx+ eol 2) n)))
-        (if (ci-prefix-at-p hdrs i "content-length:" 0 15)
-          (let* ((v0 (skip-hsp hdrs (fx+ i 15) eol))
-                 (v (parse-strict-dec-line (sub hdrs v0 eol) 0)))
-            (cond
-              ((fx< v 0) -2)
-              ((and (fx>= seen 0) (not (fx= seen v))) -2)
-              (t (extract-content-length-strict hdrs next n v))))
-          (extract-content-length-strict hdrs next n seen)))))
-
-  ;; Parse strict non-negative decimal string allowing only trailing spaces/tabs (no junk suffixes).
-  (def- parse-strict-dec-line ((s str) (i i64)) -> i64
-    (let ((n (len s)))
-      (if (fx= n 0) -1 (parse-strict-dec-loop s 0 n 0 nil))))
-
-  ;; Inner decimal parser enforcing digits followed only by optional trailing spaces/tabs.
-  (def- parse-strict-dec-loop ((s str) (i i64) (n i64) (acc i64) (saw bool)) -> i64
-    (if (fx>= i n)
-      (if saw acc -1)
-      (let ((c (byte s i)))
-        (cond
-          ((and (fx>= c 48) (fx<= c 57))
-           (if (fx> acc 100000000) -1 (parse-strict-dec-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)) t)))
-          ((and saw (or (fx= c 32) (fx= c 9)))
-           (if (fx= (skip-hsp s i n) n) acc -1))
-          (t -1)))))
-
-  ;; Case-insensitive substring check.
-  (def- contains-ci-sub-p ((s str) (pat str) (i i64)) -> bool
-    (cond
-      ((fx> (fx+ i (len pat)) (len s)) nil)
-      ((ci-prefix-at-p s i pat 0 (len pat)) t)
-      (t (contains-ci-sub-p s pat (fx+ i 1)))))
-
-  ;; True iff byte c is a valid RFC 9110 tchar token character.
-  (def- rfc-tchar-p ((c i64)) -> bool
-    (or (and (fx>= c 48) (fx<= c 57))
-        (and (fx>= c 65) (fx<= c 90))
-        (and (fx>= c 97) (fx<= c 122))
-        (fx= c 33) (fx= c 35) (fx= c 36) (fx= c 37) (fx= c 38) (fx= c 39) (fx= c 42)
-        (fx= c 43) (fx= c 45) (fx= c 46) (fx= c 94) (fx= c 95) (fx= c 96) (fx= c 124) (fx= c 126)))
-
-  ;; Trim leading and trailing ASCII OWS (SP/HTAB) from s.
-  (def- trim-ows ((s str)) -> str
-    (let* ((n (len s))
-           (lo (skip-hsp s 0 n))
-           (hi (trim-ows-right s lo n)))
-      (sub s lo hi)))
-
-  ;; Find trimmed right boundary excluding trailing SP/HTAB.
-  (def- trim-ows-right ((s str) (lo i64) (hi i64)) -> i64
-    (if (and (fx> hi lo) (or (fx= (byte s (fx- hi 1)) 32) (fx= (byte s (fx- hi 1)) 9)))
-      (trim-ows-right s lo (fx- hi 1))
-      hi))
-
-  ;; Parse comma-separated Transfer-Encoding tokens strictly: ONLY a single "chunked" token is valid.
-  (def- parse-te-line-tokens ((val str) (i i64) (n i64) (seen i64)) -> i64
-    (if (fx>= i n)
-      seen
-      (let* ((cm (string-find val "," i))
-             (end (if (fx< cm 0) n cm))
-             (tok (string-downcase (trim-ows (sub val i end))))
-             (next (if (fx< cm 0) n (fx+ cm 1))))
-        (cond
-          ((fx= (len tok) 0) -1)
-          ((not (equal tok "chunked")) -1)
-          ((fx>= seen 1) -1)
-          (t (parse-te-line-tokens val next n (fx+ seen 1)))))))
-
-  ;; Scan ALL Transfer-Encoding headers strictly: 0=none, 1=exact single "chunked", -1=invalid/unsupported.
-  (def- parse-te-headers-strict ((hdrs str) (i i64) (n i64) (seen i64)) -> i64
-    (if (fx>= i n)
-      seen
-      (let* ((eol (let ((c (find-crlf hdrs i n))) (if (fx< c 0) n c)))
-             (next (if (fx< eol n) (fx+ eol 2) n)))
-        (if (ci-prefix-at-p hdrs i "transfer-encoding:" 0 18)
-          (let ((st (parse-te-line-tokens (sub hdrs (fx+ i 18) eol) 0 (fx- eol (fx+ i 18)) seen)))
-            (if (fx< st 0) -1 (parse-te-headers-strict hdrs next n st)))
-          (parse-te-headers-strict hdrs next n seen)))))
-
-  ;; Strictly parse HTTP/1.0 or HTTP/1.1 status line ("HTTP/1.1 200 ..."), returning -1 if malformed.
-  (def- parse-http-status ((hdrs str)) -> i64
-    (let* ((n (len hdrs))
-           (eol (let ((c (find-crlf hdrs 0 n))) (if (fx< c 0) n c))))
-      (if (or (fx< eol 12)
-              (not (or (equal (sub hdrs 0 9) "HTTP/1.1 ") (equal (sub hdrs 0 9) "HTTP/1.0 ")))
-              (and (fx> eol 12) (not (fx= (byte hdrs 12) 32))))
-        -1
-        (let ((d0 (byte hdrs 9)) (d1 (byte hdrs 10)) (d2 (byte hdrs 11)))
-          (if (and (fx>= d0 48) (fx<= d0 57) (fx>= d1 48) (fx<= d1 57) (fx>= d2 48) (fx<= d2 57))
-            (fx+ (fx* (fx- d0 48) 100) (fx+ (fx* (fx- d1 48) 10) (fx- d2 48)))
-            -1)))))
-
-  ;; Read from socket cfd until header terminator \r\n\r\n arrives or full deadline/cap expires.
-  (def- tcp-read-headers ((cfd i64) (dl-ms i64) (cur str)) -> (res/Result str str) !io
-    (cond
-      ((fx>= (find-crlfcrlf cur 0 (len cur)) 0) (res/Ok cur))
-      ((fx> (len cur) 65536) (res/Err "HTTP response headers exceed 64 KiB limit"))
-      ((fx>= (now-ms) dl-ms) (res/Err "HTTP response header timeout"))
-      (t
-       (let* ((rem (fx- dl-ms (now-ms)))
-              (ch (net/acr-tcp-read-opt cfd 4096 (if (fx> rem 0) rem 1))))
-         (cond
-           ((null ch) (res/Err "HTTP connection timed out before headers complete"))
-           ((fx= (len ch) 0) (res/Err "HTTP connection EOF before headers complete"))
-           (t (tcp-read-headers cfd dl-ms (cat cur ch))))))))
-
-  ;; Read exact remaining bytes into sb under full absolute deadline and 8 MiB cap.
-  ;; Rejects excess trailing bytes after Content-Length instead of silently truncating.
-  (def- tcp-read-exact ((cfd i64) (need i64) (have i64) (dl-ms i64) (sb !strbuf)) -> (res/Result str str) !io
-    (cond
-      ((fx> have need) (res/Err "unexpected trailing bytes after Content-Length"))
-      ((fx= have need) (res/Ok (strbuf-to-str sb)))
-      ((fx> need (HTTP-CLIENT-MAX-BYTES)) (res/Err "HTTP response body exceeds 8 MiB limit"))
-      ((fx>= (now-ms) dl-ms) (res/Err "HTTP response body timeout"))
-      (t
-       (let* ((rem (fx- dl-ms (now-ms)))
-              (want (let ((d (fx- need have))) (if (fx< d 16384) d 16384)))
-              (ch (net/acr-tcp-read-opt cfd want (if (fx> rem 0) rem 1))))
-         (cond
-           ((null ch) (res/Err "HTTP response truncated (timeout or read error)"))
-           ((fx= (len ch) 0) (res/Err "HTTP response truncated (premature EOF)"))
-           (t (tcp-read-exact cfd need (fx+ have (len ch)) dl-ms (strbuf-push-str! sb ch))))))))
-
-  ;; Read until clean EOF under full absolute deadline and 8 MiB cap.
-  (def- tcp-read-eof-framed ((cfd i64) (have i64) (dl-ms i64) (sb !strbuf)) -> (res/Result str str) !io
-    (cond
-      ((fx> have (HTTP-CLIENT-MAX-BYTES)) (res/Err "HTTP response body exceeds 8 MiB limit"))
-      ((fx>= (now-ms) dl-ms) (res/Err "HTTP response read timeout"))
-      (t
-       (let* ((rem (fx- dl-ms (now-ms)))
-              (ch (net/acr-tcp-read-opt cfd 16384 (if (fx> rem 0) rem 1))))
-         (cond
-           ((null ch) (res/Err "HTTP response read timed out before EOF"))
-           ((fx= (len ch) 0) (res/Ok (strbuf-to-str sb)))
-           (t (tcp-read-eof-framed cfd (fx+ have (len ch)) dl-ms (strbuf-push-str! sb ch))))))))
-
-  ;; Scan an RFC 9110 quoted-string (including obs-text 0x80..0xFF in qdtext and quoted-pair)
-  ;; starting at index i (just after opening '"'), returning index after closing '"' or -1.
-  (def- scan-quoted-str ((s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n)
-      -1
-      (let ((c (byte s i)))
-        (cond
-          ((fx= c 34) (fx+ i 1))
-          ((fx= c 92)
-           (if (fx>= (fx+ i 1) n)
-             -1
-             (let ((nx (byte s (fx+ i 1))))
-               (if (or (fx= nx 9) (and (fx>= nx 32) (fx<= nx 126)) (fx>= nx 128))
-                 (scan-quoted-str s (fx+ i 2) n)
-                 -1))))
-          ((or (fx= c 9) (and (fx>= c 32) (fx<= c 126)) (fx>= c 128))
-           (scan-quoted-str s (fx+ i 1) n))
-          (t -1)))))
-
-  ;; Scan a non-empty RFC 9110 token starting at i, returning end index or -1 if empty.
-  (def- scan-rfc-token ((s str) (i i64) (n i64) (cnt i64)) -> i64
-    (cond
-      ((and (fx< i n) (rfc-tchar-p (byte s i)))
-       (scan-rfc-token s (fx+ i 1) n (fx+ cnt 1)))
-      ((fx> cnt 0) i)
-      (t -1)))
-
-  ;; Strictly validate RFC 9112 chunk-ext: *( BWS ";" BWS token [ BWS "=" BWS ( token / quoted-string ) ] ).
-  ;; Trailing whitespace with no following ";" is strictly rejected per RFC 9112 Section 7.1.1.
-  (def- valid-chunk-exts-p ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      t
-      (let ((j (skip-hsp s i n)))
-        (if (or (fx>= j n) (not (fx= (byte s j) 59)))
-          nil
-          (let* ((k (skip-hsp s (fx+ j 1) n))
-                 (ne (scan-rfc-token s k n 0)))
-            (cond
-              ((fx< ne 0) nil)
-              ((fx>= ne n) t)
-              (t
-               (let ((m (skip-hsp s ne n)))
-                 (cond
-                   ((fx>= m n) nil)
-                   ((fx= (byte s m) 59) (valid-chunk-exts-p s m n))
-                   ((fx= (byte s m) 61)
-                    (let ((v0 (skip-hsp s (fx+ m 1) n)))
-                      (if (fx>= v0 n)
-                        nil
-                        (let ((ve (if (fx= (byte s v0) 34)
-                                    (scan-quoted-str s (fx+ v0 1) n)
-                                    (scan-rfc-token s v0 n 0))))
-                          (if (fx< ve 0) nil (valid-chunk-exts-p s ve n))))))
-                   (t nil))))))))))
-
-  ;; Overflow-safe hex chunk length parser enforcing strict RFC 9112 chunk-ext grammar on suffix.
-  (def- parse-hex-len ((s str) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx>= i n)
-      (if (fx> i 0) acc -1)
-      (let ((c (byte s i)))
-        (cond
-          ((fx> acc (HTTP-CLIENT-MAX-BYTES)) -1)
-          ((and (fx>= c 48) (fx<= c 57))
-           (let ((nv (fx+ (fx* acc 16) (fx- c 48))))
-             (if (fx> nv (HTTP-CLIENT-MAX-BYTES)) -1 (parse-hex-len s (fx+ i 1) n nv))))
-          ((and (fx>= c 65) (fx<= c 70))
-           (let ((nv (fx+ (fx* acc 16) (fx- c 55))))
-             (if (fx> nv (HTTP-CLIENT-MAX-BYTES)) -1 (parse-hex-len s (fx+ i 1) n nv))))
-          ((and (fx>= c 97) (fx<= c 102))
-           (let ((nv (fx+ (fx* acc 16) (fx- c 87))))
-             (if (fx> nv (HTTP-CLIENT-MAX-BYTES)) -1 (parse-hex-len s (fx+ i 1) n nv))))
-          ((or (fx= c 59) (fx= c 32) (fx= c 9))
-           (if (and (fx> i 0) (valid-chunk-exts-p s i n)) acc -1))
-          (t -1)))))
-
-  ;; Check bytes [i..n) of a trailer field-name are non-empty RFC 9110 tchars.
-  (def- valid-tname-p ((s str) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) (fx> n 0))
-      ((rfc-tchar-p (byte s i)) (valid-tname-p s (fx+ i 1) n))
-      (t nil)))
-
-  ;; Check bytes [i..n) of a trailer field-value contain only printable VCHAR/SP/HTAB (no CTLs).
-  (def- valid-tval-p ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n)
-      t
-      (let ((c (byte s i)))
-        (if (or (fx= c 9) (and (fx>= c 32) (fx<= c 126)))
-          (valid-tval-p s (fx+ i 1) n)
-          nil))))
-
-  ;; Validate one RFC 9110 trailer field-line (`tchar+ ":" *(VCHAR / SP / HTAB)`).
-  (def- valid-trailer-line-p ((line str)) -> bool
-    (let ((col (string-find line ":" 0)))
-      (and (fx> col 0)
-           (valid-tname-p line 0 col)
-           (valid-tval-p line (fx+ col 1) (len line)))))
-
-  ;; Strictly validate optional RFC 9110 chunked trailer headers and require final \r\n AT EXACT EOF.
-  (def- verify-chunked-trailers ((raw str) (i i64) (n i64)) -> bool
-    (cond
-      ((fx> (fx+ i 2) n) nil)
-      ((and (fx= (byte raw i) 13) (fx= (byte raw (fx+ i 1)) 10)) (fx= (fx+ i 2) n))
-      (t
-       (let ((eol (find-crlf raw i n)))
-         (if (or (fx< eol 0) (not (valid-trailer-line-p (sub raw i eol))))
-           nil
-           (verify-chunked-trailers raw (fx+ eol 2) n))))))
-
-  ;; Decode HTTP/1.1 chunked transfer-encoded body strictly (verifying 0-chunk and final CRLF terminator).
-  (def- decode-chunked-body ((raw str) (i i64) (n i64) (sb !strbuf)) -> (res/Result str str)
-    (let ((eol (find-crlf raw i n)))
-      (if (fx< eol 0)
-        (res/Err "incomplete chunked HTTP response")
-        (let ((clen (parse-hex-len (sub raw i eol) 0 (fx- eol i) 0)))
-          (cond
-            ((fx< clen 0) (res/Err "invalid chunk size in HTTP response"))
-            ((fx= clen 0)
-             (if (verify-chunked-trailers raw (fx+ eol 2) n)
-               (res/Ok (strbuf-to-str sb))
-               (res/Err "truncated chunked HTTP trailer terminator")))
-            ((fx> (fx+ eol (fx+ 2 (fx+ clen 2))) n) (res/Err "truncated chunked HTTP body"))
-            (t
-             (let ((d0 (fx+ eol 2)) (d1 (fx+ (fx+ eol 2) clen)))
-               (if (and (fx= (byte raw d1) 13) (fx= (byte raw (fx+ d1 1)) 10))
-                 (decode-chunked-body raw (fx+ d1 2) n (strbuf-push-str! sb (sub raw d0 d1)))
-                 (res/Err "missing CRLF after HTTP chunk")))))))))
-
-  ;; Send one authenticated loopback HTTP/1.1 request with strict framing validation and absolute deadline.
-  (def daemon-http-request ((port i64) (token str) (method str) (path str) (body str))
-      -> (res/Result (pair i64 str) str) (!io !try)
-    (cond
-      ((or (fx<= port 0) (fx> port 65535)) (res/Err "invalid daemon port"))
-      ((not (valid-daemon-token-p token)) (res/Err "invalid daemon token"))
-      ((not (valid-http-path-p path)) (res/Err (cat "invalid daemon HTTP path: " path)))
-      (t
-       (let ((cfd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
-         (if (null cfd)
-           (res/Err (cat "cannot connect to daemon at 127.0.0.1:" (str port)))
-           (let* ((dl-ms (fx+ (now-ms) (HTTP-CLIENT-DEADLINE-MS)))
-                  (hdrs (cat method " " path " HTTP/1.1\r\n"
-                             "Host: 127.0.0.1:" (str port) "\r\n"
-                             "Authorization: Bearer " token "\r\n"
-                             (if (equal method "POST")
-                               (cat "Content-Type: application/json\r\nContent-Length: " (str (len body)) "\r\n")
-                               "")
-                             "Connection: close\r\n\r\n"))
-                  (req-bytes (cat hdrs (if (equal method "POST") body "")))
-                  (w (net/acr-tcp-write-opt cfd req-bytes 3000)))
-             (if (or (null w) (fx<= w 0))
-               (progn (net/acr-tcp-close cfd) (res/Err "failed writing HTTP request to daemon"))
-               (match (tcp-read-headers cfd dl-ms "")
-                 ((res/Err e) (net/acr-tcp-close cfd) (res/Err e))
-                 ((res/Ok raw0)
-                  (let* ((sep (find-crlfcrlf raw0 0 (len raw0))) (hpart (sub raw0 0 sep))
-                         (b0 (sub raw0 (fx+ sep 4) (len raw0))) (status (parse-http-status hpart))
-                         (h1-end (let ((c (find-crlf hpart 0 (len hpart)))) (if (fx< c 0) (len hpart) (fx+ c 2))))
-                         (clen (extract-content-length-strict hpart h1-end (len hpart) -1))
-                         (te-st (parse-te-headers-strict hpart h1-end (len hpart) 0))
-                         (br (cond
-                               ((fx< status 100) (res/Err "invalid HTTP status line from daemon"))
-                               ((fx= clen -2) (res/Err "malformed or conflicting Content-Length header"))
-                               ((fx< te-st 0) (res/Err "malformed or unsupported Transfer-Encoding header"))
-                               ((and (fx> te-st 0) (fx>= clen 0)) (res/Err "ambiguous HTTP framing (both Transfer-Encoding and Content-Length)"))
-                               ((fx> clen (HTTP-CLIENT-MAX-BYTES)) (res/Err "HTTP response Content-Length exceeds 8 MiB limit"))
-                               ((fx>= clen 0)
-                                (let ((init-cap (cond ((fx<= clen 0) 64) ((fx< clen 65536) clen) (t 65536))))
-                                  (match (tcp-read-exact cfd clen (len b0) dl-ms (strbuf-push-str! (strbuf-new init-cap) b0))
-                                    ((res/Err e) (res/Err e))
-                                    ((res/Ok btxt)
-                                     (let ((extra (net/acr-tcp-read-opt cfd 1 10)))
-                                       (if (and (not (null extra)) (fx> (len extra) 0))
-                                         (res/Err "unexpected trailing bytes after Content-Length")
-                                         (res/Ok btxt)))))))
-                               ((fx= te-st 1)
-                                (match (tcp-read-eof-framed cfd (len b0) dl-ms (strbuf-push-str! (strbuf-new 1024) b0))
-                                  ((res/Err e) (res/Err e))
-                                  ((res/Ok full) (decode-chunked-body full 0 (len full) (strbuf-new 512)))))
-                               (t (tcp-read-eof-framed cfd (len b0) dl-ms (strbuf-push-str! (strbuf-new 1024) b0)))))
-                         (_cl (net/acr-tcp-close cfd)))
-                    (match br ((res/Err e) (res/Err e)) ((res/Ok btxt) (res/Ok (cons status btxt))))))))))))))
-
-  ;; Convenience authenticated GET helper.
-  (def daemon-http-get ((port i64) (token str) (path str)) -> (res/Result (pair i64 str) str) (!io !try)
-    (daemon-http-request port token "GET" path ""))
-
-  ;; Convenience authenticated POST JSON helper.
-  (def daemon-http-post ((port i64) (token str) (path str) (body str)) -> (res/Result (pair i64 str) str) (!io !try)
-    (daemon-http-request port token "POST" path body))
-
-  ;; Convenience authenticated DELETE helper.
-  (def daemon-http-delete ((port i64) (token str) (path str)) -> (res/Result (pair i64 str) str) (!io !try)
-    (daemon-http-request port token "DELETE" path "")))
+)

@@ -11,13 +11,15 @@
     acp-emit-delta acp-emit-tool acp-emit-note
     acp-parse-line acp-encode-result acp-encode-error acp-encode-notification
     acp-encode-update-chunk acp-encode-tool-call acp-encode-permission-req
-    acp-extract-prompt-text acp-parse-permission-outcome
+    acp-extract-prompt-text acp-extract-prompt-images acp-parse-permission-outcome
     acp-request-permission acp-run-stdio)
 
   (import json :as js)
+  (import alien_harness.os_fd :as osfd)
   (import result :as res)
   (import sh :as sh)
   (import acr_ref :as aref)
+  (import alien_harness.multimodal :as mm)
 
   ;; Parsed incoming JSON-RPC 2.0 ACP message (preserving exact id presence vs notification).
   (data AcpMsg
@@ -186,8 +188,8 @@
   ;; Encode initialize result advertising negotiated protocol version and exact supported capabilities.
   (def- acp-initialize-result () -> str
     (cat "{\"protocolVersion\":" (str (ACP-PROTOCOL-VERSION))
-         ",\"agentCapabilities\":{\"loadSession\":true,\"promptCapabilities\":{\"image\":false,\"embeddedContext\":false}}"
-         ",\"agentInfo\":{\"name\":\"alien-harness\",\"version\":\"0.7.2\"}"
+         ",\"agentCapabilities\":{\"loadSession\":true,\"promptCapabilities\":{\"image\":true,\"embeddedContext\":false}}"
+         ",\"agentInfo\":{\"name\":\"alien-harness\",\"version\":\"0.8.0\"}"
          ",\"authMethods\":[]}"))
 
   ;; Encode session/new and session/load result with modes (plan / ask / auto), current model,
@@ -291,6 +293,16 @@
             ((vecp pv) (extract-blocks-vec pv 0 (len pv) t (strbuf-new 128)))
             (t ""))))))
 
+  ;; Extract validated multimodal ImageBlocks from ACP `session/prompt` params JSON string.
+  (def acp-extract-prompt-images ((params-json str)) -> (res/Result (list mm/ImageBlock) str)
+    (let ((pr (js/parse params-json)))
+      (if (or (not (car pr)) (not (mapp (cdr pr))) (not (has (cdr pr) "prompt")))
+        (res/Ok nil)
+        (let ((pv (get (cdr pr) "prompt")))
+          (if (vecp pv)
+            (mm/parse-image-blocks-from-vec pv)
+            (res/Ok nil))))))
+
   ;; Parse client response JSON to `session/request_permission` into "allow", "always", or "deny" (fail-closed).
   (def acp-parse-permission-outcome ((result-json str)) -> str
     (let ((pr (js/parse-unique result-json)))
@@ -312,35 +324,40 @@
   ;; - OutDirectFd: regular files & libuv/Node/Neovim sockets directly through inherited fd 1 (zero pathname TOCTOU).
   (data AcpOutTarget
     (OutDevStdout)
-    (OutDirectFd))
+    (OutDirectFd)
+    (OutPrint))
 
   ;; Probe stdout (fd 1) once at ACP startup:
+  ;; - Windows ACR: uses OutPrint directly on console/pipe stdout.
   ;; - Pipes/FIFOs/TTYs (S_IFIFO/S_IFCHR): probe `/dev/stdout` dirty-I/O writability (fails closed on EACCES/EPIPE).
   ;; - Regular files & sockets (S_IFREG/S_IFSOCK, e.g. Node/Neovim libuv stdio): write directly on inherited fd 1
   ;;   with zero pathname reopen, zero O_CREAT, and zero TOCTOU.
   (def- probe-acp-stdout-target () -> (res/Result AcpOutTarget str) (!io !fs !fs-ro !try)
-    (let ((st1 (fd-fstat 1)))
-      (if (not (vecp st1))
-        (res/Err "cannot stat stdout (fd 1)")
-        (let ((ft (fxand (at st1 3) 61440)))
-          (cond
-            ((or (fx= ft 4096) (fx= ft 8192))
-             (if (eq (at (xa-try (lambda () -> bool (progn (write-file "/dev/stdout" "") t))) 0) 'ok)
-               (res/Ok (OutDevStdout))
-               (res/Err "stdout (/dev/stdout) is not writable for non-blocking ACP dirty-I/O")))
-            ((or (fx= ft 32768) (fx= ft 49152))
-             (res/Ok (OutDirectFd)))
-            (t (res/Err "unsupported stdout descriptor type for --mode acp stdio")))))))
+    (if (osfd/windows-p)
+      (res/Ok (OutPrint))
+      (let ((st1 (osfd/os-fstat 1)))
+        (if (not (vecp st1))
+          (res/Err "cannot stat stdout (fd 1)")
+          (let ((ft (fxand (at st1 3) 61440)))
+            (cond
+              ((or (fx= ft 4096) (fx= ft 8192))
+               (if (eq (at (xa-try (lambda () -> bool (progn (write-file "/dev/stdout" "") t))) 0) 'ok)
+                 (res/Ok (OutDevStdout))
+                 (res/Err "stdout (/dev/stdout) is not writable for non-blocking ACP dirty-I/O")))
+              ((or (fx= ft 32768) (fx= ft 49152))
+               (res/Ok (OutDirectFd)))
+              (t (res/Err "unsupported stdout descriptor type for --mode acp stdio"))))))))
 
   ;; Write one newline-delimited JSON-RPC frame to stdout with real EPIPE/write-error propagation:
   ;; pipes/FIFOs/TTYs use 1-CPU-safe ACR dirty-I/O OP 22; regular files & sockets write directly on fd 1.
   (def- write-stdout-frame ((tgt AcpOutTarget) (line str)) -> bool (!io !fs !fs-ro !try)
     (let ((frame (cat line "\n")))
       (match tgt
+        ((OutPrint) (print line) t)
         ((OutDevStdout)
          (eq (at (xa-try (lambda () -> bool (progn (write-file "/dev/stdout" frame) t))) 0) 'ok))
         ((OutDirectFd)
-         (let ((r (xa-try (lambda () -> i64 (fd-write-append 1 frame)))))
+         (let ((r (xa-try (lambda () -> i64 (osfd/os-write-append 1 frame)))))
            (and (eq (at r 0) 'ok) (fx= (at r 1) (len frame))))))))
 
   ;; Serialized stdout emitter actor loop ensuring atomic newline-delimited JSON-RPC frames,
@@ -648,7 +665,7 @@
   (def- (handle-acp-line !e1 !e2 !e3 !e4 !e5 !e6 !e7 !e8)
       ((em AcpEmitPid) (pb AcpPermBrokerPid) (owner (pid AcpLoopMsg))
        (on-begin-turn (fn () bool !e1))
-       (on-prompt (fn (str (pid AcpStreamEv) AcpPermBrokerPid) (tuple str str) !e2))
+       (on-prompt (fn (str (list mm/ImageBlock) (pid AcpStreamEv) AcpPermBrokerPid) (tuple str str) !e2))
        (on-cancel (fn () bool !e3))
        (on-crash-reset (fn () bool !e4))
        (on-set-mode (fn (str) (res/Result str str) !e5))
@@ -746,37 +763,44 @@
                                   (cat "{\"modelId\":" (js/json-quote-str (cat (car eff) "/" (cdr eff))) "}"))))
                         (st-check-ok (st-with st mode-id (car eff) (cdr eff) nil eof-seen pending) ok)))))))
               ((equal meth "session/prompt")
-               (let ((req-sid (json-str-field pjson "sessionId")) (txt (acp-extract-prompt-text pjson)))
-                 (cond
-                   ((not has-id) st)
-                   ((not (equal req-sid sid))
-                    (st-check-ok st (emit-line em (acp-encode-error id-raw -32602 (cat "unknown sessionId: " req-sid)))))
-                   ((fx= (len txt) 0) (st-check-ok st (emit-line em (acp-encode-error id-raw -32602 "empty prompt"))))
-                   ((not (on-begin-turn))
-                    (st-check-ok st (emit-line em (acp-encode-error id-raw -32002 "turn admission refused (session busy)"))))
-                   (t
-                    (let* ((ngen (fx+ tgen 1))
-                           (_bg (send pb (PbBeginTurn ngen)))
-                           (sp (spawn (lambda () -> bool (acp-stream-loop owner em sid nil)) nil)))
-                      (spawn (lambda () -> bool
-                               (let* ((r (xa-try (lambda () -> (tuple str str) (on-prompt txt sp pb))))
-                                      (_s (stop-acp-stream sp)))
-                                 (if (eq (at r 0) 'ok)
-                                   (send owner (AcpPromptDone id-raw (res/Ok (at r 1))))
-                                   (progn
-                                     (let ((_cr (xa-try (lambda () -> bool (on-crash-reset))))) nil)
-                                     (send owner (AcpPromptDone id-raw
-                                                   (res/Err (cat "turn failed: " (str (at r 1))))))))
-                                 t))
-                        nil)
-                      (st-with-all st sid mode-id prov mod t ngen sp eof-seen nil pending))))))
+               (let ((req-sid (json-str-field pjson "sessionId"))
+                     (txt (acp-extract-prompt-text pjson))
+                     (imgs-r (acp-extract-prompt-images pjson)))
+                 (match imgs-r
+                   ((res/Err ie)
+                    (st-check-ok st (emit-line em (acp-encode-error id-raw -32602 (cat "invalid image block: " ie)))))
+                   ((res/Ok imgs)
+                    (cond
+                      ((not has-id) st)
+                      ((not (equal req-sid sid))
+                       (st-check-ok st (emit-line em (acp-encode-error id-raw -32602 (cat "unknown sessionId: " req-sid)))))
+                      ((and (fx= (len txt) 0) (null imgs))
+                       (st-check-ok st (emit-line em (acp-encode-error id-raw -32602 "empty prompt"))))
+                      ((not (on-begin-turn))
+                       (st-check-ok st (emit-line em (acp-encode-error id-raw -32002 "turn admission refused (session busy)"))))
+                      (t
+                       (let* ((ngen (fx+ tgen 1))
+                              (_bg (send pb (PbBeginTurn ngen)))
+                              (sp (spawn (lambda () -> bool (acp-stream-loop owner em sid nil)) nil)))
+                         (spawn (lambda () -> bool
+                                  (let* ((r (xa-try (lambda () -> (tuple str str) (on-prompt txt imgs sp pb))))
+                                         (_s (stop-acp-stream sp)))
+                                    (if (eq (at r 0) 'ok)
+                                      (send owner (AcpPromptDone id-raw (res/Ok (at r 1))))
+                                      (progn
+                                        (let ((_cr (xa-try (lambda () -> bool (on-crash-reset))))) nil)
+                                        (send owner (AcpPromptDone id-raw
+                                                      (res/Err (cat "turn failed: " (str (at r 1))))))))
+                                    t))
+                           nil)
+                         (st-with-all st sid mode-id prov mod t ngen sp eof-seen nil pending))))))))
               (t (st-check-ok st (emit-err-if-id em has-id id-raw -32601 (cat "Method not found: " meth)))))))))))
 
   ;; Drain queued pipelined ACP lines while idle (stops immediately on EOF or broken/stalled stdout).
   (def- (drain-acp-pending !e1 !e2 !e3 !e4 !e5 !e6 !e7 !e8)
       ((em AcpEmitPid) (pb AcpPermBrokerPid) (owner (pid AcpLoopMsg))
        (on-begin-turn (fn () bool !e1))
-       (on-prompt (fn (str (pid AcpStreamEv) AcpPermBrokerPid) (tuple str str) !e2))
+       (on-prompt (fn (str (list mm/ImageBlock) (pid AcpStreamEv) AcpPermBrokerPid) (tuple str str) !e2))
        (on-cancel (fn () bool !e3))
        (on-crash-reset (fn () bool !e4))
        (on-set-mode (fn (str) (res/Result str str) !e5))
@@ -805,7 +829,7 @@
   ;; and bounded active-turn drain on stdin EOF (never hangs on a blocked writer).
   (def- (acp-loop !e1 !e2 !e3 !e4 !e5 !e6 !e7 !e8) ((em AcpEmitPid) (pb AcpPermBrokerPid) (owner (pid AcpLoopMsg))
                                                     (on-begin-turn (fn () bool !e1))
-                                                    (on-prompt (fn (str (pid AcpStreamEv) AcpPermBrokerPid) (tuple str str) !e2))
+                                                    (on-prompt (fn (str (list mm/ImageBlock) (pid AcpStreamEv) AcpPermBrokerPid) (tuple str str) !e2))
                                                     (on-cancel (fn () bool !e3))
                                                     (on-crash-reset (fn () bool !e4))
                                                     (on-set-mode (fn (str) (res/Result str str) !e5))
@@ -831,10 +855,13 @@
           (match pres
             ((res/Ok pair0)
              (let ((stop-r (at pair0 0)) (reply-t (at pair0 1)))
-               (if (fx> (len reply-t) 0) (emit-line-sync em (acp-encode-update-chunk (acploopst-sid st) reply-t)) t)
-               (emit-line-sync em (acp-encode-result id-raw
-                                    (cat "{\"stopReason\":"
-                                         (js/json-quote-str (if (fx> (len stop-r) 0) stop-r "end_turn")) "}")))))
+               (if (equal stop-r "__acp_err__")
+                 (emit-line-sync em (acp-encode-error id-raw -32000 reply-t))
+                 (progn
+                   (if (fx> (len reply-t) 0) (emit-line-sync em (acp-encode-update-chunk (acploopst-sid st) reply-t)) t)
+                   (emit-line-sync em (acp-encode-result id-raw
+                                        (cat "{\"stopReason\":"
+                                             (js/json-quote-str (if (fx> (len stop-r) 0) stop-r "end_turn")) "}")))))))
             ((res/Err emsg) (emit-line-sync em (acp-encode-error id-raw -32603 emsg))))
           (send pb (PbStop))
           (stop-emitter em)
@@ -865,15 +892,17 @@
          ((AcpPromptDone id-raw pres)
            (let* ((ok (match pres
                         ((res/Ok pair0)
-                         (let* ((stop-r (at pair0 0)) (reply-t (at pair0 1))
-                                (o1 (if (fx> (len reply-t) 0)
-                                      (emit-line-sync em (acp-encode-update-chunk (acploopst-sid st) reply-t))
-                                      t)))
-                           (if o1
-                             (emit-line-sync em (acp-encode-result id-raw
-                                                  (cat "{\"stopReason\":"
-                                                       (js/json-quote-str (if (fx> (len stop-r) 0) stop-r "end_turn")) "}")))
-                             nil)))
+                         (let ((stop-r (at pair0 0)) (reply-t (at pair0 1)))
+                           (if (equal stop-r "__acp_err__")
+                             (emit-line-sync em (acp-encode-error id-raw -32000 reply-t))
+                             (let ((o1 (if (fx> (len reply-t) 0)
+                                         (emit-line-sync em (acp-encode-update-chunk (acploopst-sid st) reply-t))
+                                         t)))
+                               (if o1
+                                 (emit-line-sync em (acp-encode-result id-raw
+                                                      (cat "{\"stopReason\":"
+                                                           (js/json-quote-str (if (fx> (len stop-r) 0) stop-r "end_turn")) "}")))
+                                 nil)))))
                         ((res/Err emsg) (emit-line-sync em (acp-encode-error id-raw -32603 emsg)))))
                   (st1 (st-check-ok (st-with st (acploopst-mode-id st) (acploopst-prov st) (acploopst-mod st)
                                       nil (acploopst-eof-seen st) (acploopst-pending st)) ok))
@@ -893,7 +922,7 @@
   (def (acp-run-stdio !e1 !e2 !e3 !e4 !e5 !e6 !e7 !e8)
       ((sid str) (workspace str) (mode-id str) (prov str) (mod str)
        (on-begin-turn (fn () bool !e1))
-       (on-prompt (fn (str (pid AcpStreamEv) AcpPermBrokerPid) (tuple str str) !e2))
+       (on-prompt (fn (str (list mm/ImageBlock) (pid AcpStreamEv) AcpPermBrokerPid) (tuple str str) !e2))
        (on-cancel (fn () bool !e3))
        (on-crash-reset (fn () bool !e4))
        (on-set-mode (fn (str) (res/Result str str) !e5))

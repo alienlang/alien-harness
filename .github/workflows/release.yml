@@ -78,19 +78,26 @@ jobs:
           set -euo pipefail
           make bootstrap
           NO_RENDER=1 make -j4 build/alien-compiler build/alien build/alien-run build/alien-fmt build/alien-test
-      - name: Compile linux-x86_64, linux-aarch64, and darwin-arm64 artifacts
+      - name: Compile linux-x86_64, linux-aarch64, darwin-arm64, and windows-x86_64 artifacts
         run: |
           set -euo pipefail
-          mkdir -p staged/linux-x86_64 staged/linux-aarch64 staged/darwin-arm64
+          mkdir -p staged/linux-x86_64 staged/linux-aarch64 staged/darwin-arm64 staged/windows-x86_64
           _alien/build/alien --acr --strict-types -O2 \
-            --lib-dir src --lib-dir _alien/lib \
+            --lib-dir src/platform/posix --lib-dir src --lib-dir _alien/lib \
             --file src/main.aln --out-elf staged/linux-x86_64/alien-harness
+          _alien/build/alien --alien-s --allow-syscall --target x86-64-linux \
+            --file src/sandbox_helper/linux_sandbox_x64.als --out-obj staged/linux-x86_64/alien-sandbox.o
           _alien/build/alien --target aarch64-linux --acr --strict-types -O2 \
-            --lib-dir src --lib-dir _alien/lib \
+            --lib-dir src/platform/posix --lib-dir src --lib-dir _alien/lib \
             --file src/main.aln --out-elf staged/linux-aarch64/alien-harness
+          _alien/build/alien --alien-s --allow-syscall --target aarch64-linux \
+            --file src/sandbox_helper/linux_sandbox_a64.als --out-obj staged/linux-aarch64/alien-sandbox.o
           _alien/build/alien --target aarch64-apple-darwin --acr --strict-types -O2 \
-            --lib-dir src --lib-dir _alien/lib \
+            --lib-dir src/platform/posix --lib-dir src --lib-dir _alien/lib \
             --file src/main.aln --out-obj staged/darwin-arm64/alien-harness.o
+          _alien/build/alien --target win64 --acr --strict-types -O2 \
+            --lib-dir src/platform/win --lib-dir src --lib-dir _alien/lib \
+            --file src/main.aln --out-obj staged/windows-x86_64/alien-harness.obj
           ls -lh staged/*/*
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -120,7 +127,7 @@ jobs:
         with:
           name: staged-targets
           path: staged
-      - name: Link (macOS) and verify native alien-harness binary
+      - name: Link (macOS / Linux alien-sandbox) and verify native alien-harness binary
         run: |
           set -euo pipefail
           [[ $(uname -m) == '${{ matrix.cpu }}' ]]
@@ -129,6 +136,8 @@ jobs:
             clang -arch arm64 -Wl,-dead_strip staged/darwin-arm64/alien-harness.o -o build/alien-harness
           else
             cp "staged/${{ matrix.platform }}/alien-harness" build/alien-harness
+            ld -nostdlib -static -e sbx_entry -o build/alien-sandbox "staged/${{ matrix.platform }}/alien-sandbox.o"
+            chmod 0755 build/alien-sandbox
           fi
           chmod 0755 build/alien-harness
           ver=$(./build/alien-harness --version)
@@ -140,6 +149,10 @@ jobs:
           mkdir -p dist/alien-harness/bin
           cp build/alien-harness dist/alien-harness/bin/alien-harness
           chmod 0755 dist/alien-harness/bin/alien-harness
+          if [[ '${{ matrix.platform }}' != "darwin-arm64" ]]; then
+            cp build/alien-sandbox dist/alien-harness/bin/alien-sandbox
+            chmod 0755 dist/alien-harness/bin/alien-sandbox
+          fi
           test -f LICENSE
           cp README.md LICENSE dist/alien-harness/
           printf '%s\n' "$TAG" > dist/alien-harness/VERSION
@@ -150,8 +163,52 @@ jobs:
           path: ${{ env.ARCHIVE }}
           if-no-files-found: error
 
+  build-windows:
+    needs: [resolve, compile]
+    runs-on: windows-2025
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: staged-targets
+          path: staged
+      - name: Link and smoke-test native Windows x86_64 alien-harness.exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+          cmd /c "`"$vcvars`" && mkdir build 2>nul & link.exe /nologo /subsystem:console /entry:main /nodefaultlib /cetcompat /stack:8388608 /out:build\alien-harness.exe staged\windows-x86_64\alien-harness.obj kernel32.lib ws2_32.lib bcrypt.lib synchronization.lib"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $ver = (& .\build\alien-harness.exe --version).Trim()
+          $tagVer = $env:TAG.TrimStart('v')
+          $baseVer = ($tagVer -split '-rc\.')[0]
+          Write-Host "Built Windows: $ver (tag: $tagVer)"
+          if ($ver -ne "alien-harness $tagVer" -and !($env:TAG -like "*-rc.*" -and $ver -eq "alien-harness $baseVer")) {
+            throw "Version mismatch: got '$ver'"
+          }
+          $rpcOut = '{"id":"w1","type":"get_state"}' | & .\build\alien-harness.exe --mode rpc --no-session
+          if ($LASTEXITCODE -ne 0 -or -not ($rpcOut -match '"success":true')) {
+            throw "Windows RPC smoke test failed: $rpcOut"
+          }
+          New-Item -ItemType Directory -Force -Path dist\alien-harness\bin | Out-Null
+          Copy-Item build\alien-harness.exe dist\alien-harness\bin\alien-harness.exe
+          Copy-Item README.md, LICENSE dist\alien-harness\
+          Set-Content -Path dist\alien-harness\VERSION -Value $env:TAG -NoNewline
+          Compress-Archive -Path dist\alien-harness -DestinationPath alien-harness-windows-x86_64.zip -Force
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: archive-windows-x86_64
+          path: alien-harness-windows-x86_64.zip
+          if-no-files-found: error
+
   publish:
-    needs: [resolve, build]
+    needs: [resolve, build, build-windows]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -168,8 +225,8 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          test "$(ls -A | LC_ALL=C sort)" = "$(printf '%s\n' alien-harness-{darwin-arm64,linux-aarch64,linux-x86_64}.tar.gz)"
-          sha256sum -- alien-harness-*.tar.gz > SHA256SUMS.txt
+          test "$(ls -A | LC_ALL=C sort)" = "$(printf '%s\n' alien-harness-darwin-arm64.tar.gz alien-harness-linux-aarch64.tar.gz alien-harness-linux-x86_64.tar.gz alien-harness-windows-x86_64.zip)"
+          sha256sum -- alien-harness-*.tar.gz alien-harness-*.zip > SHA256SUMS.txt
           cat SHA256SUMS.txt
           if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
             echo "Release $TAG already exists (refusing to clobber)" >&2
@@ -191,7 +248,7 @@ jobs:
           if [[ $TAG == *-rc.* ]]; then
             PRE_FLAG=(--prerelease)
           fi
-          gh release create "$TAG" alien-harness-*.tar.gz SHA256SUMS.txt \
+          gh release create "$TAG" alien-harness-*.tar.gz alien-harness-*.zip SHA256SUMS.txt \
             --repo "$GH_REPO" \
             --draft \
             --target "$expected_sha" \

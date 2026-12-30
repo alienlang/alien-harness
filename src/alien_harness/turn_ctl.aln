@@ -1,0 +1,823 @@
+;;; src/alien_harness/turn_ctl.aln -- Turn control actor, streaming block actor,
+;;; sandboxed subprocess argv builder, MCP connectors, and daemon/agentview CLI modes.
+
+(module alien_harness.turn_ctl
+  (export
+    BlockReq
+    TurnCtlPid
+    blk-clear-staged
+    blk-commit-tools
+    blk-delta
+    blk-stop
+    blk-tool-call
+    block-actor-loop
+    build-sandboxed-subproc-argv
+    connect-http-mcps
+    connect-stdio-mcps
+    ctl-abort
+    ctl-crash-reset
+    ctl-drain-steers
+    ctl-end-rewind
+    ctl-is-aborted
+    ctl-set-pgid
+    ctl-start-turn
+    ctl-stop
+    ctl-take-next-or-finish
+    ctl-try-begin-rewind
+    ctl-try-push-followup
+    ctl-try-push-steer
+    extract-acp-history
+    format-help-text
+    join-words
+    list-at-or
+    list-drop
+    parse-i64-or-zero
+    resolve-mcp-extra-env
+    run-agentview-mode
+    run-daemon-mode
+    shell-quote-argv
+    split-words
+    start-turn-ctl
+    str-member-p
+    validate-rpc-opts
+    wait-ms)
+
+  (import result :as res)
+  (import alien_harness.os_fd :as osfd)
+  (import json :as js)
+  (import sh :as sh)
+  (import alien_harness.rpc_wire :as wire)
+  (import alien_harness.schema :as sch)
+  (import alien_harness.fleet :as fl)
+  (import alien_harness.tools :as tools)
+  (import alien_harness.llm :as llm)
+  (import alien_harness.mcp :as mcp)
+  (import alien_harness.hooks :as hooks)
+  (import alien_harness.sandbox :as sb)
+  (import alien_harness.daemon :as dm)
+  (import alien_harness.agentview :as av)
+  (import alien_harness.cli_opts :as co)
+  (import alien_harness.session_io :as sio)
+
+  ;; Yield briefly to let green actors process exits and restarts deterministically.
+  (def wait-ms ((ms i64)) -> bool !actors
+    (recv-match ((:after ms) t)))
+
+  ;; Parse positive integer argument from CLI slash command tokens.
+  (def parse-i64-or-zero ((s str)) -> i64
+    (co/parse-i64-or-zero s))
+
+  ;; Split string s on ASCII whitespace into non-empty tokens.
+  (def split-words-loop ((s str) (i i64) (n i64) (start i64) (acc (list str))) -> (list str)
+    (cond
+      ((fx>= i n)
+       (let ((acc2 (if (fx< start n) (cons (sub s start n) acc) acc)))
+         (reverse acc2)))
+      ((or (fx= (byte s i) 32) (fx= (byte s i) 9))
+       (let ((acc2 (if (fx< start i) (cons (sub s start i) acc) acc)))
+         (split-words-loop s (fx+ i 1) n (fx+ i 1) acc2)))
+      (t (split-words-loop s (fx+ i 1) n start acc))))
+
+  ;; Tokenize a slash-command line by ASCII whitespace.
+  (def split-words ((s str)) -> (list str)
+    (split-words-loop s 0 (len s) 0 nil))
+
+  ;; Join a list of strings with a single space separator using !strbuf in O(N).
+  (def join-words-loop ((xs (list str)) (first bool) (out !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str out)
+      (let* (((o1 !strbuf) (if first out (strbuf-push-byte! out 32)))
+             ((o2 !strbuf) (strbuf-push-str! o1 (car xs))))
+        (join-words-loop (cdr xs) nil o2))))
+
+  ;; Join string tokens with single spaces.
+  (def join-words ((xs (list str))) -> str
+    (join-words-loop xs t (strbuf-new 128)))
+
+  ;; Return the element at idx in xs, or fallback when out of range.
+  (def list-at-or ((xs (list str)) (idx i64) (fallback str)) -> str
+    (cond
+      ((null xs) fallback)
+      ((fx<= idx 0) (car xs))
+      (t (list-at-or (cdr xs) (fx- idx 1) fallback))))
+
+  ;; Drop the first k elements of a string list.
+  (def list-drop ((xs (list str)) (k i64)) -> (list str)
+    (if (or (null xs) (fx<= k 0)) xs (list-drop (cdr xs) (fx- k 1))))
+
+  ;; True when haystack contains needle.
+  (def- str-has-p ((haystack str) (needle str)) -> bool
+    (fx>= (string-find haystack needle 0) 0))
+
+  ;; Format concise slash-command reference for /help.
+  (def format-help-text () -> str
+    (cat "Available commands:\n"
+         "- /help -- show this command list\n"
+         "- /cost -- show session token, cache, and micro-USD cost ledger\n"
+         "- /skills -- list discovered progressive-disclosure skills\n"
+         "- /skill:<name> [prompt] -- invoke a discovered skill\n"
+         "- /index -- incrementally index workspace code into AlienDB hybrid memory\n"
+         "- /recall <query> | /recall-hybrid <query> -- BM25 or hybrid semantic recall\n"
+         "- /note <ns> <key> <text> -- store a durable AlienDB blackboard note\n"
+         "- /branches | /fork <name> [parent] | /switch <name> | /diff <a> <b> | /merge | /rewind <name> <lsn>\n"
+         "  (branches isolate blackboard notes and code index; tasks, locks, mailbox, and active chat stay shared)\n"
+         "- /spawn-branch <name> <task> -- run isolated CoW branch subagent with 3-way merge\n"
+         "- /worktree create|diff|merge|remove|list [id] | /webfetch <url> -- isolated git worktrees & SSRF-guarded fetch\n"
+         "- /hooks | /sandbox -- inspect active fail-closed hooks and OS kernel bash sandbox\n"
+         "- /fleet | /spawn | /stop | /reset | /crash | /msg | /lock | /checkpoint | /mcp\n"
+         "- /quit | /exit -- exit interactive TUI (use --ui web to abort a running turn)"))
+
+  ;; POSIX single-quote one string for safe shell command construction.
+  (def- shell-quote-one ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (cat "'" (strbuf-to-str sb) "'")
+      (let ((c (byte s i)))
+        (if (fx= c 39)
+          (shell-quote-one s (fx+ i 1) n (strbuf-push-str! sb "'\\''"))
+          (shell-quote-one s (fx+ i 1) n (strbuf-push-byte! sb c))))))
+
+  ;; Join an argv list into a safely POSIX-quoted shell command string.
+  (def shell-quote-argv ((xs (list str)) (first bool) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str sb)
+      (let ((q (shell-quote-one (car xs) 0 (len (car xs)) (strbuf-new (len (car xs))))))
+        (shell-quote-argv (cdr xs) nil
+          (if first (strbuf-push-str! sb q) (strbuf-push-str! (strbuf-push-byte! sb 32) q))))))
+
+  ;; Build a policy-checked, FD-anchored, OS-sandboxed, setsid-detached clean-env argv for subprocess workers.
+  ;; Fails closed whenever sandbox mode != "off" and no qualifying OS backend can enforce policy.
+  (def build-sandboxed-subproc-argv ((pol tools/ToolPolicy) (sb-pol sb/SandboxPolicy) (cmd str))
+      -> (res/Result (list str) str) (!io !fs !fs-ro !exec !try)
+    (let* ((ws (tools/toolpolicy-workspace pol))
+           (excl (tools/toolpolicy-exclude-env pol))
+           (rfd (tools/toolpolicy-root-fd pol))
+           (rst (if (fx>= rfd 0) (osfd/os-fstat rfd) -1))
+           (rdev (if (vecp rst) (at rst 0) -1))
+           (rino (if (vecp rst) (at rst 1) -1))
+           (setsid-bin (cond ((sh/exists-p "/usr/bin/setsid") "/usr/bin/setsid")
+                             ((sh/exists-p "/bin/setsid") "/bin/setsid")
+                             (t ""))))
+      (if (equal (sb/sandboxpolicy-mode sb-pol) "off")
+        (let ((base (list "/bin/sh" "-c" "cd -- \"$1\" || exit 126; exec /bin/sh -c \"$2\"" "_" ws cmd)))
+          (res/Ok (if (fx> (len setsid-bin) 0) (cons setsid-bin base) base)))
+        (let ((plan-r (if (and (fx>= rdev 0) (fx>= rino 0))
+                        (sb/prepare-sandbox-plan-pinned sb-pol ws rdev rino cmd)
+                        (sb/prepare-sandbox-plan sb-pol ws cmd))))
+          (match plan-r
+            ((res/Err e) (res/Err e))
+            ((res/Ok plan)
+             (let* ((td (sb/sandboxplan-temp-dir plan))
+                    (inner (sb/sandboxplan-argv plan))
+                    (wrap-sh (cat "TD=\"$1\"; shift; "
+                                  "if [ -n \"$TD\" ]; then "
+                                  "  if [ -e \"$TD\" ] || [ -L \"$TD\" ]; then "
+                                  "    [ ! -L \"$TD\" ] && [ -d \"$TD\" ] && [ -O \"$TD\" ] || exit 126; "
+                                  "  else mkdir -m 0700 \"$TD\" || exit 126; fi; "
+                                  "  trap 'rm -rf -- \"$TD\"' EXIT INT TERM; "
+                                  "fi; \"$@\""))
+                    (base (append (list "/bin/sh" "-c" wrap-sh "_" td) inner)))
+               (res/Ok (if (fx> (len setsid-bin) 0) (cons setsid-bin base) base)))))))))
+
+  ;; Messages handled by StreamBlockActor to emit clean separate thinking/text contentIndex blocks
+  ;; and record exact arrival-ordered (thinking, text, validated toolcall) blocks for closing frames.
+  (data BlockReq
+    (BlkDelta (ref i64) (kind sym) (text str) (reply (pid (tuple sym i64 bool))))
+    (BlkToolCall (ref i64) (cid str) (name str) (args str) (reply (pid (tuple sym i64 bool))))
+    (BlkCommitTools (ref i64) (reply (pid (tuple sym i64 bool))))
+    (BlkClearStaged (ref i64) (reply (pid (tuple sym i64 bool))))
+    (BlkFlush (ref i64) (reply (pid (tuple sym i64 bool))))
+    (BlkStop (ref i64) (reply (pid (tuple sym i64 (list (tuple sym str str str)))))))
+
+  ;; Close current open block (if any) and prepend it to blocks-rev.
+  (def- close-open-block ((em fl/EmitterPid) (cur-kind sym) (cur-idx i64) (cur-buf str)
+                          (blks (list (tuple sym str str str))))
+      -> (list (tuple sym str str str)) (!io !actors)
+    (cond
+      ((eq cur-kind 'thinking)
+       (fl/emitter-emit em (wire/encode-thinking-end cur-idx cur-buf))
+       (cons (vec 'thinking cur-buf "" "") blks))
+      ((eq cur-kind 'text)
+       (fl/emitter-emit em (wire/encode-text-end-at cur-idx cur-buf))
+       (cons (vec 'text cur-buf "" "") blks))
+      (t blks)))
+
+  ;; Apply one text or thinking delta to the live block state, returning (next-idx, cur-kind, cur-idx, cur-buf, blks).
+  (def- apply-live-delta ((em fl/EmitterPid) (next-idx i64) (cur-kind sym) (cur-idx i64)
+                          (cur-buf str) (blks (list (tuple sym str str str))) (kind sym) (tx str))
+      -> (tuple i64 sym i64 str (list (tuple sym str str str))) (!io !actors)
+    (if (eq kind cur-kind)
+      (progn
+        (if (eq kind 'thinking)
+          (fl/emitter-emit em (wire/encode-thinking-delta cur-idx tx))
+          (fl/emitter-emit em (wire/encode-text-delta-at cur-idx tx)))
+        (vec next-idx cur-kind cur-idx (cat cur-buf tx) blks))
+      (let ((blks1 (close-open-block em cur-kind cur-idx cur-buf blks)))
+        (if (eq kind 'thinking)
+          (progn
+            (fl/emitter-emit em (wire/encode-thinking-start next-idx))
+            (fl/emitter-emit em (wire/encode-thinking-delta next-idx tx)))
+          (progn
+            (fl/emitter-emit em (wire/encode-text-start-at next-idx))
+            (fl/emitter-emit em (wire/encode-text-delta-at next-idx tx))))
+        (vec (fx+ next-idx 1) kind next-idx tx blks1))))
+
+  ;; Replay buffered arrival-ordered entries (keep-tools=t commits toolcalls at their arrival index;
+  ;; keep-tools=nil drops uncommitted toolcalls and replays only text/thinking at unbroken indices).
+  (def- replay-staged-entries ((em fl/EmitterPid) (xs (list (tuple sym str str str))) (keep-tools bool)
+                               (next-idx i64) (cur-kind sym) (cur-idx i64) (cur-buf str)
+                               (blks (list (tuple sym str str str))))
+      -> (tuple i64 sym i64 str (list (tuple sym str str str))) (!io !actors)
+    (if (null xs)
+      (vec next-idx cur-kind cur-idx cur-buf blks)
+      (let* ((it (car xs))
+             (k (at it 0)))
+        (cond
+          ((eq k 'toolcall)
+           (if keep-tools
+             (let ((blks1 (close-open-block em cur-kind cur-idx cur-buf blks)))
+               (replay-staged-entries em (cdr xs) keep-tools (fx+ next-idx 1) 'none 0 ""
+                 (cons it blks1)))
+             (replay-staged-entries em (cdr xs) keep-tools next-idx cur-kind cur-idx cur-buf blks)))
+          (t
+           (let ((st (apply-live-delta em next-idx cur-kind cur-idx cur-buf blks k (at it 1))))
+             (replay-staged-entries em (cdr xs) keep-tools
+               (at st 0) (at st 1) (at st 2) (at st 3) (at st 4))))))))
+
+  ;; Actor loop tracking committed contentIndex blocks and arrival-ordered staged batches,
+  ;; guaranteeing streamed contentIndex values ALWAYS match exact positions in the final content array.
+  (def block-actor-loop ((em fl/EmitterPid) (next-idx i64) (cur-kind sym) (cur-idx i64)
+                          (cur-buf str) (blks (list (tuple sym str str str)))
+                          (staged (list (tuple sym str str str)))) -> bool (!io !actors)
+    (match (recv)
+      ((BlkDelta ref kind tx r)
+        (if (not (null staged))
+          (progn
+            (send r (vec 'blk-ack ref t))
+            (block-actor-loop em next-idx cur-kind cur-idx cur-buf blks
+              (cons (vec kind tx "" "") staged)))
+          (let ((st (apply-live-delta em next-idx cur-kind cur-idx cur-buf blks kind tx)))
+            (fl/emitter-flush em)
+            (send r (vec 'blk-ack ref t))
+            (block-actor-loop em (at st 0) (at st 1) (at st 2) (at st 3) (at st 4) nil))))
+      ((BlkToolCall ref cid nm ag r)
+        ;; Close any open text/thinking block on first staged toolcall so later text never merges across it!
+        (let ((blks1 (if (null staged) (close-open-block em cur-kind cur-idx cur-buf blks) blks)))
+          (if (null staged) (fl/emitter-flush em) t)
+          (send r (vec 'blk-ack ref t))
+          (block-actor-loop em next-idx 'none 0 "" blks1
+            (cons (vec 'toolcall cid nm ag) staged))))
+      ((BlkCommitTools ref r)
+        (let* ((st (replay-staged-entries em (reverse staged) t next-idx cur-kind cur-idx cur-buf blks))
+               (blks2 (close-open-block em (at st 1) (at st 2) (at st 3) (at st 4))))
+          (fl/emitter-flush em)
+          (send r (vec 'blk-ack ref t))
+          (block-actor-loop em (at st 0) 'none 0 "" blks2 nil)))
+      ((BlkClearStaged ref r)
+        (let ((st (replay-staged-entries em (reverse staged) nil next-idx cur-kind cur-idx cur-buf blks)))
+          (fl/emitter-flush em)
+          (send r (vec 'blk-ack ref t))
+          (block-actor-loop em (at st 0) (at st 1) (at st 2) (at st 3) (at st 4) nil)))
+      ((BlkFlush ref r)
+        (let ((blks1 (close-open-block em cur-kind cur-idx cur-buf blks)))
+          (fl/emitter-flush em)
+          (send r (vec 'blk-ack ref t))
+          (block-actor-loop em next-idx 'none 0 "" blks1 staged)))
+      ((BlkStop ref r)
+        (let* ((st (replay-staged-entries em (reverse staged) nil next-idx cur-kind cur-idx cur-buf blks))
+               (blks1 (close-open-block em (at st 1) (at st 2) (at st 3) (at st 4))))
+          (fl/emitter-flush em)
+          (send r (vec 'blk-done ref (reverse blks1)))
+          t))))
+
+  ;; Push a typed delta ('thinking or 'text) into StreamBlockActor (ref-correlated).
+  (def blk-delta ((bp (pid BlockReq)) (kind sym) (tx str)) -> bool (!io !actors)
+    (let ((me (self)) (ref (sys-time-ns)))
+      (send bp (BlkDelta ref kind tx me))
+      (recv-match ((vec 'blk-ack r v) :when (fx= r ref) v))))
+
+  ;; Record a completed toolCall block in exact arrival order before tool execution.
+  (def blk-tool-call ((bp (pid BlockReq)) (cid str) (nm str) (ag str)) -> bool (!io !actors)
+    (let ((me (self)) (ref (sys-time-ns)))
+      (send bp (BlkToolCall ref cid nm ag me))
+      (recv-match ((vec 'blk-ack r v) :when (fx= r ref) v))))
+
+  ;; Close any open contentIndex block, stop StreamBlockActor, and return exact arrival-ordered blocks.
+  (def blk-stop ((bp (pid BlockReq))) -> (list (tuple sym str str str)) (!io !actors)
+    (let ((me (self)) (ref (sys-time-ns)))
+      (send bp (BlkStop ref me))
+      (recv-match ((vec 'blk-done r bs) :when (fx= r ref) bs))))
+
+  ;; Promote staged toolcall blocks to committed blocks inside StreamBlockActor.
+  (def blk-commit-tools ((bp (pid BlockReq))) -> bool (!io !actors)
+    (let ((me (self)) (ref (sys-time-ns)))
+      (send bp (BlkCommitTools ref me))
+      (recv-match ((vec 'blk-ack r v) :when (fx= r ref) v))))
+
+  ;; Discard staged uncommitted toolcalls (e.g. before retrying on provider failover).
+  (def blk-clear-staged ((bp (pid BlockReq))) -> bool (!io !actors)
+    (let ((me (self)) (ref (sys-time-ns)))
+      (send bp (BlkClearStaged ref me))
+      (recv-match ((vec 'blk-ack r v) :when (fx= r ref) v))))
+
+  ;; Shared control actor for atomic turn-busy gating, rewind serialization, steering, follow-ups, PGID & abort.
+  (data TurnCtlReq
+    (CtlStartTurn (ref i64) (reply (pid (tuple sym i64 bool))))
+    (CtlCancelStart (ref i64) (reply (pid (tuple sym i64 bool))))
+    (CtlTryPushSteer (ref i64) (msg str) (reply (pid (tuple sym i64 bool))))
+    (CtlDrainSteers (ref i64) (reply (pid (tuple sym i64 (list str)))))
+    (CtlTryPushFollowUp (ref i64) (msg str) (reply (pid (tuple sym i64 bool))))
+    (CtlSetPgid (ref i64) (pgid i64) (reply (pid (tuple sym i64 bool))))
+    (CtlAbort (ref i64) (reply (pid (tuple sym i64 bool))))
+    (CtlCrashReset (ref i64) (reply (pid (tuple sym i64 bool))))
+    (CtlTryBeginRewind (ref i64) (reply (pid (tuple sym i64 bool))))
+    (CtlEndRewind (ref i64) (reply (pid (tuple sym i64 bool))))
+    (CtlIsAborted (ref i64) (reply (pid (tuple sym i64 bool))))
+    (CtlIsBusy (ref i64) (reply (pid (tuple sym i64 bool))))
+    (CtlTakeNextOrFinish (ref i64) (reply (pid (tuple sym i64 (tuple bool bool str (list str))))))
+    (CtlStop (ref i64) (reply (pid (tuple sym i64 bool)))))
+
+  (type TurnCtlPid (pid TurnCtlReq))
+
+  ;; Reply nil to all queued CtlStartTurn waiters (used on shutdown or after granting one waiter).
+  (def- deny-start-waiters ((ws (list (pair i64 (pid (tuple sym i64 bool)))))) -> bool !actors
+    (if (null ws)
+      t
+      (progn
+        (send (cdr (car ws)) (vec 'ctl-bool (car (car ws)) nil))
+        (deny-start-waiters (cdr ws)))))
+
+  ;; Remove waiter matching target-ref from queued start waiters, returning (remaining . removed-p).
+  (def- remove-start-waiter ((ws (list (pair i64 (pid (tuple sym i64 bool))))) (target i64)
+                             (acc (list (pair i64 (pid (tuple sym i64 bool))))))
+      -> (pair (list (pair i64 (pid (tuple sym i64 bool)))) bool)
+    (cond
+      ((null ws) (cons (reverse acc) nil))
+      ((fx= (car (car ws)) target) (cons (append (reverse acc) (cdr ws)) t))
+      (t (remove-start-waiter (cdr ws) target (cons (car ws) acc)))))
+
+  ;; Actor loop holding atomic busy state, rewind lock, queued start waiters, last granted waiter ref, abort, steers, follow-ups, and PGID.
+  (def- turn-ctl-loop ((busy bool) (rewinding bool) (aborted bool) (steers (list str))
+                       (fups (list str)) (pgid i64)
+                       (waiters (list (pair i64 (pid (tuple sym i64 bool)))))
+                       (granted-ref i64)) -> bool (!fs-ro !exec !actors !try)
+    (match (recv)
+      ((CtlStartTurn ref r)
+       (cond
+         (rewinding
+          (turn-ctl-loop busy rewinding aborted steers fups pgid (append waiters (list (cons ref r))) granted-ref))
+         (busy
+          (send r (vec 'ctl-bool ref nil))
+          (turn-ctl-loop busy rewinding aborted steers fups pgid waiters granted-ref))
+         (t
+          (send r (vec 'ctl-bool ref t))
+          (turn-ctl-loop t nil nil steers fups 0 waiters ref))))
+      ((CtlCancelStart ref r)
+        ;; Timeout-safe cancellation with distinct 'ctl-cancel-ack tag: removes queued waiter OR rolls back racing grant!
+        (let ((rem (remove-start-waiter waiters ref nil)))
+          (cond
+            ((cdr rem)
+             (progn
+               (send r (vec 'ctl-cancel-ack ref t))
+               (turn-ctl-loop busy rewinding aborted steers fups pgid (car rem) granted-ref)))
+            ((and busy (fx= granted-ref ref))
+             (progn
+               (send r (vec 'ctl-cancel-ack ref t))
+               (turn-ctl-loop nil rewinding nil nil nil 0 waiters 0)))
+            (t
+             (progn
+               (send r (vec 'ctl-cancel-ack ref nil))
+               (turn-ctl-loop busy rewinding aborted steers fups pgid waiters granted-ref))))))
+      ((CtlTryPushSteer ref m r)
+       (if busy
+         (progn
+           (send r (vec 'ctl-bool ref t))
+           (turn-ctl-loop busy rewinding aborted (append steers (list m)) fups pgid waiters granted-ref))
+         (progn
+           (send r (vec 'ctl-bool ref nil))
+           (turn-ctl-loop busy rewinding aborted steers fups pgid waiters granted-ref))))
+      ((CtlDrainSteers ref r)
+       (send r (vec 'ctl-list ref steers))
+       (turn-ctl-loop busy rewinding aborted nil fups pgid waiters granted-ref))
+      ((CtlTryPushFollowUp ref m r)
+       (if busy
+         (progn
+           (send r (vec 'ctl-bool ref t))
+           (turn-ctl-loop busy rewinding aborted steers (append fups (list m)) pgid waiters granted-ref))
+         (progn
+           (send r (vec 'ctl-bool ref nil))
+           (turn-ctl-loop busy rewinding aborted steers fups pgid waiters granted-ref))))
+      ((CtlSetPgid ref p r)
+       (if (and aborted (fx> p 1)) (tools/kill-pgrp! p) t)
+       (send r (vec 'ctl-bool ref t))
+       (turn-ctl-loop busy rewinding aborted steers fups (if aborted 0 p) waiters granted-ref))
+      ((CtlAbort ref r)
+       (if (fx> pgid 1) (tools/kill-pgrp! pgid) t)
+       (send r (vec 'ctl-bool ref busy))
+       (turn-ctl-loop busy rewinding (if busy t aborted) nil nil 0 waiters granted-ref))
+      ((CtlCrashReset ref r)
+       (if (fx> pgid 1) (tools/kill-pgrp! pgid) t)
+       (send r (vec 'ctl-bool ref t))
+       (turn-ctl-loop nil rewinding nil nil nil 0 waiters 0))
+      ((CtlTryBeginRewind ref r)
+       (if (or busy rewinding)
+         (progn
+           (send r (vec 'ctl-bool ref nil))
+           (turn-ctl-loop busy rewinding aborted steers fups pgid waiters granted-ref))
+         (progn
+           (send r (vec 'ctl-bool ref t))
+           (turn-ctl-loop nil t aborted steers fups pgid waiters 0))))
+      ((CtlEndRewind ref r)
+       (send r (vec 'ctl-bool ref t))
+       (if (null waiters)
+         (turn-ctl-loop busy nil aborted steers fups pgid nil 0)
+         (let ((w0 (car waiters)))
+           (send (cdr w0) (vec 'ctl-bool (car w0) t))
+           (deny-start-waiters (cdr waiters))
+           (turn-ctl-loop t nil nil steers fups 0 nil (car w0)))))
+      ((CtlIsAborted ref r)
+       (send r (vec 'ctl-bool ref aborted))
+       (turn-ctl-loop busy rewinding aborted steers fups pgid waiters granted-ref))
+      ((CtlIsBusy ref r)
+       (send r (vec 'ctl-bool ref (or busy rewinding)))
+       (turn-ctl-loop busy rewinding aborted steers fups pgid waiters granted-ref))
+      ((CtlTakeNextOrFinish ref r)
+       (if (and (not aborted) (not (null fups)))
+         (progn
+           (send r (vec 'ctl-next ref (vec nil nil (car fups) nil)))
+           (turn-ctl-loop t rewinding nil steers (cdr fups) 0 waiters granted-ref))
+         (progn
+           (send r (vec 'ctl-next ref (vec t aborted "" (if aborted nil steers))))
+           (turn-ctl-loop nil rewinding nil nil nil 0 waiters 0))))
+      ((CtlStop ref r)
+       (if (fx> pgid 1) (tools/kill-pgrp! pgid) t)
+       (deny-start-waiters waiters)
+       (send r (vec 'ctl-bool ref t))
+       t)))
+
+  ;; Spawn TurnCtl actor for concurrent mid-turn abort, rewind exclusion, steering, follow-ups, and PGID reaping.
+  (def start-turn-ctl () -> TurnCtlPid (!fs-ro !exec !actors !try)
+    (spawn (lambda () -> bool (turn-ctl-loop nil nil nil nil nil 0 nil 0)) nil))
+
+  ;; Synchronously wait for distinct 'ctl-cancel-ack (discarding any racing 'ctl-bool grant) or ctl exit.
+  ;; Never returns early on an arbitrary timer while TurnCtl is alive (monitor guarantees 'down on crash).
+  (def- wait-cancel-start-ack ((ctl TurnCtlPid) (ref i64)) -> bool (!io !actors)
+    (recv-match
+      ((vec 'ctl-cancel-ack r _) :when (fx= r ref) nil)
+      ((vec 'ctl-bool r _) :when (fx= r ref) (wait-cancel-start-ack ctl ref))
+      ((list 'down from _) :when (equal from ctl) nil)))
+
+  ;; Mark live turn open inside TurnCtl before launching a turn worker, waiting atomically for any
+  ;; in-flight serialized rewind/branch switch; on timeout cancels waiter with distinct sync ack!
+  (def ctl-start-turn ((ctl TurnCtlPid)) -> bool (!io !actors)
+    (let ((me (self)) (ref (sys-time-ns)))
+      (send ctl (CtlStartTurn ref me))
+      (recv-match
+        ((vec 'ctl-bool r v) :when (fx= r ref) v)
+        ((:after 15000)
+         (monitor ctl)
+         (send ctl (CtlCancelStart ref me))
+         (wait-cancel-start-ack ctl ref)))))
+
+  ;; Unconditionally reset TurnCtl after a turn-worker crash (reaping PGID and clearing busy/queues).
+  (def ctl-crash-reset ((ctl TurnCtlPid)) -> bool (!io !actors)
+    (let ((me (self)) (ref (sys-time-ns)))
+      (send ctl (CtlCrashReset ref me))
+      (recv-match ((vec 'ctl-bool r v) :when (fx= r ref) v))))
+
+  ;; Atomically acquire the exclusive rewind gate on TurnCtl (returns nil if a turn is active).
+  (def ctl-try-begin-rewind ((ctl TurnCtlPid)) -> bool (!io !actors)
+    (let ((me (self)) (ref (sys-time-ns)))
+      (send ctl (CtlTryBeginRewind ref me))
+      (recv-match ((vec 'ctl-bool r v) :when (fx= r ref) v))))
+
+  ;; Release the exclusive rewind gate on TurnCtl.
+  (def ctl-end-rewind ((ctl TurnCtlPid)) -> bool (!io !actors)
+    (let ((me (self)) (ref (sys-time-ns)))
+      (send ctl (CtlEndRewind ref me))
+      (recv-match ((vec 'ctl-bool r v) :when (fx= r ref) v))))
+
+  ;; Atomically try to push one mid-turn steer (returns nil if the turn already settled).
+  (def ctl-try-push-steer ((ctl TurnCtlPid) (msg str)) -> bool (!io !actors)
+    (let ((me (self)) (ref (sys-time-ns)))
+      (send ctl (CtlTryPushSteer ref msg me))
+      (recv-match ((vec 'ctl-bool r v) :when (fx= r ref) v))))
+
+  ;; Atomically drain all queued steering messages from TurnCtl (ref-correlated).
+  (def ctl-drain-steers ((ctl TurnCtlPid)) -> (list str) (!io !actors)
+    (let ((me (self)) (ref (sys-time-ns)))
+      (send ctl (CtlDrainSteers ref me))
+      (recv-match ((vec 'ctl-list r v) :when (fx= r ref) v))))
+
+  ;; Atomically try to push one mid-turn follow_up (returns nil if the turn already settled).
+  (def ctl-try-push-followup ((ctl TurnCtlPid) (msg str)) -> bool (!io !actors)
+    (let ((me (self)) (ref (sys-time-ns)))
+      (send ctl (CtlTryPushFollowUp ref msg me))
+      (recv-match ((vec 'ctl-bool r v) :when (fx= r ref) v))))
+
+  ;; Atomically take the next follow-up (staying busy=t) or settle #(done aborted next-msg leftover-steers).
+  (def ctl-take-next-or-finish ((ctl TurnCtlPid)) -> (tuple bool bool str (list str)) (!io !actors)
+    (let ((me (self)) (ref (sys-time-ns)))
+      (send ctl (CtlTakeNextOrFinish ref me))
+      (recv-match ((vec 'ctl-next r v) :when (fx= r ref) v))))
+
+  ;; Record or clear the active bash process-group ID on TurnCtl (ref-correlated).
+  (def ctl-set-pgid ((ctl TurnCtlPid) (pgid i64)) -> bool (!io !actors)
+    (let ((me (self)) (ref (sys-time-ns)))
+      (send ctl (CtlSetPgid ref pgid me))
+      (recv-match ((vec 'ctl-bool r v) :when (fx= r ref) v))))
+
+  ;; Signal cooperative abort on TurnCtl and immediately kill any active bash PGID (ref-correlated).
+  (def ctl-abort ((ctl TurnCtlPid)) -> bool (!io !actors)
+    (let ((me (self)) (ref (sys-time-ns)))
+      (send ctl (CtlAbort ref me))
+      (recv-match ((vec 'ctl-bool r v) :when (fx= r ref) v))))
+
+  ;; Query whether the current turn has been aborted (ref-correlated).
+  (def ctl-is-aborted ((ctl TurnCtlPid)) -> bool (!io !actors)
+    (let ((me (self)) (ref (sys-time-ns)))
+      (send ctl (CtlIsAborted ref me))
+      (recv-match ((vec 'ctl-bool r v) :when (fx= r ref) v))))
+
+  ;; Query whether a turn is currently running inside TurnCtl (ref-correlated).
+  (def- ctl-is-busy ((ctl TurnCtlPid)) -> bool (!io !actors)
+    (let ((me (self)) (ref (sys-time-ns)))
+      (send ctl (CtlIsBusy ref me))
+      (recv-match ((vec 'ctl-bool r v) :when (fx= r ref) v))))
+
+  ;; Stop TurnCtl cleanly on shutdown (ref-correlated).
+  (def ctl-stop ((ctl TurnCtlPid)) -> bool (!io !actors)
+    (let ((me (self)) (ref (sys-time-ns)))
+      (send ctl (CtlStop ref me))
+      (recv-match ((vec 'ctl-bool r v) :when (fx= r ref) v))))
+
+  ;; True when string k appears anywhere in list xs.
+  (def str-member-p ((k str) (xs (list str))) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal k (car xs)) t)
+      (t (str-member-p k (cdr xs)))))
+
+  ;; Resolve opt-in --mcp-env variable names into explicit (KEY . VAL) pairs, honoring ALL excluded secret vars.
+  (def resolve-mcp-extra-env ((ks (list str)) (excl (list str)) (acc (list (pair str str))))
+      -> (list (pair str str)) !exec
+    (if (null ks)
+      (reverse acc)
+      (let* ((k (car ks))
+             (blocked (or (fx= (len k) 0) (str-member-p k excl)))
+             (v (if blocked nil (sh/getenv k))))
+        (if (and (not (null v)) (fx> (len v) 0))
+          (resolve-mcp-extra-env (cdr ks) excl (cons (cons k v) acc))
+          (resolve-mcp-extra-env (cdr ks) excl acc)))))
+
+  ;; Connect configured --mcp-stdio "name=cmd arg1 ..." specs with opt-in env, exclusions & timeout.
+  (def connect-stdio-mcps ((specs (list str)) (extra-env (list (pair str str)))
+                            (exclude-env (list str)) (tmo i64) (acc (list mcp/McpClient)))
+      -> (list mcp/McpClient) (!io !fs !fs-ro !exec !actors !try)
+    (if (null specs)
+      (reverse acc)
+      (let* ((s (car specs))
+             (eq (string-find s "=" 0)))
+        (if (fx<= eq 0)
+          (connect-stdio-mcps (cdr specs) extra-env exclude-env tmo acc)
+          (let ((nm (sub s 0 eq))
+                (argv (split-words (sub s (fx+ eq 1) (len s)))))
+            (match (mcp/mcp-connect-stdio-cfg nm argv extra-env exclude-env tmo)
+              ((res/Ok cl) (connect-stdio-mcps (cdr specs) extra-env exclude-env tmo (cons cl acc)))
+              ((res/Err e)
+               (print-err (cat "alien-harness: MCP stdio '" nm "' skipped: " e))
+               (connect-stdio-mcps (cdr specs) extra-env exclude-env tmo acc))))))))
+
+  ;; Connect configured --mcp-http "name=http://..." specs with timeout cleanly at startup.
+  (def connect-http-mcps ((specs (list str)) (tmo i64) (acc (list mcp/McpClient)))
+      -> (list mcp/McpClient) (!io !fs-ro !actors !try)
+    (if (null specs)
+      (reverse acc)
+      (let* ((s (car specs))
+             (eq (string-find s "=" 0)))
+        (if (fx<= eq 0)
+          (connect-http-mcps (cdr specs) tmo acc)
+          (let ((nm (sub s 0 eq))
+                (url (sub s (fx+ eq 1) (len s))))
+            (match (mcp/mcp-connect-http-timeout nm url nil tmo)
+              ((res/Ok cl) (connect-http-mcps (cdr specs) tmo (cons cl acc)))
+              ((res/Err e)
+               (print-err (cat "alien-harness: MCP http '" nm "' skipped: " e))
+               (connect-http-mcps (cdr specs) tmo acc))))))))
+
+  ;; True when a custom --api-key-env collides with a core runtime env variable.
+  (def core-runtime-env-p ((k str)) -> bool
+    (or (equal k "PATH") (equal k "HOME") (equal k "LC_ALL") (equal k "TERM")))
+
+  ;; Extract text from a message "content" field (supports both string and [{type:"text",text:...}] array).
+  (def- (extract-msg-text-vec a) ((v a) (i i64) (n i64) (first bool) (sb !strbuf)) -> str
+    (if (or (not (vecp v)) (fx>= i n))
+      (strbuf-to-str sb)
+      (let* ((it (at v i))
+             (tx (if (mapp it) (js/json-get-str it "text" "") "")))
+        (if (fx> (len tx) 0)
+          (extract-msg-text-vec v (fx+ i 1) n nil
+            (if first (strbuf-push-str! sb tx) (strbuf-push-str! (strbuf-push-byte! sb 10) tx)))
+          (extract-msg-text-vec v (fx+ i 1) n first sb)))))
+
+  ;; Extract (role . content) pairs in chronological order from reversed journal entries for ACP session/load.
+  (def extract-acp-history ((rev-ents (list (pair str str))) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null rev-ents)
+      acc
+      (let* ((raw (cdr (car rev-ents)))
+             (pr (js/parse raw))
+             (acc2 (if (and (car pr) (mapp (cdr pr)))
+                     (let* ((v0 (cdr pr))
+                            (v (if (and (has v0 "message") (mapp (get v0 "message"))) (get v0 "message") v0))
+                            (role (js/json-get-str v "role" ""))
+                            (body (cond
+                                    ((not (has v "content")) "")
+                                    ((stringp (get v "content")) (js/json-get-str v "content" ""))
+                                    ((vecp (get v "content"))
+                                     (extract-msg-text-vec (get v "content") 0 (len (get v "content")) t (strbuf-new 64)))
+                                    (t ""))))
+                       (if (and (fx> (len role) 0) (fx> (len body) 0))
+                         (cons (cons role body) acc)
+                         acc))
+                     acc)))
+        (extract-acp-history (cdr rev-ents) acc2))))
+
+  ;; Resolve running daemon (port, token, used-discovery) from explicit CLI flags or discovery file.
+  (def- resolve-daemon-conn ((opts co/CliOpts)) -> (res/Result (tuple i64 str bool) str) (!fs !fs-ro !exec !try)
+    (let* ((ex (co/cliopts-ext opts)) (v (co/extopts-v07 ex))
+           (ep-expl (has (co/extopts-explicit ex) "daemon-port"))
+           (ep (co/v07opts-daemon-port v)) (et (co/v07opts-daemon-token v))
+           (sf (let ((f (co/v07opts-daemon-file v))) (if (fx> (len f) 0) f (dm/default-daemon-file)))))
+      (cond
+        ((and ep-expl (fx>= ep 1) (fx= (len et) 0))
+         (res/Err "--daemon-port requires --daemon-token when bypassing --daemon-file"))
+        ((and ep-expl (fx>= ep 1) (not (dm/valid-daemon-token-p et)))
+         (res/Err "invalid --daemon-token (must be >= 16 printable non-whitespace ASCII chars)"))
+        ((and ep-expl (fx>= ep 1) (fx>= (len et) 16)) (res/Ok (vec ep et nil)))
+        (t
+         (match (dm/read-daemon-info sf)
+           ((res/Err e) (res/Err e))
+           ((res/Ok inf) (res/Ok (vec (dm/daemoninfo-port inf) (dm/daemoninfo-token inf) t))))))))
+
+  ;; Print daemon HTTP response and return 0 on HTTP 2xx, 1 otherwise.
+  (def- print-daemon-http-rc ((r (res/Result (pair i64 str) str))) -> i64 !io
+    (match r
+      ((res/Err e) (print-err (cat "alien-harness daemon: " e)) 1)
+      ((res/Ok pr) (print (cdr pr)) (if (and (fx>= (car pr) 200) (fx< (car pr) 300)) 0 1))))
+
+  ;; Execute `alien-harness daemon <start|status|list|new|delete|prompt|abort|approve|stop>` subcommands.
+  (def run-daemon-mode ((opts co/CliOpts)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let* ((ex (co/cliopts-ext opts)) (v (co/extopts-v07 ex))
+           (subcmd (co/v07opts-daemon-cmd v)) (dargs (co/v07opts-daemon-args v))
+           (sf (let ((f (co/v07opts-daemon-file v))) (if (fx> (len f) 0) f (dm/default-daemon-file)))))
+      (cond
+        ((fx> (len (co/cliopts-cli-err opts)) 0) (print-err (cat "alien-harness: " (co/cliopts-cli-err opts))) 2)
+        ((equal subcmd "start")
+         (let* ((verr (validate-rpc-opts opts))
+                (expl (co/extopts-explicit ex))
+                (raw-p (sio/canonical-provider-name (co/cliopts-provider opts)))
+                (raw-m (if (and (has expl "provider") (not (has expl "model"))) "" (co/cliopts-model opts)))
+                (pm-start (sio/resolve-provider-model-selection raw-p raw-m raw-p raw-p (co/cliopts-api-base opts) t)))
+           (cond
+             ((fx> (len verr) 0) (print-err (cat "alien-harness daemon: " verr)) 2)
+             ((not (res/ok-p pm-start))
+              (print-err (cat "alien-harness daemon: " (match pm-start ((res/Err e) e) (_ "invalid provider/model")))) 2)
+             (t
+              (let* ((sp-pair (match pm-start ((res/Ok pr) pr) (_ (cons raw-p (co/cliopts-model opts)))))
+                     (sb-pol (co/build-sandbox-policy-from-opts opts))
+                     (emb-key-env (co/extopts-embed-key-env ex))
+                     (ex1 (cons "ALIEN_EMBED_API_KEY"
+                            (if (fx> (len (co/cliopts-api-key-env opts)) 0) (list (co/cliopts-api-key-env opts)) nil)))
+                     (excl-env (if (fx> (len emb-key-env) 0) (cons emb-key-env ex1) ex1)))
+                (match (hooks/load-hook-set (co/v07opts-hooks-files v) -1 nil)
+                  ((res/Err e) (print-err (cat "alien-harness daemon: hooks load failed: " e)) 2)
+                  ((res/Ok hs)
+                   (let* ((mcp-env (resolve-mcp-extra-env (co/cliopts-mcp-env-keys opts) excl-env nil))
+                          (mcp-tmo (co/cliopts-mcp-timeout-ms opts))
+                          (mcps (append (connect-stdio-mcps (co/cliopts-mcp-stdio-specs opts) mcp-env excl-env mcp-tmo nil)
+                                  (connect-http-mcps (co/cliopts-mcp-http-specs opts) mcp-tmo nil)))
+                          (hub (mcp/start-mcp-hub mcps)))
+                     (match (dm/daemon-start-ex (co/v07opts-daemon-port v)
+                              (co/v07opts-daemon-token v) sf hub hs
+                              (co/v07opts-hooks-files v) (co/v07opts-trust-repo-hooks v)
+                              sb-pol (co/cliopts-bash-mode opts) (co/cliopts-write-mode opts)
+                              (car sp-pair) (cdr sp-pair)
+                              (co/cliopts-api-base opts) (co/cliopts-api-key-env opts)
+                              emb-key-env (co/cliopts-live-llm opts) (co/v07opts-volatile-sessions v) excl-env)
+                       ((res/Err e) (mcp/mcp-hub-close hub) (print-err (cat "alien-harness daemon: " e)) 1)
+                       ((res/Ok dh)
+                        (print-err (cat "alien-harness daemon listening on http://127.0.0.1:"
+                                     (str (dm/daemon-port dh)) " (state: " sf ")"))
+                        (dm/daemon-wait-shutdown dh) (dm/daemon-stop dh) (mcp/mcp-hub-close hub) 0))))))))))
+        (t
+         (match (resolve-daemon-conn opts)
+           ((res/Err e) (print-err (cat "alien-harness daemon: " e)) 1)
+           ((res/Ok conn)
+            (let ((port (at conn 0)) (tok (at conn 1)) (used-disc (at conn 2)))
+              (cond
+                ((equal subcmd "status")
+                 (print-daemon-http-rc (dm/daemon-http-get port tok "/v1/health")))
+                ((equal subcmd "list")
+                 (print-daemon-http-rc (dm/daemon-http-get port tok "/v1/sessions")))
+                ((equal subcmd "new")
+                 (let* ((nm (list-at-or dargs 0 "session"))
+                        (ws (list-at-or dargs 1 (co/cliopts-workspace opts)))
+                        (expl (co/extopts-explicit ex))
+                        (pv-req (if (has expl "provider") (co/cliopts-provider opts) ""))
+                        (md-req (if (has expl "model") (co/cliopts-model opts) ""))
+                        (sb-req (if (has expl "sandbox") (co/v07opts-sandbox-mode v) ""))
+                        (body (cat "{\"name\":" (js/json-quote-str nm)
+                                   ",\"workspace\":" (js/json-quote-str ws)
+                                   ",\"provider\":" (js/json-quote-str pv-req)
+                                   ",\"model\":" (js/json-quote-str md-req)
+                                   ",\"sandbox\":" (js/json-quote-str sb-req) "}")))
+                   (print-daemon-http-rc (dm/daemon-http-post port tok "/v1/sessions" body))))
+                ((equal subcmd "delete")
+                 (let ((sid (list-at-or dargs 0 "")))
+                   (if (not (dm/valid-session-id-p sid))
+                     (progn (print-err "Usage: alien-harness daemon delete <session-id>") 2)
+                     (print-daemon-http-rc (dm/daemon-http-delete port tok (cat "/v1/sessions/" sid))))))
+                ((equal subcmd "prompt")
+                 (let ((sid (list-at-or dargs 0 ""))
+                       (msg (join-words (list-drop dargs 1))))
+                   (if (or (not (dm/valid-session-id-p sid)) (fx= (len msg) 0))
+                     (progn (print-err "Usage: alien-harness daemon prompt <session-id> [--] <message...>") 2)
+                     (print-daemon-http-rc
+                       (dm/daemon-http-post port tok (cat "/v1/sessions/" sid "/prompt")
+                         (cat "{\"prompt\":" (js/json-quote-str msg) "}"))))))
+                ((equal subcmd "abort")
+                 (let ((sid (list-at-or dargs 0 "")))
+                   (if (not (dm/valid-session-id-p sid))
+                     (progn (print-err "Usage: alien-harness daemon abort <session-id>") 2)
+                     (print-daemon-http-rc (dm/daemon-http-post port tok (cat "/v1/sessions/" sid "/abort") "{}")))))
+                ((equal subcmd "approve")
+                 (let ((sid (list-at-or dargs 0 ""))
+                       (aid (list-at-or dargs 1 ""))
+                       (dec (list-at-or dargs 2 "allow")))
+                   (if (or (not (dm/valid-session-id-p sid)) (fx= (len aid) 0))
+                     (progn (print-err "Usage: alien-harness daemon approve <session-id> <approval-id> <allow|always|deny>") 2)
+                     (print-daemon-http-rc
+                       (dm/daemon-http-post port tok (cat "/v1/sessions/" sid "/approve")
+                         (cat "{\"approval_id\":" (js/json-quote-str aid)
+                              ",\"decision\":" (js/json-quote-str dec) "}"))))))
+                ((equal subcmd "stop")
+                 (match (dm/daemon-http-post port tok "/v1/shutdown" "{}")
+                   ((res/Err e) (print-err (cat "alien-harness daemon: " e)) 1)
+                   ((res/Ok pr)
+                    (let ((code (car pr)) (body (cdr pr)) (wait-sf (if used-disc sf "")))
+                      (print body)
+                      (cond
+                        ((fx= code 200)
+                         (if (dm/wait-daemon-stopped port wait-sf 160) 0
+                           (progn (print-err "alien-harness daemon: timed out waiting for daemon port/lock release") 1)))
+                        ((fx= code 202)
+                         (if (dm/wait-daemon-stopped port wait-sf 240) 0
+                           (progn (print-err "alien-harness daemon: accepted (HTTP 202) but workers still draining after timeout") 1)))
+                        (t 1))))))
+                (t
+                 (print-err (cat "Unknown daemon subcommand: " subcmd
+                              " (expected start|status|list|new|delete|prompt|abort|approve|stop)"))
+                 2)))))))))
+
+  ;; Launch `--ui agentview [--once]` connected to a running persistent alien-harness daemon.
+  (def run-agentview-mode ((opts co/CliOpts)) -> i64 (!io !fs !fs-ro !exec !try)
+    (let ((v (co/extopts-v07 (co/cliopts-ext opts))))
+      (if (fx> (len (co/cliopts-cli-err opts)) 0)
+        (progn (print-err (cat "alien-harness: " (co/cliopts-cli-err opts))) 2)
+        (match (resolve-daemon-conn opts)
+          ((res/Err e) (print-err (cat "alien-harness agentview: " (av/sanitize-term-str e))) 1)
+          ((res/Ok conn)
+           (av/agentview-run (at conn 0) (at conn 1) (co/v07opts-once v)))))))
+
+  ;; Validate CLI option safety invariants before pinning workspace or starting Store (returns "" when valid).
+  (def validate-rpc-opts ((raw-opts co/CliOpts)) -> str !exec
+    (let* ((raw-ext (co/cliopts-ext raw-opts))
+           (raw-ladder (sch/parse-provider-ladder (co/cliopts-ladder-spec raw-opts)))
+           (prim-vars0 (sio/ladder-key-vars raw-ladder
+                         (sio/provider-effective-key-vars (co/cliopts-provider raw-opts) nil)))
+           (prim-vars (if (fx> (len (co/cliopts-api-key-env raw-opts)) 0)
+                        (cons (co/cliopts-api-key-env raw-opts) prim-vars0)
+                        prim-vars0))
+           (emb-key-env (co/extopts-embed-key-env raw-ext)))
+      (cond
+        ((fx> (len (co/cliopts-cli-err raw-opts)) 0) (co/cliopts-cli-err raw-opts))
+        ((core-runtime-env-p (co/cliopts-api-key-env raw-opts))
+         (cat "--api-key-env cannot name core runtime variable '" (co/cliopts-api-key-env raw-opts) "'"))
+        ((or (equal (co/cliopts-api-key-env raw-opts) "ALIEN_EMBED_API_KEY")
+             (and (fx> (len emb-key-env) 0) (equal (co/cliopts-api-key-env raw-opts) emb-key-env)))
+         (cat "--api-key-env '" (co/cliopts-api-key-env raw-opts) "' cannot overlap embedding credential variables"))
+        ((and (fx> (len emb-key-env) 0)
+              (or (core-runtime-env-p emb-key-env) (sio/str-member-p emb-key-env prim-vars)))
+         (cat "--embed-api-key-env '" emb-key-env "' must be isolated from core runtime variables and primary/failover provider keys"))
+        ((and (fx> (len (co/cliopts-api-base raw-opts)) 0)
+              (not (llm/valid-api-base-url-p (co/cliopts-api-base raw-opts))))
+         "invalid --api-base URL (must be http/https host[:port][/path] with no query or fragment)")
+        ((and (fx> (len (co/extopts-embed-url raw-ext)) 0)
+              (not (llm/embed-url-safe-p (co/extopts-embed-url raw-ext))))
+         "invalid --embed-url (must be https:// or explicit numeric loopback http://127.0.0.1)")
+        ((and (co/cliopts-live-llm raw-opts)
+              (fx= (len (llm/resolve-provider-api-key (co/cliopts-provider raw-opts) (co/cliopts-api-key-env raw-opts))) 0))
+         (cat "--live-llm requires a non-empty API key for provider '" (co/cliopts-provider raw-opts)
+              "' (set " (llm/resolve-provider-env-key (co/cliopts-provider raw-opts)) " or --api-key-env)"))
+        (t ""))))
+
+)

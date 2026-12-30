@@ -8,6 +8,8 @@
 (module alien_harness.session_io
   (export
     load-session-jsonl-file
+    read-session-file-bounded
+    load-session-jsonl-raw
     compact-history-and-entries
     estimate-history-tokens
     index-chunk-prefix index-meta-key meta-key->rel-path legacy-meta-key-p
@@ -19,6 +21,7 @@
     resolve-provider-model-selection check-provider-cred-isolation)
 
   (import result :as res)
+  (import alien_harness.os_fd :as osfd)
   (import json :as js)
   (import alien_harness.schema :as sch)
   (import alien_harness.memory_ext :as mext)
@@ -570,14 +573,15 @@
   ;; groups (synthesizing aborted toolResults only for trailing interrupted turns), preserves the full
   ;; raw journal tree (zero dangling parentIds), and projects LLM context honoring compaction & context_edit.
   ;; Returns #(history entries-rev leaf-id msg-count max-e-id).
-  (def load-session-jsonl-file ((spath str))
-      -> (res/Result (tuple (list llm/ChatMsg) (list (pair str str)) str i64 i64) str)
-      (!fs !fs-ro !try)
-    (let ((dr (xa-try (lambda () -> i64 (fd-open spath 448 0)))))
+  ;; Open spath (O_RDONLY|O_NOFOLLOW|O_CLOEXEC = 448 on POSIX; O_RDONLY = 0 on Win64 ACR where flags < 64),
+  ;; verify S_ISREG, and read up to 2 MiB + 2 bytes via a single descriptor.
+  (def read-session-file-bounded ((spath str)) -> (res/Result str str) (!fs !fs-ro !try)
+    (let* ((oflags (if (osfd/windows-p) 0 448))
+           (dr (xa-try (lambda () -> i64 (fd-open spath oflags 0)))))
       (if (or (not (eq (at dr 0) 'ok)) (fx< (at dr 1) 0))
         (res/Err (cat "session file not found or unreadable: " spath))
         (let* ((fd (at dr 1))
-               (sr (xa-try (lambda () -> (or i64 (vec i64)) (fd-fstat fd))))
+               (sr (xa-try (lambda () -> (or i64 (vec i64)) (osfd/os-fstat fd))))
                (is-reg (if (eq (at sr 0) 'ok)
                          (let ((st (at sr 1)))
                            (and (vecp st) (fx= (fxand (at st 3) 61440) 32768)))
@@ -587,55 +591,65 @@
                    (res/Err (cat "session path is not a regular file: " spath)))
             (let* ((rr (read-jsonl-loop fd 0 (fx+ (MAX-SESSION-BYTES) 2) (strbuf-new 4096)))
                    (_cl (xa-try (lambda () -> i64 (fd-close fd)))))
-              (match rr
-                ((res/Err e) (res/Err e))
-                ((res/Ok raw)
-                 (let* ((rlen (len raw))
-                        ;; Measure content bytes excluding a single optional trailing LF so a valid
-                        ;; 2 MiB file without a final LF and its LF-terminated round-trip export
-                        ;; have identical effective size.
-                        (eff-len (if (and (fx> rlen 0) (fx= (byte raw (fx- rlen 1)) 10))
-                                   (fx- rlen 1)
-                                   rlen)))
-                   (cond
-                     ((fx> eff-len (MAX-SESSION-BYTES))
-                      (res/Err (cat "session file exceeds 2 MiB limit: " spath)))
-                     ((fx= rlen 0)
-                      (res/Err (cat "empty session file: " spath)))
-                     (t
-                      (match (parse-jsonl-nodes raw 0 rlen (map) nil "" nil 0 0)
-                        ((res/Err e) (res/Err e))
-                        ((res/Ok p)
-                         (let ((nodes (at p 0))
-                               (ordered-nodes (at p 1))
-                               (leaf0 (at p 2))
-                               (saw-hdr (at p 3))
-                               (max-e (at p 4)))
-                           (if (not saw-hdr)
-                             (res/Err "file is not a valid Pi session (missing session header)")
-                             (match (validate-all-nodes (map-keys nodes) nodes (map))
-                               ((res/Err e) (res/Err e))
-                               ((res/Ok _)
-                                (match (walk-ancestry leaf0 nodes (map) nil)
-                                  ((res/Err e) (res/Err e))
-                                  ((res/Ok chain0)
-                                   (let* ((chain1 (apply-compaction-nodes chain0 nil))
-                                          (edit-map (collect-context-edits chain0 (map)))
-                                          (raw-msgs (extract-raw-msgs chain1 nil)))
-                                     (match (validate-and-close-tools raw-msgs nil)
-                                       ((res/Err e) (res/Err e))
-                                       ((res/Ok val-msgs)
-                                        (let* ((proj1 (project-edited-msgs val-msgs edit-map nil))
-                                               (plen (len proj1))
-                                               (hist (if (fx> plen (MAX-SESSION-MSGS))
-                                                       (align-chat-boundary
-                                                         (drop-chat-msgs proj1 (fx- plen (MAX-SESSION-MSGS))))
-                                                       proj1))
-                                               ;; Build raw journal independently of compacted projection
-                                               ;; directly from validated ordered-nodes (zero dangling parentIds!).
-                                               (ents-rev (nodes->entries-rev ordered-nodes nil))
-                                               (leaf (if (null ents-rev) "" (car (car ents-rev)))))
-                                          (res/Ok (vec hist ents-rev leaf (len hist) max-e)))))))))))))))))))))))))
+              rr))))))
+
+  ;; Parse and validate a bounded raw Pi JSONL session buffer into #(history entries-rev leaf-id msg-count max-e-id).
+  (def load-session-jsonl-raw ((raw str) (spath str))
+      -> (res/Result (tuple (list llm/ChatMsg) (list (pair str str)) str i64 i64) str)
+    (let* ((rlen (len raw))
+           ;; Measure content bytes excluding a single optional trailing LF so a valid
+           ;; 2 MiB file without a final LF and its LF-terminated round-trip export
+           ;; have identical effective size.
+           (eff-len (if (and (fx> rlen 0) (fx= (byte raw (fx- rlen 1)) 10))
+                      (fx- rlen 1)
+                      rlen)))
+      (cond
+        ((fx> eff-len (MAX-SESSION-BYTES))
+         (res/Err (cat "session file exceeds 2 MiB limit: " spath)))
+        ((fx= rlen 0)
+         (res/Err (cat "empty session file: " spath)))
+        (t
+         (match (parse-jsonl-nodes raw 0 rlen (map) nil "" nil 0 0)
+           ((res/Err e) (res/Err e))
+           ((res/Ok p)
+            (let ((nodes (at p 0))
+                  (ordered-nodes (at p 1))
+                  (leaf0 (at p 2))
+                  (saw-hdr (at p 3))
+                  (max-e (at p 4)))
+              (if (not saw-hdr)
+                (res/Err "file is not a valid Pi session (missing session header)")
+                (match (validate-all-nodes (map-keys nodes) nodes (map))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok _)
+                   (match (walk-ancestry leaf0 nodes (map) nil)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok chain0)
+                      (let* ((chain1 (apply-compaction-nodes chain0 nil))
+                             (edit-map (collect-context-edits chain0 (map)))
+                             (raw-msgs (extract-raw-msgs chain1 nil)))
+                        (match (validate-and-close-tools raw-msgs nil)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok val-msgs)
+                           (let* ((proj1 (project-edited-msgs val-msgs edit-map nil))
+                                  (plen (len proj1))
+                                  (hist (if (fx> plen (MAX-SESSION-MSGS))
+                                          (align-chat-boundary
+                                            (drop-chat-msgs proj1 (fx- plen (MAX-SESSION-MSGS))))
+                                          proj1))
+                                  ;; Build raw journal independently of compacted projection
+                                  ;; directly from validated ordered-nodes (zero dangling parentIds!).
+                                  (ents-rev (nodes->entries-rev ordered-nodes nil))
+                                  (leaf (if (null ents-rev) "" (car (car ents-rev)))))
+                             (res/Ok (vec hist ents-rev leaf (len hist) max-e))))))))))))))))))
+
+  ;; Load a Pi JSONL session file via single bounded O_NOFOLLOW regular-file read.
+  (def load-session-jsonl-file ((spath str))
+      -> (res/Result (tuple (list llm/ChatMsg) (list (pair str str)) str i64 i64) str)
+      (!fs !fs-ro !try)
+    (match (read-session-file-bounded spath)
+      ((res/Err e) (res/Err e))
+      ((res/Ok raw) (load-session-jsonl-raw raw spath))))
 
   ;; ================================================================
   ;; Extractive Conversation Compaction (Exact ChatMsg.entry-id Aligned!)

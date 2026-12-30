@@ -48,6 +48,39 @@ MCP client support, and a live SSE web inspector (`--ui web`).
   copy-on-write AlienDB branches per green-actor subagent with automatic 3-way
   merge on clean completion or atomic rollback/drop on fault/abort, plus
   Hybrid BM25 + SIMD cosine vector RRF recall.
+- **Zero-Python native Typed Alien-S Linux sandbox (`alien-sandbox`):**
+  On Linux (`x86_64` and `aarch64`), all Landlock LSM ABI v3-v6 ruleset/scope
+  syscalls, inherited-FD `close_range` cleanup, and seccomp-BPF socket-family
+  / `io_uring` / `pidfd_getfd` filters execute inside a `~20 KiB` freestanding
+  static zero-libc, zero-C, zero-Python Typed Alien-S (`.als`) helper binary
+  (`alien-sandbox`) packaged alongside `alien-harness`, with sanitized
+  `unshare` setup diagnostics.
+- **SSRF-guarded `web_fetch` tool (`--allow-web-fetch`, off by default):**
+  Fail-closed HTTP/HTTPS fetcher enforcing strict URL parsing, full IPv4/IPv6
+  private/loopback/link-local/metadata/ULA/CGNAT/NAT64/IPv4-mapped/octal/integer
+  evasion CIDR denial across every resolved DNS record, DNS-pinned dialing
+  (eliminating DNS rebinding TOCTOU), redirect re-validation (max 5 hops, no
+  HTTPS-to-HTTP downgrade), bounded response size, cooperative abort, and
+  `<script>`/`<style>`-stripped HTML-to-text extraction.
+- **Multimodal raster image inputs (`read_image`, ACP `image: true`, RPC `images`):**
+  Magic-byte validated PNG/JPEG/GIF/WebP attachments (5 MiB cap, SVG/HTML
+  rejected fail-closed, FD-confined `O_NOFOLLOW` `read_image` tool) encoded
+  natively across all four LLM dialects (Anthropic `base64`, OpenAI Chat
+  `image_url`, OpenAI Responses `input_image`, and Google Gemini `inlineData`).
+- **Isolated git worktree subagents & cross-restart durable ACP `session/load`:**
+  `spawn_subagent` `mode: "worktree"` (and `/worktree create|diff|merge|remove|list`)
+  runs parallel coding subagents in detached git worktrees under
+  `.alien-worktrees/<id>` with symlink guards, private Linux mount-namespace
+  binding when unprivileged user namespaces are available (falling back to
+  verified-CWD execution under `--sandbox off`/`auto` on userns-restricted
+  kernels such as Ubuntu 24.04 AppArmor, while `--sandbox strict` fails
+  closed), and dry-run conflict checks before merging back, while `--mode acp`
+  persists JSONL session journals under `--db` so `session/load` replays full
+  history across process restarts.
+- **Native Windows `x86_64` support (`alien-harness.exe`):**
+  Portable `alien_harness.os_fd` platform layer compiles `alien-harness` with
+  `--target win64 --acr` (zero C) and links a native Windows console binary
+  (`alien-harness-windows-x86_64.zip`).
 - **OS-native kernel `bash` and subprocess sandboxing (`--sandbox`):**
   Defense-in-depth fail-closed kernel confinement around `bash` and
   `spawn_subagent` / `/spawn` subprocess commands on both Linux (`bwrap` with

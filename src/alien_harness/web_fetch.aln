@@ -1,0 +1,524 @@
+;;; src/alien_harness/web_fetch.aln -- Fail-closed SSRF-guarded HTTP/HTTPS web_fetch tool.
+;;; Enforces strict URL validation, full IPv4/IPv6 private/loopback/link-local/metadata/ULA/NAT64/
+;;; IPv4-mapped CIDR denial across EVERY resolved DNS record, DNS-pinned dialing (zero TOCTOU
+;;; rebinding), redirect re-validation (max 5 hops, no HTTPS->HTTP downgrade), bounded response
+;;; bytes, cooperative abort, and clean HTML-to-text extraction.
+
+(module alien_harness.web_fetch
+  (export
+    WebFetchOpts make-webfetchopts webfetchopts-timeout-ms webfetchopts-max-bytes
+    webfetchopts-max-redirects webfetchopts-allow-http webfetchopts-allow-loopback-test
+    default-web-fetch-opts
+    WebFetchResult make-webfetchresult webfetchresult-status webfetchresult-final-url
+    webfetchresult-content-type webfetchresult-text webfetchresult-truncated
+    parse-ipv4-strict parse-ipv6-words ip-ssrf-blocked-reason host-ssrf-blocked-reason
+    html-to-text web-fetch-ex web-fetch)
+
+  (import result :as res)
+  (import acr_net :as net)
+  (import alien_harness.llm_cost :as lcost)
+  (import alien_harness.llm_http :as lh)
+
+  ;; Configuration options for SSRF-guarded web_fetch requests.
+  (struct WebFetchOpts
+    (timeout-ms i64)
+    (max-bytes i64)
+    (max-redirects i64)
+    (allow-http bool)
+    (allow-loopback-test bool))
+
+  ;; Return hardened default WebFetchOpts (15s timeout, 64 KiB body, max 5 redirects, HTTPS/HTTP public only).
+  (def default-web-fetch-opts () -> WebFetchOpts
+    (make-webfetchopts 15000 65536 5 t nil))
+
+  ;; Structured response returned by web-fetch-ex.
+  (struct WebFetchResult
+    (status i64)
+    (final-url str)
+    (content-type str)
+    (text str)
+    (truncated bool))
+
+  ;; Parse one strict decimal IPv4 octet (0..255, rejecting empty or leading zeros like "0177").
+  (def- parse-ipv4-octet ((s str) (lo i64) (hi i64)) -> i64
+    (let ((n (fx- hi lo)))
+      (cond
+        ((or (fx<= n 0) (fx> n 3)) -1)
+        ((and (fx> n 1) (fx= (byte s lo) 48)) -1)
+        (t
+         (let ((v (lcost/parse-uint-loop s lo hi 0)))
+           (if (and (fx>= v 0) (fx<= v 255)) v -1))))))
+
+  ;; Parse strict dotted-quad IPv4 literal into 4-element tuple #(a b c d) or nil.
+  (def parse-ipv4-strict ((s str)) -> (? (tuple i64 i64 i64 i64))
+    (let* ((n (len s))
+           (d1 (string-find s "." 0)))
+      (if (fx< d1 1)
+        nil
+        (let ((d2 (string-find s "." (fx+ d1 1))))
+          (if (fx< d2 (fx+ d1 2))
+            nil
+            (let ((d3 (string-find s "." (fx+ d2 1))))
+              (if (or (fx< d3 (fx+ d2 2)) (fx>= (string-find s "." (fx+ d3 1)) 0))
+                nil
+                (let ((a (parse-ipv4-octet s 0 d1))
+                      (b (parse-ipv4-octet s (fx+ d1 1) d2))
+                      (c (parse-ipv4-octet s (fx+ d2 1) d3))
+                      (d (parse-ipv4-octet s (fx+ d3 1) n)))
+                  (if (and (fx>= a 0) (fx>= b 0) (fx>= c 0) (fx>= d 0))
+                    (vec a b c d)
+                    nil)))))))))
+
+  ;; Check whether a 4-octet IPv4 address falls inside any SSRF-blocked CIDR range.
+  (def- ipv4-quad-blocked-reason ((a i64) (b i64) (c i64) (d i64)) -> str
+    (cond
+      ((fx= a 0) "IPv4 0.0.0.0/8 unspecified network blocked")
+      ((fx= a 10) "IPv4 10.0.0.0/8 private RFC1918 blocked")
+      ((and (fx= a 100) (fx>= b 64) (fx<= b 127)) "IPv4 100.64.0.0/10 CGNAT blocked")
+      ((fx= a 127) "IPv4 127.0.0.0/8 loopback blocked")
+      ((and (fx= a 169) (fx= b 254)) "IPv4 169.254.0.0/16 link-local/metadata blocked")
+      ((and (fx= a 172) (fx>= b 16) (fx<= b 31)) "IPv4 172.16.0.0/12 private RFC1918 blocked")
+      ((and (fx= a 192) (fx= b 0) (fx= c 0)) "IPv4 192.0.0.0/24 IETF protocol blocked")
+      ((and (fx= a 192) (fx= b 0) (fx= c 2)) "IPv4 192.0.2.0/24 TEST-NET-1 blocked")
+      ((and (fx= a 192) (fx= b 168)) "IPv4 192.168.0.0/16 private RFC1918 blocked")
+      ((and (fx= a 198) (or (fx= b 18) (fx= b 19))) "IPv4 198.18.0.0/15 benchmark network blocked")
+      ((and (fx= a 198) (fx= b 51) (fx= c 100)) "IPv4 198.51.100.0/24 TEST-NET-2 blocked")
+      ((and (fx= a 203) (fx= b 0) (fx= c 113)) "IPv4 203.0.113.0/24 TEST-NET-3 blocked")
+      ((fx>= a 224) "IPv4 multicast/reserved (>=224.0.0.0) blocked")
+      ((fx< d 0) "invalid IPv4")
+      (t "")))
+
+  ;; Parse hex digit value (0..15) or -1.
+  (def- hex-nibble ((c i64)) -> i64
+    (cond
+      ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+      ((and (fx>= c 97) (fx<= c 102)) (fx+ 10 (fx- c 97)))
+      ((and (fx>= c 65) (fx<= c 70)) (fx+ 10 (fx- c 65)))
+      (t -1)))
+
+  ;; Parse 1..4 hex digits in s[lo..hi) into 0..65535 or -1.
+  (def- parse-hex16 ((s str) (lo i64) (hi i64) (acc i64)) -> i64
+    (if (fx>= lo hi)
+      acc
+      (let ((d (hex-nibble (byte s lo))))
+        (if (fx< d 0)
+          -1
+          (parse-hex16 s (fx+ lo 1) hi (fx+ (fx* acc 16) d))))))
+
+  ;; Parse colon-separated IPv6 groups (supporting trailing embedded dotted IPv4) into a list of u16s.
+  (def- parse-v6-half ((s str) (pos i64) (n i64) (acc (list i64))) -> (? (list i64))
+    (if (fx>= pos n)
+      (reverse acc)
+      (let* ((col (string-find s ":" pos))
+             (end (if (fx< col 0) n col))
+             (tok (sub s pos end)))
+        (cond
+          ((fx= (len tok) 0) nil)
+          ((and (fx< col 0) (fx>= (string-find tok "." 0) 0))
+           (let ((q (parse-ipv4-strict tok)))
+             (if (null q)
+               nil
+               (let ((w0 (fx+ (fx* (at q 0) 256) (at q 1)))
+                     (w1 (fx+ (fx* (at q 2) 256) (at q 3))))
+                 (reverse (cons w1 (cons w0 acc)))))))
+          ((fx> (len tok) 4) nil)
+          (t
+           (let ((w (parse-hex16 tok 0 (len tok) 0)))
+             (cond
+               ((fx< w 0) nil)
+               ((fx< col 0) (reverse (cons w acc)))
+               ((fx>= (fx+ col 1) n) nil)
+               (t (parse-v6-half s (fx+ col 1) n (cons w acc))))))))))
+
+  ;; Append k zeros onto list xs.
+  (def- push-zeros ((k i64) (xs (list i64))) -> (list i64)
+    (if (fx<= k 0) xs (push-zeros (fx- k 1) (cons 0 xs))))
+
+  ;; Parse an IPv6 literal (with optional surrounding '[' ']') into 8 u16 words or nil.
+  (def parse-ipv6-words ((raw str)) -> (? (list i64))
+    (let* ((n0 (len raw))
+           (s (if (and (fx>= n0 2) (fx= (byte raw 0) 91) (fx= (byte raw (fx- n0 1)) 93))
+                (sub raw 1 (fx- n0 1))
+                raw))
+           (pct (string-find s "%" 0)))
+      (if (fx>= pct 0)
+        nil
+        (let ((dd (string-find s "::" 0)))
+          (cond
+            ((fx< dd 0)
+             (let ((ws (parse-v6-half s 0 (len s) nil)))
+               (if (and (not (null ws)) (fx= (len ws) 8)) ws nil)))
+            ((fx>= (string-find s "::" (fx+ dd 2)) 0) nil)
+            (t
+             (let* ((left-s (sub s 0 dd))
+                    (right-s (sub s (fx+ dd 2) (len s)))
+                    (lw (if (fx= (len left-s) 0) (list) (parse-v6-half left-s 0 (len left-s) nil)))
+                    (rw (if (fx= (len right-s) 0) (list) (parse-v6-half right-s 0 (len right-s) nil))))
+               (if (or (and (fx> (len left-s) 0) (null lw))
+                       (and (fx> (len right-s) 0) (null rw)))
+                 nil
+                 (let ((gap (fx- 8 (fx+ (len lw) (len rw)))))
+                   (if (fx< gap 1)
+                     nil
+                     (append lw (push-zeros gap rw))))))))))))
+
+  ;; Unpack two u16 words into IPv4 quad and test against ipv4-quad-blocked-reason.
+  (def- ipv6-embedded-v4-blocked ((w6 i64) (w7 i64)) -> str
+    (ipv4-quad-blocked-reason (fxand (fx/ w6 256) 255) (fxand w6 255)
+      (fxand (fx/ w7 256) 255) (fxand w7 255)))
+
+  ;; Return non-empty reason if an 8-word IPv6 address is SSRF-blocked, else "".
+  (def- ipv6-words-blocked-reason ((ws (list i64))) -> str
+    (let ((w0 (nth 0 ws)) (w1 (nth 1 ws)) (w2 (nth 2 ws)) (w3 (nth 3 ws))
+          (w4 (nth 4 ws)) (w5 (nth 5 ws)) (w6 (nth 6 ws)) (w7 (nth 7 ws)))
+      (cond
+        ((and (fx= w0 0) (fx= w1 0) (fx= w2 0) (fx= w3 0)
+              (fx= w4 0) (fx= w5 0))
+         "IPv6 ::/96 unspecified/loopback/IPv4-compatible blocked")
+        ((and (fx= w0 0) (fx= w1 0) (fx= w2 0) (fx= w3 0) (fx= w4 0) (fx= w5 65535))
+         (let ((r (ipv6-embedded-v4-blocked w6 w7)))
+           (if (fx> (len r) 0) (cat "IPv4-mapped IPv6 blocked: " r) "")))
+        ((and (fx= w0 0) (fx= w1 0) (fx= w2 0) (fx= w3 0) (fx= w4 65535) (fx= w5 0))
+         (let ((r (ipv6-embedded-v4-blocked w6 w7)))
+           (if (fx> (len r) 0) (cat "IPv4-translated IPv6 blocked: " r) "")))
+        ((and (fx= w0 100) (fx= w1 65435) (fx= w2 0) (fx= w3 0) (fx= w4 0) (fx= w5 0))
+         (let ((r (ipv6-embedded-v4-blocked w6 w7)))
+           (if (fx> (len r) 0) (cat "NAT64 IPv6 blocked: " r) "")))
+        ((and (fx= w0 100) (fx= w1 65435) (fx= w2 1))
+         "IPv6 64:ff9b:1::/48 local NAT64 blocked")
+        ((and (fx= w0 256) (fx= w1 0) (fx= w2 0) (fx= w3 0))
+         "IPv6 100::/64 discard prefix blocked")
+        ((and (fx= w0 8193) (fx= w1 0)) "IPv6 2001::/32 Teredo blocked")
+        ((and (fx= w0 8193) (fx= w1 2) (fx= w2 0)) "IPv6 2001:2::/48 benchmarking blocked")
+        ((and (fx= w0 8193) (fx= (fxand w1 65520) 16)) "IPv6 2001:10::/28 ORCHID blocked")
+        ((and (fx= w0 8193) (fx= (fxand w1 65520) 32)) "IPv6 2001:20::/28 ORCHIDv2 blocked")
+        ((and (fx= w0 8193) (fx= w1 3512)) "IPv6 2001:db8::/32 documentation prefix blocked")
+        ((and (fx= w0 16383) (fx< w1 4096)) "IPv6 3fff::/20 documentation prefix blocked")
+        ((fx= w0 24320) "IPv6 5f00::/16 SRv6 SID prefix blocked")
+        ((fx= w0 8194)
+         (let ((r (ipv6-embedded-v4-blocked w1 w2)))
+           (if (fx> (len r) 0) (cat "6to4 IPv6 blocked: " r) "")))
+        ((fx= (fxand w0 65024) 64512) "IPv6 fc00::/7 unique-local blocked")
+        ((fx= (fxand w0 65472) 65152) "IPv6 fe80::/10 link-local blocked")
+        ((fx= (fxand w0 65472) 65216) "IPv6 fec0::/10 deprecated site-local blocked")
+        ((fx= (fxand w0 65280) 65280) "IPv6 ff00::/8 multicast blocked")
+        ((fx= (fxand w0 65280) 0) "IPv6 0000::/8 reserved prefix blocked")
+        (t ""))))
+
+  ;; Return non-empty SSRF block reason for any IP literal (fail-closed on unparseable literals).
+  (def ip-ssrf-blocked-reason ((ip str)) -> str
+    (let ((v4 (parse-ipv4-strict ip)))
+      (if (not (null v4))
+        (ipv4-quad-blocked-reason (at v4 0) (at v4 1) (at v4 2) (at v4 3))
+        (let ((v6 (parse-ipv6-words ip)))
+          (if (not (null v6))
+            (ipv6-words-blocked-reason v6)
+            (cat "unrecognized IP address literal rejected fail-closed: " ip))))))
+
+  ;; True when string s ends with suffix suf.
+  (def- ends-with-p ((s str) (suf str)) -> bool
+    (let ((ns (len s)) (nf (len suf)))
+      (and (fx>= ns nf) (equal (sub s (fx- ns nf) ns) suf))))
+
+  ;; True when every dot-separated label starts with an ASCII digit (catches 127.1, 0177.0.0.1, 0x7f.0.0.1).
+  (def- all-labels-digit-start-p ((h str) (pos i64) (n i64)) -> bool
+    (if (fx>= pos n)
+      t
+      (let ((c (byte h pos)))
+        (if (or (fx< c 48) (fx> c 57))
+          nil
+          (let ((dot (string-find h "." pos)))
+            (if (fx< dot 0) t (all-labels-digit-start-p h (fx+ dot 1) n)))))))
+
+  ;; True when string s uses non-canonical numeric/octal/hex/short IPv4 host notation.
+  (def- numeric-host-evasion-p ((h str)) -> bool
+    (let ((n (len h)))
+      (cond
+        ((fx= n 0) t)
+        ((and (fx>= n 2) (equal (sub h 0 2) "0x")) t)
+        ((and (fx>= (lcost/parse-uint-loop h 0 n 0) 0) (fx< (string-find h "." 0) 0)) t)
+        ((and (all-labels-digit-start-p h 0 n) (null (parse-ipv4-strict h))) t)
+        (t nil))))
+
+  ;; Return non-empty SSRF block reason for a raw URL hostname before DNS resolution.
+  (def host-ssrf-blocked-reason ((raw-host str)) -> str
+    (let* ((h0 (string-downcase (lh/trim-ows raw-host)))
+           (n0 (len h0))
+           (h (if (and (fx> n0 0) (fx= (byte h0 (fx- n0 1)) 46)) (sub h0 0 (fx- n0 1)) h0)))
+      (cond
+        ((fx= (len h) 0) "empty host rejected")
+        ((fx>= (string-find h "@" 0) 0) "URL userinfo '@' rejected")
+        ((or (equal h "localhost") (ends-with-p h ".localhost")
+             (ends-with-p h ".local") (ends-with-p h ".internal")
+             (ends-with-p h ".home.arpa") (equal h "metadata.google.internal"))
+         (cat "internal/local hostname blocked: " h))
+        ((numeric-host-evasion-p h) (cat "non-canonical numeric host blocked: " h))
+        ((or (not (null (parse-ipv4-strict h))) (not (null (parse-ipv6-words h))))
+         (ip-ssrf-blocked-reason h))
+        (t ""))))
+
+  ;; Validate EVERY IP in a DNS answer list (fail-closed if ANY answer is blocked), returning first IP.
+  (def- validate-all-resolved-ips ((ips (list str)) (first-ip str) (allow-loopback-test bool))
+      -> (res/Result str str)
+    (if (null ips)
+      (if (fx> (len first-ip) 0)
+        (res/Ok first-ip)
+        (res/Err "DNS returned no usable IP addresses"))
+      (let* ((ip (car ips))
+             (blk (if allow-loopback-test "" (ip-ssrf-blocked-reason ip))))
+        (if (fx> (len blk) 0)
+          (res/Err (cat "SSRF blocked resolved IP " ip ": " blk))
+          (validate-all-resolved-ips (cdr ips)
+            (if (fx= (len first-ip) 0) ip first-ip)
+            allow-loopback-test)))))
+
+  ;; Resolve hostname and validate EVERY returned IP under SSRF policy, returning pinned dial-ip.
+  (def- resolve-and-validate-host ((host str) (dl-ns i64) (allow-loopback-test bool)) -> (res/Result str str) (!io !fs-ro !try)
+    (let ((hblk (if allow-loopback-test "" (host-ssrf-blocked-reason host))))
+      (cond
+        ((fx> (len hblk) 0) (res/Err (cat "SSRF blocked host: " hblk)))
+        ((not (null (parse-ipv4-strict host)))
+         (validate-all-resolved-ips (list host) "" allow-loopback-test))
+        ((not (null (parse-ipv6-words host)))
+         (let* ((n (len host))
+                (bare (if (and (fx>= n 2) (fx= (byte host 0) 91) (fx= (byte host (fx- n 1)) 93))
+                        (sub host 1 (fx- n 1)) host)))
+           (validate-all-resolved-ips (list bare) "" allow-loopback-test)))
+        (t
+         (let ((rem (lh/ms-left dl-ns)))
+           (if (fx<= rem 0)
+             (res/Err "web_fetch deadline expired before DNS")
+             (let* ((tmo (if (fx< rem 5000) rem 5000))
+                    (ips (net/acr-dns-resolve host tmo)))
+               (if (null ips)
+                 (res/Err (cat "DNS resolution failed for host: " host))
+                 (validate-all-resolved-ips ips "" allow-loopback-test)))))))))
+
+  ;; Find index of last '/' before '?' in path (returns -1 if none).
+  (def- last-path-slash ((p str) (i i64)) -> i64
+    (cond
+      ((fx< i 0) -1)
+      ((fx= (byte p i) 47) i)
+      (t (last-path-slash p (fx- i 1)))))
+
+  ;; Cursor-based O(N) RFC 3986 Section 5.2.4 dot-segment resolver preserving interior AND trailing empty segments.
+  (def- split-path-segs-cursor ((p str) (pos i64) (n i64) (had-slash bool) (stk (list str))) -> (pair (list str) bool)
+    (if (fx>= pos n)
+      (cons (reverse (if had-slash (cons "" stk) stk)) nil)
+      (let* ((sl (string-find p "/" pos))
+             (end (if (fx< sl 0) n sl))
+             (seg (sub p pos end))
+             (last-p (fx< sl 0))
+             (nxt (if last-p n (fx+ sl 1))))
+        (cond
+          ((equal seg ".")
+           (if last-p (cons (reverse stk) t) (split-path-segs-cursor p nxt n t stk)))
+          ((equal seg "..")
+           (let ((stk1 (if (null stk) nil (cdr stk))))
+             (if last-p (cons (reverse stk1) t) (split-path-segs-cursor p nxt n t stk1))))
+          (t
+           (if last-p
+             (cons (reverse (cons seg stk)) nil)
+             (split-path-segs-cursor p nxt n t (cons seg stk))))))))
+
+  ;; Normalize RFC 3986 path in O(N) time (resolving '.' and '..' while preserving interior & trailing '/' + query).
+  (def- normalize-url-path ((raw-p str)) -> str
+    (let* ((q (string-find raw-p "?" 0))
+           (path-part (if (fx>= q 0) (sub raw-p 0 q) raw-p))
+           (q-part (if (fx>= q 0) (sub raw-p q (len raw-p)) ""))
+           (pn (len path-part)))
+      (if (or (fx= pn 0) (equal path-part "/"))
+        (cat "/" q-part)
+        (let* ((start (if (fx= (byte path-part 0) 47) 1 0))
+               (pr (split-path-segs-cursor path-part start pn nil nil))
+               (segs (car pr))
+               (force-slash (cdr pr))
+               (joined (if (null segs)
+                         "/"
+                         (cat "/" (string-join segs "/") (if force-slash "/" "")))))
+          (cat joined q-part)))))
+
+  ;; Normalize the path component of a full http(s)://host[:port]/path?q URL in O(N) time.
+  (def- normalize-abs-url ((scheme str) (rest str)) -> str
+    (let* ((sl (string-find rest "/" 0))
+           (q (string-find rest "?" 0))
+           (auth-end (cond
+                       ((and (fx>= sl 0) (fx>= q 0)) (if (fx< sl q) sl q))
+                       ((fx>= sl 0) sl)
+                       ((fx>= q 0) q)
+                       (t (len rest))))
+           (auth (sub rest 0 auth-end))
+           (tail (sub rest auth-end (len rest))))
+      (cond
+        ((fx= (len tail) 0) (cat scheme auth "/"))
+        ((fx= (byte tail 0) 63) (cat scheme auth "/" tail))
+        (t (cat scheme auth (normalize-url-path tail))))))
+
+  ;; Resolve a redirect Location header per RFC 3986:
+  ;; - Query-only ('?...') and fragment-only ('#...') preserve the base path verbatim (e.g. /a//b).
+  ;; - Absolute, network-path ('//...'), root-relative ('/...'), and relative redirects normalize dot-segments in O(N).
+  (def- resolve-redirect-url ((is-tls bool) (host str) (port i64) (cur-path str) (loc str)) -> str
+    (let* ((tloc0 (lh/trim-ows loc))
+           (hash-p (string-find tloc0 "#" 0))
+           (tloc (if (fx>= hash-p 0) (sub tloc0 0 hash-p) tloc0))
+           (scheme (if is-tls "https://" "http://"))
+           (def-p (if is-tls 443 80))
+           (h-fmt (if (net/acr-ipv6-literal-p host) (cat "[" host "]") host))
+           (origin (if (fx= port def-p) (cat scheme h-fmt) (cat scheme h-fmt ":" (str port))))
+           (q (string-find cur-path "?" 0))
+           (base-p (if (fx>= q 0) (sub cur-path 0 q) cur-path)))
+      (cond
+        ((fx= (len tloc) 0)
+         (cat origin cur-path))
+        ((and (fx>= (len tloc) 8) (equal (string-downcase (sub tloc 0 8)) "https://"))
+         (normalize-abs-url "https://" (sub tloc 8 (len tloc))))
+        ((and (fx>= (len tloc) 7) (equal (string-downcase (sub tloc 0 7)) "http://"))
+         (normalize-abs-url "http://" (sub tloc 7 (len tloc))))
+        ((and (fx>= (len tloc) 2) (equal (sub tloc 0 2) "//"))
+         (normalize-abs-url scheme (sub tloc 2 (len tloc))))
+        ((fx= (byte tloc 0) 63)
+         (cat origin base-p tloc))
+        ((fx= (byte tloc 0) 47)
+         (cat origin (normalize-url-path tloc)))
+        (t
+         (let* ((ls (last-path-slash base-p (fx- (len base-p) 1)))
+                (dir (if (fx>= ls 0) (sub base-p 0 (fx+ ls 1)) "/")))
+           (cat origin (normalize-url-path (cat dir tloc))))))))
+
+  ;; Decode one common HTML entity starting at '&' (returns (decoded-str . next-idx)).
+  (def- decode-html-entity ((s str) (i i64) (n i64)) -> (pair str i64)
+    (let ((semi (string-find s ";" i)))
+      (if (or (fx< semi 0) (fx> (fx- semi i) 8))
+        (cons "&" (fx+ i 1))
+        (let ((ent (string-downcase (sub s (fx+ i 1) semi))))
+          (cond
+            ((equal ent "amp") (cons "&" (fx+ semi 1)))
+            ((equal ent "lt") (cons "<" (fx+ semi 1)))
+            ((equal ent "gt") (cons ">" (fx+ semi 1)))
+            ((equal ent "quot") (cons "\"" (fx+ semi 1)))
+            ((or (equal ent "apos") (equal ent "#39")) (cons "'" (fx+ semi 1)))
+            ((equal ent "nbsp") (cons " " (fx+ semi 1)))
+            (t (cons (sub s i (fx+ semi 1)) (fx+ semi 1))))))))
+
+  ;; Find end of a skipped HTML block such as </script> or </style> (case-insensitive).
+  (def- skip-html-block ((lo-s str) (close-tag str) (i i64) (n i64)) -> i64
+    (let ((p (string-find lo-s close-tag i)))
+      (if (fx< p 0) n (fx+ p (len close-tag)))))
+
+  ;; Strip HTML tags, <script>/<style> blocks, and decode common entities into clean readable text.
+  (def- html-to-text-loop ((s str) (lo-s str) (i i64) (n i64) (in-ws bool) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (lh/trim-ows (strbuf-to-str sb))
+      (let ((c (byte s i)))
+        (cond
+          ((fx= c 60)
+           (let ((gt (string-find s ">" i)))
+             (if (fx< gt 0)
+               (lh/trim-ows (strbuf-to-str sb))
+               (let ((tag (sub lo-s (fx+ i 1) gt)))
+                 (cond
+                   ((and (fx>= (len tag) 6) (equal (sub tag 0 6) "script"))
+                    (html-to-text-loop s lo-s (skip-html-block lo-s "</script>" (fx+ gt 1) n) n t sb))
+                   ((and (fx>= (len tag) 5) (equal (sub tag 0 5) "style"))
+                    (html-to-text-loop s lo-s (skip-html-block lo-s "</style>" (fx+ gt 1) n) n t sb))
+                   ((or (equal tag "br") (equal tag "br/") (equal tag "/p") (equal tag "/div")
+                        (equal tag "/li") (equal tag "/tr") (equal tag "/h1") (equal tag "/h2")
+                        (equal tag "/h3") (equal tag "/h4"))
+                    (html-to-text-loop s lo-s (fx+ gt 1) n t (strbuf-push-str! sb "\n")))
+                   (t
+                    (html-to-text-loop s lo-s (fx+ gt 1) n in-ws sb)))))))
+          ((fx= c 38)
+           (let ((pr (decode-html-entity s i n)))
+             (html-to-text-loop s lo-s (cdr pr) n nil (strbuf-push-str! sb (car pr)))))
+          ((or (fx= c 32) (fx= c 9) (fx= c 13))
+           (if in-ws
+             (html-to-text-loop s lo-s (fx+ i 1) n t sb)
+             (html-to-text-loop s lo-s (fx+ i 1) n t (strbuf-push-str! sb " "))))
+          ((fx= c 10)
+           (if in-ws
+             (html-to-text-loop s lo-s (fx+ i 1) n t sb)
+             (html-to-text-loop s lo-s (fx+ i 1) n t (strbuf-push-str! sb "\n"))))
+          (t
+           (html-to-text-loop s lo-s (fx+ i 1) n nil (strbuf-push-str! sb (sub s i (fx+ i 1)))))))))
+
+  ;; Convert raw HTML markup into clean plain text (stripping <script>/<style> and tags).
+  (def html-to-text ((html str)) -> str
+    (html-to-text-loop html (string-downcase html) 0 (len html) t (strbuf-new 256)))
+
+  ;; True when HTTP status code is a standard redirect (301/302/303/307/308).
+  (def- redirect-status-p ((st i64)) -> bool
+    (or (fx= st 301) (fx= st 302) (fx= st 303) (fx= st 307) (fx= st 308)))
+
+  ;; Perform one SSRF-validated GET hop and follow redirects up to hops-left.
+  (def- (web-fetch-hop !e) ((url str) (opts WebFetchOpts) (dl-ns i64) (hops-left i64)
+                            (was-tls bool) (check-abort (fn () bool !e)))
+      -> (res/Result WebFetchResult str) (!io !fs-ro !actors !try !e)
+    (match (lcost/parse-url url)
+      ((res/Err msg) (res/Err (cat "invalid URL: " msg)))
+      ((res/Ok u)
+       (let* ((is-tls (at u 0)) (host (at u 1)) (port (at u 2)) (path (at u 3))
+              (allow-lb (webfetchopts-allow-loopback-test opts))
+              (max-b (let ((mb (webfetchopts-max-bytes opts)))
+                       (cond ((fx<= mb 0) 65536) ((fx> mb 262144) 262144) (t mb)))))
+         (cond
+           ((and (not is-tls) (not (webfetchopts-allow-http opts)))
+            (res/Err "web_fetch requires https:// URLs"))
+           ((and was-tls (not is-tls) (not allow-lb))
+            (res/Err "SSRF blocked HTTPS-to-HTTP redirect downgrade"))
+           ((and (not allow-lb) (not (or (fx= port 80) (fx= port 443))))
+            (res/Err (cat "SSRF blocked non-standard port " (str port) " (only 80/443 permitted)")))
+           (t
+            (match (resolve-and-validate-host host dl-ns allow-lb)
+              ((res/Err e) (res/Err e))
+              ((res/Ok dial-ip)
+               (let ((hdrs (list (cons "User-Agent" "alien-harness/0.8 (web_fetch)")
+                             (cons "Accept" "text/markdown, text/plain, text/html, application/json;q=0.9"))))
+                 (match (lh/format-http-get host port is-tls path hdrs)
+                   ((res/Err e) (res/Err (lh/llm-error-msg e)))
+                   ((res/Ok req-bytes)
+                    (match (lh/conn-open-pinned-abort is-tls dial-ip host port dl-ns check-abort)
+                      ((res/Err e) (res/Err (lh/llm-error-msg e)))
+                      ((res/Ok c0)
+                       (match (lh/conn-write-all-abort c0 req-bytes dl-ns check-abort)
+                         ((res/Err ce) (lh/conn-close (car ce)) (res/Err (lh/llm-error-msg (cdr ce))))
+                         ((res/Ok c1)
+                          (match (lh/read-http-head-abort c1 "" dl-ns 4 check-abort)
+                            ((res/Err ce) (lh/conn-close (car ce)) (res/Err (lh/llm-error-msg (cdr ce))))
+                            ((res/Ok hd)
+                             (let* ((c2 (at hd 0)) (st (at hd 1)) (rhdrs (at hd 2))
+                                    (chkd (at hd 3)) (cl (at hd 4)) (pref (at hd 5))
+                                    (loc (get-or rhdrs "location" "")))
+                               (if (and (redirect-status-p st) (fx> (len loc) 0))
+                                 (let ((_cl (lh/conn-close c2)))
+                                   (if (fx<= hops-left 0)
+                                     (res/Err "web_fetch exceeded maximum redirect hops")
+                                     (web-fetch-hop (resolve-redirect-url is-tls host port path loc)
+                                       opts dl-ns (fx- hops-left 1) (or was-tls is-tls) check-abort)))
+                                 (match (lh/read-http-body-bounded-abort c2 chkd cl pref "" max-b dl-ns check-abort)
+                                   ((res/Err ce) (lh/conn-close (car ce)) (res/Err (lh/llm-error-msg (cdr ce))))
+                                   ((res/Ok t3)
+                                    (let* ((_cl (lh/conn-close (at t3 0)))
+                                           (clipped (at t3 1))
+                                           (trunc (at t3 2))
+                                           (ct (get-or rhdrs "content-type" ""))
+                                           (ct-lo (string-downcase ct))
+                                           (is-html (or (fx>= (string-find ct-lo "text/html" 0) 0)
+                                                        (fx>= (string-find ct-lo "application/xhtml" 0) 0)))
+                                           (txt (if is-html (html-to-text clipped) clipped)))
+                                      (res/Ok (make-webfetchresult st url ct txt trunc))))))))))))))))))))))))
+
+  ;; Execute an SSRF-guarded HTTP/HTTPS GET fetch with explicit options and cooperative abort.
+  (def (web-fetch-ex !e) ((url str) (opts WebFetchOpts) (check-abort (fn () bool !e))) -> (res/Result WebFetchResult str) (!io !fs-ro !actors !try !e)
+    (let* ((tmo (let ((t0 (webfetchopts-timeout-ms opts))) (if (fx<= t0 0) 15000 t0)))
+           (dl-ns (fx+ (sys-time-ns) (fx* tmo 1000000)))
+           (hops
+             (let ((h0 (webfetchopts-max-redirects opts)))
+               (cond
+                 ((fx< h0 0) 0)
+                 ((fx> h0 5) 5)
+                 (t h0)))))
+      (web-fetch-hop url opts dl-ns hops nil check-abort)))
+
+  ;; Execute an SSRF-guarded HTTP/HTTPS GET fetch with default hardened policy.
+  (def web-fetch ((url str)) -> (res/Result WebFetchResult str) (!io !fs-ro !actors !try)
+    (web-fetch-ex url (default-web-fetch-opts) (lambda () -> bool nil))))

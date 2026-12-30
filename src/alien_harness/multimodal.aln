@@ -1,0 +1,244 @@
+;;; src/alien_harness/multimodal.aln -- Strict multimodal image validation, base64 codec,
+;;; magic-byte MIME detection (PNG/JPEG/GIF/WebP), and 4-dialect LLM provider encoders.
+
+(module alien_harness.multimodal
+  (export
+    MAX-IMAGE-BYTES MAX-IMAGES-PER-MSG
+    ImageBlock make-imageblock imageblock-mime-type imageblock-data-b64 imageblock-byte-len
+    detect-image-mime allowed-image-mime-p
+    base64-encode base64-validate-and-prefix
+    validate-image-block image-block-from-bytes
+    parse-image-blocks-from-vec encode-tool-image-json extract-tool-image-block
+    encode-image-anthropic encode-image-openai-chat
+    encode-image-openai-responses encode-image-gemini)
+
+  (import result :as res)
+  (import json :as js)
+
+  ;; Hard byte cap per decoded image attachment (5 MiB).
+  (def MAX-IMAGE-BYTES () -> i64 5242880)
+
+  ;; Maximum image attachments permitted per single user/tool message.
+  (def MAX-IMAGES-PER-MSG () -> i64 8)
+
+  ;; Validated multimodal image attachment carried on ChatMsg across RPC/ACP/tools/LLM.
+  (struct ImageBlock
+    (mime-type str)
+    (data-b64 str)
+    (byte-len i64))
+
+  ;; Return true iff MIME type is one of the 4 safe raster image types (never SVG/HTML).
+  (def allowed-image-mime-p ((m str)) -> bool
+    (or (equal m "image/png") (equal m "image/jpeg")
+        (equal m "image/gif") (equal m "image/webp")))
+
+  ;; Detect raster image MIME type from raw magic bytes (returns "" if unrecognized).
+  (def detect-image-mime ((raw str)) -> str
+    (let ((n (len raw)))
+      (cond
+        ((and (fx>= n 8)
+              (fx= (byte raw 0) 137) (fx= (byte raw 1) 80)
+              (fx= (byte raw 2) 78) (fx= (byte raw 3) 71)
+              (fx= (byte raw 4) 13) (fx= (byte raw 5) 10)
+              (fx= (byte raw 6) 26) (fx= (byte raw 7) 10))
+         "image/png")
+        ((and (fx>= n 3)
+              (fx= (byte raw 0) 255) (fx= (byte raw 1) 216) (fx= (byte raw 2) 255))
+         "image/jpeg")
+        ((and (fx>= n 6)
+              (or (equal (sub raw 0 6) "GIF87a") (equal (sub raw 0 6) "GIF89a")))
+         "image/gif")
+        ((and (fx>= n 12)
+              (equal (sub raw 0 4) "RIFF") (equal (sub raw 8 12) "WEBP"))
+         "image/webp")
+        (t ""))))
+
+  ;; Standard RFC 4648 base64 alphabet table.
+  (def- B64-ALPHA () -> str
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+
+  ;; Encode 6-bit value (0..63) to single-char string.
+  (def- b64-ch ((v i64)) -> str
+    (let ((i (fxand v 63))) (sub (B64-ALPHA) i (fx+ i 1))))
+
+  ;; Encode raw bytes into standard RFC 4648 base64 without newlines.
+  (def- b64-enc-loop ((raw str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let* ((rem (fx- n i))
+             (b0 (byte raw i))
+             (b1 (if (fx>= rem 2) (byte raw (fx+ i 1)) 0))
+             (b2 (if (fx>= rem 3) (byte raw (fx+ i 2)) 0))
+             (c0 (b64-ch (fx/ b0 4)))
+             (c1 (b64-ch (fxor (fx* (fxand b0 3) 16) (fx/ b1 16))))
+             (c2 (if (fx>= rem 2) (b64-ch (fxor (fx* (fxand b1 15) 4) (fx/ b2 64))) "="))
+             (c3 (if (fx>= rem 3) (b64-ch (fxand b2 63)) "=")))
+        (b64-enc-loop raw (fx+ i 3) n (strbuf-push-str! sb (cat c0 c1 c2 c3))))))
+
+  ;; Encode raw bytes string to RFC 4648 base64.
+  (def base64-encode ((raw str)) -> str
+    (b64-enc-loop raw 0 (len raw) (strbuf-new (fx+ 16 (fx* (fx/ (fx+ (len raw) 2) 3) 4)))))
+
+  ;; Decode one RFC 4648 base64 character to 0..63, or -1 if invalid.
+  (def- b64-val ((c i64)) -> i64
+    (cond
+      ((and (fx>= c 65) (fx<= c 90)) (fx- c 65))
+      ((and (fx>= c 97) (fx<= c 122)) (fx+ 26 (fx- c 97)))
+      ((and (fx>= c 48) (fx<= c 57)) (fx+ 52 (fx- c 48)))
+      ((fx= c 43) 62)
+      ((fx= c 47) 63)
+      (t -1)))
+
+  ;; Validate all base64 characters in s[0..n) and decode first <= 16 bytes into prefix strbuf.
+  (def- b64-scan-loop ((s str) (i i64) (n i64) (pref !strbuf) (plen i64)) -> (res/Result (pair str i64) str)
+    (if (fx>= i n)
+      (let* ((pad (cond
+                    ((and (fx>= n 2) (fx= (byte s (fx- n 1)) 61) (fx= (byte s (fx- n 2)) 61)) 2)
+                    ((and (fx>= n 1) (fx= (byte s (fx- n 1)) 61)) 1)
+                    (t 0)))
+             (dlen (fx- (fx* (fx/ n 4) 3) pad)))
+        (res/Ok (cons (strbuf-to-str pref) dlen)))
+      (let* ((c0 (byte s i))
+             (c1 (byte s (fx+ i 1)))
+             (c2 (byte s (fx+ i 2)))
+             (c3 (byte s (fx+ i 3)))
+             (v0 (b64-val c0))
+             (v1 (b64-val c1))
+             (is-last (fx= (fx+ i 4) n))
+             (p2 (and is-last (fx= c2 61) (fx= c3 61)))
+             (p3 (and is-last (not p2) (fx= c3 61)))
+             (v2 (if p2 0 (b64-val c2)))
+             (v3 (if (or p2 p3) 0 (b64-val c3))))
+        (cond
+          ((or (fx< v0 0) (fx< v1 0) (fx< v2 0) (fx< v3 0))
+           (res/Err "invalid base64 character or misplaced padding"))
+          ((or (and p2 (not (fx= (fxand v1 15) 0)))
+               (and p3 (not (fx= (fxand v2 3) 0))))
+           (res/Err "non-canonical RFC 4648 base64 trailing padding bits"))
+          ((fx< plen 16)
+           (let* ((b0 (fxor (fx* v0 4) (fx/ v1 16)))
+                  (b1 (fxor (fx* (fxand v1 15) 16) (fx/ v2 4)))
+                  (b2 (fxor (fx* (fxand v2 3) 64) v3))
+                  ((sb1 !strbuf) (strbuf-push-byte! pref b0))
+                  ((sb2 !strbuf) (if p2 sb1 (strbuf-push-byte! sb1 b1)))
+                  ((sb3 !strbuf) (if (or p2 p3) sb2 (strbuf-push-byte! sb2 b2)))
+                  (add (cond (p2 1) (p3 2) (t 3))))
+             (b64-scan-loop s (fx+ i 4) n sb3 (fx+ plen add))))
+          (t (b64-scan-loop s (fx+ i 4) n pref plen))))))
+
+  ;; Strictly validate RFC 4648 base64 string (<= 5 MiB decoded), returning (prefix-bytes . decoded-len).
+  (def base64-validate-and-prefix ((b64 str)) -> (res/Result (pair str i64) str)
+    (let ((n (len b64)))
+      (cond
+        ((or (fx= n 0) (not (fx= (fxmod n 4) 0)))
+         (res/Err "invalid base64 length (must be non-empty multiple of 4)"))
+        ((fx> n 7000000)
+         (res/Err "image attachment exceeds 5 MiB base64 limit"))
+        (t (b64-scan-loop b64 0 n (strbuf-new 24) 0)))))
+
+  ;; Validate an image MIME type and base64 payload (magic-byte verified, <= 5 MiB decoded).
+  (def validate-image-block ((declared-mime str) (b64 str)) -> (res/Result ImageBlock str)
+    (match (base64-validate-and-prefix b64)
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr)
+       (let* ((pref (car pr))
+              (dlen (cdr pr))
+              (det (detect-image-mime pref))
+              (decl (string-downcase declared-mime)))
+         (cond
+           ((or (fx<= dlen 0) (fx> dlen (MAX-IMAGE-BYTES)))
+            (res/Err "image attachment exceeds 5 MiB decoded limit"))
+           ((fx= (len det) 0)
+            (res/Err "unsupported or unrecognized image magic bytes (allowed: PNG, JPEG, GIF, WebP)"))
+           ((and (fx> (len decl) 0) (not (equal decl det)))
+            (res/Err (cat "image MIME mismatch: declared " decl " but magic bytes indicate " det)))
+           (t (res/Ok (make-imageblock det b64 dlen))))))))
+
+  ;; Build a validated ImageBlock directly from raw file bytes (returns Err if not a safe raster image).
+  (def image-block-from-bytes ((raw str)) -> (res/Result ImageBlock str)
+    (let ((n (len raw))
+          (det (detect-image-mime raw)))
+      (cond
+        ((or (fx<= n 0) (fx> n (MAX-IMAGE-BYTES)))
+         (res/Err "image file exceeds 5 MiB limit"))
+        ((fx= (len det) 0)
+         (res/Err "not a supported raster image (PNG, JPEG, GIF, WebP)"))
+        (t (res/Ok (make-imageblock det (base64-encode raw) n))))))
+
+  ;; Parse validated ImageBlocks from a JSON vector of image objects (accepting RPC and ACP shapes).
+  (def- (parse-img-vec-loop v) ((arr (vec v)) (i i64) (n i64) (acc (list ImageBlock))) -> (res/Result (list ImageBlock) str)
+    (cond
+      ((fx>= i n) (res/Ok (reverse acc)))
+      ((fx>= (len acc) (MAX-IMAGES-PER-MSG))
+       (res/Err "too many image attachments in one message (max 8)"))
+      (t
+       (let ((it (at arr i)))
+         (if (not (mapp it))
+           (parse-img-vec-loop arr (fx+ i 1) n acc)
+           (let* ((tp (let ((x (get it "type"))) (if (stringp x) x "image")))
+                  (is-img (or (equal tp "image") (equal tp ""))))
+             (if (not is-img)
+               (parse-img-vec-loop arr (fx+ i 1) n acc)
+               (let* ((m0 (get it "mimeType"))
+                      (m1 (get it "mime_type"))
+                      (m2 (get it "media_type"))
+                      (mime (cond ((stringp m0) m0) ((stringp m1) m1) ((stringp m2) m2) (t "")))
+                      (d0 (get it "data"))
+                      (data (if (stringp d0) d0 "")))
+                 (match (validate-image-block mime data)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok blk) (parse-img-vec-loop arr (fx+ i 1) n (cons blk acc))))))))))))
+
+  ;; Parse and validate all image entries from a JSON array (skips non-image blocks cleanly).
+  (def (parse-image-blocks-from-vec v) ((arr (vec v))) -> (res/Result (list ImageBlock) str)
+    (parse-img-vec-loop arr 0 (len arr) nil))
+
+  ;; Encode a validated read_image tool output in the single canonical JSON schema shared with extract-tool-image-block.
+  (def encode-tool-image-json ((path str) (img ImageBlock)) -> str
+    (cat "{\"type\":\"image\",\"path\":" (js/json-quote-str path)
+         ",\"mimeType\":" (js/json-quote-str (imageblock-mime-type img))
+         ",\"bytes\":" (str (imageblock-byte-len img))
+         ",\"data\":" (js/json-quote-str (imageblock-data-b64 img)) "}"))
+
+  ;; Extract a concise summary + validated ImageBlock from a read_image JSON tool output (nil if not image JSON).
+  (def extract-tool-image-block ((raw str)) -> (? (pair str ImageBlock))
+    (let ((pr (js/parse raw)))
+      (if (or (not (car pr)) (not (mapp (cdr pr))))
+        nil
+        (let ((m (cdr pr)))
+          (if (not (and (has m "type") (stringp (get m "type")) (equal (get m "type") "image")
+                        (has m "mimeType") (stringp (get m "mimeType"))
+                        (has m "data") (stringp (get m "data"))))
+            nil
+            (let* ((mime (get m "mimeType"))
+                   (b64 (get m "data"))
+                   (pth (if (and (has m "path") (stringp (get m "path"))) (get m "path") "image")))
+              (match (validate-image-block mime b64)
+                ((res/Err _) nil)
+                ((res/Ok blk)
+                 (cons (cat "[image loaded: " pth " (" mime ", " (str (imageblock-byte-len blk)) " bytes)]")
+                   blk)))))))))
+
+  ;; Encode an ImageBlock as an Anthropic Messages base64 content block JSON string.
+  (def encode-image-anthropic ((img ImageBlock)) -> str
+    (cat "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":"
+         (js/json-quote-str (imageblock-mime-type img))
+         ",\"data\":" (js/json-quote-str (imageblock-data-b64 img)) "}}"))
+
+  ;; Encode an ImageBlock as an OpenAI Chat Completions image_url content block JSON string.
+  (def encode-image-openai-chat ((img ImageBlock)) -> str
+    (cat "{\"type\":\"image_url\",\"image_url\":{\"url\":"
+         (js/json-quote-str (cat "data:" (imageblock-mime-type img) ";base64," (imageblock-data-b64 img)))
+         "}}"))
+
+  ;; Encode an ImageBlock as an OpenAI Responses API input_image content block JSON string.
+  (def encode-image-openai-responses ((img ImageBlock)) -> str
+    (cat "{\"type\":\"input_image\",\"image_url\":"
+         (js/json-quote-str (cat "data:" (imageblock-mime-type img) ";base64," (imageblock-data-b64 img)))
+         "}"))
+
+  ;; Encode an ImageBlock as a Google Gemini inlineData part JSON string.
+  (def encode-image-gemini ((img ImageBlock)) -> str
+    (cat "{\"inlineData\":{\"mimeType\":"
+         (js/json-quote-str (imageblock-mime-type img))
+         ",\"data\":" (js/json-quote-str (imageblock-data-b64 img)) "}}")))

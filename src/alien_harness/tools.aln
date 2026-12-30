@@ -14,7 +14,7 @@
     core-tool-specs subagent-tool-specs all-builtin-tool-specs
     build-clean-env-argv build-clean-env-argv-ex kill-pgrp-argv kill-pgrp! wrap-setsid-argv
     resolve-safe-path read-raw-file-bounded
-    tool-read tool-write tool-edit tool-bash tool-bash-ex tool-bash-sandboxed tool-grep tool-find
+    tool-read tool-read-image tool-write tool-edit tool-bash tool-bash-ex tool-bash-sandboxed tool-grep tool-find
     execute-core-tool execute-core-tool-ex execute-core-tool-sandboxed
     tool-read-only-p
     ToolBatchCall make-toolbatchcall toolbatchcall-p
@@ -30,11 +30,14 @@
     proc-read-line-deadline proc-wait-typed)
 
   (import result :as res)
+  (import alien_harness.os_fd :as osfd)
+  (import fs_safe :as fss)
   (import sh :as sh)
   (import json :as json)
   (import acr_supervisor :as sup)
   (import acr_ref :as aref)
   (import alien_harness.sandbox :as sb)
+  (import alien_harness.multimodal :as mm)
 
   ;; ================================================================
   ;; Data Types & Policy
@@ -120,8 +123,14 @@
   (def subagent-tool-specs () -> (list ToolSpec)
     (list
       (make-toolspec "spawn_subagent"
-        "Spawn a supervised child worker (actor or, when bash is allowed, subprocess) in the local fleet."
-        "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Unique worker name\"},\"role\":{\"type\":\"string\",\"description\":\"Worker role label\"},\"command\":{\"type\":\"string\",\"description\":\"Optional shell command (requires --allow-bash)\"}},\"required\":[\"name\"]}")
+        "Spawn a supervised child worker (actor, subprocess, CoW DB branch, or isolated git worktree)."
+        "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Unique worker or worktree name\"},\"role\":{\"type\":\"string\",\"description\":\"Worker role label\"},\"mode\":{\"type\":\"string\",\"description\":\"Optional isolation mode: branch | worktree\"},\"action\":{\"type\":\"string\",\"description\":\"For mode=worktree: create | diff | merge | remove | list\"},\"prompt\":{\"type\":\"string\",\"description\":\"Task prompt for branch mode\"},\"command\":{\"type\":\"string\",\"description\":\"Optional shell command (requires --allow-bash)\"}},\"required\":[\"name\"]}")
+      (make-toolspec "web_fetch"
+        "Fetch a public HTTP/HTTPS URL with fail-closed SSRF CIDR & DNS-pinning protection (requires --allow-web-fetch)."
+        "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\",\"description\":\"Public http:// or https:// URL to fetch\"},\"max_bytes\":{\"type\":\"integer\",\"description\":\"Max response bytes (default 65536, max 262144)\"}},\"required\":[\"url\"]}")
+      (make-toolspec "read_image"
+        "Read a workspace raster image (PNG, JPEG, GIF, or WebP, <= 5 MiB) as a validated multimodal ImageBlock."
+        "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Relative or workspace image file path\"}},\"required\":[\"path\"]}")
       (make-toolspec "send_message"
         "Send a durable blackboard mail message to another supervised worker."
         "{\"type\":\"object\",\"properties\":{\"to\":{\"type\":\"string\",\"description\":\"Recipient worker name\"},\"body\":{\"type\":\"string\",\"description\":\"Message payload\"},\"from\":{\"type\":\"string\",\"description\":\"Sender label\"}},\"required\":[\"to\",\"body\"]}")
@@ -385,32 +394,38 @@
       (let ((_ (xa-try (lambda () -> i64 (fd-close fd))))) t)))
 
   ;; Open workspace root directory pinned ONCE as an O_DIRECTORY|O_NOFOLLOW fd (flags 576) and verify S_ISDIR.
+  ;; On Windows ACR (no O_DIRECTORY fd), validates non-symlink directory via sys-lstat and returns -100 (AT_FDCWD).
   (def- open-ws-root-fd ((path str)) -> (res/Result i64 str) (!fs !fs-ro !try)
-    (let ((r (xa-try (lambda () -> i64 (fd-open path 576 0)))))
-      (if (or (not (eq (at r 0) 'ok)) (fx< (at r 1) 0))
-        (res/Err (cat "failed to open workspace directory: " path))
-        (let* ((fd (at r 1))
-               (st (safe-fstat fd)))
-          (if (fdstat-dir-p st)
-            (res/Ok fd)
-            (let ((_ (close-fd-quiet fd)))
-              (res/Err (cat "workspace path is not a directory: " path))))))))
+    (if (osfd/windows-p)
+      (let ((st (sys-lstat path)))
+        (if (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 16384))
+          (res/Ok -100)
+          (res/Err (cat "workspace path is not a directory: " path))))
+      (let ((r (xa-try (lambda () -> i64 (fd-open path 576 0)))))
+        (if (or (not (eq (at r 0) 'ok)) (fx< (at r 1) 0))
+          (res/Err (cat "failed to open workspace directory: " path))
+          (let* ((fd (at r 1))
+                 (st (safe-fstat fd)))
+            (if (fdstat-dir-p st)
+              (res/Ok fd)
+              (let ((_ (close-fd-quiet fd)))
+                (res/Err (cat "workspace path is not a directory: " path)))))))))
 
   ;; Safely open a directory or file via fd-openat, returning negative errno on failure.
   (def- safe-openat ((dfd i64) (name str) (flags i64) (mode i64)) -> i64 (!fs !try)
-    (match (res/from-try (xa-try (lambda () -> i64 (fd-openat dfd name flags mode))))
+    (match (res/from-try (xa-try (lambda () -> i64 (osfd/os-openat dfd name flags mode))))
       ((res/Ok v) v)
       ((res/Err _) -22)))
 
   ;; Safely inspect entry name inside dfd via fd-fstatat, returning -22 on exception.
   (def- safe-fstatat ((dfd i64) (name str) (flags i64)) -> (or i64 (vec i64)) (!fs-ro !try)
-    (match (res/from-try (xa-try (lambda () -> (or i64 (vec i64)) (fd-fstatat dfd name flags))))
+    (match (res/from-try (xa-try (lambda () -> (or i64 (vec i64)) (osfd/os-fstatat dfd name flags))))
       ((res/Ok v) v)
       ((res/Err _) -22)))
 
   ;; Safely inspect an open descriptor via fd-fstat, returning -22 on exception.
   (def- safe-fstat ((fd i64)) -> (or i64 (vec i64)) (!fs-ro !try)
-    (match (res/from-try (xa-try (lambda () -> (or i64 (vec i64)) (fd-fstat fd))))
+    (match (res/from-try (xa-try (lambda () -> (or i64 (vec i64)) (osfd/os-fstat fd))))
       ((res/Ok v) v)
       ((res/Err _) -22)))
 
@@ -419,7 +434,7 @@
     (let ((fresh (safe-openat dfd "." 576 0)))
       (if (fx< fresh 0)
         (cons nil nil)
-        (let* ((res0 (match (res/from-try (xa-try (lambda () -> (or i64 (list str)) (fd-readdir fresh))))
+        (let* ((res0 (match (res/from-try (xa-try (lambda () -> (or i64 (list str)) (osfd/os-readdir fresh))))
                        ((res/Ok v) (if (numberp v) (cons nil nil) (cons v t)))
                        ((res/Err _) (cons nil nil))))
                (_cl (close-fd-quiet fresh)))
@@ -439,7 +454,7 @@
              (fd0 (safe-openat cur-fd seg 576 0))
              (fd1
                (if (and create-p (fx= fd0 -2))
-                 (let ((mrc (match (res/from-try (xa-try (lambda () -> i64 (fd-mkdirat cur-fd seg 448))))
+                 (let ((mrc (match (res/from-try (xa-try (lambda () -> i64 (osfd/os-mkdirat cur-fd seg 448))))
                               ((res/Ok v) v)
                               ((res/Err _) -22))))
                    (if (or (fx= mrc 0) (fx= mrc -17))
@@ -465,31 +480,38 @@
       (split-parent-leaf (cdr segs) (cons (car segs) acc))))
 
   ;; Walk parent segments from pre-pinned root-fd (when >= 0) or a fresh root open; returns
-  ;; #(dirfd must-close? leaf abs-parent-dir).
+  ;; #(dirfd must-close? leaf abs-parent-dir). On Windows ACR, confines via fs_safe/resolve-canonical.
   (def- open-parent-dirfd-ex ((root-fd i64) (root str) (raw-path str) (create-p bool))
       -> (res/Result (tuple i64 bool str str) str) (!fs !fs-ro !exec !try)
-    (let ((anchored (fx>= root-fd 0)))
-      (match (parse-confined-segs-fast root anchored raw-path)
-        ((res/Err e) (res/Err e))
-        ((res/Ok pr)
-         (let ((rroot (car pr))
-               (segs (cdr pr)))
-           (if (null segs)
-             (res/Err (cat "path refers to workspace root directory: " raw-path))
-             (let* ((pl (split-parent-leaf segs nil))
-                    (psegs (car pl))
-                    (leaf (cdr pl))
-                    (pdir (if (null psegs) rroot (cat rroot "/" (string-join psegs "/")))))
-               (if anchored
-                 (match (walk-dirfd-segs-ex root-fd t psegs create-p)
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok dp) (res/Ok (vec (car dp) (cdr dp) leaf pdir))))
-                 (match (open-ws-root-fd root)
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok ws-fd)
-                    (match (walk-dirfd-segs-ex ws-fd nil psegs create-p)
-                      ((res/Err e) (res/Err e))
-                      ((res/Ok dp) (res/Ok (vec (car dp) (cdr dp) leaf pdir))))))))))))))
+    (if (osfd/windows-p)
+      (let ((pr (fss/resolve-canonical root raw-path)))
+        (if (not (car pr))
+          (res/Err (cdr pr))
+          (let* ((canon (cdr pr))
+                 (pdir (sh/dirname canon)))
+            (res/Ok (vec -100 nil canon pdir)))))
+      (let ((anchored (fx>= root-fd 0)))
+        (match (parse-confined-segs-fast root anchored raw-path)
+          ((res/Err e) (res/Err e))
+          ((res/Ok pr)
+           (let ((rroot (car pr))
+                 (segs (cdr pr)))
+             (if (null segs)
+               (res/Err (cat "path refers to workspace root directory: " raw-path))
+               (let* ((pl (split-parent-leaf segs nil))
+                      (psegs (car pl))
+                      (leaf (cdr pl))
+                      (pdir (if (null psegs) rroot (cat rroot "/" (string-join psegs "/")))))
+                 (if anchored
+                   (match (walk-dirfd-segs-ex root-fd t psegs create-p)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok dp) (res/Ok (vec (car dp) (cdr dp) leaf pdir))))
+                   (match (open-ws-root-fd root)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok ws-fd)
+                      (match (walk-dirfd-segs-ex ws-fd nil psegs create-p)
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok dp) (res/Ok (vec (car dp) (cdr dp) leaf pdir)))))))))))))))
 
   ;; Resolve and validate a workspace path without following symlinks inside the workspace.
   (def resolve-safe-path ((root str) (raw-path str)) -> (res/Result str str) (!fs !fs-ro !exec !try)
@@ -674,7 +696,7 @@
        (let* ((dfd (at tv 0))
               (close-d (at tv 1))
               (leaf (at tv 2))
-              (fd-r (xa-try (lambda () -> i64 (fd-openat dfd leaf 448 0))))
+              (fd-r (xa-try (lambda () -> i64 (osfd/os-openat dfd leaf 448 0))))
               (_cld (if close-d (close-fd-quiet dfd) t)))
          (if (or (not (eq (at fd-r 0) 'ok)) (fx< (at fd-r 1) 0))
            (make-toolresult "" nil (cat "cannot open regular file (missing, dir, or symlink): " raw-path) nil)
@@ -697,6 +719,33 @@
       -> ToolResult (!fs !fs-ro !exec !try)
     (tool-read-pinned -1 root raw-path offset limit max-bytes))
 
+  ;; Read a workspace raster image file (PNG/JPEG/GIF/WebP, <= 5 MiB) via FD-confined O_NOFOLLOW openat.
+  (def tool-read-image ((pol ToolPolicy) (raw-path str)) -> (res/Result mm/ImageBlock str) (!fs !fs-ro !exec !try)
+    (match (open-parent-dirfd-ex (toolpolicy-root-fd pol) (toolpolicy-workspace pol) raw-path nil)
+      ((res/Err e) (res/Err e))
+      ((res/Ok tv)
+       (let* ((dfd (at tv 0))
+              (close-d (at tv 1))
+              (leaf (at tv 2))
+              (fd-r (xa-try (lambda () -> i64 (osfd/os-openat dfd leaf 448 0))))
+              (_cld (if close-d (close-fd-quiet dfd) t)))
+         (if (or (not (eq (at fd-r 0) 'ok)) (fx< (at fd-r 1) 0))
+           (res/Err (cat "cannot open image file (missing, dir, or symlink): " raw-path))
+           (let* ((fd (at fd-r 1))
+                  (fst (safe-fstat fd)))
+             (if (or (not (vecp fst)) (not (fdstat-reg-p fst)))
+               (let ((_c (close-fd-quiet fd)))
+                 (res/Err (cat "not a regular file: " raw-path)))
+               (let* ((cap (fx+ (mm/MAX-IMAGE-BYTES) 1))
+                      (pr (pread-bounded-loop fd 0 cap (strbuf-new 4096)))
+                      (_c (close-fd-quiet fd)))
+                 (if (not (car pr))
+                   (res/Err (cat "failed reading image file: " raw-path))
+                   (let ((raw (cdr pr)))
+                     (if (fx> (len raw) (mm/MAX-IMAGE-BYTES))
+                       (res/Err "image file exceeds 5 MiB limit")
+                       (mm/image-block-from-bytes raw))))))))))))
+
   ;; ================================================================
   ;; Tool 2 & 3: FD-Confined Atomic Mode-Preserving write & edit
   ;; ================================================================
@@ -708,15 +757,17 @@
   ;; Restore exact mode bits (e.g. 0775 masked by umask) directly on open fd via fd-fchmod;
   ;; never reopens any mutable pathname and works regardless of process umask.
   (def- restore-exact-mode-if-masked ((fd i64) (perm i64)) -> bool (!fs !fs-ro !try)
-    (let ((fst (safe-fstat fd)))
-      (cond
-        ((not (vecp fst)) nil)
-        ((fx= (fxand (at fst 3) 511) perm) t)
-        (t
-         (let* ((r (xa-try (lambda () -> i64 (fd-fchmod fd perm))))
-                (fst2 (safe-fstat fd)))
-           (and (eq (at r 0) 'ok) (fx= (at r 1) 0)
-                (vecp fst2) (fx= (fxand (at fst2 3) 511) perm)))))))
+    (if (osfd/windows-p)
+      t
+      (let ((fst (safe-fstat fd)))
+        (cond
+          ((not (vecp fst)) nil)
+          ((fx= (fxand (at fst 3) 511) perm) t)
+          (t
+           (let* ((r (xa-try (lambda () -> i64 (osfd/os-fchmod fd perm))))
+                  (fst2 (safe-fstat fd)))
+             (and (eq (at r 0) 'ok) (fx= (at r 1) 0)
+                  (vecp fst2) (fx= (fxand (at fst2 3) 511) perm))))))))
 
   ;; Atomically write content to leaf inside pinned directory dfd via O_CREAT|O_EXCL|O_NOFOLLOW
   ;; temp file + fd-fchmod exact-mode restore + fsync + fd-renameat2, refusing symlinks/non-regular targets.
@@ -728,7 +779,9 @@
          (res/Err (cat "refusing to overwrite symlink or non-regular file: " leaf)))
         (t
          (let* ((perm (if (vecp old-st) (fxand (at old-st 3) 511) 384))
-                (tmp (cat ".ah-tmp-" (sh/rand-hex 8)))
+                (tmp (if (osfd/windows-p)
+                       (cat (sh/dirname leaf) "/.ah-tmp-" (sh/rand-hex 8))
+                       (cat ".ah-tmp-" (sh/rand-hex 8))))
                 (fd (safe-openat dfd tmp 77 perm)))
            (if (fx< fd 0)
              (res/Err (cat "failed to create temp file for atomic write: " leaf))
@@ -743,32 +796,60 @@
                     (old2-st (safe-fstatat dfd leaf 1))
                     (still-ok (or (equal old2-st -2) (fdstat-reg-p old2-st))))
                (if (not (and wrote mode-ok synced still-ok))
-                 (let ((_u (xa-try (lambda () -> i64 (fd-unlinkat dfd tmp 0)))))
+                 (let ((_u (xa-try (lambda () -> i64 (osfd/os-unlinkat dfd tmp 0)))))
                    (res/Err (cat "atomic write aborted for: " leaf)))
-                 (let ((rn-ok (match (res/from-try (xa-try (lambda () -> i64 (fd-renameat2 dfd tmp dfd leaf 0))))
+                 (let ((rn-ok (match (res/from-try (xa-try (lambda () -> i64 (osfd/os-renameat2 dfd tmp dfd leaf 0))))
                                 ((res/Ok v) (fx= v 0))
                                 ((res/Err _) nil))))
                    (if (not rn-ok)
-                     (let ((_u (xa-try (lambda () -> i64 (fd-unlinkat dfd tmp 0)))))
+                     (let ((_u (xa-try (lambda () -> i64 (osfd/os-unlinkat dfd tmp 0)))))
                        (res/Err (cat "failed atomic rename for: " leaf)))
                      (let ((_ds (xa-try (lambda () -> i64 (fd-fsync dfd)))))
                        (res/Ok (len content)))))))))))))
 
+  ;; Return true iff any path component (split on '/' OR '\\') is ".git" (case-insensitive).
+  (def- path-str-touches-git-loop ((s str) (i i64) (n i64) (seg-start i64)) -> bool
+    (if (fx>= i n)
+      (and (fx> i seg-start) (equal (string-downcase (sub s seg-start i)) ".git"))
+      (let ((c (byte s i)))
+        (if (or (fx= c 47) (fx= c 92))
+          (if (and (fx> i seg-start) (equal (string-downcase (sub s seg-start i)) ".git"))
+            t
+            (path-str-touches-git-loop s (fx+ i 1) n (fx+ i 1)))
+          (path-str-touches-git-loop s (fx+ i 1) n seg-start)))))
+
+  ;; Return true iff path string p contains a ".git" component under either POSIX '/' or Windows '\\'.
+  (def- path-str-touches-git-p ((p str)) -> bool
+    (path-str-touches-git-loop p 0 (len p) 0))
+
+  ;; Refuse file mutations (write/edit) targeting .git metadata (checked on BOTH raw and resolved paths).
+  (def- path-targets-git-p ((root str) (anchored bool) (raw-path str)) -> bool (!fs !fs-ro !exec !try)
+    (or (path-str-touches-git-p raw-path)
+        (match (parse-confined-segs-fast root anchored raw-path)
+          ((res/Err _) nil)
+          ((res/Ok pr) (path-str-touches-git-p (string-join (cdr pr) "/"))))))
+
   ;; Create or atomically overwrite a file using optional pinned root-fd (preserves exact mode; 0600 new).
   (def- tool-write-pinned ((root-fd i64) (root str) (raw-path str) (content str))
       -> ToolResult (!fs !fs-ro !exec !try)
-    (match (open-parent-dirfd-ex root-fd root raw-path t)
-      ((res/Err e) (make-toolresult "" nil e nil))
-      ((res/Ok tv)
-       (let* ((dfd (at tv 0))
-              (close-d (at tv 1))
-              (leaf (at tv 2))
-              (pdir (at tv 3))
-              (wr (atomic-write-in-dirfd dfd leaf content))
-              (_cld (if close-d (close-fd-quiet dfd) t)))
-         (match wr
-           ((res/Err e) (make-toolresult "" nil e nil))
-           ((res/Ok n) (make-toolresult "" t (cat "wrote " (str n) " bytes to " raw-path) nil)))))))
+    (if (path-targets-git-p root (fx>= root-fd 0) raw-path)
+      (make-toolresult "" nil (cat "refusing write inside .git metadata: " raw-path) nil)
+      (match (open-parent-dirfd-ex root-fd root raw-path t)
+        ((res/Err e) (make-toolresult "" nil e nil))
+        ((res/Ok tv)
+         (let* ((dfd (at tv 0))
+                (close-d (at tv 1))
+                (leaf (at tv 2))
+                (pdir (at tv 3)))
+           (if (or (path-str-touches-git-p pdir) (path-str-touches-git-p leaf))
+             (progn
+               (if close-d (close-fd-quiet dfd) t)
+               (make-toolresult "" nil (cat "refusing write inside .git metadata: " raw-path) nil))
+             (let* ((wr (atomic-write-in-dirfd dfd leaf content))
+                    (_cld (if close-d (close-fd-quiet dfd) t)))
+               (match wr
+                 ((res/Err e) (make-toolresult "" nil e nil))
+                 ((res/Ok n) (make-toolresult "" t (cat "wrote " (str n) " bytes to " raw-path) nil))))))))))
 
   ;; Create or atomically overwrite a file inside workspace (preserves exact mode; 0600 new).
   (def tool-write ((root str) (raw-path str) (content str)) -> ToolResult (!fs !fs-ro !exec !try)
@@ -784,48 +865,56 @@
   ;; Replace one exact unique occurrence of old-text with new-text using optional pinned root-fd.
   (def- tool-edit-pinned ((root-fd i64) (root str) (raw-path str) (old-text str) (new-text str))
       -> ToolResult (!fs !fs-ro !exec !try)
-    (if (fx= (len old-text) 0)
-      (make-toolresult "" nil "old_text must be non-empty" nil)
-      (match (open-parent-dirfd-ex root-fd root raw-path nil)
+    (cond
+      ((fx= (len old-text) 0) (make-toolresult "" nil "old_text must be non-empty" nil))
+      ((path-targets-git-p root (fx>= root-fd 0) raw-path)
+       (make-toolresult "" nil (cat "refusing edit inside .git metadata: " raw-path) nil))
+      (t
+       (match (open-parent-dirfd-ex root-fd root raw-path nil)
         ((res/Err e) (make-toolresult "" nil e nil))
         ((res/Ok tv)
          (let* ((dfd (at tv 0))
                 (close-d (at tv 1))
                 (leaf (at tv 2))
-                (fd (safe-openat dfd leaf 448 0)))
-           (if (fx< fd 0)
-             (let ((_cld (if close-d (close-fd-quiet dfd) t)))
-               (make-toolresult "" nil (cat "cannot open regular file for edit: " raw-path) nil))
-             (let* ((fst (safe-fstat fd))
-                    (fsize (if (vecp fst) (at fst 4) -1)))
-               (cond
-                 ((or (fx< fsize 0) (fx> fsize 4194304))
-                  (let ((_c1 (close-fd-quiet fd)) (_c2 (if close-d (close-fd-quiet dfd) t)))
-                    (make-toolresult "" nil "file exceeds 4 MiB edit limit" nil)))
-                 (t
-                  (let* ((pr2 (pread-bounded-loop fd 0 (fx+ fsize 1) (strbuf-new (if (fx< fsize 65536) fsize 65536))))
-                         (_c1 (close-fd-quiet fd)))
-                    (if (not (car pr2))
-                      (let ((_c2 (if close-d (close-fd-quiet dfd) t)))
-                        (make-toolresult "" nil (cat "failed to read file: " raw-path) nil))
-                      (let* ((raw (cdr pr2))
-                             (hits (count-substr-loop raw old-text 0 0)))
-                        (cond
-                          ((fx= hits 0)
-                           (let ((_c2 (if close-d (close-fd-quiet dfd) t)))
-                             (make-toolresult "" nil "old_text not found in file" nil)))
-                          ((fx> hits 1)
-                           (let ((_c2 (if close-d (close-fd-quiet dfd) t)))
-                             (make-toolresult "" nil (cat "old_text is not unique (" (str hits) " occurrences)") nil)))
-                          (t
-                           (let* ((idx (string-find raw old-text 0))
-                                  (updated (cat (sub raw 0 idx) new-text (sub raw (fx+ idx (len old-text)) (len raw))))
-                                  (wr (atomic-write-in-dirfd dfd leaf updated))
-                                  (_c2 (if close-d (close-fd-quiet dfd) t)))
-                             (match wr
-                               ((res/Err e) (make-toolresult "" nil e nil))
-                               ((res/Ok n)
-                                (make-toolresult "" t (cat "edited " raw-path " (" (str n) " bytes)") nil))))))))))))))))))
+                (pdir (at tv 3)))
+           (if (or (path-str-touches-git-p pdir) (path-str-touches-git-p leaf))
+             (progn
+               (if close-d (close-fd-quiet dfd) t)
+               (make-toolresult "" nil (cat "refusing edit inside .git metadata: " raw-path) nil))
+             (let ((fd (safe-openat dfd leaf 448 0)))
+               (if (fx< fd 0)
+                 (let ((_cld (if close-d (close-fd-quiet dfd) t)))
+                   (make-toolresult "" nil (cat "cannot open regular file for edit: " raw-path) nil))
+                 (let* ((fst (safe-fstat fd))
+                        (fsize (if (vecp fst) (at fst 4) -1)))
+                   (cond
+                     ((or (fx< fsize 0) (fx> fsize 4194304))
+                      (let ((_c1 (close-fd-quiet fd)) (_c2 (if close-d (close-fd-quiet dfd) t)))
+                        (make-toolresult "" nil "file exceeds 4 MiB edit limit" nil)))
+                     (t
+                      (let* ((pr2 (pread-bounded-loop fd 0 (fx+ fsize 1) (strbuf-new (if (fx< fsize 65536) fsize 65536))))
+                             (_c1 (close-fd-quiet fd)))
+                        (if (not (car pr2))
+                          (let ((_c2 (if close-d (close-fd-quiet dfd) t)))
+                            (make-toolresult "" nil (cat "failed to read file: " raw-path) nil))
+                          (let* ((raw (cdr pr2))
+                                 (hits (count-substr-loop raw old-text 0 0)))
+                            (cond
+                              ((fx= hits 0)
+                               (let ((_c2 (if close-d (close-fd-quiet dfd) t)))
+                                 (make-toolresult "" nil "old_text not found in file" nil)))
+                              ((fx> hits 1)
+                               (let ((_c2 (if close-d (close-fd-quiet dfd) t)))
+                                 (make-toolresult "" nil (cat "old_text is not unique (" (str hits) " occurrences)") nil)))
+                              (t
+                               (let* ((idx (string-find raw old-text 0))
+                                      (updated (cat (sub raw 0 idx) new-text (sub raw (fx+ idx (len old-text)) (len raw))))
+                                      (wr (atomic-write-in-dirfd dfd leaf updated))
+                                      (_c2 (if close-d (close-fd-quiet dfd) t)))
+                                 (match wr
+                                   ((res/Err e) (make-toolresult "" nil e nil))
+                                   ((res/Ok n)
+                                    (make-toolresult "" t (cat "edited " raw-path " (" (str n) " bytes)") nil)))))))))))))))))))))
 
   ;; Replace one exact unique occurrence of old-text with new-text atomically via pinned dirfd.
   (def tool-edit ((root str) (raw-path str) (old-text str) (new-text str))
@@ -912,7 +1001,7 @@
 
   ;; Unlink a temp file silently.
   (def- unlink-quiet ((p str)) -> bool (!fs !try)
-    (let ((_ (xa-try (lambda () -> i64 (fd-unlinkat -100 p 0))))) t))
+    (let ((_ (xa-try (lambda () -> i64 (osfd/os-unlinkat -100 p 0))))) t))
 
   ;; Read up to max-bytes from file path via fd-pread and return (sanitized-text . truncated?).
   (def- read-bounded-tmp ((p str) (max-bytes i64)) -> (pair str bool) (!fs !fs-ro !try)
@@ -1364,7 +1453,7 @@
            (let* ((dfd (at tv 0))
                   (close-d (at tv 1))
                   (leaf (at tv 2))
-                  (fd-r (xa-try (lambda () -> i64 (fd-openat dfd leaf 448 0))))
+                  (fd-r (xa-try (lambda () -> i64 (osfd/os-openat dfd leaf 448 0))))
                   (_cld (if close-d (close-fd-quiet dfd) t)))
              (if (or (not (eq (at fd-r 0) 'ok)) (fx< (at fd-r 1) 0))
                (grep-files-loop root-fd root (cdr rels) needle icase lim acc file-trunc)
@@ -1686,6 +1775,8 @@
   ;; Return t ONLY for strictly read-only built-ins; mutating and MCP/unknown tools return nil.
   (def tool-read-only-p ((name str)) -> bool
     (or (equal name "read")
+        (equal name "read_image")
+        (equal name "web_fetch")
         (equal name "grep")
         (equal name "find")
         (equal name "recall_memory")

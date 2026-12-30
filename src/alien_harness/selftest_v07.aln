@@ -22,6 +22,7 @@
     t25-agentview-tui)
 
   (import json :as js)
+  (import alien_harness.os_fd :as osfd)
   (import result :as res)
   (import sh :as sh)
   (import alien_harness.hooks :as hooks)
@@ -312,7 +313,7 @@
          (let* ((port (dm/daemon-port dh))
                 (tok (dm/daemon-token dh))
                 ;; 1. Verify mode-0600 discovery file via fd-fstat + read-daemon-info.
-                (st-f (fd-fstatat -100 sfile 1))
+                (st-f (osfd/os-fstatat -100 sfile 1))
                 (ok-mode (and (vecp st-f) (fx= (fxand (at st-f 3) 511) 384)))
                 (ok-disc (match (dm/read-daemon-info sfile)
                            ((res/Ok inf) (and (fx= (dm/daemoninfo-port inf) port)
@@ -342,7 +343,7 @@
                (ok-sid (and (fx> (len sid) 0)
                             (match cr-r ((res/Ok pr) (and (has-sub-p (cdr pr) "\"hooks_count\":1")
                                                           (has-sub-p (cdr pr) want-st))) (_ nil))))
-               (st-db (fd-fstatat -100 (cat tmp "/state/sessions/" sid) 1))
+               (st-db (osfd/os-fstatat -100 (cat tmp "/state/sessions/" sid) 1))
                (ok-db0700 (and (vecp st-db) (fx= (fxand (at st-db 3) 511) 448)))
                ;; 5. Approval correlation: request -> wrong approval_id gets 409 -> overlap gets 409 -> right id gets 200!
                (ar1 (dm/daemon-http-post port tok (cat "/v1/sessions/" sid "/approval-req")

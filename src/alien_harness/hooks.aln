@@ -26,6 +26,7 @@
     format-hooks-summary)
 
   (import json :as js)
+  (import alien_harness.os_fd :as osfd)
   (import result :as res)
   (import sh :as sh)
   (import acr_supervisor :as sup)
@@ -593,13 +594,13 @@
   (def load-repo-hooks-fd ((root-fd i64)) -> (res/Result (list HookRule) str) (!fs !fs-ro !try)
     (if (fx< root-fd 0)
       (res/Err "repo hooks require a pinned workspace root-fd")
-      (let ((dir-fd (fd-openat root-fd ".agents" 576 0)))
+      (let ((dir-fd (osfd/os-openat root-fd ".agents" 576 0)))
         (cond
           ((fx= dir-fd -2) (res/Ok nil))
           ((fx< dir-fd 0)
            (res/Err (cat "cannot open .agents directory safely (errno " (str dir-fd) "; symlink/permission refused)")))
           (t
-           (let ((hfd (fd-openat dir-fd "hooks.json" 448 0))
+           (let ((hfd (osfd/os-openat dir-fd "hooks.json" 448 0))
                  (_cd (fd-close dir-fd)))
              (cond
                ((fx= hfd -2) (res/Ok nil))
@@ -637,7 +638,7 @@
   (def- pinned-dir-dev-ino ((dfd i64)) -> (res/Result str str) (!fs-ro !try)
     (if (fx< dfd 0)
       (res/Err "repo hooks require a pinned workspace root-fd")
-      (let ((st (fd-fstat dfd)))
+      (let ((st (osfd/os-fstat dfd)))
         (if (and (vecp st) (fx>= (len st) 4) (fx= (fxand (at st 3) 61440) 16384))
           (res/Ok (cat (str (at st 0)) ":" (str (at st 1))))
           (res/Err "failed to verify pinned workspace directory inode for repo hooks")))))
@@ -681,7 +682,7 @@
 
   ;; Best-effort unlink of a temporary file.
   (def- unlink-tmp ((p str)) -> bool (!fs !try)
-    (let ((_ (xa-try (lambda () -> i64 (fd-unlinkat -100 p 0))))) t))
+    (let ((_ (xa-try (lambda () -> i64 (osfd/os-unlinkat -100 p 0))))) t))
 
   ;; Read up to cap+1 bytes from path strictly, returning Err on open/read failure (zero silent allow!).
   (def- read-tmp-capped-strict ((path str) (cap i64)) -> (res/Result (pair str bool) str) (!fs !fs-ro !try)
@@ -789,7 +790,7 @@
   ;; Write stdin payload to an exclusive mode-0600 file and verify exact byte count.
   (def- write-hook-stdin-strict ((path str) (payload str)) -> bool (!fs !try)
     (let* ((wr (xa-try (lambda () -> bool (write-file path payload))))
-           (st (fd-fstatat -100 path 1)))
+           (st (osfd/os-fstatat -100 path 1)))
       (and (eq (at wr 0) 'ok) (vecp st) (fx= (at st 4) (len payload)))))
 
   ;; Execute one hook rule with clean fixed PATH, pinned workspace dev:ino verification for repo hooks,
