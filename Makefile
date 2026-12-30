@@ -236,7 +236,7 @@ build-win64:
 	mkdir -p build; \
 	"$(ALIEN)" --target win64 --acr --strict-types -O2 --lib-dir src/platform/win --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/main.aln --out-obj build/alien-harness-win64.obj
 
-# Full test suite: template gate + strict pure checks + 30-suite self-test + GC 64 KiB stress + live RPC E2E.
+# Full test suite: template gate + strict pure checks + 31-suite self-test + GC 64 KiB stress + live RPC E2E.
 test: check build
 	@set -eu; \
 	if [ "$$(uname -s)" = "Linux" ]; then \
@@ -256,7 +256,7 @@ test: check build
 	./build/alien-harness --self-test; \
 	gc_out="$$(./build/alien-harness --gc-size 65536 --self-test)"; \
 	printf '%s\n' "$$gc_out"; \
-	printf '%s\n' "$$gc_out" | grep -q "Self-test summary: 30/30 passed"; \
+	printf '%s\n' "$$gc_out" | grep -q "Self-test summary: 31/31 passed"; \
 	./build/rpc-e2e-test
 
 # Run measured AlienDB WAL, BM25 recall, and live actor crash-recovery microbenchmarks.

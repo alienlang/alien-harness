@@ -17,7 +17,8 @@
     chatmsg-with-entry-id chatmsg-with-content chatmsg-with-tool-calls
     chatmsg-with-reasoning-model strip-reasoning-items
     StreamDelta DeltaText DeltaThinking DeltaToolCall DeltaUsage DeltaCacheUsage DeltaDone
-    SseAcc sseacc-text sseacc-thinking sseacc-tool-calls sseacc-reasoning-items sseacc-in-tokens sseacc-out-tokens
+    SseAcc sseacc-text sseacc-thinking sseacc-tool-calls sseacc-reasoning-items
+    sseacc-in-tokens sseacc-out-tokens
     sseacc-cache-read sseacc-cache-write sseacc-cache-read-tokens sseacc-cache-write-tokens
     sseacc-stop-reason
     LlmError
@@ -45,6 +46,8 @@
     stream-llm-completion stream-llm-completion-ex
     run-agent-loop run-agent-loop-ex run-agent-loop-tagged run-agent-loop-tagged-mm run-agent-turn run-agent-turn-ex
     provider-dialect effective-dialect resolve-endpoint-url resolve-endpoint-url-ex valid-api-base-url-p
+    gemini-thinking-level-model-p gemini-thinking-budget-model-p gemini-vertex-base-p
+    default-max-tokens-for default-timeout-ms-for
     resolve-provider-env-key resolve-provider-api-key
     compact-history url-encode-segment
     embed-url-safe-p parse-embedding-json fetch-embedding-vec)
@@ -76,10 +79,12 @@
   (def default-llm-ext-opts () -> LlmExtOpts (make-llmextopts t "" "" 0 0))
 
   ;; Conversation turn message ("user", "assistant", or "tool") carrying exact journal entry ID,
-  ;; optional OpenAI Responses API reasoning items, and optional validated multimodal ImageBlocks.
+  ;; optional OpenAI Responses reasoning items, optional Gemini thought signatures/call IDs,
+  ;; and optional validated multimodal ImageBlocks.
   (struct ChatMsgCore
     (role str) (content str) (tool-call-id str) (tool-name str) (tool-calls (list tools/ToolCall))
-    (entry-id str) (reasoning-items (list str)) (reasoning-model str) (images (list mm/ImageBlock)))
+    (entry-id str) (reasoning-items (list str)) (reasoning-model str) (images (list mm/ImageBlock))
+    (tc-sigs (map str str)) (tc-explicit-ids (map str bool)) (text-sig str))
 
   ;; Public ChatMsg type alias preserving 5-arg make-chatmsg compatibility.
   (type ChatMsg ChatMsgCore)
@@ -87,11 +92,11 @@
   ;; Construct a ChatMsg with explicit entry-id and optional Responses reasoning items.
   (def make-chatmsg-ex ((role str) (content str) (tcid str) (tnm str)
                         (tcs (list tools/ToolCall)) (eid str) (ritems (list str))) -> ChatMsg
-    (make-chatmsgcore role content tcid tnm tcs eid ritems "" nil))
+    (make-chatmsgcore role content tcid tnm tcs eid ritems "" nil (map) (map) ""))
 
   ;; Construct a ChatMsg (5-arg backward-compatible constructor).
   (def make-chatmsg ((role str) (content str) (tcid str) (tnm str) (tcs (list tools/ToolCall))) -> ChatMsg
-    (make-chatmsgcore role content tcid tnm tcs "" nil "" nil))
+    (make-chatmsgcore role content tcid tnm tcs "" nil "" nil (map) (map) ""))
 
   ;; Read message role ("user", "assistant", or "tool").
   (def chatmsg-role ((m ChatMsg)) -> str (chatmsgcore-role m))
@@ -121,44 +126,51 @@
   (def chatmsg-with-images ((m ChatMsg) (imgs (list mm/ImageBlock))) -> ChatMsg
     (make-chatmsgcore (chatmsgcore-role m) (chatmsgcore-content m) (chatmsgcore-tool-call-id m)
       (chatmsgcore-tool-name m) (chatmsgcore-tool-calls m) (chatmsgcore-entry-id m)
-      (chatmsgcore-reasoning-items m) (chatmsgcore-reasoning-model m) imgs))
+      (chatmsgcore-reasoning-items m) (chatmsgcore-reasoning-model m) imgs
+      (chatmsgcore-tc-sigs m) (chatmsgcore-tc-explicit-ids m) (chatmsgcore-text-sig m)))
 
   ;; Return a copy of ChatMsg m with updated journal entry ID.
   (def chatmsg-with-entry-id ((m ChatMsg) (eid str)) -> ChatMsg
     (make-chatmsgcore (chatmsgcore-role m) (chatmsgcore-content m) (chatmsgcore-tool-call-id m)
       (chatmsgcore-tool-name m) (chatmsgcore-tool-calls m) eid
-      (chatmsgcore-reasoning-items m) (chatmsgcore-reasoning-model m) (chatmsgcore-images m)))
+      (chatmsgcore-reasoning-items m) (chatmsgcore-reasoning-model m) (chatmsgcore-images m)
+      (chatmsgcore-tc-sigs m) (chatmsgcore-tc-explicit-ids m) (chatmsgcore-text-sig m)))
 
   ;; Return a copy of ChatMsg m with replaced text content (used by Pi context_edit replacements).
   (def chatmsg-with-content ((m ChatMsg) (content str)) -> ChatMsg
     (make-chatmsgcore (chatmsgcore-role m) content (chatmsgcore-tool-call-id m)
       (chatmsgcore-tool-name m) (chatmsgcore-tool-calls m)
       (chatmsgcore-entry-id m) (chatmsgcore-reasoning-items m) (chatmsgcore-reasoning-model m)
-      (chatmsgcore-images m)))
+      (chatmsgcore-images m) (chatmsgcore-tc-sigs m) (chatmsgcore-tc-explicit-ids m)
+      (chatmsgcore-text-sig m)))
 
   ;; Return a copy of ChatMsg m with updated tool-calls list (used when context_edit omits a toolResult).
   (def chatmsg-with-tool-calls ((m ChatMsg) (tcs (list tools/ToolCall))) -> ChatMsg
     (make-chatmsgcore (chatmsgcore-role m) (chatmsgcore-content m) (chatmsgcore-tool-call-id m)
       (chatmsgcore-tool-name m) tcs (chatmsgcore-entry-id m)
-      (chatmsgcore-reasoning-items m) (chatmsgcore-reasoning-model m) (chatmsgcore-images m)))
+      (chatmsgcore-reasoning-items m) (chatmsgcore-reasoning-model m) (chatmsgcore-images m)
+      (chatmsgcore-tc-sigs m) (chatmsgcore-tc-explicit-ids m) (chatmsgcore-text-sig m)))
 
   ;; Return a copy of ChatMsg m tagged with exact producing "provider/model" reasoning provenance.
   (def chatmsg-with-reasoning-model ((m ChatMsg) (rmodel str)) -> ChatMsg
     (make-chatmsgcore (chatmsgcore-role m) (chatmsgcore-content m) (chatmsgcore-tool-call-id m)
       (chatmsgcore-tool-name m) (chatmsgcore-tool-calls m) (chatmsgcore-entry-id m)
-      (chatmsgcore-reasoning-items m) (string-downcase rmodel) (chatmsgcore-images m)))
+      (chatmsgcore-reasoning-items m) (string-downcase rmodel) (chatmsgcore-images m)
+      (chatmsgcore-tc-sigs m) (chatmsgcore-tc-explicit-ids m) (chatmsgcore-text-sig m)))
 
-  ;; Strip Responses API reasoning output items from every ChatMsg (called on model switch/failover).
+  ;; Strip Responses reasoning items and Gemini thought signatures from every ChatMsg on model switch/failover.
   (def strip-reasoning-items ((ms (list ChatMsg))) -> (list ChatMsg)
     (if (null ms)
       nil
       (let ((m (car ms)))
-        (cons (if (null (chatmsgcore-reasoning-items m))
+        (cons (if (and (null (chatmsgcore-reasoning-items m))
+                       (fx= (len (chatmsgcore-tc-sigs m)) 0)
+                       (fx= (len (chatmsgcore-text-sig m)) 0))
                 m
                 (make-chatmsgcore (chatmsgcore-role m) (chatmsgcore-content m)
                   (chatmsgcore-tool-call-id m) (chatmsgcore-tool-name m)
                   (chatmsgcore-tool-calls m) (chatmsgcore-entry-id m) nil ""
-                  (chatmsgcore-images m)))
+                  (chatmsgcore-images m) (map) (chatmsgcore-tc-explicit-ids m) ""))
           (strip-reasoning-items (cdr ms))))))
 
   ;; Streaming incremental events emitted token-by-token while reading SSE.
@@ -290,10 +302,12 @@
   ;; Accumulated partial tool call keyed by stream block, choice, or Responses output_index.
   (struct PartialTool (id str) (item-id str) (name str) (args str))
 
-  ;; Mutable-free SSE stream accumulator state across chunks (including prompt-cache and Responses reasoning items).
+  ;; Mutable-free SSE stream accumulator state across chunks (including prompt-cache, Responses reasoning items,
+  ;; and Gemini thought signatures/explicit functionCall IDs).
   (struct SseAcc
     (text str) (thinking str) (partials (map i64 PartialTool)) (tool-calls (list tools/ToolCall))
     (reasoning-items (list str))
+    (tc-sigs (map str str)) (tc-explicit-ids (map str bool)) (text-sig str) (tc-salt str)
     (in-tokens i64) (out-tokens i64) (cache-read-tokens i64) (cache-write-tokens i64)
     (gem-cand-tokens i64) (gem-thought-tokens i64)
     (stop-reason str) (done bool) (terminal bool) (err (? LlmError)))
@@ -370,11 +384,116 @@
            ((res/Ok _) t)
            ((res/Err _) nil))))))
 
+  ;; True when string s ends with ASCII lowercase suffix sfx (case-insensitive).
+  (def- str-ends-with-ci-p ((s str) (sfx str)) -> bool
+    (let* ((low (string-downcase s))
+           (n (len low))
+           (m (len sfx)))
+      (and (fx>= n m) (string-eq-at low (fx- n m) sfx))))
+
   ;; True when a trimmed API base URL ends with "/v1" (case-insensitive).
   (def- base-ends-with-v1-p ((b str)) -> bool
-    (let* ((low (string-downcase b))
-           (n (len low)))
-      (and (fx>= n 3) (string-eq-at low (fx- n 3) "/v1"))))
+    (str-ends-with-ci-p b "/v1"))
+
+  ;; True when s is a valid single RFC 1035 DNS label (1..63 lowercase ASCII letters, digits, or inner hyphens).
+  (def- dns-label-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((c (byte s i)))
+        (if (or (and (fx>= c 97) (fx<= c 122))
+                (and (fx>= c 48) (fx<= c 57))
+                (fx= c 45))
+          (dns-label-loop s (fx+ i 1) n)
+          nil))))
+
+  ;; True when s is a valid Vertex AI region prefix label before "-aiplatform.googleapis.com".
+  (def- vertex-region-label-p ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx>= n 1) (fx<= n 63)
+           (not (fx= (byte s 0) 45))
+           (not (fx= (byte s (fx- n 1)) 45))
+           (dns-label-loop s 0 n))))
+
+  ;; Strip a single trailing FQDN dot from a lowercase hostname when present.
+  (def- strip-fqdn-dot ((h str)) -> str
+    (let ((n (len h)))
+      (if (and (fx> n 1) (fx= (byte h (fx- n 1)) 46)) (sub h 0 (fx- n 1)) h)))
+
+  ;; True when api-base targets HTTPS port-443 Google Cloud Vertex AI (no query/fragment).
+  (def gemini-vertex-base-p ((api-base str)) -> bool
+    (let ((b (trim-slash api-base)))
+      (if (or (fx= (len b) 0) (fx>= (string-find b "?" 0) 0) (fx>= (string-find b "#" 0) 0))
+        nil
+        (match (parse-url b)
+          ((res/Err _) nil)
+          ((res/Ok u)
+           (if (or (not (at u 0)) (not (fx= (at u 2) 443)))
+             nil
+             (let ((h (strip-fqdn-dot (string-downcase (at u 1))))
+                   (sfx "-aiplatform.googleapis.com"))
+               (or (equal h "aiplatform.googleapis.com")
+                   (and (str-ends-with-ci-p h sfx)
+                        (vertex-region-label-p (sub h 0 (fx- (len h) (len sfx)))))))))))))
+
+  ;; True when a Gemini model name denotes a non-thinking media/embedding variant (image, tts, embedding, veo).
+  (def- gemini-non-thinking-variant-p ((m str)) -> bool
+    (or (fx>= (string-find m "image" 0) 0)
+        (fx>= (string-find m "tts" 0) 0)
+        (fx>= (string-find m "embedding" 0) 0)
+        (fx>= (string-find m "imagen" 0) 0)
+        (fx>= (string-find m "veo" 0) 0)
+        (fx>= (string-find m "lyria" 0) 0)))
+
+  ;; True when a Gemini model uses Gemini 3+/4 thinkingConfig.thinkingLevel presets.
+  (def gemini-thinking-level-model-p ((model str)) -> bool
+    (let ((m (string-downcase (lh/trim-ows model))))
+      (and (not (gemini-non-thinking-variant-p m))
+           (or (fx>= (string-find m "gemini-3" 0) 0)
+               (fx>= (string-find m "gemini-4" 0) 0)))))
+
+  ;; True when a Gemini model uses Gemini 2.5 thinkingConfig.thinkingBudget token budgets.
+  (def gemini-thinking-budget-model-p ((model str)) -> bool
+    (let ((m (string-downcase (lh/trim-ows model))))
+      (and (not (gemini-non-thinking-variant-p m))
+           (fx>= (string-find m "gemini-2.5" 0) 0))))
+
+  ;; Canonicalize "provider/model" provenance key (normalizing "gemini" alias onto "google").
+  (def- canonical-reasoning-model ((provider str) (model str)) -> str
+    (let* ((p0 (string-downcase (lh/trim-ows provider)))
+           (p (if (equal p0 "gemini") "google" p0)))
+      (cat p "/" (string-downcase (lh/trim-ows model)))))
+
+  ;; Strip optional leading "models/" prefix from a Google Gemini model identifier.
+  (def- strip-gemini-models-prefix ((model str)) -> str
+    (let ((m (lh/trim-ows model)))
+      (if (and (fx> (len m) 7) (equal (string-downcase (sub m 0 7)) "models/"))
+        (sub m 7 (len m))
+        m)))
+
+  ;; True when key looks like a Google AI API key ("AIza...") rather than an OAuth Bearer token.
+  (def- google-api-key-token-p ((key str)) -> bool
+    (and (fx>= (len key) 4) (string-eq-at key 0 "AIza")))
+
+  ;; True when a Gemini model supports thinkingConfig (Gemini 2.5, 3, or 4 series).
+  (def- gemini-thinking-model-p ((model str)) -> bool
+    (or (gemini-thinking-level-model-p model) (gemini-thinking-budget-model-p model)))
+
+  ;; Compute provider/model default max output tokens (higher ceiling for thinking/reasoning models).
+  (def default-max-tokens-for ((provider str) (model str)) -> i64
+    (let ((d (provider-dialect provider)))
+      (cond
+        ((and (equal d "google") (gemini-thinking-model-p model)) 16384)
+        ((equal d "google") 8192)
+        ((openai-reasoning-model-p model) 16384)
+        (t 4096))))
+
+  ;; Compute provider/model default per-read idle timeout in milliseconds.
+  (def default-timeout-ms-for ((provider str) (model str)) -> i64
+    (let ((d (provider-dialect provider)))
+      (if (or (and (equal d "google") (gemini-thinking-model-p model))
+              (openai-reasoning-model-p model))
+        120000
+        60000)))
 
   ;; Compute full streaming endpoint URL respecting LlmExtOpts dialect overrides and validated api-base.
   (def resolve-endpoint-url-ex ((provider str) (model str) (api-base str) (opts LlmExtOpts)) -> str
@@ -386,8 +505,17 @@
         ((equal d "anthropic")
          (cat (if (fx> (len b) 0) b "https://api.anthropic.com") "/v1/messages"))
         ((equal d "google")
-         (cat (if (fx> (len b) 0) b "https://generativelanguage.googleapis.com")
-           "/v1beta/models/" (url-encode-segment model) ":streamGenerateContent?alt=sse"))
+         (let* ((root (if (fx> (len b) 0) b "https://generativelanguage.googleapis.com"))
+                (mid (cond
+                       ((str-ends-with-ci-p root "/models") "/")
+                       ((or (str-ends-with-ci-p root "/publishers/google")
+                            (str-ends-with-ci-p root "/v1beta")
+                            (str-ends-with-ci-p root "/v1beta1")
+                            (str-ends-with-ci-p root "/v1"))
+                        "/models/")
+                       (t "/v1beta/models/")))
+                (clean-mod (strip-gemini-models-prefix model)))
+           (cat root mid (url-encode-segment clean-mod) ":streamGenerateContent?alt=sse")))
         ((equal d "openai-responses")
          (cond
            ((fx> (len b) 0)
@@ -436,7 +564,7 @@
                  ((equal dialect "google")
                   (cat "{\"name\":" (js/json-quote-str (tools/toolspec-name sp))
                     ",\"description\":" (js/json-quote-str (tools/toolspec-description sp))
-                    ",\"parameters\":" (tools/toolspec-schema-json sp) "}"))
+                    ",\"parametersJsonSchema\":" (tools/toolspec-schema-json sp) "}"))
                  ((equal dialect "openai-responses")
                   (cat "{\"type\":\"function\",\"name\":" (js/json-quote-str (tools/toolspec-name sp))
                     ",\"description\":" (js/json-quote-str (tools/toolspec-description sp))
@@ -454,7 +582,7 @@
       ((res/Ok canonical) canonical)
       ((res/Err _) "{}")))
 
-  ;; Serialize tool calls on an assistant message for Anthropic, OpenAI, OpenAI Responses, or Gemini.
+  ;; Serialize tool calls on an assistant message for Anthropic, OpenAI, or OpenAI Responses.
   (def- encode-tool-calls-json-ex ((dialect str) (cache-last bool) (tcs (list tools/ToolCall))
                                    (first bool) (sb !strbuf)) -> str
     (if (null tcs)
@@ -471,9 +599,6 @@
                     ",\"input\":" args-raw
                     (if (and cache-last is-last) ",\"cache_control\":{\"type\":\"ephemeral\"}" "")
                     "}"))
-                 ((equal dialect "google")
-                  (cat "{\"functionCall\":{\"name\":" (js/json-quote-str (tools/toolcall-name tc))
-                    ",\"args\":" args-raw "}}"))
                  ((equal dialect "openai-responses")
                   (cat "{\"type\":\"function_call\",\"call_id\":" (js/json-quote-str (tools/toolcall-id tc))
                     ",\"name\":" (js/json-quote-str (tools/toolcall-name tc))
@@ -485,7 +610,7 @@
                     ",\"arguments\":" (js/json-quote-str args-raw) "}}")))))
         (encode-tool-calls-json-ex dialect cache-last (cdr tcs) nil (strbuf-push-str! sb (cat pfx item))))))
 
-  ;; Encode ImageBlocks list for one provider dialect ("anthropic", "openai", "openai-responses", "google").
+  ;; Encode ImageBlocks list for Anthropic, OpenAI Chat, or OpenAI Responses dialects.
   (def- encode-images-json ((dialect str) (imgs (list mm/ImageBlock)) (first bool) (sb !strbuf)) -> str
     (if (null imgs)
       (strbuf-to-str sb)
@@ -494,7 +619,6 @@
              (blk (cond
                     ((equal dialect "anthropic") (mm/encode-image-anthropic img))
                     ((equal dialect "openai-responses") (mm/encode-image-openai-responses img))
-                    ((equal dialect "google") (mm/encode-image-gemini img))
                     (t (mm/encode-image-openai-chat img)))))
         (encode-images-json dialect (cdr imgs) nil (strbuf-push-str! sb (cat pfx blk))))))
 
@@ -661,39 +785,211 @@
   (def- encode-responses-input ((ms (list ChatMsg)) (cur-rmodel str) (first bool) (sb !strbuf)) -> str
     (encode-responses-input-loop ms cur-rmodel first nil sb))
 
-  ;; Serialize conversation history for Google Gemini streamGenerateContent API (including inlineData images).
-  (def- encode-gemini-msgs ((ms (list ChatMsg)) (first bool) (sb !strbuf)) -> str
-    (if (null ms)
+  ;; Append comma-separated JSON part strings from xs into !strbuf in O(N).
+  (def- join-json-parts-loop ((xs (list str)) (first bool) (sb !strbuf)) -> str
+    (if (null xs)
       (strbuf-to-str sb)
+      (let* (((sb1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
+             ((sb2 !strbuf) (strbuf-push-str! sb1 (car xs))))
+        (join-json-parts-loop (cdr xs) nil sb2))))
+
+  ;; Append Gemini inlineData JSON part strings for imgs onto reversed part list acc.
+  (def- push-gemini-img-parts ((imgs (list mm/ImageBlock)) (acc (list str))) -> (list str)
+    (if (null imgs)
+      acc
+      (push-gemini-img-parts (cdr imgs) (cons (mm/encode-image-gemini (car imgs)) acc))))
+
+  ;; True when any tool call in tcs carries a non-empty thoughtSignature in sigs.
+  (def- any-tc-has-sig-p ((tcs (list tools/ToolCall)) (sigs (map str str))) -> bool
+    (if (null tcs)
+      nil
+      (let ((cid (tools/toolcall-id (car tcs))))
+        (if (and (has sigs cid) (fx> (len (get sigs cid)) 0))
+          t
+          (any-tc-has-sig-p (cdr tcs) sigs)))))
+
+  ;; Append Gemini functionCall part JSON strings (with explicit id, thoughtSignature, or first-call fallback).
+  (def- push-gemini-tc-parts ((tcs (list tools/ToolCall)) (sigs (map str str))
+                              (eids (map str bool)) (emit-sigs bool) (first-sig str)
+                              (acc (list str))) -> (list str)
+    (if (null tcs)
+      acc
+      (let* ((tc (car tcs))
+             (cid (tools/toolcall-id tc))
+             (args-raw (safe-json-obj-text (tools/toolcall-args-json tc)))
+             (id-part (if (and (fx> (len cid) 0) (has eids cid))
+                        (cat "\"id\":" (js/json-quote-str cid) ",")
+                        ""))
+             (sig0 (if (and emit-sigs (has sigs cid)) (get sigs cid) ""))
+             (sig (if (fx> (len sig0) 0) sig0 first-sig))
+             (sig-part (if (fx> (len sig) 0)
+                         (cat ",\"thoughtSignature\":" (js/json-quote-str sig))
+                         ""))
+             (item (cat "{\"functionCall\":{" id-part
+                     "\"name\":" (js/json-quote-str (tools/toolcall-name tc))
+                     ",\"args\":" args-raw "}" sig-part "}")))
+        (push-gemini-tc-parts (cdr tcs) sigs eids emit-sigs "" (cons item acc)))))
+
+  ;; Merge keys from src map into dst map for explicit Gemini functionCall ID tracking.
+  (def- merge-id-set ((ks (list str)) (dst (map str bool))) -> (map str bool)
+    (if (null ks) dst (merge-id-set (cdr ks) (put dst (car ks) t))))
+
+  ;; Collect a contiguous run of "tool" and "user" ChatMsgs into one Gemini role="user" parts list,
+  ;; nesting tool-result inlineData inside functionResponse.parts on Gemini 2.5+/3+/4+.
+  (def- collect-gemini-user-parts ((ms (list ChatMsg)) (eids (map str bool)) (nest-mm bool)
+                                   (fr-rev (list str)) (extra-rev (list str)))
+      -> (pair (list str) (list ChatMsg))
+    (if (or (null ms) (equal (chatmsg-role (car ms)) "assistant"))
+      (let ((parts (append (reverse fr-rev) (reverse extra-rev))))
+        (cons (if (null parts) (list "{\"text\":\"\"}") parts) ms))
       (let* ((m (car ms))
              (role (chatmsg-role m))
+             (imgs (chatmsg-images m)))
+        (if (equal role "tool")
+          (let* ((cid (chatmsg-tool-call-id m))
+                 (fn-nm (if (fx> (len (chatmsg-tool-name m)) 0) (chatmsg-tool-name m) cid))
+                 (id-part (if (and (fx> (len cid) 0) (has eids cid))
+                            (cat "\"id\":" (js/json-quote-str cid) ",")
+                            ""))
+                 (mm-part (if (and nest-mm (not (null imgs)))
+                            (cat ",\"parts\":["
+                              (join-json-parts-loop (reverse (push-gemini-img-parts imgs nil)) t (strbuf-new 256))
+                              "]")
+                            ""))
+                 (fr (cat "{\"functionResponse\":{" id-part
+                       "\"name\":" (js/json-quote-str fn-nm)
+                       ",\"response\":{\"result\":" (js/json-quote-str (chatmsg-content m)) "}"
+                       mm-part "}}"))
+                 (ex2 (if nest-mm extra-rev (push-gemini-img-parts imgs extra-rev))))
+            (collect-gemini-user-parts (cdr ms) eids nest-mm (cons fr fr-rev) ex2))
+          (let* ((txt (chatmsg-content m))
+                 (ex1 (if (or (fx> (len txt) 0) (null imgs))
+                        (cons (cat "{\"text\":" (js/json-quote-str txt) "}") extra-rev)
+                        extra-rev))
+                 (ex2 (push-gemini-img-parts imgs ex1)))
+            (collect-gemini-user-parts (cdr ms) eids nest-mm fr-rev ex2))))))
+
+  ;; Collect a contiguous run of "assistant" ChatMsgs into one Gemini role="model" parts list and call-ID set.
+  (def- collect-gemini-model-parts ((ms (list ChatMsg)) (cur-rmodel str) (need-sig-fb bool)
+                                    (parts-rev (list str)) (eids (map str bool)))
+      -> (tuple (list str) (map str bool) (list ChatMsg))
+    (if (or (null ms) (not (equal (chatmsg-role (car ms)) "assistant")))
+      (let ((parts (reverse parts-rev)))
+        (vec (if (null parts) (list "{\"text\":\"\"}") parts) eids ms))
+      (let* ((m (car ms))
+             (txt (chatmsg-content m))
+             (tcs (chatmsg-tool-calls m))
              (imgs (chatmsg-images m))
-             (pfx (if first "" ","))
-             (fn-nm (if (fx> (len (chatmsg-tool-name m)) 0) (chatmsg-tool-name m) (chatmsg-tool-call-id m)))
-             (item
-               (cond
-                 ((equal role "tool")
-                  (let ((img-sfx (if (null imgs) "" (cat "," (encode-images-json "google" imgs t (strbuf-new 256))))))
-                    (cat "{\"role\":\"user\",\"parts\":[{\"functionResponse\":{\"name\":"
-                      (js/json-quote-str fn-nm)
-                      ",\"response\":{\"result\":" (js/json-quote-str (chatmsg-content m)) "}}}" img-sfx "]}")))
-                 ((and (equal role "assistant") (not (null (chatmsg-tool-calls m))))
-                  (let ((txt-part (if (fx> (len (chatmsg-content m)) 0)
-                                    (cat "{\"text\":" (js/json-quote-str (chatmsg-content m)) "},")
-                                    "")))
-                    (cat "{\"role\":\"model\",\"parts\":[" txt-part
-                      (encode-tool-calls-json-ex "google" nil (chatmsg-tool-calls m) t (strbuf-new 256)) "]}")))
-                 ((not (null imgs))
-                  (let ((txt-part (if (fx> (len (chatmsg-content m)) 0)
-                                    (cat "{\"text\":" (js/json-quote-str (chatmsg-content m)) "},")
-                                    "")))
-                    (cat "{\"role\":" (js/json-quote-str (if (equal role "assistant") "model" "user"))
-                      ",\"parts\":[" txt-part
-                      (encode-images-json "google" imgs t (strbuf-new 256)) "]}")))
-                 (t
-                  (cat "{\"role\":" (js/json-quote-str (if (equal role "assistant") "model" "user"))
-                    ",\"parts\":[{\"text\":" (js/json-quote-str (chatmsg-content m)) "}]}")))))
-        (encode-gemini-msgs (cdr ms) nil (strbuf-push-str! sb (cat pfx item))))))
+             (rmod (chatmsgcore-reasoning-model m))
+             (sig-ok (and (fx> (len cur-rmodel) 0) (equal rmod cur-rmodel)))
+             (tsig (if sig-ok (chatmsgcore-text-sig m) ""))
+             (tc-sigs (chatmsgcore-tc-sigs m))
+             (m-eids (chatmsgcore-tc-explicit-ids m))
+             (has-fc-sig (and sig-ok (any-tc-has-sig-p tcs tc-sigs)))
+             (use-tsig-on-fc (and (fx= (len txt) 0) (not (null tcs)) (not has-fc-sig) (fx> (len tsig) 0)))
+             (first-fc-sig (cond
+                             (has-fc-sig "")
+                             (use-tsig-on-fc tsig)
+                             ((and need-sig-fb (not (null tcs))) "skip_thought_signature_validator")
+                             (t "")))
+             (p1 (cond
+                   ((fx> (len txt) 0)
+                    (cons (cat "{\"text\":" (js/json-quote-str txt)
+                            (if (fx> (len tsig) 0)
+                              (cat ",\"thoughtSignature\":" (js/json-quote-str tsig))
+                              "")
+                            "}")
+                      parts-rev))
+                   ((and (null tcs) (fx> (len tsig) 0))
+                    (cons (cat "{\"text\":\"\",\"thoughtSignature\":" (js/json-quote-str tsig) "}")
+                      parts-rev))
+                   ((and (null tcs) (null imgs))
+                    (cons "{\"text\":\"\"}" parts-rev))
+                   (t parts-rev)))
+             (p2 (push-gemini-tc-parts tcs tc-sigs m-eids sig-ok first-fc-sig p1))
+             (p2b (if (and (fx= (len txt) 0) has-fc-sig (fx> (len tsig) 0))
+                    (cons (cat "{\"text\":\"\",\"thoughtSignature\":" (js/json-quote-str tsig) "}") p2)
+                    p2))
+             (p3 (push-gemini-img-parts imgs p2b))
+             (eids2 (merge-id-set (map-keys m-eids) eids)))
+        (collect-gemini-model-parts (cdr ms) cur-rmodel need-sig-fb p3 eids2))))
+
+  ;; Serialize conversation history for Google Gemini streamGenerateContent in O(N), grouping contiguous
+  ;; tool/user turns and replaying model-verified thoughtSignature and explicit functionCall/Response IDs.
+  (def- encode-gemini-msgs-loop ((ms (list ChatMsg)) (cur-rmodel str) (need-sig-fb bool)
+                                 (nest-mm bool) (prev-eids (map str bool))
+                                 (first bool) (sb !strbuf)) -> str
+    (if (null ms)
+      (strbuf-to-str sb)
+      (let ((pfx (if first "" ",")))
+        (if (equal (chatmsg-role (car ms)) "assistant")
+          (let* ((mr (collect-gemini-model-parts ms cur-rmodel need-sig-fb nil (map)))
+                 (parts (at mr 0))
+                 (next-eids (at mr 1))
+                 (rest (at mr 2))
+                 (item (cat pfx "{\"role\":\"model\",\"parts\":["
+                         (join-json-parts-loop parts t (strbuf-new 256)) "]}")))
+            (encode-gemini-msgs-loop rest cur-rmodel need-sig-fb nest-mm next-eids nil (strbuf-push-str! sb item)))
+          (let* ((ur (collect-gemini-user-parts ms prev-eids nest-mm nil nil))
+                 (parts (car ur))
+                 (rest (cdr ur))
+                 (item (cat pfx "{\"role\":\"user\",\"parts\":["
+                         (join-json-parts-loop parts t (strbuf-new 256)) "]}")))
+            (encode-gemini-msgs-loop rest cur-rmodel need-sig-fb nest-mm (map) nil (strbuf-push-str! sb item)))))))
+
+  ;; Entry wrapper for Google Gemini history serialization (ensures contents[0].role is always "user").
+  (def- encode-gemini-msgs ((ms (list ChatMsg)) (cur-rmodel str) (need-sig-fb bool)
+                            (nest-mm bool) (first bool) (sb !strbuf)) -> str
+    (if (and (not (null ms)) (equal (chatmsg-role (car ms)) "assistant"))
+      (let (((sb1 !strbuf) (strbuf-push-str! sb "{\"role\":\"user\",\"parts\":[{\"text\":\"Continue.\"}]}")))
+        (encode-gemini-msgs-loop ms cur-rmodel need-sig-fb nest-mm (map) nil sb1))
+      (encode-gemini-msgs-loop ms cur-rmodel need-sig-fb nest-mm (map) first sb)))
+
+  ;; Build optional Gemini generationConfig.thinkingConfig JSON fragment matching model family and effort.
+  (def- build-gemini-thinking-config ((model str) (effort-raw str) (max-t i64)) -> str
+    (let ((re (string-downcase (lh/trim-ows effort-raw)))
+          (m (string-downcase (lh/trim-ows model))))
+      (cond
+        ((fx= (len re) 0) "")
+        ((gemini-thinking-level-model-p model)
+         (let* ((is-flash (fx>= (string-find m "flash" 0) 0))
+                (has-med (or is-flash
+                             (fx>= (string-find m "gemini-3.1" 0) 0)
+                             (fx>= (string-find m "gemini-4" 0) 0)))
+                (lvl (cond
+                       ((equal re "minimal") (if is-flash "MINIMAL" "LOW"))
+                       ((equal re "low") "LOW")
+                       ((equal re "medium") (if has-med "MEDIUM" "HIGH"))
+                       ((or (equal re "high") (equal re "xhigh")) "HIGH")
+                       (t ""))))
+           (if (fx> (len lvl) 0)
+             (cat ",\"thinkingConfig\":{\"thinkingLevel\":" (js/json-quote-str lvl)
+               ",\"includeThoughts\":true}")
+             "")))
+        ((gemini-thinking-budget-model-p model)
+         (let* ((is-flash (fx>= (string-find m "flash" 0) 0))
+                (is-lite (fx>= (string-find m "flash-lite" 0) 0))
+                (min-b (if is-lite 512 128)))
+           (cond
+             ((or (equal re "off") (equal re "none"))
+              (if is-flash ",\"thinkingConfig\":{\"thinkingBudget\":0}" ""))
+             ((fx< max-t (fx* min-b 2)) "")
+             (t
+              (let ((target (cond
+                              ((equal re "minimal") (if is-flash 512 1024))
+                              ((equal re "low") 1024)
+                              ((equal re "medium") 8192)
+                              ((equal re "high") 16384)
+                              ((equal re "xhigh") 24576)
+                              (t 0))))
+                (if (fx<= target 0)
+                  ""
+                  (let* ((half (fx/ max-t 2))
+                         (lim (if (fx< half min-b) min-b half))
+                         (eff (if (fx< target lim) target lim)))
+                    (cat ",\"thinkingConfig\":{\"thinkingBudget\":" (str eff)
+                      ",\"includeThoughts\":true}"))))))))
+        (t ""))))
 
   ;; True when an OpenAI model supports the Responses API reasoning.effort parameter.
   (def- openai-reasoning-model-p ((model str)) -> bool
@@ -710,7 +1006,9 @@
       -> (pair (list (pair str str)) str)
     (let* ((d (effective-dialect (llmconfig-provider cfg) opts))
            (ec (llmextopts-enable-cache opts))
-           (max-t (if (fx<= (llmconfig-max-tokens cfg) 0) 4096 (llmconfig-max-tokens cfg)))
+           (max-t (if (fx<= (llmconfig-max-tokens cfg) 0)
+                    (default-max-tokens-for (llmconfig-provider cfg) (llmconfig-model cfg))
+                    (llmconfig-max-tokens cfg)))
            (sys (llmconfig-system-prompt cfg))
            (key (llmconfig-api-key cfg))
            (tools-str (encode-tools-json-ex d ec specs t (strbuf-new 1024))))
@@ -733,17 +1031,27 @@
                         ",\"messages\":[" (encode-anthropic-msgs-ex history ec t (strbuf-new 1024)) "]}")))
            (cons hdrs body)))
         ((equal d "google")
-         (let* ((hdrs (list (cons "content-type" "application/json")
-                        (cons "accept" "text/event-stream")
-                        (cons "x-goog-api-key" key)))
-                (body (cat "{\"contents\":[" (encode-gemini-msgs history t (strbuf-new 1024)) "]"
+         (let* ((base-hdrs (list (cons "content-type" "application/json")
+                             (cons "accept" "text/event-stream")))
+                (use-bearer (and (gemini-vertex-base-p (llmconfig-api-base cfg))
+                                 (not (google-api-key-token-p key))))
+                (hdrs (cond
+                        ((fx= (len key) 0) base-hdrs)
+                        (use-bearer (cons (cons "authorization" (cat "Bearer " key)) base-hdrs))
+                        (t (cons (cons "x-goog-api-key" key) base-hdrs))))
+                (mod (llmconfig-model cfg))
+                (cur-rm (canonical-reasoning-model (llmconfig-provider cfg) mod))
+                (need-fb (gemini-thinking-level-model-p mod))
+                (nest-mm (gemini-thinking-model-p mod))
+                (th-part (build-gemini-thinking-config mod (llmextopts-reasoning-effort opts) max-t))
+                (body (cat "{\"contents\":[" (encode-gemini-msgs history cur-rm need-fb nest-mm t (strbuf-new 1024)) "]"
                         (if (fx> (len sys) 0)
                           (cat ",\"systemInstruction\":{\"parts\":[{\"text\":" (js/json-quote-str sys) "}]}")
                           "")
                         (if (fx> (len tools-str) 0)
                           (cat ",\"tools\":[{\"functionDeclarations\":[" tools-str "]}]")
                           "")
-                        ",\"generationConfig\":{\"maxOutputTokens\":" (str max-t) "}}")))
+                        ",\"generationConfig\":{\"maxOutputTokens\":" (str max-t) th-part "}}")))
            (cons hdrs body)))
         ((equal d "openai-responses")
          (let* ((base-hdrs (list (cons "content-type" "application/json")
@@ -826,14 +1134,16 @@
   (def- (jint a) ((m a) (k str) (defv i64)) -> i64
     (js/json-get-int m k defv))
 
-  ;; Create a fresh empty SseAcc state.
-  (def- sse-init () -> SseAcc
-    (make-sseacc "" "" (map) nil nil 0 0 0 0 0 0 "" nil nil nil))
+  ;; Create a fresh empty SseAcc state tagged with a per-stream synthetic tool-call salt.
+  (def- sse-init ((salt str)) -> SseAcc
+    (make-sseacc "" "" (map) nil nil (map) (map) "" salt 0 0 0 0 0 0 "" nil nil nil))
 
   ;; Record a fatal SSE protocol/provider error on SseAcc.
   (def- sse-set-err ((st SseAcc) (e LlmError)) -> SseAcc
     (make-sseacc (sseacc-text st) (sseacc-thinking st) (sseacc-partials st)
-      (sseacc-tool-calls st) (sseacc-reasoning-items st) (sseacc-in-tokens st) (sseacc-out-tokens st)
+      (sseacc-tool-calls st) (sseacc-reasoning-items st)
+      (sseacc-tc-sigs st) (sseacc-tc-explicit-ids st) (sseacc-text-sig st) (sseacc-tc-salt st)
+      (sseacc-in-tokens st) (sseacc-out-tokens st)
       (sseacc-cache-read-tokens st) (sseacc-cache-write-tokens st)
       (sseacc-gem-cand-tokens st) (sseacc-gem-thought-tokens st)
       (sseacc-stop-reason st) t nil e))
@@ -841,7 +1151,9 @@
   ;; Return updated SseAcc with appended assistant text delta.
   (def- sse-append-text ((st SseAcc) (tx str)) -> SseAcc
     (make-sseacc (cat (sseacc-text st) tx) (sseacc-thinking st) (sseacc-partials st)
-      (sseacc-tool-calls st) (sseacc-reasoning-items st) (sseacc-in-tokens st) (sseacc-out-tokens st)
+      (sseacc-tool-calls st) (sseacc-reasoning-items st)
+      (sseacc-tc-sigs st) (sseacc-tc-explicit-ids st) (sseacc-text-sig st) (sseacc-tc-salt st)
+      (sseacc-in-tokens st) (sseacc-out-tokens st)
       (sseacc-cache-read-tokens st) (sseacc-cache-write-tokens st)
       (sseacc-gem-cand-tokens st) (sseacc-gem-thought-tokens st)
       (sseacc-stop-reason st) (sseacc-done st) (sseacc-terminal st) (sseacc-err st)))
@@ -849,7 +1161,9 @@
   ;; Return updated SseAcc with appended reasoning/thinking delta.
   (def- sse-append-thinking ((st SseAcc) (tk str)) -> SseAcc
     (make-sseacc (sseacc-text st) (cat (sseacc-thinking st) tk) (sseacc-partials st)
-      (sseacc-tool-calls st) (sseacc-reasoning-items st) (sseacc-in-tokens st) (sseacc-out-tokens st)
+      (sseacc-tool-calls st) (sseacc-reasoning-items st)
+      (sseacc-tc-sigs st) (sseacc-tc-explicit-ids st) (sseacc-text-sig st) (sseacc-tc-salt st)
+      (sseacc-in-tokens st) (sseacc-out-tokens st)
       (sseacc-cache-read-tokens st) (sseacc-cache-write-tokens st)
       (sseacc-gem-cand-tokens st) (sseacc-gem-thought-tokens st)
       (sseacc-stop-reason st) (sseacc-done st) (sseacc-terminal st) (sseacc-err st)))
@@ -858,6 +1172,7 @@
   (def- sse-append-reasoning-item ((st SseAcc) (raw-item str)) -> SseAcc
     (make-sseacc (sseacc-text st) (sseacc-thinking st) (sseacc-partials st)
       (sseacc-tool-calls st) (append (sseacc-reasoning-items st) (list raw-item))
+      (sseacc-tc-sigs st) (sseacc-tc-explicit-ids st) (sseacc-text-sig st) (sseacc-tc-salt st)
       (sseacc-in-tokens st) (sseacc-out-tokens st)
       (sseacc-cache-read-tokens st) (sseacc-cache-write-tokens st)
       (sseacc-gem-cand-tokens st) (sseacc-gem-thought-tokens st)
@@ -866,6 +1181,17 @@
   ;; Return updated SseAcc with updated partial-tool map and completed tool-call list.
   (def- sse-with-tools ((st SseAcc) (pm (map i64 PartialTool)) (tcs (list tools/ToolCall))) -> SseAcc
     (make-sseacc (sseacc-text st) (sseacc-thinking st) pm tcs (sseacc-reasoning-items st)
+      (sseacc-tc-sigs st) (sseacc-tc-explicit-ids st) (sseacc-text-sig st) (sseacc-tc-salt st)
+      (sseacc-in-tokens st) (sseacc-out-tokens st)
+      (sseacc-cache-read-tokens st) (sseacc-cache-write-tokens st)
+      (sseacc-gem-cand-tokens st) (sseacc-gem-thought-tokens st)
+      (sseacc-stop-reason st) (sseacc-done st) (sseacc-terminal st) (sseacc-err st)))
+
+  ;; Return updated SseAcc with updated Gemini tool-calls, thought signatures, and explicit call IDs.
+  (def- sse-with-gemini-meta ((st SseAcc) (tcs (list tools/ToolCall)) (sigs (map str str))
+                              (eids (map str bool)) (tsig str)) -> SseAcc
+    (make-sseacc (sseacc-text st) (sseacc-thinking st) (sseacc-partials st) tcs
+      (sseacc-reasoning-items st) sigs eids tsig (sseacc-tc-salt st)
       (sseacc-in-tokens st) (sseacc-out-tokens st)
       (sseacc-cache-read-tokens st) (sseacc-cache-write-tokens st)
       (sseacc-gem-cand-tokens st) (sseacc-gem-thought-tokens st)
@@ -875,7 +1201,9 @@
   (def- sse-with-usage ((st SseAcc) (it i64) (ot i64) (cr i64) (cw i64)
                         (sr str) (done bool) (term bool)) -> SseAcc
     (make-sseacc (sseacc-text st) (sseacc-thinking st) (sseacc-partials st)
-      (sseacc-tool-calls st) (sseacc-reasoning-items st) it ot cr cw
+      (sseacc-tool-calls st) (sseacc-reasoning-items st)
+      (sseacc-tc-sigs st) (sseacc-tc-explicit-ids st) (sseacc-text-sig st) (sseacc-tc-salt st)
+      it ot cr cw
       (sseacc-gem-cand-tokens st) (sseacc-gem-thought-tokens st)
       sr done term (sseacc-err st)))
 
@@ -883,7 +1211,9 @@
   (def- sse-with-gemini-usage ((st SseAcc) (it i64) (cand-t i64) (th-t i64) (ot i64)
                                (cr i64) (cw i64)) -> SseAcc
     (make-sseacc (sseacc-text st) (sseacc-thinking st) (sseacc-partials st)
-      (sseacc-tool-calls st) (sseacc-reasoning-items st) it ot cr cw cand-t th-t
+      (sseacc-tool-calls st) (sseacc-reasoning-items st)
+      (sseacc-tc-sigs st) (sseacc-tc-explicit-ids st) (sseacc-text-sig st) (sseacc-tc-salt st)
+      it ot cr cw cand-t th-t
       (sseacc-stop-reason st) (sseacc-done st) (sseacc-terminal st) (sseacc-err st)))
 
   ;; Validate & flush all accumulated partial tool calls (rejects malformed JSON arguments).
@@ -1068,7 +1398,9 @@
                   (if (fx> (len tk) 0) (on-delta (DeltaThinking tk)) t)
                   (if (fx> (len tx) 0) (on-delta (DeltaText tx)) t)
                   (make-sseacc (cat (sseacc-text st) tx) (cat (sseacc-thinking st) tk) pm2
-                    (sseacc-tool-calls st) (sseacc-reasoning-items st) it ot cr cw
+                    (sseacc-tool-calls st) (sseacc-reasoning-items st)
+                    (sseacc-tc-sigs st) (sseacc-tc-explicit-ids st) (sseacc-text-sig st) (sseacc-tc-salt st)
+                    it ot cr cw
                     (sseacc-gem-cand-tokens st) (sseacc-gem-thought-tokens st)
                     fr (sseacc-done st) term (sseacc-err st))))))))))
 
@@ -1136,13 +1468,16 @@
          (let ((ir (responses-incomplete-reason resp obj)))
            (on-delta (DeltaDone ir))
            (make-sseacc (sseacc-text st0) (sseacc-thinking st0) (map) nil (sseacc-reasoning-items st0)
+             (sseacc-tc-sigs st0) (sseacc-tc-explicit-ids st0) (sseacc-text-sig st0) (sseacc-tc-salt st0)
              it ot cr cw 0 0 ir t t nil)))
         (t
          ;; Only finalized function_call_arguments.done tool calls execute; drop any unfinalized partials.
          (let ((sr (if (null (sseacc-tool-calls st0)) "end_turn" "tool_use")))
            (on-delta (DeltaDone sr))
            (make-sseacc (sseacc-text st0) (sseacc-thinking st0) (map) (sseacc-tool-calls st0)
-             (sseacc-reasoning-items st0) it ot cr cw 0 0 sr t t nil))))))
+             (sseacc-reasoning-items st0)
+             (sseacc-tc-sigs st0) (sseacc-tc-explicit-ids st0) (sseacc-text-sig st0) (sseacc-tc-salt st0)
+             it ot cr cw 0 0 sr t t nil))))))
 
   ;; Process one OpenAI Responses API (/v1/responses) SSE JSON payload.
   (def- (handle-responses-sse v !e) ((obj (map str v)) (st SseAcc)
@@ -1217,17 +1552,32 @@
          (finish-responses-sse et obj st on-delta))
         (t st))))
 
-  ;; Walk Gemini candidate content parts emitting text, thinking, and uniquely-ID'd functionCalls.
+  ;; True when candidate tool-call ID cid already exists in tcs.
+  (def- tc-id-used-p ((tcs (list tools/ToolCall)) (cid str)) -> bool
+    (cond
+      ((null tcs) nil)
+      ((equal (tools/toolcall-id (car tcs)) cid) t)
+      (t (tc-id-used-p (cdr tcs) cid))))
+
+  ;; Generate a collision-free synthetic Gemini tool-call ID unique across streams and within a turn.
+  (def- next-synth-tc-id ((salt str) (idx i64) (tcs (list tools/ToolCall))) -> str
+    (let ((cand (cat "gem-tc-" salt "-" (str idx))))
+      (if (tc-id-used-p tcs cand)
+        (next-synth-tc-id salt (fx+ idx 1) tcs)
+        cand)))
+
+  ;; Walk Gemini candidate content parts emitting text, thinking, thoughtSignature, and functionCalls.
   (def- (handle-gemini-parts v !e) ((parts (vec v)) (i i64) (n i64) (st SseAcc)
-                                    (on-delta (fn (StreamDelta) bool !e)))
-      -> SseAcc !e
-    (if (fx>= i n)
+                                    (on-delta (fn (StreamDelta) bool !e))) -> SseAcc !e
+    (if (or (fx>= i n) (not (null (sseacc-err st))))
       st
       (let ((p (at parts i)))
         (if (not (mapp p))
           (handle-gemini-parts parts (fx+ i 1) n st on-delta)
           (let* ((is-th (js/json-true-p (jget p "thought")))
                  (tx (jstr p "text" ""))
+                 (tsig0 (jstr p "thoughtSignature" ""))
+                 (tsig (if (fx> (len tsig0) 0) tsig0 (jstr p "thought_signature" "")))
                  (fc (jget p "functionCall"))
                  (st1
                    (cond
@@ -1239,18 +1589,35 @@
                       (sse-append-text st tx))
                      (t st)))
                  (st2
-                   (if (mapp fc)
-                     (let* ((nm (jstr fc "name" ""))
-                            (ag (safe-json-obj-text (js/json-stringify (jget fc "args"))))
-                            (cid (cat "gem-tc-" (str (fx+ (len (sseacc-tool-calls st1)) 1))))
-                            (tc (tools/make-toolcall cid nm ag)))
-                       (on-delta (DeltaToolCall tc))
-                       (sse-with-tools st1 (sseacc-partials st1)
-                         (append (sseacc-tool-calls st1) (list tc))))
-                     st1)))
+                   (cond
+                     ((mapp fc)
+                      (let ((nm (jstr fc "name" "")))
+                        (if (fx= (len nm) 0)
+                          (sse-set-err st1 (lh/LlmParseErr "Gemini returned functionCall with empty name"))
+                          (let* ((ag (safe-json-obj-text (js/json-stringify (jget fc "args"))))
+                                 (raw-id (jstr fc "id" ""))
+                                 (has-id (fx> (len raw-id) 0))
+                                 (prev-tcs (sseacc-tool-calls st1))
+                                 (cid (if has-id
+                                        raw-id
+                                        (next-synth-tc-id (sseacc-tc-salt st1) (fx+ (len prev-tcs) 1) prev-tcs)))
+                                 (tc (tools/make-toolcall cid nm ag))
+                                 (sigs2 (if (fx> (len tsig) 0)
+                                          (put (sseacc-tc-sigs st1) cid tsig)
+                                          (sseacc-tc-sigs st1)))
+                                 (eids2 (if has-id
+                                          (put (sseacc-tc-explicit-ids st1) cid t)
+                                          (sseacc-tc-explicit-ids st1))))
+                            (on-delta (DeltaToolCall tc))
+                            (sse-with-gemini-meta st1 (append prev-tcs (list tc))
+                              sigs2 eids2 (sseacc-text-sig st1))))))
+                     ((fx> (len tsig) 0)
+                      (sse-with-gemini-meta st1 (sseacc-tool-calls st1)
+                        (sseacc-tc-sigs st1) (sseacc-tc-explicit-ids st1) tsig))
+                     (t st1))))
             (handle-gemini-parts parts (fx+ i 1) n st2 on-delta))))))
 
-  ;; Process one Google Gemini SSE JSON payload (detects error objects, finishReason, cachedContentTokenCount).
+  ;; Process one Google Gemini SSE JSON payload (detects error objects, prompt blocks, finishReason, usage).
   (def- (handle-gemini-sse v !e) ((obj (map str v)) (st SseAcc)
                                   (on-delta (fn (StreamDelta) bool !e)))
       -> SseAcc !e
@@ -1271,25 +1638,34 @@
                      (fx+ new-cand new-th)
                      (sseacc-out-tokens st)))
                (cw (sseacc-cache-write-tokens st))
+               (_du (if (and (mapp um) (or (fx> it 0) (fx> ot 0))) (on-delta (DeltaUsage it ot)) t))
                (_dc (if (and (mapp um) (fx> cr 0)) (on-delta (DeltaCacheUsage cr cw)) t))
                (st0 (sse-with-gemini-usage st it new-cand new-th ot cr cw))
+               (pf (get obj "promptFeedback"))
+               (blk-r (if (mapp pf) (jstr pf "blockReason" "") ""))
                (cands (get obj "candidates")))
-          (if (or (not (vecp cands)) (fx= (len cands) 0))
-            st0
-            (let ((c0 (at cands 0)))
-              (if (not (mapp c0))
-                st0
-                (let* ((fr-raw (jstr c0 "finishReason" ""))
-                       (fr (if (fx> (len fr-raw) 0) fr-raw (sseacc-stop-reason st0)))
-                       (term (or (sseacc-terminal st0) (fx> (len fr-raw) 0)))
-                       (cnt (jget c0 "content"))
-                       (parts (jget cnt "parts"))
-                       (st1 (if (vecp parts)
-                              (handle-gemini-parts parts 0 (len parts) st0 on-delta)
-                              st0)))
-                  (sse-with-usage st1 (sseacc-in-tokens st1) (sseacc-out-tokens st1)
-                    (sseacc-cache-read-tokens st1) (sseacc-cache-write-tokens st1)
-                    fr (sseacc-done st1) term)))))))))
+          (cond
+            ((and (fx> (len blk-r) 0) (not (equal blk-r "BLOCK_REASON_UNSPECIFIED")))
+             (sse-set-err st0 (lh/LlmParseErr (cat "Gemini blocked prompt (blockReason=" blk-r ")"))))
+            ((or (not (vecp cands)) (fx= (len cands) 0)) st0)
+            (t
+             (let ((c0 (at cands 0)))
+               (if (not (mapp c0))
+                 st0
+                 (let* ((fr-raw (jstr c0 "finishReason" ""))
+                        (fr-valid (and (fx> (len fr-raw) 0) (not (equal fr-raw "FINISH_REASON_UNSPECIFIED"))))
+                        (fr (if fr-valid fr-raw (sseacc-stop-reason st0)))
+                        (term (or (sseacc-terminal st0) fr-valid))
+                        (cnt (jget c0 "content"))
+                        (parts (jget cnt "parts"))
+                        (st1 (if (vecp parts)
+                               (handle-gemini-parts parts 0 (len parts) st0 on-delta)
+                               st0)))
+                   (if (not (null (sseacc-err st1)))
+                     st1
+                     (sse-with-usage st1 (sseacc-in-tokens st1) (sseacc-out-tokens st1)
+                       (sseacc-cache-read-tokens st1) (sseacc-cache-write-tokens st1)
+                       fr (sseacc-done st1) term)))))))))))
 
   ;; Strip trailing '\r' from an SSE line.
   (def- strip-cr ((s str)) -> str
@@ -1325,6 +1701,7 @@
                      (on-delta (DeltaDone fr))
                      (make-sseacc (sseacc-text st) (sseacc-thinking st) (map)
                        (append (sseacc-tool-calls st) flushed) (sseacc-reasoning-items st)
+                       (sseacc-tc-sigs st) (sseacc-tc-explicit-ids st) (sseacc-text-sig st) (sseacc-tc-salt st)
                        (sseacc-in-tokens st) (sseacc-out-tokens st)
                        (sseacc-cache-read-tokens st) (sseacc-cache-write-tokens st)
                        (sseacc-gem-cand-tokens st) (sseacc-gem-thought-tokens st)
@@ -1333,6 +1710,7 @@
                   (on-delta (DeltaDone fr))
                   (make-sseacc (sseacc-text st) (sseacc-thinking st) (map)
                     (sseacc-tool-calls st) (sseacc-reasoning-items st)
+                    (sseacc-tc-sigs st) (sseacc-tc-explicit-ids st) (sseacc-text-sig st) (sseacc-tc-salt st)
                     (sseacc-in-tokens st) (sseacc-out-tokens st)
                     (sseacc-cache-read-tokens st) (sseacc-cache-write-tokens st)
                     (sseacc-gem-cand-tokens st) (sseacc-gem-thought-tokens st)
@@ -1378,7 +1756,8 @@
     (cond
       ((equal dialect "anthropic") (equal fr "tool_use"))
       ((equal dialect "openai-responses") (equal fr "tool_use"))
-      ((equal dialect "google") (equal fr "STOP"))
+      ((equal dialect "google")
+       (or (equal fr "STOP") (equal fr "TOOL_CALLS") (equal fr "FUNCTION_CALL")))
       (t (or (equal fr "tool_calls") (equal fr "function_call")))))
 
   ;; Finalize a completed SSE stream ONLY after verifying valid dialect-specific terminal completion
@@ -1402,19 +1781,30 @@
         ((and (or has-tcs has-part) (not (tool-batch-stop-ok-p dialect fr)))
          (res/Err (cons conn (wrap-stream-err fin0
                                (lh/LlmParseErr (cat "incomplete or refused " dialect " tool batch (stop_reason=" fr ")"))))))
+        ((and (equal dialect "google")
+              (or (equal fr "MALFORMED_FUNCTION_CALL")
+                  (equal fr "UNEXPECTED_TOOL_CALL")
+                  (equal fr "TOO_MANY_TOOL_CALLS")))
+         (res/Err (cons conn (wrap-stream-err fin0
+                               (lh/LlmParseErr (cat "Gemini returned " fr))))))
         (has-part
          (match (flush-partials-loop (map-keys (sseacc-partials fin0)) (sseacc-partials fin0) nil on-delta)
            ((res/Err e) (res/Err (cons conn (wrap-stream-err fin0 e))))
            ((res/Ok flushed)
             (res/Ok (cons conn (make-sseacc (sseacc-text fin0) (sseacc-thinking fin0) (map)
                                  (append (sseacc-tool-calls fin0) flushed) (sseacc-reasoning-items fin0)
+                                 (sseacc-tc-sigs fin0) (sseacc-tc-explicit-ids fin0) (sseacc-text-sig fin0)
+                                 (sseacc-tc-salt fin0)
                                  (sseacc-in-tokens fin0) (sseacc-out-tokens fin0)
                                  (sseacc-cache-read-tokens fin0) (sseacc-cache-write-tokens fin0)
                                  (sseacc-gem-cand-tokens fin0) (sseacc-gem-thought-tokens fin0)
                                  fr t t nil))))))
         (t
+         (if (and (equal dialect "google") (not (sseacc-done fin0))) (on-delta (DeltaDone fr)) t)
          (res/Ok (cons conn (make-sseacc (sseacc-text fin0) (sseacc-thinking fin0) (map)
                               (sseacc-tool-calls fin0) (sseacc-reasoning-items fin0)
+                              (sseacc-tc-sigs fin0) (sseacc-tc-explicit-ids fin0) (sseacc-text-sig fin0)
+                              (sseacc-tc-salt fin0)
                               (sseacc-in-tokens fin0) (sseacc-out-tokens fin0)
                               (sseacc-cache-read-tokens fin0) (sseacc-cache-write-tokens fin0)
                               (sseacc-gem-cand-tokens fin0) (sseacc-gem-thought-tokens fin0)
@@ -1493,7 +1883,9 @@
     (let* ((dialect (effective-dialect (llmconfig-provider cfg) opts))
            (url (resolve-endpoint-url-ex (llmconfig-provider cfg) (llmconfig-model cfg)
                   (llmconfig-api-base cfg) opts))
-           (idle-ms (if (fx<= (llmconfig-timeout-ms cfg) 0) 60000 (llmconfig-timeout-ms cfg)))
+           (idle-ms (if (fx<= (llmconfig-timeout-ms cfg) 0)
+                      (default-timeout-ms-for (llmconfig-provider cfg) (llmconfig-model cfg))
+                      (llmconfig-timeout-ms cfg)))
            (total-ms (let ((t10 (fx* idle-ms 10))) (if (fx> t10 600000) t10 600000)))
            (now-ns (sys-time-ns))
            (head-dl-ns (fx+ now-ns (fx* idle-ms 1000000)))
@@ -1535,10 +1927,11 @@
                                    ((res/Ok pr) (lh/conn-close (car pr)) (res/Err (lh/LlmHttpErr st-code (cdr pr))))
                                    ((res/Err ce) (lh/conn-close (car ce)) (res/Err (lh/LlmHttpErr st-code ""))))))
                               (t
-                               (match (stream-sse-loop c2 dialect chkd cl pref "" (len pref) (sse-init)
-                                        idle-ms total-dl-ns on-delta check-abort)
-                                 ((res/Err ce) (lh/conn-close (car ce)) (res/Err (cdr ce)))
-                                 ((res/Ok pr) (lh/conn-close (car pr)) (res/Ok (cdr pr))))))))))))))))))))))
+                               (let ((tc-salt (str (fxmod (fxand (sys-time-ns) 1073741823) 1000000))))
+                                 (match (stream-sse-loop c2 dialect chkd cl pref "" (len pref) (sse-init tc-salt)
+                                          idle-ms total-dl-ns on-delta check-abort)
+                                   ((res/Err ce) (lh/conn-close (car ce)) (res/Err (cdr ce)))
+                                   ((res/Ok pr) (lh/conn-close (car pr)) (res/Ok (cdr pr)))))))))))))))))))))))
 
   ;; Stream one LLM completion turn over native DNS+TCP/TLS using default LlmExtOpts.
   (def (stream-llm-completion !e1 !e2) ((cfg LlmConfig) (history (list ChatMsg)) (specs (list tools/ToolSpec))
@@ -1650,22 +2043,38 @@
        (skip-orphan-tools (cdr ms) (fx+ extra 1)))
       (t (cons ms extra))))
 
-  ;; Compact conversation history above 40 messages on a safe turn boundary
-  ;; (preserving opening goal without stale entry-id, summary notice, and exact tagged recent tail).
+  ;; Scan prefix of rest up to target-drop to find the owning assistant index if target-drop lands inside a tool batch.
+  (def- find-tool-group-start ((ms (list ChatMsg)) (i i64) (target i64) (asst-idx i64)) -> i64
+    (cond
+      ((null ms) target)
+      ((fx>= i target)
+       (if (and (equal (chatmsg-role (car ms)) "tool") (fx>= asst-idx 0)) asst-idx target))
+      ((equal (chatmsg-role (car ms)) "assistant")
+       (find-tool-group-start (cdr ms) (fx+ i 1) target i))
+      ((equal (chatmsg-role (car ms)) "tool")
+       (find-tool-group-start (cdr ms) (fx+ i 1) target asst-idx))
+      (t (find-tool-group-start (cdr ms) (fx+ i 1) target -1))))
+
+  ;; Compact conversation history above 40 messages on a safe turn boundary, rewinding before
+  ;; any active tool batch so large parallel tool-call rounds are never orphaned or dropped.
   (def compact-history ((ms (list ChatMsg))) -> (list ChatMsg)
     (let ((n (len ms)))
       (if (fx<= n 40)
         ms
         (let* ((first-msg (chatmsg-with-entry-id (car ms) ""))
+               (rest (cdr ms))
                (raw-drop (fx- n 17))
-               (raw-tail (drop-msgs (cdr ms) raw-drop))
+               (safe-drop (find-tool-group-start rest 0 raw-drop -1))
+               (raw-tail (drop-msgs rest safe-drop))
                (aligned (skip-orphan-tools raw-tail 0))
                (tail (car aligned))
-               (dropped (fx+ raw-drop (cdr aligned)))
-               (summary (make-chatmsg "user"
-                          (cat "[Compacted " (str dropped) " earlier messages to fit context window]")
-                          "" "" nil)))
-          (cons first-msg (cons summary tail))))))
+               (dropped (fx+ safe-drop (cdr aligned))))
+          (if (fx<= dropped 0)
+            ms
+            (let ((summary (make-chatmsg "user"
+                             (cat "[Compacted " (str dropped) " earlier messages to fit context window]")
+                             "" "" nil)))
+              (cons first-msg (cons summary tail))))))))
 
   ;; Convert LLM ToolCalls into ToolBatchCall records preserving arrival order.
   (def- toolcalls->batch ((tcs (list tools/ToolCall)) (acc (list tools/ToolBatchCall)))
@@ -1872,7 +2281,8 @@
                      (tcs (sseacc-tool-calls acc))
                      (a-msg (make-chatmsgcore "assistant" (sseacc-text acc) "" "" tcs ""
                               (sseacc-reasoning-items acc)
-                              (cat (string-downcase prov) "/" (string-downcase mod)) nil))
+                              (canonical-reasoning-model prov mod) nil
+                              (sseacc-tc-sigs acc) (sseacc-tc-explicit-ids acc) (sseacc-text-sig acc)))
                      (hist1 (append hist0 (list a-msg))))
                 (if (null tcs)
                   (let* ((la1 (loopacc-advance la acc prov mod opts2 tr-acc))
@@ -1992,6 +2402,4 @@
                                              (check-abort (fn () bool !e4))
                                              (on-failover (fn (str str str) (? LlmConfig) !e5)))
       -> AgentTurnOutcome (!io !fs-ro !actors !try !e1 !e2 !e3 !e4 !e5)
-    (run-agent-loop cfg history user-prompt specs on-delta exec-tool poll-steers check-abort on-failover))
-
-)
+    (run-agent-loop cfg history user-prompt specs on-delta exec-tool poll-steers check-abort on-failover)))

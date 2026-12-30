@@ -13,7 +13,8 @@
     DaemonHandle DaemonMgrPid
     default-daemon-file write-daemon-info read-daemon-info remove-daemon-info remove-daemon-info-owned
     valid-daemon-token-p valid-session-id-p
-    daemon-start daemon-start-with-runtime daemon-start-ex daemon-stop wait-daemon-stopped
+    daemon-start daemon-start-with-runtime daemon-start-ex daemon-start-with-llm-opts
+    daemon-stop wait-daemon-stopped
     daemon-port daemon-token daemon-state-file daemon-aimd daemon-mcp-hub daemon-wait-shutdown
     daemon-http-request daemon-http-get daemon-http-post daemon-http-delete)
 
@@ -163,7 +164,10 @@
     (embed-key-env str)
     (live-llm bool)
     (allow-volatile bool)
-    (exclude-env (list str)))
+    (exclude-env (list str))
+    (thinking str)
+    (max-tokens i64)
+    (timeout-ms i64))
 
   ;; Single daemon-managed persistent agent session with pinned FD ToolPolicy, pinned sess-dir-fd,
   ;; explicit storage-mode ("durable-fd"|"volatile-memory"), HookSet & compacted chat history.
@@ -655,9 +659,8 @@
     (or (and (fx>= (len err-s) 9) (equal (sub err-s 0 9) "HTTP 429 "))
         (and (fx>= (len err-s) 9) (equal (sub err-s 0 9) "HTTP 429:"))))
 
-  ;; Execute a live provider agent turn through GlobalAimdPid (with lease heartbeats) + shared McpHubPid
-  ;; + hooked/sandboxed tools + persistent compacted conversation history.
-  ;; Strictly scopes --api-base and --api-key-env to daemon's primary provider (never leaks cross-provider).
+  ;; Execute a live provider turn through GlobalAimdPid + McpHubPid + sandboxed tools with persistent history,
+  ;; strictly scoping --api-base and --api-key-env to daemon's primary provider.
   (def- run-daemon-live-turn ((mgr DaemonMgrPid) (cfg DaemonCfg) (s DaemonSession) (gen i64)
                               (text str) (ab da/AbortPid))
       -> (tuple bool str i64 (list llm/ChatMsg)) (!io !fs !fs-ro !exec !actors !try)
@@ -699,35 +702,38 @@
                       (sm (at slot 1))
                       (lid (at slot 2))
                       (hb (spawn (lambda () -> bool (aimd-hb-loop aimd lid)) nil))
-                      (lcfg (llm/make-llmconfig sp sm key eff-base 4096 60000
+                      (lcfg (llm/make-llmconfig sp sm key eff-base
+                              (daemoncfg-max-tokens cfg) (daemoncfg-timeout-ms cfg)
                               "You are alien-harness daemon agent." 8))
+                      (lopts (llm/make-llmextopts t "" (daemoncfg-thinking cfg) 0 0))
                       (specs (append (tools/core-tool-specs)
                                (if (null hub) nil (mcp/mcp-hub-specs hub))))
                       (tr-out
                         (xa-try
-                          (lambda () -> llm/AgentTurnOutcome
-                            (llm/run-agent-turn lcfg cur-hist text specs
+                          (lambda () -> llm/AgentTurnMetrics
+                            (llm/run-agent-turn-ex lcfg cur-hist text specs
                               (lambda ((_d llm/StreamDelta)) -> bool t)
                               (lambda ((tc tools/ToolCall)) -> tools/ToolResult
                                 (run-daemon-tool-call mgr hub s gen tc ab))
                               (lambda () -> (list str) nil)
                               (lambda () -> bool (da/abort-check-pid ab))
-                              (lambda ((_p str) (_m str) (_r str)) -> (? llm/LlmConfig) nil)))))
+                              (lambda ((_p str) (_m str) (_r str)) -> (? llm/LlmConfig) nil)
+                              lopts))))
                       (_hbs (send hb (vec 'hb-stop t))))
                  (if (not (eq (at tr-out 0) 'ok))
                    (progn
                      (aimd-release-outcome aimd sp sm lid 'cancel 0)
                      (vec nil (cat "live turn failed: " (str (at tr-out 1))) 0 cur-hist))
-                   (let* ((out (at tr-out 1))
+                   (let* ((mpr (at tr-out 1))
+                          (out (car mpr))
+                          (stats (cdr mpr))
                           (ok-p (llm/agentturnoutcome-ok out))
                           (err-s (llm/agentturnoutcome-err out))
                           (aborted (or (da/abort-check-pid ab) (equal (llm/agentturnoutcome-stop-reason out) "aborted")))
                           (is-429 (structured-rate-limit-err-p err-s))
                           (rel-sym (cond (aborted 'cancel) (is-429 'hit429) (t 'ok)))
                           (_rel (aimd-release-outcome aimd sp sm lid rel-sym 0))
-                          (cost (llm/estimate-turn-cost-micro-usd sp sm
-                                  (llm/agentturnoutcome-in-tokens out)
-                                  (llm/agentturnoutcome-out-tokens out) 0 0))
+                          (cost (llm/turncoststats-cost-micro-usd stats))
                           (next-hist (if ok-p
                                        (llm/compact-history (llm/agentturnoutcome-history out))
                                        cur-hist)))
@@ -1780,15 +1786,15 @@
       (send pbox (PortStop)) (stop-global-aimd aimd)
       (close-fd-if-open srfd) (close-fd-if-open plfd) (close-fd-if-open lfd) (close-fd-if-open sdfd)))
 
-  ;; Start the persistent daemon with exclusive kernel bind, pinned state-dir-fd & sessions-dir-fd,
-  ;; relative --daemon-file resolution, provider-scoped credentials, hooks, sandbox & MCP hub.
-  (def daemon-start-ex ((port i64) (token-in str) (state-file-in str)
-                        (hub (? mcp/McpHubPid)) (hs hooks/HookSet)
-                        (hooks-files (list str)) (trust-repo-hooks bool)
-                        (base-sb sb/SandboxPolicy) (bash-mode str) (write-mode str)
-                        (primary-prov str) (primary-mod str)
-                        (api-base str) (api-key-env str) (embed-key-env str) (live-llm bool)
-                        (allow-volatile bool) (exclude-env (list str)))
+  ;; Start the persistent daemon with explicit LLM thinking, max-tokens, and timeout-ms options.
+  (def daemon-start-with-llm-opts ((port i64) (token-in str) (state-file-in str)
+                                   (hub (? mcp/McpHubPid)) (hs hooks/HookSet)
+                                   (hooks-files (list str)) (trust-repo-hooks bool)
+                                   (base-sb sb/SandboxPolicy) (bash-mode str) (write-mode str)
+                                   (primary-prov str) (primary-mod str)
+                                   (api-base str) (api-key-env str) (embed-key-env str) (live-llm bool)
+                                   (allow-volatile bool) (exclude-env (list str))
+                                   (thinking str) (max-tokens i64) (timeout-ms i64))
       -> (res/Result DaemonHandle str) (!io !fs !fs-ro !exec !actors !try)
     (let* ((raw-sf (if (fx> (len state-file-in) 0) state-file-in (default-daemon-file)))
            (tok (if (fx> (len token-in) 0) token-in (sh/rand-hex 24)))
@@ -1825,7 +1831,8 @@
                                    (aimd (start-global-aimd))
                                    (cfg (make-daemoncfg sess-root srfd aimd hub hs hooks-files trust-repo-hooks
                                           base-sb bash-mode write-mode pprov pmod api-base api-key-env
-                                          embed-key-env live-llm allow-volatile exclude-env))
+                                          embed-key-env live-llm allow-volatile exclude-env
+                                          thinking max-tokens timeout-ms))
                                    (mgr (spawn (lambda () -> bool
                                                  (daemon-mgr-loop (map) nil 1 port started cfg nil nil nil))
                                           nil))
@@ -1852,6 +1859,20 @@
                                      ((res/Ok _)
                                       (res/Ok (make-daemonhandle bp tok sfile sdfd srfd srv mgr aimd hub
                                                 lfd plfd pbox scoord))))))))))))))))))))))))
+
+  ;; Start the persistent daemon with exclusive kernel bind, pinned state-dir-fd & sessions-dir-fd,
+  ;; relative --daemon-file resolution, provider-scoped credentials, hooks, sandbox & MCP hub.
+  (def daemon-start-ex ((port i64) (token-in str) (state-file-in str)
+                        (hub (? mcp/McpHubPid)) (hs hooks/HookSet)
+                        (hooks-files (list str)) (trust-repo-hooks bool)
+                        (base-sb sb/SandboxPolicy) (bash-mode str) (write-mode str)
+                        (primary-prov str) (primary-mod str)
+                        (api-base str) (api-key-env str) (embed-key-env str) (live-llm bool)
+                        (allow-volatile bool) (exclude-env (list str)))
+      -> (res/Result DaemonHandle str) (!io !fs !fs-ro !exec !actors !try)
+    (daemon-start-with-llm-opts port token-in state-file-in hub hs hooks-files trust-repo-hooks
+      base-sb bash-mode write-mode primary-prov primary-mod api-base api-key-env embed-key-env
+      live-llm allow-volatile exclude-env "high" 0 0))
 
   ;; Start the persistent daemon with HookSet, SandboxPolicy, and shared McpHubPid (default deny policies).
   (def daemon-start-with-runtime ((port i64) (token-in str) (state-file-in str)
