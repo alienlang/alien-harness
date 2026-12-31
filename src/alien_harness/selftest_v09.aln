@@ -28,6 +28,26 @@
   ;; v0.9.0 Self-Tests (T31..T35): Track 1 Hardening + Track 2 Features
   ;; ================================================================
 
+  ;; Name one T33 subcase when it fails, with the context needed to tell a test
+  ;; assumption from a rollback bug. Passing checks stay silent.
+  (def- t33-check ((name str) (ok bool) (detail str)) -> bool !io
+    (progn
+      (if ok 0 (print (cat "[T33 FAIL] " name (if (fx> (len detail) 0) (cat ": " detail) ""))))
+      ok))
+
+  ;; Lane mode Git would leave for one file, from that file's own recorded mode.
+  ;; Darwin can grant setuid while refusing setgid in a foreign group outright,
+  ;; so one file's outcome must never choose another file's simulated mode.
+  (def- t33-lane-mode ((mode i64) (m0 i64)) -> i64
+    (cond
+      ((not (fx= (fxand mode 64) 0)) (if (fx= m0 420) 493 448))
+      ((fx= m0 420) 420)
+      (t 384)))
+
+  ;; Octal text for one lane mode from t33-lane-mode.
+  (def- t33-lane-mode-text ((mode i64)) -> str
+    (cond ((fx= mode 493) "0755") ((fx= mode 448) "0700") ((fx= mode 420) "0644") (t "0600")))
+
   ;; Return true iff string hay contains substring needle.
   (def- has-sub-p ((hay str) (needle str)) -> bool
     (fx>= (string-find hay needle 0) 0))
@@ -331,7 +351,7 @@
                                            (match sr ((res/Err _) t) ((res/Ok _) nil)))))
                                    ((res/Err _) nil))))
                               ((res/Err _) nil))))
-                     (and bad-ok stale-ok
+                     (and (t33-check "bad-ok" bad-ok "") (t33-check "stale-ok" stale-ok "")
                           (match mr
                             ((res/Ok out)
                              (let ((ps (string-find out "small-lane" 0))
@@ -339,8 +359,8 @@
                                (and (fx>= ps 0) (fx> pb ps)
                                     (sh/exists-p (cat tmp "/s.txt"))
                                     (sh/exists-p (cat tmp "/b.txt"))
-                                    (check-many-untracked tmp 0 120))))
-                            ((res/Err _) nil)))))
+                                    (t33-check "many-untracked" (check-many-untracked tmp 0 120) out))))
+                            ((res/Err e) (t33-check "batch-merge" nil e))))))
                   ((res/Err _) nil)))
                ((res/Err _) nil)))
            (rb-ok (t33-rollback-and-guards-ok tmp sb-off))
@@ -350,8 +370,14 @@
            (reuse-ok (t33-dir-reuse-setgid-ok tmp))
            (safe-ok (t33-safety-ownership-ok tmp))
            (r47-ok (t33-r47-classes-ok tmp))
+           ;; Restore restrictive directories before removal, even when a case
+           ;; failed partway through, so the self-test doesn't leave litter.
+           ;; Path chmod, not t33-chmod-dir, because 0300 and 0000 refuse the open.
+           (_u1 (sh/exec-cmd (list "chmod" "700" (cat tmp "/rbsafe/locked")
+                                   (cat tmp "/rbr47/lane0300") (cat tmp "/rbr47/bad(errno=2)")
+                                   (cat tmp "/rbr47/locked2") (cat tmp "/rbr47/ro")) ""))
            (_rm (xa-try (lambda () -> bool (sh/rm-rf tmp)))))
-      (cons (and p-ok p-dup ord-ok merge-ok rb-ok fault-ok dirs-ok guards-ok reuse-ok safe-ok r47-ok)
+      (cons (and (t33-check "p-ok" p-ok "") (t33-check "p-dup" p-dup "") (t33-check "ord-ok" ord-ok "") (t33-check "merge-ok" merge-ok "") (t33-check "rb-ok" rb-ok "") (t33-check "fault-ok" fault-ok "") (t33-check "dirs-ok" dirs-ok "") (t33-check "guards-ok" guards-ok "") (t33-check "reuse-ok" reuse-ok "") (t33-check "safe-ok" safe-ok "") (t33-check "r47-ok" r47-ok ""))
         "T33: Parallel worktree batch parsing, smallest-diff merge ordering, fail-closed errors & multi-lane merge")))
 
   ;; Exercise post-apply rollback fault paths directly via worktree_rb:
@@ -416,13 +442,13 @@
                            (errs1 (wrb/restore-tracked-preimages "git" ws-fd d rb1-fd bmap1 exp (map) "" pre pdirs1 nil nil (map)))
                            (cl1 (wrb/cleanup-backup-dir base-fd rb1-fd rb1-name bmap1))
                            (rl1 (xa-try (lambda () -> (? str) (sys-readlink (cat d "/sym"))))))
-                      (and (null errs1) cl1
+                      (t33-check "rollback-clean" (and (null errs1) cl1
                            (not (sh/exists-p rb1-full))
                            (equal (read-file (cat d "/f1.txt")) "orig-1\n")
                            (equal (read-file (cat d "/f2.txt")) "orig-2\n")
                            (equal (read-file (cat d "/f2d")) "orig-file-before-dir\n")
                            (not (sh/exists-p (cat d "/added.txt")))
-                           (eq (at rl1 0) 'ok) (equal (at rl1 1) "f1.txt"))))))
+                           (eq (at rl1 0) 'ok) (equal (at rl1 1) "f1.txt")) (cat "errs=" (string-join errs1 "; ")))))))
                ;; Case 2: concurrent empty-save, atomic-save, concurrent chmod 0700 on BOTH unchanged (f5) AND
                ;; content-changed (f6!) files, ambiguous empty tracked addition, & atomically replaced 0-byte untracked!
                (pre2 (cons (vec "empty_tr.txt" 'absent "" 0) pre))
@@ -457,7 +483,7 @@
                            (man-ok (and (sh/exists-p (cat rb2-full "/MANIFEST.txt"))
                                         (has-sub-p (read-file (cat rb2-full "/MANIFEST.txt")) "\"f1.txt\"")))
                            (cl2 (wrb/cleanup-backup-dir base-fd rb2-fd rb2-name bmap2)))
-                      (and cl2 man-ok m5-ok m6-ok
+                      (t33-check "rollback-concurrent" (and cl2 man-ok m5-ok m6-ok
                            (has-sub-p ejs "f1.txt")
                            (has-sub-p ejs "f3.txt")
                            (has-sub-p ejs "possible concurrent mode change preserved) on f5.txt")
@@ -468,7 +494,7 @@
                            (equal (read-file (cat d "/f3.txt")) "user-atomic-save\n")
                            (equal (read-file (cat d "/f6.txt")) "lane-6-full\n")
                            (sh/exists-p (cat d "/empty_tr.txt"))
-                           (sh/exists-p (cat d "/empty_u.txt")))))))
+                           (sh/exists-p (cat d "/empty_u.txt"))) (cat "errs=" ejs))))))
                ;; Case 3: destination-only exec bit (0755 workspace, 0644 lane, content-only patch) restores cleanly,
                ;; existing 'dir & parent dir tightened 0755->0700 are NEVER reopened, and JSONL MANIFEST round-trips \n/\t!
                (rb3-name ".rb-r33-test")
@@ -605,13 +631,13 @@
                               (st-ks2 (if (fx>= kdfd 0) (osfd/os-fstatat kdfd "sub" 1) -1))
                               (_ckd (if (fx>= kdfd 0) (fd-close kdfd) 0))
                               (cl3 (wrb/cleanup-backup-dir base-fd rb3-fd rb3-name bmap3)))
-                         (and cl3 man-hex-ok sp-ok acl-ok (has-sub-p (string-join errs3 "; ") "keepdir")
+                         (t33-check "rollback-exec-acl-tightened" (and cl3 man-hex-ok sp-ok acl-ok (has-sub-p (string-join errs3 "; ") "keepdir")
                               (equal (read-file (cat d "/exec_dst.sh")) "old-exec\n")
                               (vecp st-kd2) (fx= (fxand (at st-kd2 3) 4095) 448)
-                              (vecp st-ks2) (fx= (fxand (at st-ks2 3) 4095) 448))))))))
+                              (vecp st-ks2) (fx= (fxand (at st-ks2 3) 4095) 448)) (cat "errs=" (string-join errs3 "; ") " acl-mode=" (str ac-m0) " keep-mode=" (str ak-m0) " m0=" (str m0)))))))))
                (_cb (fd-close base-fd))
                (_cw (fd-close ws-fd)))
-          (and clean-ok conc-ok r33-ok)))))
+          (and (t33-check "clean-ok" clean-ok "") (t33-check "conc-ok" conc-ok "") (t33-check "r33-ok" r33-ok ""))))))
 
   ;; Snapshot parent directories, or nil when preflight refuses.
   (def- t33-snapshot ((ws-fd i64) (dirs (list str)))
@@ -751,9 +777,8 @@
                                          (has-sub-p (at gf 1) "user:99:r-x")
                                          (has acl-map "acld")
                                          (has-sub-p (get acl-map "acld") (at gf 1))))))
-                              (_d (write-file "/tmp/ah-r48-errs.txt" (string-join errs "; ")))
                                  (cl (wrb/cleanup-backup-dir base-fd rb-fd rb-name bmap)))
-                         (and cl changed acl-ok (null errs)
+                         (t33-check "git-recreated-dirs" (and cl changed acl-ok (null errs)
                               (fx= (t33-path-mode (cat d "/ren")) 448)
                               (fx= (t33-path-mode (cat d "/nest")) 448)
                               (fx= (t33-path-mode (cat d "/nest/inner")) 488)
@@ -767,7 +792,7 @@
                               (equal (read-file (cat d "/dpe/keep.txt")) keep-pre)
                               (equal (read-file (cat d "/acld/old.txt")) "acl-orig\n")
                               (not (sh/exists-p (cat d "/ren/new.txt")))
-                              (not (sh/exists-p (cat d "/acld/new.txt"))))))))))
+                              (not (sh/exists-p (cat d "/acld/new.txt")))) (cat "errs=" (string-join errs "; ") " acl-mode=" (str acl-mode)))))))))
                (_cb (fd-close base-fd))
                (_cw (fd-close ws-fd)))
           ok))))
@@ -820,7 +845,7 @@
                                    (map) "" pre pdirs nil nil (map)))
                            (ejs (string-join errs "; "))
                            (cl (wrb/cleanup-backup-dir base-fd rb-fd rb-name bmap)))
-                      (and cl
+                      (t33-check "unattributed-dirs" (and cl
                            (has-sub-p ejs "conc")
                            (has-sub-p ejs "newd")
                            (has-sub-p ejs "merge wrote an empty file rollback can't attribute")
@@ -829,7 +854,7 @@
                            (fx= (t33-path-mode (cat d "/conc")) conc-mode)
                            (fx= (t33-path-ino (cat d "/newd")) newd-ino)
                            (fx= (t33-path-mode (cat d "/newd")) newd-mode)
-                           (not (sh/exists-p (cat d "/conc/old.txt"))) (not (sh/exists-p (cat d "/eren/old.txt"))) (has-sub-p ejs "backup kept private"))))))
+                           (not (sh/exists-p (cat d "/conc/old.txt"))) (not (sh/exists-p (cat d "/eren/old.txt"))) (has-sub-p ejs "backup kept private")) (cat "errs=" ejs))))))
                ;; The untracked walk creates n1, and Git then creates n1/n2. Pruning tries n1 while
                ;; n2 still occupies it, so only a later round can finish the job cleanly.
                (pre2 (list (vec "n1/n2/t.txt" 'absent "" 0)))
@@ -853,9 +878,9 @@
                            (errs2 (wrb/restore-tracked-preimages "git" ws-fd d rb2-fd bmap2 exp2
                                     (map) "" pre2 pdirs2 cdirs nil (map)))
                            (cl2 (wrb/cleanup-backup-dir base-fd rb2-fd rb2-name bmap2)))
-                      (and cl2 (fx= (len cdirs) 1) (null errs2)
+                      (t33-check "nested-pruning-rounds" (and cl2 (fx= (len cdirs) 1) (null errs2)
                            (not (has-sub-p (string-join errs2 "; ") "errno=39"))
-                           (not (sh/exists-p (cat d "/n1"))))))))
+                           (not (sh/exists-p (cat d "/n1")))) (cat "errs=" (string-join errs2 "; ") " cdirs=" (str (len cdirs))))))))
                (mkfifo-bin (wrb/find-sys-bin "mkfifo"))
                (fifo-ok
                  (if (fx= (len mkfifo-bin) 0)
@@ -870,7 +895,7 @@
                           (fx< elapsed-ms 2000)))))
                (_cb (fd-close base-fd))
                (_cw (fd-close ws-fd)))
-          (and conc-ok rounds-ok fifo-ok)))))
+          (and conc-ok (t33-check "rounds-ok" rounds-ok "") (t33-check "fifo-ok" fifo-ok ""))))))
 
   ;; Set a directory's exact mode through its descriptor.
   (def- t33-chmod-dir ((p str) (mode i64)) -> bool (!fs !fs-ro)
@@ -984,7 +1009,7 @@
                                          (has acl-map "aclr")
                                          (has-sub-p (get acl-map "aclr") (at gf 1))))))
                               (cl (wrb/cleanup-backup-dir base-fd rb-fd rb-name bmap)))
-                         (and cl empty-ok acl-ok (null errs)
+                         (t33-check "dir-reuse-setgid" (and cl empty-ok acl-ok (null errs)
                               (fx= (t33-path-ino (cat d "/reuse")) reuse-ino)
                               (fx= (t33-path-ino (cat d "/aclr")) aclr-ino)
                               (fx> sg-default 0)
@@ -993,7 +1018,7 @@
                               (fx= (t33-path-mode (cat d "/sg/priv")) 448)
                               (equal (read-file (cat d "/reuse/old.txt")) "reuse-orig\n")
                               (equal (read-file (cat d "/aclr/old.txt")) "aclr-orig\n")
-                              (equal (read-file (cat d "/sg/priv/old.txt")) "priv-orig\n"))))))))
+                              (equal (read-file (cat d "/sg/priv/old.txt")) "priv-orig\n")) (cat "errs=" (string-join errs "; ") " default=" (str dm) " sg-default=" (str sg-default)))))))))
                (_cb (fd-close base-fd))
                (_cw (fd-close ws-fd)))
           ok))))
@@ -1120,17 +1145,17 @@
                                                   (equal (t33-path-gid (cat d "/grp2")) gid)
                                                   (equal (t33-path-gid (cat d "/grp2/f.txt")) gid))))
                                  (cl (wrb/cleanup-backup-dir base-fd rb-fd rb-name bmap)))
-                            (and cl grp-ok (null errs)
+                            (t33-check "safety-ownership" (and cl grp-ok (null errs)
                                  (fx= (t33-path-mode (cat d "/dacl")) 448)
                                  (fx= (t33-path-mode (cat d "/grp")) 504)
                                  (fx= (t33-path-mode (cat d "/grp2")) grp2-mode)
                                  (fx= (t33-path-mode (cat d "/grp/f.txt")) 416)
                                  (equal (read-file (cat d "/dacl/f.txt")) "dacl-orig\n")
                                  (equal (read-file (cat d "/grp/f.txt")) "grp-orig\n")
-                                 (equal (read-file (cat d "/grp2/f.txt")) "grp2-orig\n"))))))))))
+                                 (equal (read-file (cat d "/grp2/f.txt")) "grp2-orig\n")) (cat "errs=" (string-join errs "; ") " gid=" gid " grp2-mode=" (str grp2-mode) " grp-gid=" (t33-path-gid (cat d "/grp")) " grp2-gid=" (t33-path-gid (cat d "/grp2")) " grp-mode=" (str (t33-path-mode (cat d "/grp"))) " dacl-mode=" (str (t33-path-mode (cat d "/dacl")))))))))))))
                (_cb (fd-close base-fd))
                (_cw (fd-close ws-fd)))
-          (and locked-ok ok)))))
+          (and (t33-check "locked-ok" locked-ok "") ok)))))
 
   ;; Cover the metadata and error classes together: inherited ACLs, special file bits, a
   ;; mode-only group loss, a symlink transition under a default ACL, lane permission errors,
@@ -1164,6 +1189,9 @@
            (suid-mode (t33-path-mode (cat d "/suid")))
            (sgid-mode (t33-path-mode (cat d "/sgid")))
            (s640-mode (t33-path-mode (cat d "/s640")))
+           (_n (if (and (fx< suid-mode 512) (fx< sgid-mode 512) (fx< s640-mode 512))
+                 (print "[T33 note] platform granted no special mode bits, so that coverage is vacuous here")
+                 0))
            (gid (t33-second-gid))
            (chgrp-bin (wrb/find-sys-bin "chgrp"))
            (_m1 (write-file (cat d "/modeonly") "same-bytes\n"))
@@ -1224,6 +1252,7 @@
                                   (match errno-stage ((res/Ok _) t) ((res/Err _) nil))
                                   (match foreign-edit ((res/Ok _) t) ((res/Err _) nil))
                                   (match foreign-del ((res/Err _) t) ((res/Ok _) nil))))
+               (preflight-ok (t33-check "preflight-detail" preflight-ok (cat "case-folds=" (if case-folds "1" "0") " lane=" (match lane-r ((res/Ok _) "Ok") ((res/Err e) e)) " bad=" (string-join bad-errs "; ") " sym=" (match sym-stage ((res/Ok _) "Ok") ((res/Err e) e)) " errno=" (match errno-stage ((res/Ok _) "Ok") ((res/Err e) e)) " foreign-edit=" (match foreign-edit ((res/Ok _) "Ok") ((res/Err e) e)) " foreign-del=" (match foreign-del ((res/Ok _) "Ok") ((res/Err e) e)) " case-del=" (match case-del ((res/Ok _) "Ok") ((res/Err e) e)))))
                (m0 (t33-path-mode (cat d "/par/priv/secret.txt")))
                (pre (list (vec "par/priv/secret.txt" 'reg "secret-orig\n" m0)
                           (vec "ldir/link" 'lnk "target.txt" 0)
@@ -1236,8 +1265,8 @@
                (exp (put (put (put (put (put (put (map)
                                               "par/priv/secret.txt" (vec 'reg "secret-lane\n" 420))
                                          "ldir/link" (vec 'reg "link-lane\n" 420))
-                                    "suid" (vec 'reg "suid-lane\n" 493))
-                               "sgid" (vec 'reg "sgid-lane\n" 493))
+                                    "suid" (vec 'reg "suid-lane\n" (t33-lane-mode suid-mode m0)))
+                               "sgid" (vec 'reg "sgid-lane\n" (t33-lane-mode sgid-mode m0)))
                           "s640" (vec 'reg "s640-lane\n" 420))
                       "modeonly" (vec 'reg "same-bytes\n" 493)))
                (exp (put (put exp "loop.txt" (vec 'lnk "loop.txt" 0))
@@ -1272,9 +1301,11 @@
                                  (_c2 (write-file (cat d "/sgid") "sgid-lane\n"))
                                  (_c3 (write-file (cat d "/s640") "s640-lane\n"))
                                  (_c4 (sh/exec-cmd (list "chmod"
-                                                     (cond ((fx< suid-mode 512) (if (fx= m0 420) "0644" "0600"))
-                                                           ((fx= m0 420) "0755") (t "0700"))
-                                                     (cat d "/suid") (cat d "/sgid")) ""))
+                                                     (t33-lane-mode-text (t33-lane-mode suid-mode m0))
+                                                     (cat d "/suid")) ""))
+                                 (_c4b (sh/exec-cmd (list "chmod"
+                                                      (t33-lane-mode-text (t33-lane-mode sgid-mode m0))
+                                                      (cat d "/sgid")) ""))
                                  (_c5 (sh/exec-cmd (list "chmod" (if (fx= m0 420) "0644" "0600")
                                                      (cat d "/s640")) ""))
                                  (_d1 (osfd/os-unlinkat ws-fd "modeonly" 0))
@@ -1292,7 +1323,7 @@
                                                     (not (has-sub-p (at gf 1) "default:"))))))
                                  (rl (xa-try (lambda () -> (? str) (sys-readlink (cat d "/ldir/link")))))
                                  (cl (wrb/cleanup-backup-dir base-fd rb-fd rb-name bmap)))
-                            (and cl acl-ok (null errs)
+                            (t33-check "metadata-classes" (and cl acl-ok (null errs)
                                  (fx= (t33-path-mode (cat d "/par/priv")) 488)
                                  (equal (read-file (cat d "/par/priv/secret.txt")) "secret-orig\n")
                                  (eq (at rl 0) 'ok) (equal (at rl 1) "target.txt")
@@ -1300,7 +1331,7 @@
                                  (fx= (t33-path-mode (cat d "/sgid")) sgid-mode)
                                  (fx= (t33-path-mode (cat d "/s640")) s640-mode)
                                  (equal (read-file (cat d "/loop.txt")) "loop-orig\n")
-                                 (or (not grp-applied) (equal (t33-path-gid (cat d "/modeonly")) gid)))))))))))
+                                 (or (not grp-applied) (equal (t33-path-gid (cat d "/modeonly")) gid))) (cat "errs=" (string-join errs "; ") " gid=" gid " suid=" (str suid-mode) "/" (str (t33-path-mode (cat d "/suid"))) " sgid=" (str sgid-mode) "/" (str (t33-path-mode (cat d "/sgid"))) " s640=" (str s640-mode) "/" (str (t33-path-mode (cat d "/s640"))) " priv-mode=" (str (t33-path-mode (cat d "/par/priv"))) " modeonly-gid=" (t33-path-gid (cat d "/modeonly"))))))))))))
                (hostile-ok
                  (let* ((pre2 (list (vec "locked2/f.txt" 'reg "locked-orig\n" m0)))
                         (exp2 (put (map) "locked2/f.txt" (vec 'reg "locked-lane\n" 420)))
@@ -1317,7 +1348,7 @@
                                       (map) "" pre2 pdirs2 nil nil (map)))
                              (_u (t33-chmod-dir (cat d "/locked2") 448))
                              (cl2 (wrb/cleanup-backup-dir base-fd rb2 ".rb-hostile" b2)))
-                        (and cl2 (not (null errs2))))))))
+                        (t33-check "hostile-locked-dir" (and cl2 (not (null errs2))) (cat "errs=" (string-join errs2 "; "))))))))
                ;; A directory in a group this process can't reproduce must refuse before mutation.
                (probe-ok
                  (match own-r
@@ -1362,7 +1393,7 @@
                                         0 (lambda () -> bool nil)))
                                      ((res/Err e) (res/Err e))))
                            (ls-par (sh/exec-cmd (list "/bin/ls" "-a" (cat d "/par")) "")))
-                      (and (match group-r
+                      (t33-check "restorability-probes" (and (match group-r
                              ((res/Err e) (or (has-sub-p e "chown") (has-sub-p e "ownership")))
                              ((res/Ok _) nil))
                            (if (fx>= sgid-mode 512)
@@ -1372,10 +1403,10 @@
                            (match abort-r ((res/Err e) (has-sub-p e "aborted")) ((res/Ok _) nil))
                            (match ro-r ((res/Ok _) t) ((res/Err _) nil))
                            (match acl-r2 ((res/Ok _) t) ((res/Err _) nil))
-                           (not (has-sub-p (at ls-par 1) ".ah-")))))))
+                           (not (has-sub-p (at ls-par 1) ".ah-"))) (cat "group=" (match group-r ((res/Ok _) "Ok") ((res/Err e) e)) " mode=" (match mode-r ((res/Ok _) "Ok") ((res/Err e) e)) " pass=" (match pass-r ((res/Ok _) "Ok") ((res/Err e) e)) " abort=" (match abort-r ((res/Ok _) "Ok") ((res/Err e) e)) " ro=" (match ro-r ((res/Ok _) "Ok") ((res/Err e) e)) " acl=" (match acl-r2 ((res/Ok _) "Ok") ((res/Err e) e)) " sgid-mode=" (str sgid-mode) " ls-par=" (at ls-par 1)))))))
                (_cb (fd-close base-fd))
                (_cw (fd-close ws-fd)))
-          (and preflight-ok ok hostile-ok probe-ok)))))
+          (and (t33-check "preflight-ok" preflight-ok "") ok (t33-check "hostile-ok" hostile-ok "") (t33-check "probe-ok" probe-ok ""))))))
 
   ;; Verify R29/R36 worktree merge invariants inside T33: custom diff.srcPrefix/dstPrefix + apply.whitespace=fix,
   ;; directory-to-file merge, hard-link refusal, and untracked-permission-failure rollback.
@@ -1403,7 +1434,7 @@
                       ((res/Ok _)
                        (and (equal (read-file (cat tmp "/sample.txt")) "root-after   \n")
                             (equal (read-file (cat tmp "/nested/sample.txt")) "nested-before\n")))
-                      ((res/Err _) nil)))))))
+                      ((res/Err e) (t33-check "pfx-merge" nil e))))))))
            ;; Conflicting rename-vs-edit batch merge MUST measure --no-renames so smaller edit merges first!
            (rn-ok
              (progn
@@ -1421,7 +1452,7 @@
                                    (cat (repeat-byte 65 20480 (strbuf-new 20480)) "\nsmall-edit\n")))
                             (b-res (wt/worktree-merge-batch-ex tmp (list "rn-big" "ed-small") sb-off)))
                        (match b-res
-                         ((res/Ok _) nil)
+                         ((res/Ok out) (t33-check "rename-batch-should-conflict" nil out))
                          ((res/Err out)
                           (wt/worktree-remove-ex h-rn sb-off)
                           (and (has-sub-p out "- ed-small: merged")
@@ -1444,7 +1475,7 @@
                          (mg (wt/worktree-merge-ex h sb-off)))
                     (match mg
                       ((res/Ok _) (equal (read-file (cat tmp "/d2f")) "now-file\n"))
-                      ((res/Err _) nil)))))))
+                      ((res/Err e) (t33-check "d2f-merge" nil e))))))))
            (hl-ok
              (progn
                (write-file (cat tmp "/hl_a.txt") "hl-orig\n")
@@ -1465,7 +1496,7 @@
                             (equal (read-file (cat tmp "/hl_a.txt")) "hl-orig\n")
                             (not (sh/exists-p (cat tmp "/hl_untr.txt")))))
                       ((res/Ok _) nil))))))))
-      (and pfx-ws-ok rn-ok d2f-ok hl-ok)))
+      (and (t33-check "pfx-ws-ok" pfx-ws-ok "") (t33-check "rn-ok" rn-ok "") (t33-check "d2f-ok" d2f-ok "") (t33-check "hl-ok" hl-ok ""))))
 
   ;; Write n tiny noise session journals into dir for >128-session /resume query filtering verification.
   (def- t34-write-noise-journals ((dir str) (i i64) (n i64)) -> bool (!io !fs)
