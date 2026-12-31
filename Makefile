@@ -222,6 +222,7 @@ build-binaries:
 	  OUT_FLAG="--link-exe"; \
 	fi; \
 	"$(ALIEN)" --check-only --strict-types --caps none --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/alien_harness/schema.aln; \
+	"$(ALIEN)" --check-only --strict-types --caps none --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/alien_harness/control_plane.aln; \
 	"$(ALIEN)" --check-only --strict-types --caps none --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/alien_harness/rpc_wire.aln; \
 	"$(ALIEN)" --check-only --strict-types --caps none --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/alien_harness/memory_ext.aln; \
 	"$(ALIEN)" --check-only --strict-types --caps none --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/alien_harness/llm_cost.aln; \

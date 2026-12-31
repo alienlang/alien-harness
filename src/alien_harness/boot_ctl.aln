@@ -1,0 +1,780 @@
+;;; src/alien_harness/boot_ctl.aln -- Runtime session context, boot worker
+;;; relaunch, and slash-command orchestration extracted from src/main.aln.
+
+(module alien_harness.boot_ctl
+  (import result :as res)
+  (import sh :as sh)
+  (import alien_harness.schema :as sch)
+  (import alien_harness.rpc_wire :as wire)
+  (import alien_harness.memory_ext :as mext)
+  (import alien_harness.store :as store)
+  (import alien_harness.fleet :as fl)
+  (import alien_harness.tools :as tools)
+  (import alien_harness.llm :as llm)
+  (import alien_harness.mcp :as mcp)
+  (import alien_harness.inspector :as insp)
+  (import alien_harness.context :as ctxmod)
+  (import alien_harness.tui :as tui)
+  (import alien_harness.session_io :as sio)
+  (import alien_harness.hooks :as hooks)
+  (import alien_harness.sandbox :as sb)
+  (import alien_harness.acp :as acp)
+  (import alien_harness.turn_ctl :as tctl)
+  (import alien_harness.multimodal :as mm)
+  (import alien_harness.worktree :as wt)
+  (import alien_harness.bg_jobs :as bgj)
+  (import alien_harness.session_ux :as sux)
+  (export
+    ExtCtx make-extctx extctx-wcfg extctx-session-file extctx-system-prompt extctx-docs-count
+    extctx-skills extctx-llm-opts extctx-cost-ledger extctx-embed-url extctx-embed-model
+    extctx-embed-key-env extctx-bus extctx-turn-seq extctx-approval-pid extctx-tui-color
+    extctx-tui-ev-pid extctx-next-entry-id extctx-hook-set extctx-sandbox-pol extctx-acp-ev-pid
+    extctx-acp-perm-pid extctx-allow-web-fetch extctx-pending-images extctx-bg-hub
+    extctx-allow-hub extctx-no-session extctx-session-writable extctx-session-stamp
+    extctx-scope-key extctx-bash-ceil extctx-saved-leaf extctx-unconfirmed-map RpcCtx
+    make-rpcctx rpcctx-session-id rpcctx-db-dir rpcctx-cleanup-db rpcctx-clock-off rpcctx-store
+    rpcctx-emitter rpcctx-fleet rpcctx-provider rpcctx-model rpcctx-thinking rpcctx-msg-count
+    rpcctx-leaf-id rpcctx-entries-rev rpcctx-steering-q rpcctx-followup-q rpcctx-live-llm
+    rpcctx-primary-provider rpcctx-primary-api-base rpcctx-primary-api-key-env rpcctx-max-turns
+    rpcctx-tool-pol rpcctx-chat-history rpcctx-mcp-hub rpcctx-inspector rpcctx-ext
+    extctx-with-turn-ex extctx-with-turn extctx-with-session-ex extctx-with-session-full
+    extctx-with-session extctx-with-tui-ev extctx-with-acp-mm extctx-with-acp
+    extctx-with-images extctx-with-thinking ctx-with ctx-with-llm ctx-with-sid ctx-with-ext
+    ctx-with-pol dispatch-default-prompt handle-branch-slash handle-v09-slash
+    handle-fleet-slash confirm-interactive-tool resolve-live-cfg relaunch-recovered-workers)
+
+  ;; Extended v0.5..v0.7 runtime context grouped cleanly inside RpcCtx.
+  (struct ExtCtx
+    (wcfg wire/WireConfig)
+    (session-file str)
+    (system-prompt str)
+    (docs-count i64)
+    (skills (list ctxmod/SkillMeta))
+    (llm-opts llm/LlmExtOpts)
+    (cost-ledger llm/CostLedger)
+    (embed-url str)
+    (embed-model str)
+    (embed-key-env str)
+    (bus (? insp/InspectorBusPid))
+    (turn-seq i64)
+    (approval-pid (? (pid tui/ApprovalReq)))
+    (tui-color bool)
+    (tui-ev-pid (? (pid tui/TuiStreamEv)))
+    (next-entry-id i64)
+    (hook-set hooks/HookSet)
+    (sandbox-pol sb/SandboxPolicy)
+    (acp-ev-pid (? (pid acp/AcpStreamEv)))
+    (acp-perm-pid (? acp/AcpPermBrokerPid))
+    (allow-web-fetch bool)
+    (pending-images (list mm/ImageBlock))
+    (bg-hub (? bgj/BgJobHubPid))
+    (allow-hub (? sux/AllowHubPid))
+    (no-session bool)
+    (session-writable bool)
+    (session-stamp str)
+    (scope-key str)
+    (bash-ceil str)
+    (saved-leaf str)
+    (unconfirmed-map (map str bool)))
+
+  ;; Rebuild ExtCtx updating cost-ledger, turn-seq, next-entry-id, and optional dialect clear.
+  (def extctx-with-turn-ex ((e ExtCtx) (cl llm/CostLedger) (seq i64) (nid i64)
+                             (reset-dialect bool)) -> ExtCtx
+    (let* ((lo (extctx-llm-opts e))
+           (lo2 (if reset-dialect
+                  (llm/make-llmextopts (llm/llmextopts-enable-cache lo) ""
+                    (llm/llmextopts-reasoning-effort lo)
+                    (llm/llmextopts-cost-in-per-mtok-micro lo)
+                    (llm/llmextopts-cost-out-per-mtok-micro lo))
+                  lo)))
+      (make-extctx (extctx-wcfg e) (extctx-session-file e) (extctx-system-prompt e) (extctx-docs-count e) (extctx-skills e) lo2 cl
+        (extctx-embed-url e) (extctx-embed-model e) (extctx-embed-key-env e) (extctx-bus e) seq (extctx-approval-pid e) (extctx-tui-color e) (extctx-tui-ev-pid e) nid
+        (extctx-hook-set e) (extctx-sandbox-pol e) (extctx-acp-ev-pid e) (extctx-acp-perm-pid e) (extctx-allow-web-fetch e) nil (extctx-bg-hub e) (extctx-allow-hub e)
+        (extctx-no-session e) (extctx-session-writable e) (extctx-session-stamp e) (extctx-scope-key e) (extctx-bash-ceil e) (extctx-saved-leaf e) (extctx-unconfirmed-map e))))
+
+  ;; Rebuild ExtCtx updating cost-ledger, turn-seq, and monotonic next-entry-id.
+  (def extctx-with-turn ((e ExtCtx) (cl llm/CostLedger) (seq i64) (nid i64)) -> ExtCtx
+    (extctx-with-turn-ex e cl seq nid nil))
+
+  ;; Rebuild ExtCtx updating session fields + unconfirmed-map.
+  (def extctx-with-session-ex ((e ExtCtx) (sf str) (min-nid i64) (writable bool) (stamp str)
+                                (skey str) (sleaf str) (umap (map str bool))) -> ExtCtx
+    (let ((nid (if (fx> min-nid (extctx-next-entry-id e)) min-nid (extctx-next-entry-id e))))
+      (make-extctx (extctx-wcfg e) sf (extctx-system-prompt e) (extctx-docs-count e) (extctx-skills e) (extctx-llm-opts e) (extctx-cost-ledger e)
+        (extctx-embed-url e) (extctx-embed-model e) (extctx-embed-key-env e) (extctx-bus e) (extctx-turn-seq e) (extctx-approval-pid e) (extctx-tui-color e) (extctx-tui-ev-pid e) nid
+        (extctx-hook-set e) (extctx-sandbox-pol e) (extctx-acp-ev-pid e) (extctx-acp-perm-pid e) (extctx-allow-web-fetch e) (extctx-pending-images e) (extctx-bg-hub e) (extctx-allow-hub e)
+        (extctx-no-session e) (and writable (not (extctx-no-session e))) stamp skey (extctx-bash-ceil e) sleaf umap)))
+
+  ;; Rebuild ExtCtx updating session fields while preserving unconfirmed-map across reloads.
+  (def extctx-with-session-full ((e ExtCtx) (sf str) (min-nid i64) (writable bool) (stamp str) (skey str) (sleaf str)) -> ExtCtx
+    (extctx-with-session-ex e sf min-nid writable stamp skey sleaf (extctx-unconfirmed-map e)))
+
+  ;; Rebuild ExtCtx updating session-file and monotonic next-entry-id floor (preserves writable/stamp/scope/saved-leaf).
+  (def extctx-with-session ((e ExtCtx) (sf str) (min-nid i64)) -> ExtCtx
+    (extctx-with-session-full e sf min-nid (extctx-session-writable e) (extctx-session-stamp e) (extctx-scope-key e) (extctx-saved-leaf e)))
+
+  ;; Rebuild ExtCtx updating the per-turn TUI stream event actor handle.
+  (def extctx-with-tui-ev ((e ExtCtx) (evp (? (pid tui/TuiStreamEv)))) -> ExtCtx
+    (make-extctx (extctx-wcfg e) (extctx-session-file e) (extctx-system-prompt e) (extctx-docs-count e) (extctx-skills e) (extctx-llm-opts e) (extctx-cost-ledger e)
+      (extctx-embed-url e) (extctx-embed-model e) (extctx-embed-key-env e) (extctx-bus e) (extctx-turn-seq e) (extctx-approval-pid e) (extctx-tui-color e) evp (extctx-next-entry-id e)
+      (extctx-hook-set e) (extctx-sandbox-pol e) (extctx-acp-ev-pid e) (extctx-acp-perm-pid e) (extctx-allow-web-fetch e) (extctx-pending-images e) (extctx-bg-hub e) (extctx-allow-hub e)
+      (extctx-no-session e) (extctx-session-writable e) (extctx-session-stamp e) (extctx-scope-key e) (extctx-bash-ceil e) (extctx-saved-leaf e) (extctx-unconfirmed-map e)))
+
+  ;; Rebuild ExtCtx updating the per-turn ACP stream event, permission broker, and optional ImageBlocks.
+  (def extctx-with-acp-mm ((e ExtCtx) (aev (? (pid acp/AcpStreamEv)))
+                            (apb (? acp/AcpPermBrokerPid)) (imgs (list mm/ImageBlock))) -> ExtCtx
+    (make-extctx (extctx-wcfg e) (extctx-session-file e) (extctx-system-prompt e) (extctx-docs-count e) (extctx-skills e) (extctx-llm-opts e) (extctx-cost-ledger e)
+      (extctx-embed-url e) (extctx-embed-model e) (extctx-embed-key-env e) (extctx-bus e) (extctx-turn-seq e) (extctx-approval-pid e) (extctx-tui-color e) (extctx-tui-ev-pid e) (extctx-next-entry-id e)
+      (extctx-hook-set e) (extctx-sandbox-pol e) aev apb (extctx-allow-web-fetch e) imgs (extctx-bg-hub e) (extctx-allow-hub e)
+      (extctx-no-session e) (extctx-session-writable e) (extctx-session-stamp e) (extctx-scope-key e) (extctx-bash-ceil e) (extctx-saved-leaf e) (extctx-unconfirmed-map e)))
+
+  ;; Rebuild ExtCtx updating the per-turn ACP stream event and permission broker handles.
+  (def extctx-with-acp ((e ExtCtx) (aev (? (pid acp/AcpStreamEv)))
+                         (apb (? acp/AcpPermBrokerPid))) -> ExtCtx
+    (extctx-with-acp-mm e aev apb nil))
+
+  ;; Rebuild ExtCtx updating pending multimodal ImageBlocks for the next turn.
+  (def extctx-with-images ((e ExtCtx) (imgs (list mm/ImageBlock))) -> ExtCtx
+    (extctx-with-acp-mm e (extctx-acp-ev-pid e) (extctx-acp-perm-pid e) imgs))
+
+  ;; Rebuild ExtCtx updating reasoning-effort inside LlmExtOpts when thinking level changes.
+  (def extctx-with-thinking ((e ExtCtx) (lvl str)) -> ExtCtx
+    (let ((lo (extctx-llm-opts e)))
+      (make-extctx (extctx-wcfg e) (extctx-session-file e) (extctx-system-prompt e) (extctx-docs-count e) (extctx-skills e)
+        (llm/make-llmextopts (llm/llmextopts-enable-cache lo) (llm/llmextopts-api-dialect lo) lvl
+          (llm/llmextopts-cost-in-per-mtok-micro lo) (llm/llmextopts-cost-out-per-mtok-micro lo))
+        (extctx-cost-ledger e) (extctx-embed-url e) (extctx-embed-model e) (extctx-embed-key-env e) (extctx-bus e) (extctx-turn-seq e) (extctx-approval-pid e) (extctx-tui-color e) (extctx-tui-ev-pid e) (extctx-next-entry-id e)
+        (extctx-hook-set e) (extctx-sandbox-pol e) (extctx-acp-ev-pid e) (extctx-acp-perm-pid e) (extctx-allow-web-fetch e) (extctx-pending-images e) (extctx-bg-hub e) (extctx-allow-hub e)
+        (extctx-no-session e) (extctx-session-writable e) (extctx-session-stamp e) (extctx-scope-key e) (extctx-bash-ceil e) (extctx-saved-leaf e) (extctx-unconfirmed-map e))))
+
+  ;; Runtime session state held by the RPC coordinator, including LLM config, tools, McpHub, and inspector.
+  (struct RpcCtx
+    (session-id str)
+    (db-dir str)
+    (cleanup-db bool)
+    (clock-off i64)
+    (store store/StorePid)
+    (emitter fl/EmitterPid)
+    (fleet fl/FleetPid)
+    (provider str)
+    (model str)
+    (thinking str)
+    (msg-count i64)
+    (leaf-id str)
+    (entries-rev (list (pair str str)))
+    (steering-q (list str))
+    (followup-q (list (pair str str)))
+    (live-llm bool)
+    (primary-provider str)
+    (primary-api-base str)
+    (primary-api-key-env str)
+    (max-turns i64)
+    (tool-pol tools/ToolPolicy)
+    (chat-history (list llm/ChatMsg))
+    (mcp-hub mcp/McpHubPid)
+    (inspector (? insp/InspectorHandle))
+    (ext ExtCtx))
+
+  ;; Rebuild RpcCtx updating dynamic session fields while keeping fixed handles intact.
+  (def ctx-with ((ctx RpcCtx) (prov str) (mod str) (think str) (cnt i64)
+                  (leaf str) (ents (list (pair str str))) (sq (list str)) (fq (list (pair str str)))) -> RpcCtx
+    (make-rpcctx (rpcctx-session-id ctx) (rpcctx-db-dir ctx) (rpcctx-cleanup-db ctx) (rpcctx-clock-off ctx) (rpcctx-store ctx) (rpcctx-emitter ctx) (rpcctx-fleet ctx)
+      prov mod think cnt leaf ents sq fq (rpcctx-live-llm ctx) (rpcctx-primary-provider ctx) (rpcctx-primary-api-base ctx) (rpcctx-primary-api-key-env ctx)
+      (rpcctx-max-turns ctx) (rpcctx-tool-pol ctx) (rpcctx-chat-history ctx) (rpcctx-mcp-hub ctx) (rpcctx-inspector ctx) (rpcctx-ext ctx)))
+
+  ;; Rebuild RpcCtx also updating conversation history after a live LLM turn.
+  (def ctx-with-llm ((ctx RpcCtx) (prov str) (mod str) (hist (list llm/ChatMsg))) -> RpcCtx
+    (make-rpcctx (rpcctx-session-id ctx) (rpcctx-db-dir ctx) (rpcctx-cleanup-db ctx) (rpcctx-clock-off ctx) (rpcctx-store ctx) (rpcctx-emitter ctx) (rpcctx-fleet ctx)
+      prov mod (rpcctx-thinking ctx) (rpcctx-msg-count ctx) (rpcctx-leaf-id ctx) (rpcctx-entries-rev ctx) (rpcctx-steering-q ctx) (rpcctx-followup-q ctx)
+      (rpcctx-live-llm ctx) (rpcctx-primary-provider ctx) (rpcctx-primary-api-base ctx) (rpcctx-primary-api-key-env ctx) (rpcctx-max-turns ctx)
+      (rpcctx-tool-pol ctx) hist (rpcctx-mcp-hub ctx) (rpcctx-inspector ctx) (rpcctx-ext ctx)))
+
+  ;; Rebuild RpcCtx updating session-id (used on `/resume` and `switch_session`).
+  (def ctx-with-sid ((ctx RpcCtx) (new-sid str)) -> RpcCtx
+    (make-rpcctx new-sid (rpcctx-db-dir ctx) (rpcctx-cleanup-db ctx) (rpcctx-clock-off ctx) (rpcctx-store ctx) (rpcctx-emitter ctx) (rpcctx-fleet ctx)
+      (rpcctx-provider ctx) (rpcctx-model ctx) (rpcctx-thinking ctx) (rpcctx-msg-count ctx) (rpcctx-leaf-id ctx) (rpcctx-entries-rev ctx) (rpcctx-steering-q ctx) (rpcctx-followup-q ctx)
+      (rpcctx-live-llm ctx) (rpcctx-primary-provider ctx) (rpcctx-primary-api-base ctx) (rpcctx-primary-api-key-env ctx) (rpcctx-max-turns ctx)
+      (rpcctx-tool-pol ctx) (rpcctx-chat-history ctx) (rpcctx-mcp-hub ctx) (rpcctx-inspector ctx) (rpcctx-ext ctx)))
+
+  ;; Rebuild RpcCtx updating ExtCtx cleanly.
+  (def ctx-with-ext ((ctx RpcCtx) (e ExtCtx)) -> RpcCtx
+    (make-rpcctx (rpcctx-session-id ctx) (rpcctx-db-dir ctx) (rpcctx-cleanup-db ctx) (rpcctx-clock-off ctx) (rpcctx-store ctx) (rpcctx-emitter ctx) (rpcctx-fleet ctx)
+      (rpcctx-provider ctx) (rpcctx-model ctx) (rpcctx-thinking ctx) (rpcctx-msg-count ctx) (rpcctx-leaf-id ctx) (rpcctx-entries-rev ctx) (rpcctx-steering-q ctx) (rpcctx-followup-q ctx)
+      (rpcctx-live-llm ctx) (rpcctx-primary-provider ctx) (rpcctx-primary-api-base ctx) (rpcctx-primary-api-key-env ctx) (rpcctx-max-turns ctx)
+      (rpcctx-tool-pol ctx) (rpcctx-chat-history ctx) (rpcctx-mcp-hub ctx) (rpcctx-inspector ctx) e))
+
+  ;; Rebuild RpcCtx updating ToolPolicy write/bash modes cleanly (for ACP session/set_mode).
+  (def ctx-with-pol ((ctx RpcCtx) (pol tools/ToolPolicy)) -> RpcCtx
+    (make-rpcctx (rpcctx-session-id ctx) (rpcctx-db-dir ctx) (rpcctx-cleanup-db ctx) (rpcctx-clock-off ctx) (rpcctx-store ctx) (rpcctx-emitter ctx) (rpcctx-fleet ctx)
+      (rpcctx-provider ctx) (rpcctx-model ctx) (rpcctx-thinking ctx) (rpcctx-msg-count ctx) (rpcctx-leaf-id ctx) (rpcctx-entries-rev ctx) (rpcctx-steering-q ctx) (rpcctx-followup-q ctx)
+      (rpcctx-live-llm ctx) (rpcctx-primary-provider ctx) (rpcctx-primary-api-base ctx) (rpcctx-primary-api-key-env ctx) (rpcctx-max-turns ctx)
+      pol (rpcctx-chat-history ctx) (rpcctx-mcp-hub ctx) (rpcctx-inspector ctx) (rpcctx-ext ctx)))
+  ;; Look up a LiveView by worker name.
+  (def- view-by-name ((vs (list fl/LiveView)) (name str)) -> (? fl/LiveView)
+    (cond
+      ((null vs) nil)
+      ((equal (fl/liveview-name (car vs)) name) (car vs))
+      (t (view-by-name (cdr vs) name))))
+
+  ;; Render a full fleet and AlienDB status report.
+  (def- build-fleet-report ((ctx RpcCtx)) -> str (!io !actors)
+    (let* ((ts (fl/wall-now-ms (rpcctx-clock-off ctx)))
+           (views (fl/fleet-list-live (rpcctx-fleet ctx)))
+           (st-resp (store/store-call (rpcctx-store ctx) (store/ReqStats ts) 3000))
+           (ev-resp (store/store-call (rpcctx-store ctx) (store/ReqTailEvents 6) 3000))
+           (stats-txt (match st-resp
+                        ((store/RespStats st)
+                         (cat "AlienDB Tier-2 WAL: epoch=" (str (sch/fleetstats-db-epoch st))
+                              " lsn=" (str (sch/fleetstats-db-lsn st))
+                              " wal_bytes=" (str (sch/fleetstats-db-wal-bytes st)) "\n"
+                              "Counters: workers=" (str (sch/fleetstats-workers-total st))
+                              " (running=" (str (sch/fleetstats-workers-running st))
+                              ", escalated=" (str (sch/fleetstats-workers-escalated st)) ")"
+                              " tasks(q/r/d)=" (str (sch/fleetstats-tasks-queued st)) "/"
+                              (str (sch/fleetstats-tasks-running st)) "/"
+                              (str (sch/fleetstats-tasks-done st))
+                              " pending_mail=" (str (sch/fleetstats-mail-pending st))
+                              " active_locks=" (str (sch/fleetstats-locks-active st))
+                              " blackboard_notes=" (str (sch/fleetstats-notes-total st)) "\n"))
+                        (_ "AlienDB stats unavailable\n")))
+           (w-txt (if (null views) "(no live workers yet; run /spawn <name> one-for-one)\n"
+                    (tctl/fmt-workers-loop views (strbuf-new 256))))
+           (e-txt (match ev-resp
+                    ((store/RespEvents evs) (if (null evs) "(no events)\n" (tctl/fmt-events-loop evs (strbuf-new 256))))
+                    (_ ""))))
+      (cat "alien-harness Fleet (" (rpcctx-session-id ctx) ")\n"
+           stats-txt "Live Supervised Workers:\n" w-txt "Recent Events:\n" e-txt)))
+
+  ;; Enqueue the durable task first so prompts are never lost during backoff; dispatch immediately
+  ;; when green-actor builder-1 is running or startable, or leave queued for automatic recovery drain.
+  (def dispatch-default-prompt ((ctx RpcCtx) (msg str) (ts i64)) -> str (!io !actors)
+    (match (store/store-call (rpcctx-store ctx) (store/ReqEnqueueTask "user-prompt" msg 3 ts) 3000)
+      ((store/RespErr e) (cat "failed to enqueue task: " e))
+      ((store/RespTask tk)
+       (let* ((live (fl/fleet-list-live (rpcctx-fleet ctx)))
+              (b1 (view-by-name live "builder-1"))
+              (b1-st (if (null b1) "" (fl/liveview-state b1)))
+              (b1-sub (and (not (null b1)) (equal (fl/liveview-kind-tag b1) "subproc"))))
+         (cond
+           ((equal b1-st "restarting")
+            (cat "Queued durable task #" (str (sch/taskrec-pk tk))
+                 " for builder-1 (in restart backoff; will drain automatically on recovery)."))
+           (b1-sub
+            (cat "Queued durable task #" (str (sch/taskrec-pk tk))
+                 " (builder-1 is running a user subprocess)."))
+           (t
+            (let ((ens (if (equal b1-st "running")
+                         (fl/SupOk "ok")
+                         (fl/fleet-start-worker (rpcctx-fleet ctx)
+                           (fl/make-workerspec "builder-1" "builder" "one-for-one" "permanent"
+                             (rpcctx-provider ctx) (rpcctx-model ctx) 3 60000 t (fl/KindActor))))))
+              (match ens
+                ((fl/SupErr e)
+                 (cat "Queued durable task #" (str (sch/taskrec-pk tk)) "; builder-1 unavailable: " e))
+                (_
+                 (match (store/store-call (rpcctx-store ctx)
+                          (store/ReqClaimSpecificTask (sch/taskrec-pk tk) "builder-1" 30000 ts) 3000)
+                   ((store/RespTaskOpt claimed)
+                    (if (null claimed)
+                      (progn
+                        (tctl/wait-ms 30)
+                        (cat "Dispatched durable task #" (str (sch/taskrec-pk tk))
+                             " to supervised worker builder-1 (claimed on worker startup; spilled to AlienDB blackboard + BM25 index)."))
+                      (match (fl/fleet-dispatch-task (rpcctx-fleet ctx) "builder-1" (sch/taskrec-pk claimed)
+                               (sch/taskrec-attempt claimed) (sch/taskrec-title claimed) (sch/taskrec-payload claimed))
+                        ((fl/SupErr e)
+                         (store/store-call (rpcctx-store ctx)
+                           (store/ReqFinishTask (sch/taskrec-pk claimed) "builder-1" (sch/taskrec-attempt claimed)
+                             nil (cat "dispatch_error:" e) ts) 3000)
+                         (cat "Dispatch error for task #" (str (sch/taskrec-pk claimed)) ": " e))
+                        (_
+                         (tctl/wait-ms 30)
+                         (cat "Dispatched durable task #" (str (sch/taskrec-pk claimed))
+                              " to supervised worker builder-1 (spilled to AlienDB blackboard + BM25 index).\n"
+                              "Use /fleet to inspect live lanes or /recall <terms> to query blackboard.")))))
+                   (_ "task enqueued")))))))))
+      (_ "failed to enqueue task")))
+
+  ;; Execute branch slash commands (/fork, /switch, /branches, /diff, /merge, /rewind, /checkpoint).
+  ;; AlienDB branches isolate blackboard notes (including the workspace code index) while keeping
+  ;; tasks, locks, mailbox, and the active conversation transcript session-wide.
+  (def handle-branch-slash ((ctx RpcCtx) (cmd str) (toks (list str)) (ts i64)) -> (? str) (!io !actors)
+    (cond
+      ((equal cmd "/fork")
+       (let ((nb (tctl/list-at-or toks 1 ""))
+             (pb (tctl/list-at-or toks 2 "")))
+         (match (store/store-call (rpcctx-store ctx) (store/ReqBranchFork pb nb) 5000)
+           ((store/RespOk _)
+            (cat "Forked copy-on-write AlienDB branch " nb
+              (if (fx> (len pb) 0) (cat " from " pb) " from active branch")
+              " (blackboard notes and code index branched; conversation preserved)."))
+           ((store/RespErr e) (cat "fork error: " e))
+           ((store/RespTimeout _) "branch timeout: fork timed out waiting for store")
+           (_ "fork failed"))))
+      ((equal cmd "/switch")
+       (let ((tb (tctl/list-at-or toks 1 "main")))
+         (match (store/store-call (rpcctx-store ctx) (store/ReqBranchSwitch tb ts) 5000)
+           ((store/RespOk ok)
+            (if ok
+              (cat "Switched active AlienDB session branch to " tb
+                " (blackboard notes and code index switched; conversation preserved).")
+              (cat "switch error: branch switch failed: " tb)))
+           ((store/RespErr e) (cat "switch error: " e))
+           ((store/RespTimeout _) (cat "branch timeout: switch timed out waiting for store: " tb))
+           (_ (cat "switch error: branch not found: " tb)))))
+      ((equal cmd "/branches")
+       (match (store/store-call (rpcctx-store ctx) (store/ReqBranchList) 3000)
+         ((store/RespBranches bs) (fmt-branches-loop bs (strbuf-new 256)))
+         ((store/RespErr e) (cat "branches error: " e))
+         (_ "(no branches)")))
+      ((equal cmd "/diff")
+       (let ((ba (tctl/list-at-or toks 1 "main"))
+             (bb (tctl/list-at-or toks 2 "main")))
+         (match (store/store-call (rpcctx-store ctx) (store/ReqBranchDiff ba bb) 3000)
+           ((store/RespDiff df)
+            (cat "Branch diff (" ba " -> " bb "): inserted=" (str (mext/diffsummary-inserted df))
+              " updated=" (str (mext/diffsummary-updated df))
+              " deleted=" (str (mext/diffsummary-deleted df))))
+           ((store/RespErr e) (cat "diff error: " e))
+           (_ "diff failed"))))
+      ((equal cmd "/merge")
+       ;; Usage: /merge <base> <ours> <theirs> [target]
+       (let ((base-b (tctl/list-at-or toks 1 ""))
+             (ours-b (tctl/list-at-or toks 2 ""))
+             (theirs-b (tctl/list-at-or toks 3 ""))
+             (tgt-raw (tctl/list-at-or toks 4 "")))
+         (if (or (fx= (len base-b) 0) (fx= (len ours-b) 0) (fx= (len theirs-b) 0))
+           "merge error: usage: /merge <base> <ours> <theirs> [target]"
+           (let ((target-b (if (fx> (len tgt-raw) 0) tgt-raw ours-b)))
+             (match (store/store-call (rpcctx-store ctx)
+                      (store/ReqBranchMerge base-b ours-b theirs-b target-b ts) 3000)
+               ((store/RespMerge ok conflicts lsn)
+                (if ok
+                  (cat "Merged branches (" ours-b " + " theirs-b " onto " target-b " via base " base-b ") at LSN=" (str lsn))
+                  (cat "Merge conflict between " ours-b " and " theirs-b ": " (str conflicts) " conflict(s)")))
+               ((store/RespErr e) (cat "merge error: " e))
+               ((store/RespTimeout _) "branch timeout: merge timed out waiting for store")
+               (_ "merge failed"))))))
+      ((equal cmd "/rewind")
+       (let ((bn (tctl/list-at-or toks 1 "main"))
+             (lsn (tctl/parse-i64-or-zero (tctl/list-at-or toks 2 ""))))
+         (match (store/store-call (rpcctx-store ctx) (store/ReqBranchRewind bn lsn) 3000)
+           ((store/RespRewind cnt rlsn)
+            (cat "Time-travel snapshot on " bn " as of LSN " (str rlsn) ": blackboard notes=" (str cnt)))
+           ((store/RespErr e) (cat "rewind error: " e))
+           ((store/RespTimeout _) "branch timeout: rewind timed out waiting for store")
+           (_ "rewind failed"))))
+      ((equal cmd "/checkpoint")
+       (let ((bname (tctl/list-at-or toks 1 "")))
+         (match (store/store-call (rpcctx-store ctx) (store/ReqCheckpoint) 5000)
+           ((store/RespOk _)
+            (match (store/store-call (rpcctx-store ctx) (store/ReqBranchCheckpoint bname ts) 3000)
+              ((store/RespBranchLsn l)
+               (cat "AlienDB checkpoint complete (branch "
+                 (if (fx> (len bname) 0) bname "active")
+                 " LSN=" (str l) ").\n"
+                 (build-fleet-report ctx)))
+              ((store/RespErr e)
+               (cat "AlienDB WAL checkpoint succeeded, but branch checkpoint failed: " e))
+              ((store/RespTimeout _)
+               "branch timeout: WAL checkpoint succeeded, but branch checkpoint timed out")
+              (_ "AlienDB WAL checkpoint succeeded, but branch checkpoint failed.")))
+           ((store/RespErr e) (cat "checkpoint error: " e))
+           ((store/RespTimeout _) "branch timeout: WAL checkpoint timed out")
+           (_ "checkpoint failed"))))
+      (t nil)))
+
+  ;; Authorize a tool call for a parallel worktree lane without ever blocking on TUI stdin read-line
+  ;; (keeping TUI REPL as sole stdin owner even on batch timeout/cancel; pre-approved /allow or
+  ;; cached TUI 'always' grants and async ACP session/request_permission remain fully supported).
+  (def- confirm-wt-lane-tool ((lane-ctx RpcCtx) (lid str) (cid str) (tname str) (summ str)
+                              (args str) (allow-cached bool) (cpid (pid wt/WtCancelMsg)))
+      -> bool (!io !fs !fs-ro !exec !actors !try)
+    (let* ((ex (rpcctx-ext lane-ctx))
+           (app (extctx-approval-pid ex))
+           (apb (extctx-acp-perm-pid ex))
+           (ahub (extctx-allow-hub ex)))
+      (cond
+        ((wt/wt-cancel-is-tripped cpid) nil)
+        ((and (not (null app)) (null apb))
+         (let ((rule-tgt (if (equal tname "bash")
+                           (tools/extract-json-str-arg args "command" "")
+                           (tools/extract-json-str-arg args "path" ""))))
+           (and allow-cached
+                (or (and (not (null ahub))
+                         (sux/allow-hub-matches-p ahub (extctx-scope-key ex) tname rule-tgt))
+                    (tui/approval-check app tname)))))
+        ((not (wt/wt-cancel-acquire-approve cpid)) nil)
+        (t
+         (let* ((lsumm (cat "[worktree:" lid "] " summ))
+                (r (xa-try (lambda () -> bool
+                             (and (not (wt/wt-cancel-is-tripped cpid))
+                                  (confirm-interactive-tool lane-ctx cid tname lsumm args allow-cached)
+                                  (not (wt/wt-cancel-is-tripped cpid))))))
+                (_rel (wt/wt-cancel-release-approve cpid)))
+           (and (eq (at r 0) 'ok) (at r 1)))))))
+
+  ;; Execute one core tool inside a parallel worktree lane with the FULL fail-closed PreToolUse/PostToolUse
+  ;; hook pipeline, lane-pinned approval previews, serialized approval prompts, and per-lane PGID tracking.
+  (def- execute-wt-lane-tool ((ctx RpcCtx) (wt-pol tools/ToolPolicy) (sb-pol sb/SandboxPolicy)
+                              (lid str) (wpath str) (tc tools/ToolCall) (cpid (pid wt/WtCancelMsg)))
+      -> tools/ToolResult (!io !fs !fs-ro !exec !actors !try)
+    (let* ((cid (tools/toolcall-id tc))
+           (nm (tools/toolcall-name tc))
+           (args (tools/toolcall-args-json tc))
+           (lane-ctx (ctx-with-pol ctx wt-pol))
+           (ex (rpcctx-ext ctx))
+           (hs (extctx-hook-set ex))
+           (pre (hooks/run-pre-hooks-ex hs wpath nm args (lambda () -> bool (wt/wt-cancel-is-tripped cpid)))))
+      (match pre
+        ((hooks/PreDeny reason _ns)
+         (tools/make-toolresult cid nil (cat "PreToolUse hook denied '" nm "': " reason) nil))
+        ((hooks/PreAsk eff-args reason _ns)
+         (let ((ok-ask (confirm-wt-lane-tool lane-ctx lid cid nm (cat reason " | " eff-args) eff-args nil cpid))
+               (tui-no-prompt (and (not (null (extctx-approval-pid ex))) (null (extctx-acp-perm-pid ex)))))
+           (if (not ok-ask)
+             (tools/make-toolresult cid nil
+               (if tui-no-prompt
+                 (cat "PreToolUse hook ask denied for '" nm "': parallel worktree lanes cannot prompt interactively in TUI (run in a normal turn): " reason)
+                 (cat "PreToolUse hook ask not approved for '" nm "': " reason))
+               nil)
+             (let* ((tr0 (tools/execute-core-tool-sandboxed wt-pol sb-pol (tools/make-toolcall cid nm eff-args)
+                           (lambda ((_t str) (_s str)) (not (wt/wt-cancel-is-tripped cpid)))
+                           (lambda ((pg i64))
+                             (if (fx<= pg 1)
+                               (wt/wt-cancel-clear-pg cpid lid)
+                               (progn (send cpid (wt/WtCancelSetPg lid pg)) t)))
+                           (lambda () -> bool (wt/wt-cancel-is-tripped cpid))))
+                    (_clr (wt/wt-cancel-clear-pg cpid lid))
+                    (po (hooks/run-post-hooks-ex hs wpath nm eff-args
+                          (tools/toolresult-ok tr0) (tools/toolresult-output tr0)
+                          (lambda () -> bool (wt/wt-cancel-is-tripped cpid))))
+                    (ok-f (and (tools/toolresult-ok tr0) (not (hooks/posthookoutcome-force-error po)))))
+               (tools/make-toolresult cid ok-f
+                 (hooks/posthookoutcome-output po) (tools/toolresult-truncated tr0))))))
+        ((hooks/PreAllow eff-args _ns)
+         (let* ((tr0 (tools/execute-core-tool-sandboxed wt-pol sb-pol (tools/make-toolcall cid nm eff-args)
+                       (lambda ((tname str) (summ str))
+                         (confirm-wt-lane-tool lane-ctx lid cid tname summ eff-args t cpid))
+                       (lambda ((pg i64))
+                         (if (fx<= pg 1)
+                           (wt/wt-cancel-clear-pg cpid lid)
+                           (progn (send cpid (wt/WtCancelSetPg lid pg)) t)))
+                       (lambda () -> bool (wt/wt-cancel-is-tripped cpid))))
+                (_clr (wt/wt-cancel-clear-pg cpid lid))
+                (po (hooks/run-post-hooks-ex hs wpath nm eff-args
+                      (tools/toolresult-ok tr0) (tools/toolresult-output tr0)
+                      (lambda () -> bool (wt/wt-cancel-is-tripped cpid))))
+                (ok-f (and (tools/toolresult-ok tr0) (not (hooks/posthookoutcome-force-error po)))))
+           (tools/make-toolresult cid ok-f
+             (hooks/posthookoutcome-output po) (tools/toolresult-truncated tr0)))))))
+
+  ;; Run one isolated worktree subagent lane on its pre-created worktree, running a live LLM turn
+  ;; when enabled (routing every tool call through PreToolUse/PostToolUse hooks + shared cancellation).
+  (def- run-one-worktree-lane ((ctx RpcCtx) (lid str) (task str)
+                               (h-res (res/Result wt/WorktreeHandle str)) (sb-pol sb/SandboxPolicy)
+                               (cpid (pid wt/WtCancelMsg)))
+      -> (tuple str bool str) (!io !fs !fs-ro !exec !actors !try)
+    (if (wt/wt-cancel-is-tripped cpid)
+      (vec lid nil "aborted before start")
+      (match h-res
+        ((res/Err ce) (vec lid nil (cat "ERROR " ce)))
+        ((res/Ok h)
+         (let ((wpath (wt/worktreehandle-wt-path h)))
+           (if (not (rpcctx-live-llm ctx))
+             (vec lid t (cat "ready at " wpath " (offline mode; no live LLM configured for task: " task ")"))
+             (let ((cfg-opt (resolve-live-cfg ctx (rpcctx-provider ctx) (rpcctx-model ctx))))
+               (if (null cfg-opt)
+                 (vec lid nil (cat "no API key configured for provider " (rpcctx-provider ctx)))
+                 (match (wt/worktree-acquire-lane-lease h)
+                   ((res/Err le) (vec lid nil (cat "lane lease error: " le)))
+                   ((res/Ok lease-fd)
+                    (let* ((pol0 (rpcctx-tool-pol ctx))
+                           (ex (rpcctx-ext ctx))
+                           (wt-pol-r (tools/open-anchored-tool-policy wpath
+                                       (tools/toolpolicy-write-mode pol0)
+                                       (tools/toolpolicy-bash-mode pol0)
+                                       (tools/toolpolicy-max-output-bytes pol0)
+                                       (tools/toolpolicy-bash-timeout-s pol0)
+                                       (tools/toolpolicy-exclude-env pol0)))
+                           (lane-res
+                             (match wt-pol-r
+                               ((res/Err pe) (vec lid nil (cat "policy error in " wpath ": " pe)))
+                               ((res/Ok wt-pol)
+                                (let* ((sub-cfg (llm/make-llmconfig (llm/llmconfig-provider cfg-opt)
+                                                  (llm/llmconfig-model cfg-opt) (llm/llmconfig-api-key cfg-opt)
+                                                  (llm/llmconfig-api-base cfg-opt) 2048 60000
+                                                  (cat (extctx-system-prompt ex)
+                                                    "\n\nYou are a parallel worktree subagent in isolated git worktree '" lid
+                                                    "' at " wpath ". Complete the assigned task cleanly.")
+                                                  8))
+                                       (specs (tools/core-tool-specs))
+                                       (mpr (llm/run-agent-loop-ex sub-cfg nil task specs
+                                              (lambda ((_d llm/StreamDelta)) t)
+                                              (lambda ((tc tools/ToolCall))
+                                                (execute-wt-lane-tool ctx wt-pol sb-pol lid wpath tc cpid))
+                                              (lambda () nil)
+                                              (lambda () -> bool (wt/wt-cancel-is-tripped cpid))
+                                              (lambda ((_p str) (_m str) (_w str)) nil)
+                                              (extctx-llm-opts ex)))
+                                       (_cl (tools/close-tool-policy wt-pol))
+                                       (out (car mpr)))
+                                  (if (and (llm/agentturnoutcome-ok out) (not (wt/wt-cancel-is-tripped cpid)))
+                                    (vec lid t (cat "completed in " wpath ": " (llm/agentturnoutcome-text out)))
+                                    (vec lid nil (cat "failed in " wpath ": "
+                                                   (if (wt/wt-cancel-is-tripped cpid) "aborted/timed out" (llm/agentturnoutcome-err out)))))))))
+                           (_rl (wt/worktree-release-lane-lease lease-fd)))
+                      lane-res)))))))))))
+
+  ;; Spawn all pre-created worktree lanes concurrently via green actors and notify cpid when each exits.
+  (def- spawn-worktree-lanes-concurrent ((ctx RpcCtx)
+                                         (prepped (list (tuple str str (res/Result wt/WorktreeHandle str))))
+                                         (sb-pol sb/SandboxPolicy) (ref str)
+                                         (parent (pid (tuple sym str (tuple str bool str))))
+                                         (cpid (pid wt/WtCancelMsg)))
+      -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (if (null prepped)
+      0
+      (let* ((it (car prepped))
+             (lid (at it 0))
+             (_p (spawn (lambda () -> bool
+                          (let ((r (xa-try (lambda () -> (tuple str bool str)
+                                             (run-one-worktree-lane ctx lid (at it 1) (at it 2) sb-pol cpid)))))
+                            (wt/wt-cancel-clear-pg cpid lid)
+                            (send cpid (wt/WtCancelLaneDone))
+                            (if (eq (at r 0) 'ok)
+                              (send parent (vec 'wt-lane-done ref (at r 1)))
+                              (send parent (vec 'wt-lane-done ref (vec lid nil (cat "crash: " (str (at r 1)))))))
+                            t))
+                   nil)))
+        (fx+ 1 (spawn-worktree-lanes-concurrent ctx (cdr prepped) sb-pol ref parent cpid)))))
+
+  ;; Handle v0.9.0 slash commands (/bg, /jobs, /allow, /mcp, /spawn-worktree); returns nil if unhandled.
+  (def (handle-v09-slash !e) ((ctx RpcCtx) (raw-msg str) (cmd str) (toks (list str))
+                               (check-abort (fn () bool !e)))
+      -> (? str) (!io !fs !fs-ro !exec !actors !try !e)
+    (let* ((ex (rpcctx-ext ctx))
+           (pol (rpcctx-tool-pol ctx))
+           (ws (tools/toolpolicy-workspace pol))
+           (sid (extctx-scope-key ex))
+           (sb-pol (extctx-sandbox-pol ex))
+           (bgh (extctx-bg-hub ex))
+           (ah (extctx-allow-hub ex)))
+      (cond
+        ((equal cmd "/bg") (tctl/handle-bg-slash bgh sid raw-msg pol sb-pol (extctx-hook-set ex) check-abort))
+        ((equal cmd "/jobs") (tctl/handle-jobs-slash bgh sid toks))
+        ((equal cmd "/allow") (tctl/handle-allow-slash ah sid raw-msg toks))
+        ((and (equal cmd "/mcp") (fx> (len (tctl/list-at-or toks 1 "")) 0))
+         (tctl/handle-mcp-slash (rpcctx-mcp-hub ctx) raw-msg toks (rpcctx-cleanup-db ctx) (rpcctx-db-dir ctx) ws sb-pol (extctx-bash-ceil ex) check-abort))
+        ((equal cmd "/spawn-worktree")
+         (let ((op (tctl/list-at-or toks 1 ""))
+               (spec (sux/extract-slash-rest raw-msg "/spawn-worktree")))
+           (cond
+             ((not (equal (tools/toolpolicy-write-mode pol) "allow"))
+              "spawn-worktree error: mutations require --allow-write")
+             ((fx= (len spec) 0)
+              "spawn-worktree error: usage: /spawn-worktree <id1:task1> ; <id2:task2>  OR  /spawn-worktree merge <id1> <id2> ...")
+             ((equal op "merge")
+              (let ((mids (tctl/list-drop toks 2)))
+                (if (null mids)
+                  "spawn-worktree error: usage: /spawn-worktree merge <id1> [id2 ...]"
+                  (match (wt/worktree-merge-batch-abort-ex ws mids sb-pol check-abort)
+                    ((res/Err e) (cat "spawn-worktree merge error: " e))
+                    ((res/Ok out) (cat "Smallest-diff-first batch merge:\n" out))))))
+             (t
+              (match (wt/parse-worktree-batch spec)
+                ((res/Err e) (cat "spawn-worktree error: " e))
+                ((res/Ok lanes)
+                 (let* ((ref (sh/rand-hex 6))
+                        (dl (fx+ (fx/ (sys-time-ns) 1000000) 120000))
+                        (cpid (wt/wt-cancel-start (len lanes)))
+                        (prepped (wt/prepare-worktree-lanes ws lanes sb-pol dl cpid check-abort nil))
+                        (cnt (spawn-worktree-lanes-concurrent ctx prepped sb-pol ref (self) cpid))
+                        (cpr (wt/collect-worktree-lanes-abort ref cnt nil dl cpid check-abort))
+                        (_stp (send cpid (wt/WtCancelParentDone)))
+                        (interrupted (or (cdr cpr) (check-abort) (fx>= (fx/ (sys-time-ns) 1000000) dl)))
+                        (miss-why (if (check-abort) "aborted" "timed out after 120s"))
+                        (done (if interrupted (sux/fill-missing-wt-lanes lanes (car cpr) miss-why) (car cpr)))
+                        (fr (sux/fmt-wt-results done (strbuf-new 256) nil t))
+                        (rep (at fr 0))
+                        (ok-ids (at fr 1))
+                        (all-ok (and (not interrupted) (fx= (len done) cnt) (at fr 2)))
+                        (m-note (cond
+                                  (interrupted "\nBatch merge skipped: one or more lanes timed out or were aborted.")
+                                  ((and all-ok (rpcctx-live-llm ctx) (not (null ok-ids)))
+                                   (match (wt/worktree-merge-batch-prepped-abort-ex ws ok-ids prepped sb-pol dl check-abort)
+                                     ((res/Ok mo) (cat "\nBatch merge (smallest-diff-first):\n" mo))
+                                     ((res/Err me) (cat "\nBatch merge stopped:\n" me))))
+                                  (t ""))))
+                   (cat "Parallel worktree batch (" (str cnt) " lanes):\n" rep m-note))))))))
+        (t nil))))
+
+  ;; Handle fleet/blackboard slash commands (/fleet, /spawn, /stop, /reset, /crash, /msg, /note, /recall, /lock).
+  (def handle-fleet-slash ((ctx RpcCtx) (cmd str) (toks (list str)) (ts i64)) -> (? str) (!io !fs !fs-ro !exec !actors !try)
+    (cond
+      ((equal cmd "/fleet") (build-fleet-report ctx))
+      ((equal cmd "/spawn")
+       (let* ((wname (tctl/list-at-or toks 1 "worker-1"))
+              (strat (tctl/list-at-or toks 2 "one-for-one"))
+              (sub-argv (tctl/list-drop toks 3))
+              (is-sub (not (null sub-argv)))
+              (pol (rpcctx-tool-pol ctx))
+              (sb-pol (extctx-sandbox-pol (rpcctx-ext ctx))))
+         (if (and is-sub (not (equal (tools/toolpolicy-bash-mode pol) "allow")))
+           "Supervisor error: /spawn with subprocess command denied by bash policy (blocked in plan/ask mode)"
+           (let ((built (if is-sub
+                          (tctl/build-sandboxed-subproc-argv pol sb-pol (tctl/shell-quote-argv sub-argv t (strbuf-new 64)))
+                          (res/Ok nil))))
+             (match built
+               ((res/Err e) (cat "Supervisor error: " e))
+               ((res/Ok clean-argv)
+                (let* ((kind (if is-sub (fl/KindSubproc clean-argv) (fl/KindActor)))
+                       (policy (if is-sub "transient" "permanent"))
+                       (sp (fl/make-workerspec wname "worker" strat policy
+                             (rpcctx-provider ctx) (rpcctx-model ctx) 3 60000 t kind)))
+                  (match (fl/fleet-start-worker (rpcctx-fleet ctx) sp)
+                    ((fl/SupOk ok-msg) (cat "Supervisor: " ok-msg " (strategy=" strat ", policy=" policy ")"))
+                    ((fl/SupErr e) (cat "Supervisor error: " e))
+                    (_ "Supervisor: spawned")))))))))
+      ((equal cmd "/stop")
+       (match (fl/fleet-stop-worker (rpcctx-fleet ctx) (tctl/list-at-or toks 1 ""))
+         ((fl/SupOk ok-msg) (cat "Supervisor: " ok-msg))
+         ((fl/SupErr e) (cat "Supervisor error: " e))
+         (_ "stopped")))
+      ((equal cmd "/reset")
+       (match (fl/fleet-reset-worker (rpcctx-fleet ctx) (tctl/list-at-or toks 1 ""))
+         ((fl/SupOk ok-msg) (cat "Supervisor: " ok-msg))
+         ((fl/SupErr e) (cat "Supervisor error: " e))
+         (_ "reset")))
+      ((equal cmd "/crash")
+       (match (fl/fleet-crash-worker (rpcctx-fleet ctx) (tctl/list-at-or toks 1 "") (tctl/list-at-or toks 2 "provider_429"))
+         ((fl/SupOk ok-msg)
+          (tctl/wait-ms 60)
+          (cat "Supervisor: " ok-msg "\n" (build-fleet-report ctx)))
+         ((fl/SupErr e) (cat "Supervisor error: " e))
+         (_ "fault injected")))
+      ((equal cmd "/msg")
+       (match (fl/fleet-send-msg (rpcctx-fleet ctx) "user" (tctl/list-at-or toks 1 "")
+                (tctl/list-at-or toks 2 "note") (tctl/join-words (tctl/list-drop toks 3)))
+         ((fl/SupOk ok-msg) ok-msg)
+         ((fl/SupErr e) (cat "msg error: " e))
+         (_ "sent")))
+      ((equal cmd "/note")
+       (let ((ns (tctl/list-at-or toks 1 "general"))
+             (kname (tctl/list-at-or toks 2 "entry"))
+             (body (tctl/join-words (tctl/list-drop toks 3))))
+         (match (store/store-call (rpcctx-store ctx)
+                  (store/ReqPutNote ns "user" "blackboard" kname body ts) 3000)
+           ((store/RespNote n) (cat "Saved AlienDB blackboard note #" (str (sch/noterec-pk n)) " [" ns "/" kname "]"))
+           ((store/RespErr e) (cat "note error: " e))
+           (_ "saved"))))
+      ((equal cmd "/recall")
+       (let ((q (tctl/join-words (tctl/list-drop toks 1))))
+         (match (store/store-call (rpcctx-store ctx) (store/ReqSearchNotes q 5) 3000)
+           ((store/RespHits hits)
+            (if (null hits)
+              (cat "No AlienDB BM25 matches for: " q)
+              (cat "AlienDB BM25 recall for \"" q "\":\n" (tctl/fmt-hits-loop hits (strbuf-new 256)))))
+           ((store/RespErr e) (cat "recall error: " e))
+           (_ "no hits"))))
+      ((equal cmd "/lock")
+       (let ((op (tctl/list-at-or toks 1 "acquire"))
+             (lname (tctl/list-at-or toks 2 "git:push-lock"))
+             (holder (tctl/list-at-or toks 3 "supervisor"))
+             (ep (tctl/parse-i64-or-zero (tctl/list-at-or toks 4 ""))))
+         (if (equal op "release")
+           (if (fx<= ep 0)
+             "Lock error: /lock release requires explicit positive epoch: /lock release <name> <holder> <epoch>"
+             (match (store/store-call (rpcctx-store ctx) (store/ReqReleaseLock lname holder ep ts) 3000)
+               ((store/RespOk ok) (if ok (cat "Released lock " lname) (cat "Lock not held by " holder " at epoch " (str ep))))
+               ((store/RespErr e) (cat "Lock error: " e))
+               (_ "release failed")))
+           (match (store/store-call (rpcctx-store ctx) (store/ReqAcquireLock lname holder 60000 "cli" ts) 3000)
+             ((store/RespLock granted lk)
+              (if granted
+                (cat "Granted lock " lname " to " holder " (epoch=" (str (sch/lockrec-epoch lk)) ")")
+                (cat "Lock busy: " lname " held by " (sch/lockrec-holder lk) " (epoch=" (str (sch/lockrec-epoch lk)) ")")))
+             ((store/RespErr e) (cat "Lock error: " e))
+             (_ "acquire failed")))))
+      (t nil)))
+  ;; Format copy-on-write session branch summaries for /branches.
+  (def- fmt-branches-loop ((bs (list mext/BranchSummary)) (out !strbuf)) -> str
+    (if (null bs)
+      (let ((s (strbuf-to-str out))) (if (fx= (len s) 0) "(no branches)" s))
+      (let* ((b (car bs))
+             (line (cat "- " (mext/branchsummary-name b) " (lsn=" (str (mext/branchsummary-head-lsn b)) ")\n")))
+        (fmt-branches-loop (cdr bs) (strbuf-push-str! out line)))))
+
+  ;; Request interactive approval via TUI ApprovalActor or ACP session/request_permission (fail-closed otherwise).
+  ;; ACP allow_always grants are scoped per sessionId (never leak across session/new or session/load).
+  ;; Hook PreAsk passes allow-cached=nil and always stops its temporary TUI ApprovalActor cleanly.
+  (def confirm-interactive-tool ((ctx RpcCtx) (cid str) (tname str) (summ str) (args str) (allow-cached bool))
+      -> bool (!io !fs !fs-ro !exec !actors !try)
+    (let* ((ex (rpcctx-ext ctx))
+           (pol (rpcctx-tool-pol ctx))
+           (app (extctx-approval-pid ex))
+           (apb (extctx-acp-perm-pid ex))
+           (ahub (extctx-allow-hub ex))
+           (rule-tgt (if (equal tname "bash")
+                       (tools/extract-json-str-arg args "command" "")
+                       (tools/extract-json-str-arg args "path" "")))
+           (acp-key (cat (extctx-scope-key ex) "::" tname))
+           (dp (tctl/build-approval-diff pol tname args)))
+      (cond
+        ((and allow-cached (not (null ahub)) (sux/allow-hub-matches-p ahub (extctx-scope-key ex) tname rule-tgt)) t)
+        ((and allow-cached (not (null apb)) (not (null app)) (tui/approval-check app acp-key)) t)
+        ((not (null apb))
+         (let ((dec (acp/acp-request-permission apb (rpcctx-session-id ctx) tname summ dp)))
+           (cond
+             ((equal dec "always")
+              (if (and allow-cached (not (null app))) (tui/approval-grant-always app acp-key) nil)
+              t)
+             ((equal dec "allow") t)
+             (t nil))))
+        ((not (null app))
+         (if allow-cached
+           (tui/approval-prompt-synced app (extctx-tui-ev-pid ex) (extctx-tui-color ex) tname summ dp)
+           (let* ((fresh (tui/approval-start))
+                  (res0 (xa-try (lambda () -> bool
+                                  (tui/approval-prompt-synced fresh (extctx-tui-ev-pid ex)
+                                    (extctx-tui-color ex) tname summ dp))))
+                  (_st (tui/approval-stop fresh)))
+             (and (eq (at res0 0) 'ok) (at res0 1)))))
+        (t nil))))
+  ;; True when provider has a built-in known default HTTPS/HTTP endpoint URL.
+  (def- known-default-endpoint-p ((prov str)) -> bool
+    (let ((p (string-downcase prov)))
+      (or (equal p "anthropic") (equal p "openai") (equal p "google") (equal p "gemini")
+          (equal p "groq") (equal p "openrouter") (equal p "together") (equal p "mistral")
+          (equal p "deepseek") (equal p "ollama") (equal p "vllm"))))
+
+  ;; Resolve an isolated LlmConfig keyed by EXACT provider identity (never dialect), verifying BOTH
+  ;; credentials AND a valid base/endpoint URL (no query/fragment on api-base) before admitting.
+  (def resolve-live-cfg ((ctx RpcCtx) (prov str) (mod str)) -> (? llm/LlmConfig) !exec
+    (let* ((ex (rpcctx-ext ctx))
+           (same-p (equal (sio/canonical-provider-name prov)
+                          (sio/canonical-provider-name (rpcctx-primary-provider ctx))))
+           (key-env (if same-p (rpcctx-primary-api-key-env ctx) ""))
+           (key (llm/resolve-provider-api-key prov key-env))
+           (base (if same-p (rpcctx-primary-api-base ctx) ""))
+           (eff-opts (if same-p (extctx-llm-opts ex) (llm/default-llm-ext-opts)))
+           (base-ok (or (fx= (len base) 0) (llm/valid-api-base-url-p base)))
+           (ep-ok (and base-ok (or (fx> (len base) 0) (known-default-endpoint-p prov))))
+           (url (if ep-ok (llm/resolve-endpoint-url-ex prov mod base eff-opts) "")))
+      (if (or (fx= (len key) 0) (not ep-ok) (match (llm/parse-url url) ((res/Ok _) nil) ((res/Err _) t)))
+        nil
+        (llm/make-llmconfig prov mod key base 4096 60000
+          (extctx-system-prompt ex)
+          (rpcctx-max-turns ctx)))))
+  ;; Relaunch persisted green-actor workers recovered from an unclean supervisor shutdown.
+  (def relaunch-recovered-workers ((fp fl/FleetPid) (ws (list sch/WorkerRec))) -> bool (!io !actors)
+    (if (null ws)
+      t
+      (let ((w (car ws)))
+        (if (equal (sch/workerrec-kind-tag w) "actor")
+          (fl/fleet-start-worker fp
+            (fl/make-workerspec (sch/workerrec-name w) (sch/workerrec-role w) (sch/workerrec-strategy w)
+              (sch/workerrec-restart-policy w) (sch/workerrec-provider w) (sch/workerrec-model w)
+              (sch/workerrec-max-restarts w) (sch/workerrec-win-ms w) t (fl/KindActor)))
+          nil)
+        (relaunch-recovered-workers fp (cdr ws))))))

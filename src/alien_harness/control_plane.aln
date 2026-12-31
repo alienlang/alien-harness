@@ -1,0 +1,813 @@
+;;; src/alien_harness/control_plane.aln -- Pure deterministic control-plane
+;;; types for worker width, merge locking, retry backoff, restart budgets,
+;;; provider rate limiting, and boot reconstruction. Verifies cleanly with
+;;; --strict-types --caps none.
+
+(module alien_harness.control_plane
+  (import alien_harness.schema :as sch)
+  (export
+    WidthLease make-widthlease widthlease-slot-id widthlease-request-id widthlease-instance-id
+    widthlease-session-id widthlease-owner-id widthlease-kind widthlease-epoch
+    widthlease-expires-ms WidthWaiter make-widthwaiter widthwaiter-request-id
+    widthwaiter-instance-id widthwaiter-session-id widthwaiter-owner-id widthwaiter-kind
+    widthwaiter-enqueued-ms widthwaiter-ttl-ms WidthState make-widthstate
+    widthstate-configured-max widthstate-effective-width widthstate-throttle-streak
+    widthstate-next-epoch widthstate-leases widthstate-queue WidthEvent WidthRequest WidthRenew
+    WidthRelease WidthCancel WidthExpire WidthReclaimInstance WidthReclaimSession
+    WidthConfigure WidthThrottled WidthCompletedClean WidthEffect WidthGranted WidthQueued
+    WidthRenewed WidthReleased WidthExpired WidthDequeued WidthRejected WidthStaleLease
+    WidthStepFn MergeLockPhase MergeUnlocked MergeHeld MergeFenced MergeLockState
+    make-mergelockstate mergelockstate-name mergelockstate-epoch-floor mergelockstate-phase
+    MergeEvent MergeAcquire MergeRenew MergeRelease MergeExpire MergeFenceInstance
+    MergeFenceSession MergeEffect MergeGranted MergeBusy MergeRenewed MergeReleased
+    MergeFencedLock MergeStaleEpoch MergeStepFn BackoffPhase BackoffIdle BackoffWaiting
+    BackoffExhausted BackoffState make-backoffstate backoffstate-entity-id backoffstate-base-ms
+    backoffstate-cap-ms backoffstate-max-attempts backoffstate-last-event-id backoffstate-phase
+    BackoffEvent BackoffFailed BackoffSucceeded BackoffReset BackoffPoll BackoffEffect
+    BackoffScheduled BackoffEligible BackoffGaveUp BackoffCleared BackoffDuplicate
+    BackoffStepFn SupervisionStrategy StrategyOneForOne StrategyRestForOne StrategyOneForAll
+    RestartPolicy PolicyPermanent PolicyTransient PolicyTemporary WorkerLifecycle LifeQueued
+    LifeRunning LifeRestarting LifeRecovering LifeStopped LifeStoppingUnconfirmed LifeEscalated
+    LifeCompleted LifeFailed WorkerBudget make-workerbudget workerbudget-name workerbudget-role
+    workerbudget-kind-tag workerbudget-provider workerbudget-model workerbudget-strategy
+    workerbudget-restart-policy workerbudget-max-restarts workerbudget-win-ms
+    workerbudget-backoff-enabled workerbudget-backoff-ms workerbudget-lifecycle
+    workerbudget-generation workerbudget-fault-ms workerbudget-restarts
+    workerbudget-next-eligible-ms BudgetState make-budgetstate budgetstate-group-id
+    budgetstate-workers BudgetVictim make-budgetvictim budgetvictim-name
+    budgetvictim-generation BudgetEvent BudgetAddWorker BudgetExit BudgetRestartDue
+    BudgetSpawned BudgetSetLifecycle BudgetReset BudgetForget BudgetEffect BudgetAdded
+    BudgetRejected BudgetSchedule BudgetExecuteRestart BudgetEscalate BudgetTerminal
+    BudgetLifecycleChanged BudgetResetDone BudgetStaleGeneration BudgetUnknownWorker
+    BudgetStepFn RateState make-ratestate ratestate-provider ratestate-model ratestate-cwnd
+    ratestate-max-cwnd ratestate-gen ratestate-streak ratestate-cool-until-ms
+    ratestate-hits-429 RateLease make-ratelease ratelease-lease-id ratelease-request-id
+    ratelease-instance-id ratelease-session-id ratelease-provider ratelease-model ratelease-gen
+    ratelease-expires-ms RateBook make-ratebook ratebook-states ratebook-leases RateEvent
+    RateAcquire RateHeartbeat RateCompleteOk RateThrottle RateServerFault RateSafetyBlock
+    RateCancel RateProviderFault RateProviderOk RatePick RateExpire RateReclaimInstance
+    RateReclaimSession RateEffect RateGranted RateWait RatePicked RateRenewed RateReleased
+    RateCooled RateReaped RateUnknownLease RateStepFn WorkerTopo make-workertopo
+    workertopo-name workertopo-group-id workertopo-start-order workertopo-generation
+    workertopo-next-eligible-ms BootWorker make-bootworker bootworker-worker bootworker-topo
+    BootDeferred make-bootdeferred bootdeferred-worker bootdeferred-remaining-ms BootHalted
+    make-boothalted boothalted-worker boothalted-last-exit BootFencedLock make-bootfencedlock
+    bootfencedlock-name bootfencedlock-epoch BootCooldown make-bootcooldown
+    bootcooldown-provider bootcooldown-model bootcooldown-remaining-ms BootMarker
+    make-bootmarker bootmarker-instance-id bootmarker-clean-shutdown bootmarker-updated-ms
+    BootReport make-bootreport bootreport-clean-prior-shutdown bootreport-rebuilt-actors
+    bootreport-deferred-backoff-actors bootreport-halted-workers bootreport-requeued-tasks
+    bootreport-failed-tasks bootreport-reclaimed-width-leases bootreport-fenced-merge-locks
+    bootreport-active-provider-cooldowns bootreport-replayed-remote-mail BootSnapshot
+    make-bootsnapshot bootsnapshot-marker bootsnapshot-workers bootsnapshot-topology
+    bootsnapshot-budgets bootsnapshot-tasks bootsnapshot-remote-mail bootsnapshot-width
+    bootsnapshot-rates bootsnapshot-merge-locks bootsnapshot-lock-epoch-floor BootInput
+    make-bootinput bootinput-instance-id bootinput-configured-max
+    bootinput-verified-dead-subprocs BootPlan make-bootplan bootplan-instance-id
+    bootplan-marker bootplan-report bootplan-workers bootplan-topology bootplan-budgets
+    bootplan-tasks bootplan-remote-mail bootplan-width bootplan-rates bootplan-merge-locks
+    bootplan-lock-epoch-floor BootStepFn ControlReq CpWidth CpMerge CpBackoff CpBudget CpRate
+    CpSnapshot CpReconcileBoot CpMarkCleanShutdown ControlSnapshot make-controlsnapshot
+    controlsnapshot-width controlsnapshot-rates controlsnapshot-budgets
+    controlsnapshot-merge-locks controlsnapshot-boot-report ControlResp CpWidthDone CpMergeDone
+    CpBackoffDone CpBudgetDone CpRateDone CpSnapshotDone CpBootDone CpCleanShutdownDone
+    CpRejected)
+
+  ;; ================================================================
+  ;; Frozen v0.10.0 control-plane interface (Lane 0, types only)
+  ;; ================================================================
+  ;;
+  ;; This module deliberately contains no transition implementations
+  ;; and no runtime callers yet, so Lane 0 changes no behavior. Lane A
+  ;; implements the pure steps named below, Lane B runs them inside
+  ;; the single-writer store actor and persists the result, and Lane
+  ;; C acts on the returned effects only after that commit succeeds.
+  ;;
+  ;;   width-step   : WidthStepFn
+  ;;   merge-step   : MergeStepFn
+  ;;   backoff-step : BackoffStepFn
+  ;;   budget-step  : BudgetStepFn
+  ;;   rate-step    : RateStepFn
+  ;;   boot-step    : BootStepFn
+  ;;
+  ;; Every step takes the caller's current wall-clock millisecond as
+  ;; its last argument. A step never reads a clock, never performs
+  ;; IO, and never invents an identity: instance, session, owner,
+  ;; request, and lease identifiers all arrive in the event. Epochs
+  ;; are the one exception, because each state carries its own floor
+  ;; and the step that grants a lease is the only place that may
+  ;; advance it.
+  ;;
+  ;; Effects describe what the caller may do next, in order. They are
+  ;; not a log. A caller whose commit failed must discard every
+  ;; effect from that step.
+
+  ;; ================================================================
+  ;; Who owns each seam
+  ;; ================================================================
+  ;;
+  ;; The lane plan's disjoint-file fiction doesn't survive the actual
+  ;; call graph, so these seams have one named owner each. A lane that
+  ;; needs a change at a seam it doesn't own asks that owner for it
+  ;; rather than editing around them.
+  ;;
+  ;; - Lane B owns ControlReq and ControlResp below, the store actor's
+  ;;   handling of them, and the daemon control-plane store. Lanes B
+  ;;   and C both build against this one protocol; neither invents a
+  ;;   private request shape.
+  ;; - Lane C owns the boot seam in src/main.aln (the ReconcileBoot
+  ;;   call in run-rpc-mode, the fleet start that follows it, and the
+  ;;   clean-shutdown marker in shutdown-rpc), because only Lane C
+  ;;   knows what the rebuilt supervisor needs handed to it.
+  ;; - Lane C also owns the worktree and width seams outside its own
+  ;;   files: /spawn-branch and the subagent tool in src/main.aln,
+  ;;   which need width admission, while the /spawn-worktree batch and
+  ;;   /merge in boot_ctl.aln and /worktree in turn_ctl.aln are
+  ;;   already Lane C files. Worktree merge locking wraps the callers,
+  ;;   not worktree_rb.aln, which stays frozen.
+  ;; - Lane C owns the --max-workers CLI flag in cli_opts.aln and its
+  ;;   plumbing into BootInput. Width enforcement can't wait for Lane
+  ;;   F to invent the flag it reads, so Lane F only documents it.
+  ;; - Lane A owns wiring its own pure self-tests into the Makefile
+  ;;   strict-types gate, and Lanes D and E own the Makefile targets
+  ;;   for the test binaries they add. Lane F reconciles the Makefile
+  ;;   at the end; it doesn't create targets for other lanes' work.
+  ;; - Lane C owns the legacy self-tests that width enforcement
+  ;;   breaks, in selftest_core.aln. T3 is the concrete case: it runs
+  ;;   against the shared fleet T1 and T2 already populated and then
+  ;;   starts four more workers, so a default width of 4 queues or
+  ;;   rejects workers the test expects running. Lane C gives those
+  ;;   tests an explicit width rather than weakening the default, and
+  ;;   Lane F doesn't touch selftest_core.aln except to register new
+  ;;   suites.
+  ;;
+  ;; Lane F still owns the version bump and the documentation sync.
+
+  ;; ---- Worker width ----
+
+  ;; One granted worker-width slot.
+  ;;
+  ;; The lease keeps the request identifier it was granted from, so a
+  ;; caller that retries a request it never saw answered gets its own
+  ;; lease back instead of a second slot. Instance and session are
+  ;; separate identities on purpose: a daemon restart reclaims by
+  ;; instance, while one session crashing inside a live daemon has to
+  ;; be reclaimable on its own. Session is "" outside the daemon.
+  (struct WidthLease
+    (slot-id i64)
+    (request-id str)
+    (instance-id str)
+    (session-id str)
+    (owner-id str)
+    (kind str)
+    (epoch i64)
+    (expires-ms i64))
+
+  ;; One queued width request. The queue is kept in arrival order, and
+  ;; the request identifier lets a cancelled lane leave the queue
+  ;; without disturbing another request from the same owner.
+  (struct WidthWaiter
+    (request-id str)
+    (instance-id str)
+    (session-id str)
+    (owner-id str)
+    (kind str)
+    (enqueued-ms i64)
+    (ttl-ms i64))
+
+  ;; Durable worker-width state for one scope (a session, or the
+  ;; daemon). Effective width never exceeds the configured maximum
+  ;; and never drops below one. The throttle streak is part of the
+  ;; state because "sustained" throttling can't be decided from a
+  ;; single event.
+  (struct WidthState
+    (configured-max i64)
+    (effective-width i64)
+    (throttle-streak i64)
+    (next-epoch i64)
+    (leases (list WidthLease))
+    (queue (list WidthWaiter)))
+
+  ;; Inputs to the worker-width machine.
+  ;;
+  ;; A request whose identifier already holds a lease or a queue
+  ;; place returns that lease or place unchanged. Renewal presents
+  ;; the granted epoch, so a lane whose lease expired and was reissued
+  ;; can't keep someone else's slot alive. Long lanes renew well
+  ;; inside their TTL; the store seam below says which renewals reach
+  ;; the journal and which stay in the actor's memory.
+  (data WidthEvent
+    (WidthRequest (request-id str) (instance-id str) (session-id str) (owner-id str)
+                  (kind str) (ttl-ms i64))
+    (WidthRenew (request-id str) (epoch i64) (ttl-ms i64))
+    (WidthRelease (request-id str) (epoch i64))
+    (WidthCancel (request-id str))
+    (WidthExpire)
+    (WidthReclaimInstance (instance-id str))
+    (WidthReclaimSession (session-id str))
+    (WidthConfigure (configured-max i64))
+    (WidthThrottled)
+    (WidthCompletedClean))
+
+  ;; Outcomes a width caller may act on after the store commits. A
+  ;; step may grant several queued requests at once, for example when
+  ;; a release and an expiry land in the same call.
+  (data WidthEffect
+    (WidthGranted (lease WidthLease))
+    (WidthQueued (request-id str) (position i64))
+    (WidthRenewed (request-id str) (expires-ms i64))
+    (WidthReleased (request-id str) (epoch i64))
+    (WidthExpired (request-id str) (epoch i64))
+    (WidthDequeued (request-id str))
+    (WidthRejected (request-id str) (reason str))
+    (WidthStaleLease (request-id str) (epoch i64)))
+
+  ;; Pure worker-width transition: state, event, now-ms.
+  (type WidthStepFn (fn (WidthState WidthEvent i64) (pair WidthState (list WidthEffect))))
+
+  ;; ---- Merge locking ----
+
+  ;; Who holds a merge lock, if anyone. The epoch floor lives outside
+  ;; this sum type on purpose: an unlocked or fenced lock still has to
+  ;; remember the highest epoch it has ever granted.
+  (data MergeLockPhase
+    (MergeUnlocked)
+    (MergeHeld (instance-id str) (session-id str) (holder str) (lane-id str)
+               (epoch i64) (expires-ms i64))
+    (MergeFenced (prev-holder str) (prev-epoch i64) (reason str)))
+
+  ;; One fenced merge lock, keyed by its reserved lock name
+  ;; (cp:merge:<repo-hash> or cp:merge:branch:<target>).
+  ;;
+  ;; The store seeds epoch-floor, never the caller. When no row exists
+  ;; for the name, or the row was pruned, the store starts the state
+  ;; at its global lock-epoch sentinel (aimd:meta:lock-epoch), exactly
+  ;; as acquire-lock-internal already does for user locks. A grant or
+  ;; a fence that advances past that sentinel raises the sentinel in
+  ;; the same transaction, so pruning can never let a later grant
+  ;; reuse an epoch a zombie writer still holds.
+  (struct MergeLockState
+    (name str)
+    (epoch-floor i64)
+    (phase MergeLockPhase))
+
+  ;; Inputs to the merge-lock machine. Renewal and release both
+  ;; present the granted epoch, so a zombie holder from an earlier
+  ;; epoch can't extend or drop a lock it no longer owns.
+  (data MergeEvent
+    (MergeAcquire (instance-id str) (session-id str) (holder str) (lane-id str) (ttl-ms i64))
+    (MergeRenew (holder str) (epoch i64) (ttl-ms i64))
+    (MergeRelease (holder str) (epoch i64))
+    (MergeExpire)
+    (MergeFenceInstance (instance-id str) (reason str))
+    (MergeFenceSession (session-id str) (reason str)))
+
+  ;; Outcomes a merge caller may act on after the store commits.
+  ;; Contention is an ordinary effect rather than an error, because
+  ;; the caller needs the holder and a retry delay either way.
+  (data MergeEffect
+    (MergeGranted (epoch i64) (expires-ms i64) (recovered bool))
+    (MergeBusy (holder str) (epoch i64) (retry-after-ms i64))
+    (MergeRenewed (epoch i64) (expires-ms i64))
+    (MergeReleased (epoch i64))
+    (MergeFencedLock (name str) (prev-holder str) (epoch i64) (reason str))
+    (MergeStaleEpoch (holder str) (epoch i64)))
+
+  ;; Pure merge-lock transition: state, event, now-ms.
+  (type MergeStepFn (fn (MergeLockState MergeEvent i64) (pair MergeLockState (list MergeEffect))))
+
+  ;; ---- Retry backoff ----
+
+  ;; This machine covers retry entities that aren't supervised workers,
+  ;; such as MCP and provider call retries. A worker's restart backoff
+  ;; lives in its WorkerBudget, because the restart decision computes it
+  ;; from the fault window and two rows for one deadline would drift.
+
+  ;; Where one entity sits in its retry schedule. Exhaustion keeps the
+  ;; attempt count so a report can say how many tries were spent.
+  (data BackoffPhase
+    (BackoffIdle)
+    (BackoffWaiting (attempt i64) (delay-ms i64) (next-eligible-ms i64))
+    (BackoffExhausted (attempt i64)))
+
+  ;; One entity's backoff state, configuration included.
+  ;;
+  ;; Carrying the base, cap, and attempt limit in the state means a
+  ;; restored deadline keeps the policy it was created under, even if
+  ;; the process restarts with different flags. The last event
+  ;; identifier is what makes a replayed failure recognizable: a
+  ;; caller that crashes after the store committed but before it saw
+  ;; the reply will send the same event again, and that retry must not
+  ;; consume a second attempt.
+  (struct BackoffState
+    (entity-id str)
+    (base-ms i64)
+    (cap-ms i64)
+    (max-attempts i64)
+    (last-event-id str)
+    (phase BackoffPhase))
+
+  ;; Inputs to the backoff machine.
+  ;;
+  ;; A failure carries the attempt it belongs to as well as its event
+  ;; identifier. The step accepts it only when the attempt is the next
+  ;; one in sequence and the identifier isn't the one already applied,
+  ;; so a duplicate and a stale out-of-order failure both come back as
+  ;; BackoffDuplicate with the state untouched. A provider-supplied
+  ;; retry delay arrives as a floor, with 0 meaning none was supplied,
+  ;; and the epoch seeds the deterministic jitter.
+  (data BackoffEvent
+    (BackoffFailed (event-id str) (attempt i64) (epoch i64) (floor-ms i64))
+    (BackoffSucceeded (event-id str))
+    (BackoffReset)
+    (BackoffPoll))
+
+  ;; Outcomes a backoff caller may act on after the store commits.
+  (data BackoffEffect
+    (BackoffScheduled (attempt i64) (delay-ms i64) (next-eligible-ms i64))
+    (BackoffEligible (attempt i64))
+    (BackoffGaveUp (attempt i64))
+    (BackoffCleared)
+    (BackoffDuplicate (event-id str) (attempt i64)))
+
+  ;; Pure backoff transition: state, event, now-ms.
+  (type BackoffStepFn (fn (BackoffState BackoffEvent i64) (pair BackoffState (list BackoffEffect))))
+
+  ;; ---- Restart budget ----
+
+  ;; How the fleet reacts when this worker exits. The strategy belongs
+  ;; to the worker, not to the group: WorkerSpec has always carried it
+  ;; per worker, execute-restart reads it off the dead worker, and one
+  ;; fleet routinely mixes one-for-one actors with a rest-for-one
+  ;; chain. The persisted spellings stay "one-for-one", "rest-for-one",
+  ;; and "one-for-all", and Lane A owns the total parser for them.
+  (data SupervisionStrategy
+    (StrategyOneForOne)
+    (StrategyRestForOne)
+    (StrategyOneForAll))
+
+  ;; When a worker is eligible for restart at all. The persisted
+  ;; spellings stay "permanent", "transient", and "temporary".
+  (data RestartPolicy
+    (PolicyPermanent)
+    (PolicyTransient)
+    (PolicyTemporary))
+
+  ;; Where a worker sits in its lifecycle, mirroring the states
+  ;; fleet.aln and the journal already use, plus the queued state
+  ;; width admission adds. Running and restarting are the active
+  ;; states; everything else is left alone by a cascade.
+  (data WorkerLifecycle
+    (LifeQueued)
+    (LifeRunning)
+    (LifeRestarting)
+    (LifeRecovering)
+    (LifeStopped)
+    (LifeStoppingUnconfirmed)
+    (LifeEscalated)
+    (LifeCompleted)
+    (LifeFailed))
+
+  ;; One worker's restart budget and supervision position.
+  ;;
+  ;; Everything the budget decision reads lives here, per worker,
+  ;; because that's where the current code keeps it: strategy, policy,
+  ;; the restart limit and its window, whether backoff applies at all,
+  ;; the previous backoff the next delay doubles from, the lifecycle,
+  ;; and the generation. Fault timestamps are kept exactly, oldest
+  ;; first, rather than as a count, since a count can't tell a burst
+  ;; from a slow drip.
+  ;;
+  ;; Role, kind, provider, and model live here because the store mirrors
+  ;; this worker into TBL-WORKERS in the same transaction as the budget
+  ;; step, and it can't write that row from a name alone. The kind is the
+  ;; persisted tag ("actor" or "subproc") rather than the full worker
+  ;; kind, since a subprocess's argv has never been journaled and this
+  ;; record shouldn't pretend otherwise. Provider and model are the ones
+  ;; the worker last ran on, which BudgetSpawned updates.
+  ;;
+  ;; The generation is the one the supervisor last spawned. It only
+  ;; advances when a spawn actually succeeds, which is why the event
+  ;; set below separates scheduling a restart from recording one.
+  (struct WorkerBudget
+    (name str)
+    (role str)
+    (kind-tag str)
+    (provider str)
+    (model str)
+    (strategy SupervisionStrategy)
+    (restart-policy RestartPolicy)
+    (max-restarts i64)
+    (win-ms i64)
+    (backoff-enabled bool)
+    (backoff-ms i64)
+    (lifecycle WorkerLifecycle)
+    (generation i64)
+    (fault-ms (list i64))
+    (restarts i64)
+    (next-eligible-ms i64))
+
+  ;; One fleet's restart-budget state, with its workers in start order.
+  ;;
+  ;; The fleet is the unit of transition because "the rest" in
+  ;; rest-for-one only means something relative to that order, and
+  ;; because the exit decision has to name the siblings a cascade
+  ;; takes down. There is no group fault window and no group budget:
+  ;; the current supervisor hasn't got one, and inventing one here
+  ;; would change when workers escalate.
+  ;;
+  ;; Start order is the order the supervisor holds, which isn't quite
+  ;; first-start order. Starting, stopping, or resetting a worker
+  ;; moves it to the end of the child list today, so the events below
+  ;; keep that behavior instead of quietly reordering cascades.
+  (struct BudgetState
+    (group-id str)
+    (workers (list WorkerBudget)))
+
+  ;; One sibling a cascade takes down, with the generation it was at
+  ;; when the decision was made.
+  (struct BudgetVictim
+    (name str)
+    (generation i64))
+
+  ;; Inputs to the restart-budget machine.
+  ;;
+  ;; Adding a worker appends it, or moves an inactive worker of the
+  ;; same name to the end with the new configuration while keeping its
+  ;; fault history, restart count, and previous backoff, which is what
+  ;; handle-start-worker preserves from the journal today. An active or
+  ;; unconfirmed worker of that name refuses the add.
+  ;;
+  ;; An exit carries its generation so a late monitor signal from a
+  ;; previous incarnation can't spend the current one's budget.
+  ;; BudgetRestartDue is the timer firing, and it's the authoritative
+  ;; victim decision, because siblings can start, stop, or escalate
+  ;; while the dead worker sits in backoff.
+  ;;
+  ;; A spawn carries the provider and model the caller actually chose,
+  ;; along with the operational tag the journal writes into last-exit
+  ;; ("sibling_rest_for_one", "set_model", "reset_and_failover", or ""
+  ;; for an ordinary restart). Lifecycle changes and resets carry their
+  ;; tag for the same reason. Without them the store would have to guess
+  ;; at a row it's supposed to mirror exactly.
+  (data BudgetEvent
+    (BudgetAddWorker (worker WorkerBudget))
+    (BudgetExit (name str) (generation i64) (reason sch/ExitReason))
+    (BudgetRestartDue (name str) (generation i64))
+    (BudgetSpawned (name str) (generation i64) (new-generation i64)
+                   (provider str) (model str) (tag str))
+    (BudgetSetLifecycle (name str) (generation i64) (lifecycle WorkerLifecycle) (tag str))
+    (BudgetReset (name str) (generation i64) (tag str))
+    (BudgetForget (name str)))
+
+  ;; Outcomes a supervision caller may act on after the store commits.
+  ;;
+  ;; Only the worker that exited spends budget. A victim gets no fault
+  ;; timestamp, no restart count, and no backoff change, and a cascade
+  ;; can never escalate one: respawn-active-group restarts siblings
+  ;; from their preserved journal rows, and T4 depends on exactly that.
+  ;; Victims are the siblings that are running or restarting when the
+  ;; decision is made, in start order, and the ones named by
+  ;; BudgetSchedule are provisional until BudgetRestartDue recomputes
+  ;; them. Their lifecycle doesn't change in either step, because the
+  ;; caller still has to stop them and may fail to confirm it.
+  (data BudgetEffect
+    (BudgetAdded (name str) (generation i64))
+    (BudgetRejected (name str) (reason str))
+    (BudgetSchedule (name str) (generation i64) (restarts i64) (backoff-ms i64)
+                    (next-eligible-ms i64) (victims (list BudgetVictim)))
+    (BudgetExecuteRestart (name str) (generation i64) (victims (list BudgetVictim)))
+    (BudgetEscalate (name str) (generation i64) (restarts i64) (reason sch/ExitReason)
+                    (summary str))
+    (BudgetTerminal (name str) (generation i64) (lifecycle WorkerLifecycle)
+                    (reason sch/ExitReason))
+    (BudgetLifecycleChanged (name str) (generation i64) (lifecycle WorkerLifecycle))
+    (BudgetResetDone (name str) (generation i64))
+    (BudgetStaleGeneration (name str) (generation i64))
+    (BudgetUnknownWorker (name str)))
+
+  ;; Pure restart-budget transition: state, event, now-ms.
+  (type BudgetStepFn (fn (BudgetState BudgetEvent i64) (pair BudgetState (list BudgetEffect))))
+
+  ;; ---- Provider rate limiting ----
+
+  ;; AIMD state for one (provider, model) pair. In-flight requests
+  ;; aren't counted here; they're the leases in RateBook, so the count
+  ;; can never disagree with the leases that justify it.
+  (struct RateState
+    (provider str)
+    (model str)
+    (cwnd i64)
+    (max-cwnd i64)
+    (gen i64)
+    (streak i64)
+    (cool-until-ms i64)
+    (hits-429 i64))
+
+  ;; One in-flight provider request.
+  ;;
+  ;; The generation is the one the window had when the lease was
+  ;; granted, which is what stops a request that started before a
+  ;; throttle from widening the window when it eventually succeeds.
+  ;; Request, instance, and session identifiers serve the same purposes
+  ;; they serve on a width lease.
+  (struct RateLease
+    (lease-id str)
+    (request-id str)
+    (instance-id str)
+    (session-id str)
+    (provider str)
+    (model str)
+    (gen i64)
+    (expires-ms i64))
+
+  ;; Every provider window in one scope, plus the leases against them.
+  ;; Acquisition chooses among ladder entries, so the book has to be
+  ;; the unit of transition here as well.
+  (struct RateBook
+    (states (list RateState))
+    (leases (list RateLease)))
+
+  ;; Inputs to the rate machine.
+  ;;
+  ;; Three of today's fault paths have no lease to present, so the
+  ;; provider-and-model events stand on their own: the store's cooldown
+  ;; faults, a supervised worker exiting on a provider reason, and the
+  ;; daemon's 429 report. RateProviderFault carries the typed reason and
+  ;; the base cooldown the caller would have passed before, and it must
+  ;; never shorten a cooldown already running. RateProviderOk carries
+  ;; the generation the caller knew about, with 0 meaning it didn't know
+  ;; one, matching the daemon's report-ok.
+  ;;
+  ;; RatePick answers the fleet's provider choice without taking a
+  ;; lease, since a worker being spawned isn't a request in flight. The
+  ;; preferred entry is the exact pair the caller asked for, which may
+  ;; sit off the ladder entirely and still wins while it's healthy. Only
+  ;; a cooled preference sends the step walking the ladder, as
+  ;; handle-pick-provider does today.
+  ;;
+  ;; Heartbeats are real events here because a streaming turn outlives
+  ;; any sane lease TTL, and the daemon already heartbeats every few
+  ;; seconds. Whether a heartbeat reaches the journal is the store
+  ;; seam's decision, not the machine's.
+  (data RateEvent
+    (RateAcquire (request-id str) (lease-id str) (instance-id str) (session-id str)
+                 (ladder (list sch/ProviderEntry)) (ttl-ms i64))
+    (RateHeartbeat (lease-id str) (ttl-ms i64))
+    (RateCompleteOk (lease-id str))
+    (RateThrottle (lease-id str) (retry-after-ms i64))
+    (RateServerFault (lease-id str) (http-status i64))
+    (RateSafetyBlock (lease-id str))
+    (RateCancel (lease-id str))
+    (RateProviderFault (provider str) (model str) (reason sch/ExitReason) (base-cooldown-ms i64))
+    (RateProviderOk (provider str) (model str) (gen i64))
+    (RatePick (preferred sch/ProviderEntry) (ladder (list sch/ProviderEntry)))
+    (RateExpire)
+    (RateReclaimInstance (instance-id str))
+    (RateReclaimSession (session-id str)))
+
+  ;; Outcomes a rate caller may act on after the store commits.
+  (data RateEffect
+    (RateGranted (lease RateLease))
+    (RateWait (wait-ms i64))
+    (RatePicked (provider str) (model str))
+    (RateRenewed (lease-id str) (expires-ms i64))
+    (RateReleased (lease-id str))
+    (RateCooled (provider str) (model str) (cwnd i64) (gen i64) (cool-until-ms i64))
+    (RateReaped (lease-id str))
+    (RateUnknownLease (lease-id str)))
+
+  ;; Pure provider-rate transition: state, event, now-ms.
+  (type RateStepFn (fn (RateBook RateEvent i64) (pair RateBook (list RateEffect))))
+
+  ;; ---- Boot reconstruction ----
+
+  ;; Supervision topology for one worker, stored beside WorkerRec rather
+  ;; than inside it so existing worker rows stay readable. Generation
+  ;; lives here too, since WorkerRec has never carried one and the boot
+  ;; report has to name the restored generation. A worker with no
+  ;; topology row is a pre-v0.10.0 row, and boot synthesizes one from
+  ;; journal order rather than dropping the worker.
+  ;;
+  ;; Generation and next-eligible-ms appear here and in WorkerBudget, and
+  ;; WorkerBudget is the authority for both. The topology row is a
+  ;; projection the store writes in the same transaction as the budget,
+  ;; kept because boot needs a worker's place before it has decided
+  ;; anything about its budget. If the two ever disagree, boot believes
+  ;; the budget and rewrites the projection.
+  (struct WorkerTopo
+    (name str)
+    (group-id str)
+    (start-order i64)
+    (generation i64)
+    (next-eligible-ms i64))
+
+  ;; One worker with the row and topology it was rebuilt from.
+  (struct BootWorker
+    (worker sch/WorkerRec)
+    (topo WorkerTopo))
+
+  ;; A worker rebuilt into backoff, with the delay still to run.
+  (struct BootDeferred
+    (worker BootWorker)
+    (remaining-ms i64))
+
+  ;; A worker boot left halted, with its full topology so the supervisor
+  ;; can still show it in the right place and an operator reset knows
+  ;; what it's reviving. The typed last exit is optional because a
+  ;; stopped worker's row carries an operational tag rather than an exit
+  ;; reason, and inventing one would make the report lie. The row itself
+  ;; keeps the original string either way.
+  (struct BootHalted
+    (worker BootWorker)
+    (last-exit (? sch/ExitReason)))
+
+  ;; A merge lock boot fenced, with the epoch the fence established.
+  (struct BootFencedLock
+    (name str)
+    (epoch i64))
+
+  ;; A provider cooldown still running at boot.
+  (struct BootCooldown
+    (provider str)
+    (model str)
+    (remaining-ms i64))
+
+  ;; What the previous process left behind about its own ending.
+  ;;
+  ;; Boot can't derive a clean shutdown from worker rows, because a
+  ;; crash after the fleet stopped looks exactly like a clean exit. The
+  ;; store writes this marker when it claims a new instance, with clean
+  ;; set to false, and shutdown-rpc flips it only after the fleet
+  ;; confirms it stopped. No marker at all means a journal from before
+  ;; markers existed, and boot reports that as unclean rather than
+  ;; guessing in the optimistic direction.
+  (struct BootMarker
+    (instance-id str)
+    (clean-shutdown bool)
+    (updated-ms i64))
+
+  ;; The structured Boot Survival Report: exactly what survived, what
+  ;; was relaunched, and what stayed halted. Lists of workers are in
+  ;; start order.
+  (struct BootReport
+    (clean-prior-shutdown bool)
+    (rebuilt-actors (list BootWorker))
+    (deferred-backoff-actors (list BootDeferred))
+    (halted-workers (list BootHalted))
+    (requeued-tasks i64)
+    (failed-tasks i64)
+    (reclaimed-width-leases i64)
+    (fenced-merge-locks (list BootFencedLock))
+    (active-provider-cooldowns (list BootCooldown))
+    (replayed-remote-mail i64))
+
+  ;; Everything reconciliation reads, gathered by the store in one
+  ;; transaction so the plan can't be computed from a torn view.
+  ;;
+  ;; The lock epoch floor is the store's global sentinel at read time.
+  ;; Merge locks arrive already seeded from it, and the plan returns the
+  ;; floor it settled on so the store can raise the sentinel in the same
+  ;; transaction that fences anything.
+  (struct BootSnapshot
+    (marker (? BootMarker))
+    (workers (list sch/WorkerRec))
+    (topology (list WorkerTopo))
+    (budgets (list BudgetState))
+    (tasks (list sch/TaskRec))
+    (remote-mail (list sch/MailRec))
+    (width WidthState)
+    (rates RateBook)
+    (merge-locks (list MergeLockState))
+    (lock-epoch-floor i64))
+
+  ;; What the booting process brings to reconciliation.
+  ;;
+  ;; The instance identifier is fresh for this process and is what every
+  ;; reclaimed lease and fenced lock gets measured against. Verified-dead
+  ;; subprocesses stay empty for now, and the field exists so the shape
+  ;; doesn't have to change later. Nothing can prove a subprocess gone
+  ;; today, because the journal stores no OS pid, process group, or
+  ;; start-time token to check against the host. Until a later release
+  ;; records that identity, every unclean subprocess stays
+  ;; stopping_unconfirmed and waits for an operator reset.
+  (struct BootInput
+    (instance-id str)
+    (configured-max i64)
+    (verified-dead-subprocs (list str)))
+
+  ;; What boot reconciliation hands back.
+  ;;
+  ;; The plan carries every row the store has to write alongside the
+  ;; report, because reconciliation is one transaction and a report
+  ;; describing writes nobody made would be worse than no report. Budget
+  ;; groups come back whole, halted workers included, so the supervisor
+  ;; rebuilds from the same state the next exit will be decided against.
+  ;; The remote mail listed here is exactly what the caller replays
+  ;; before it publishes the report, which is what makes the report's
+  ;; count true.
+  (struct BootPlan
+    (instance-id str)
+    (marker BootMarker)
+    (report BootReport)
+    (workers (list sch/WorkerRec))
+    (topology (list WorkerTopo))
+    (budgets (list BudgetState))
+    (tasks (list sch/TaskRec))
+    (remote-mail (list sch/MailRec))
+    (width WidthState)
+    (rates RateBook)
+    (merge-locks (list MergeLockState))
+    (lock-epoch-floor i64))
+
+  ;; Pure boot reconciliation: snapshot, input, now-ms.
+  (type BootStepFn (fn (BootSnapshot BootInput i64) BootPlan))
+
+  ;; ---- The store seam ----
+
+  ;; One control-plane request to the single-writer store.
+  ;;
+  ;; Lane B adds exactly one StoreReq variant carrying a ControlReq and
+  ;; one StoreResp variant carrying a ControlResp, so this protocol has
+  ;; one home and Lane C never has to guess at a request shape. Scope
+  ;; names the state inside a store, which is "session" for a session
+  ;; journal and "daemon" for the daemon's own control-plane store.
+  ;;
+  ;; The store actor runs the pure step itself, inside the transaction
+  ;; that persists the result. Callers don't read a state, step it, and
+  ;; write it back, because that read-modify-write is exactly the race
+  ;; the single writer exists to prevent. ControlRec.epoch is therefore
+  ;; the store's own row version rather than a client compare-and-swap
+  ;; token: the actor increments it on every committed change to that
+  ;; row, refuses to write a row whose epoch moved under it, and returns
+  ;; the new epoch so a caller can tell whether it's looking at stale
+  ;; state.
+  ;;
+  ;; Two requests don't reach the journal on their own. Rate heartbeats
+  ;; and width renewals update the actor's in-memory liveness overlay,
+  ;; since a streaming turn heartbeating into a WAL fsync would stall
+  ;; every other writer.
+  ;;
+  ;; While the actor lives, that overlay is the authority on when a lease
+  ;; expires, and there's no second opinion to consult. The actor merges
+  ;; it into the width and rate states before every step, so effective
+  ;; expiry is what staleness, acquisition, expiry, release, snapshots,
+  ;; and a reconciliation inside a live actor all see. A renewal extends
+  ;; a lease from the moment it arrives, as many times as the holder
+  ;; needs: a permanent worker renewing every 20 seconds against a
+  ;; 60-second TTL is still live at 80 seconds and at eight hours, and it
+  ;; never goes stale for having outlived its first durable deadline.
+  ;; Only a lease nobody renewed expires.
+  ;;
+  ;; The durable deadline matters again after a restart, when the overlay
+  ;; is gone. That's the case it exists for, and boot reclaims a dead
+  ;; instance's leases by identity rather than trusting it. A committed
+  ;; state may carry renewed deadlines along with it, which is harmless:
+  ;; a later reader gets a deadline that's at least as fresh as the grant.
+  ;;
+  ;; Row kinds are Lane B's encoding to choose, with one row per width
+  ;; state, rate book, budget group, merge lock, backoff entity, boot
+  ;; marker, and boot report in a scope. A budget request for a group
+  ;; with no row starts an empty group, which is how the first
+  ;; BudgetAddWorker lands.
+  ;;
+  ;; A budget request also mirrors the workers it touched into
+  ;; TBL-WORKERS in the same transaction. The budget row is the source
+  ;; of truth for faults and lifecycle, and the worker row follows it,
+  ;; because two rows that can disagree eventually will.
+  (data ControlReq
+    (CpWidth (scope str) (event WidthEvent) (now-ms i64))
+    (CpMerge (scope str) (name str) (event MergeEvent) (now-ms i64))
+    (CpBackoff (scope str) (initial BackoffState) (event BackoffEvent) (now-ms i64))
+    (CpBudget (scope str) (group-id str) (event BudgetEvent) (now-ms i64))
+    (CpRate (scope str) (event RateEvent) (now-ms i64))
+    (CpSnapshot (scope str) (now-ms i64))
+    (CpReconcileBoot (scope str) (input BootInput) (now-ms i64))
+    (CpMarkCleanShutdown (scope str) (instance-id str) (now-ms i64)))
+
+  ;; The control-plane state a caller can inspect without changing it,
+  ;; for /fleet, the daemon health endpoints, and lane widgets.
+  (struct ControlSnapshot
+    (width WidthState)
+    (rates RateBook)
+    (budgets (list BudgetState))
+    (merge-locks (list MergeLockState))
+    (boot-report (? BootReport)))
+
+  ;; One control-plane reply from the store, carrying the committed
+  ;; state, the effects the caller may now act on, and the row epoch the
+  ;; commit established. A backoff request carries the state to start
+  ;; from when no row exists yet, and the store ignores it when one does.
+  ;; Transport failures stay where they already are, as RespErr and
+  ;; RespTimeout, so a caller never has to check two places for them.
+  (data ControlResp
+    (CpWidthDone (epoch i64) (state WidthState) (effects (list WidthEffect)))
+    (CpMergeDone (epoch i64) (state MergeLockState) (effects (list MergeEffect)))
+    (CpBackoffDone (epoch i64) (state BackoffState) (effects (list BackoffEffect)))
+    (CpBudgetDone (epoch i64) (state BudgetState) (effects (list BudgetEffect)))
+    (CpRateDone (epoch i64) (state RateBook) (effects (list RateEffect)))
+    (CpSnapshotDone (snapshot ControlSnapshot))
+    (CpBootDone (plan BootPlan))
+    (CpCleanShutdownDone (recorded bool))
+    (CpRejected (reason str)))
+)

@@ -34,6 +34,11 @@
     fleetstats-notes-total fleetstats-events-total fleetstats-db-epoch
     fleetstats-db-lsn fleetstats-db-wal-bytes
     RestartDecision RestartAllow RestartEscalate RestartNoop
+    ExitReason ExitNormal ExitShutdown ExitProviderThrottle ExitProviderServer
+    ExitSafetyBlock ExitOom ExitTimeout ExitPolicyDenied ExitSpawnFailed
+    ExitSubprocCode ExitActorCrash
+    ControlRec make-controlrec controlrec-pk controlrec-scope controlrec-kind
+    controlrec-state-json controlrec-epoch controlrec-updated-ms
     all-table-schemas blackboard-schema init-all-tables ensure-missing-tables
     worker->row row->worker task->row row->task mail->row row->mail
     lock->row row->lock note->row row->note event->row row->event
@@ -189,6 +194,71 @@
     (RestartAllow (restarts i64) (win-start-ms i64) (backoff-ms i64) (fail-window str))
     (RestartEscalate (restarts i64) (win-start-ms i64) (fail-window str) (reason str))
     (RestartNoop (final-state str)))
+
+
+  ;; Why a supervised worker, lane, or subprocess stopped, as a closed
+  ;; sum type rather than a tag string.
+  ;;
+  ;; Lane 0 freezes the type only. Nothing constructs or matches on it
+  ;; yet, and the string classification in fleet.aln still decides every
+  ;; restart, so this change alters no behavior. Lane A adds
+  ;; format-exit-reason and parse-exit-reason, where the parser returns
+  ;; an optional ExitReason, and Lane C switches the supervisor over.
+  ;;
+  ;; The parser can't be total, because WorkerRec.last-exit isn't only an
+  ;; exit reason. The supervisor also writes operational tags there
+  ;; ("sibling_rest_for_one", "sibling_one_for_all", "stop_unconfirmed",
+  ;; "sibling_stop_unconfirmed", "sibling_stop_aborted", "late_down",
+  ;; "set_model", "operator_reset", "reset_and_failover",
+  ;; "root_crash_recover", "unclean_shutdown_subproc", and the stopped
+  ;; and stopping_unconfirmed state names), plus "" for a worker that has
+  ;; never exited. Those parse to nothing and stay in the row as they are.
+  ;;
+  ;; What the parser does have to accept is the vocabulary
+  ;; classify-exit-reason actually produces, which isn't the tidy list it
+  ;; looks like. That function folds "shutdown" into "normal", matches
+  ;; provider faults, "oom", and "timeout" by substring, turns "" into
+  ;; "crash", and passes anything else through verbatim, so existing
+  ;; journals hold "exit_code_N", "provider_429", "provider_500",
+  ;; "safety_block", and free-form crash tags such as "worktree_corrupt".
+  ;; An unrecognized non-empty tag therefore becomes ExitActorCrash with
+  ;; the tag kept, rather than being dropped. "provider_500" doesn't
+  ;; recover a status the journal never recorded, so it parses to
+  ;; ExitProviderServer with 500.
+  ;;
+  ;; Exit code 137 arrives here as ExitOom and the subprocess throttle
+  ;; signal 42 as ExitProviderThrottle, so ExitSubprocCode never carries
+  ;; either one. A retry delay of 0 means the provider didn't supply one.
+  (data ExitReason
+    (ExitNormal)
+    (ExitShutdown)
+    (ExitProviderThrottle (retry-after-ms i64))
+    (ExitProviderServer (http-status i64))
+    (ExitSafetyBlock)
+    (ExitOom)
+    (ExitTimeout)
+    (ExitPolicyDenied)
+    (ExitSpawnFailed)
+    (ExitSubprocCode (code i64))
+    (ExitActorCrash (tag str)))
+
+  ;; One durable control-plane snapshot row for the table Lane A adds
+  ;; as ID 9 ("control_state"), keyed by scope and kind.
+  ;;
+  ;; Lane 0 freezes the record without creating the table, because
+  ;; adding a table would change what an existing journal looks like
+  ;; on reopen and Lane 0 is meant to change nothing at runtime. The
+  ;; epoch is the store's own row version, as the store seam in
+  ;; control_plane.aln describes. Clients never present one, because the
+  ;; store actor runs each pure step inside the transaction that persists
+  ;; it and there's no read-modify-write for a client to race.
+  (struct ControlRec
+    (pk i64)
+    (scope str)
+    (kind str)
+    (state-json str)
+    (epoch i64)
+    (updated-ms i64))
 
   ;; Extract an integer column from a row value vector with a fallback default.
   (def- col-i64 ((vals (vec dbt/DbVal)) (idx i64)) -> i64
