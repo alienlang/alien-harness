@@ -1,0 +1,19 @@
+{"kind":"scenario","name":"abort during a stalled provider stream","platform":"linux","description":"The provider records the request and stalls, so the abort provably lands mid-stream. Settlement must precede the abort response."}
+{"kind":"provider","delayMs":3000,"chunksBeforeDelay":1,"chunks":[{"choices":[{"delta":{"content":"partial-before-abort"}}]},{"choices":[{"delta":{"content":"too-late"},"finish_reason":"stop"}]}]}
+{"kind":"provider","chunks":[{"choices":[{"delta":{"content":"after-abort-ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2}}]}
+{"kind":"start","args":["--db","{{DB}}","--no-session","--live-llm","--api-base","{{API}}"]}
+{"kind":"send","frame":{"id":"p1","type":"prompt","message":"slow question"}}
+{"kind":"wait_file","path":"{{ROOT}}/request-0.txt"}
+{"kind":"wait","match":{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":{"$contains":"partial-before-abort"}}}}
+{"kind":"send","frame":{"id":"a1","type":"abort"}}
+{"kind":"wait","match":{"type":"agent_settled","aborted":true}}
+{"kind":"wait","match":{"type":"response","id":"a1","command":"abort","success":true}}
+{"kind":"expect_sequence","frames":[{"type":"agent_start"},{"type":"message_end","message":{"role":"assistant","stopReason":"aborted"}},{"type":"turn_end","message":{"stopReason":"aborted"}},{"type":"agent_end","messages":{"$any":{"stopReason":"aborted"}}},{"type":"agent_settled","aborted":true},{"type":"response","id":"a1","command":"abort","success":true}]}
+{"kind":"send","frame":{"id":"p2","type":"prompt","message":"quick question"}}
+{"kind":"wait","match":{"type":"agent_settled","aborted":false}}
+{"kind":"expect_sequence","frames":[{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":{"$contains":"after-abort-ok"}}}]}
+{"kind":"sleep_ms","ms":3500}
+{"kind":"send","frame":{"id":"g1","type":"get_state"}}
+{"kind":"wait","match":{"type":"response","id":"g1","command":"get_state","success":true}}
+{"kind":"expect_absent","text":"too-late"}
+{"kind":"stop"}

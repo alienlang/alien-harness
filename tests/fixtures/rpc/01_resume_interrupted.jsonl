@@ -1,0 +1,11 @@
+{"kind":"scenario","name":"interrupted toolCall recovery","platform":"linux","description":"A journal ending mid-tool must reach the provider with a synthesized aborted result, not a dangling call."}
+{"kind":"file","path":"{{SESSION}}","lines":["{\"type\": \"session\", \"version\": 3, \"id\": \"interrupted-1\", \"timestamp\": \"1700000000000\", \"cwd\": \"{{WS}}\"}","{\"type\": \"message\", \"id\": \"e-1\", \"parentId\": null, \"timestamp\": \"2023-11-14T22:13:20.000Z\", \"message\": {\"role\": \"user\", \"content\": [{\"type\": \"text\", \"text\": \"run the check\"}], \"timestamp\": 1700000000000}}","{\"type\": \"message\", \"id\": \"e-2\", \"parentId\": \"e-1\", \"timestamp\": \"2023-11-14T22:13:21.000Z\", \"message\": {\"role\": \"assistant\", \"content\": [{\"type\": \"toolCall\", \"id\": \"tc-cut\", \"name\": \"bash\", \"arguments\": {\"command\": \"true\"}}], \"timestamp\": 1700000001000}}"]}
+{"kind":"provider","chunks":[{"choices":[{"delta":{"content":"recovered-cleanly"},"finish_reason":"stop"}],"usage":{"prompt_tokens":9,"completion_tokens":2}}]}
+{"kind":"start","args":["--db","{{DB}}","--session-file","{{SESSION}}","--live-llm","--api-base","{{API}}"]}
+{"kind":"send","frame":{"id":"g1","type":"get_state"}}
+{"kind":"wait","match":{"type":"response","id":"g1","command":"get_state","success":true,"data":{"sessionFile":"{{SESSION}}"}}}
+{"kind":"send","frame":{"id":"p1","type":"prompt","message":"carry on"}}
+{"kind":"wait","match":{"type":"agent_settled","aborted":false}}
+{"kind":"expect_sequence","frames":[{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":{"$contains":"recovered-cleanly"}}}]}
+{"kind":"request_match","index":0,"match":{"model":"test-model","messages":{"$subsequence":[{"role":"assistant","tool_calls":{"$any":{"id":"tc-cut","function":{"name":"bash"}}}},{"role":"tool","tool_call_id":"tc-cut","content":"Tool execution was interrupted before completion."},{"role":"user","content":"carry on"}]}}}
+{"kind":"stop"}

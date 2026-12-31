@@ -9,7 +9,7 @@ ALIEN_RUN := $(ALIEN_BIN_DIR)/alien-run
 ALIEN_FMT := $(ALIEN_BIN_DIR)/alien-fmt
 CHECK_HEAD ?= HEAD
 
-.PHONY: install-hooks check build build-binaries build-sandbox build-win64 test bench clean
+.PHONY: install-hooks check build build-binaries build-sandbox build-win64 test test-conformance bench clean
 
 # Atomically install immutable trusted hooks, all 5 Alien toolchain binaries, Alien lib/,
 # and tools/scripts/ into <git-common-dir>/alien-trusted-hooks.d/v-<sha256-16>, verify
@@ -227,7 +227,8 @@ build-binaries:
 	"$(ALIEN)" --check-only --strict-types --caps none --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/alien_harness/memory_ext.aln; \
 	"$(ALIEN)" --check-only --strict-types --caps none --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/alien_harness/llm_cost.aln; \
 	"$(ALIEN)" --acr $$TARGET_ARGS --strict-types -O2 --lib-dir src/platform/posix --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/main.aln $$OUT_FLAG build/alien-harness; \
-	"$(ALIEN)" --acr $$TARGET_ARGS --strict-types -O2 --lib-dir src/platform/posix --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file tests/rpc_e2e_test.aln $$OUT_FLAG build/rpc-e2e-test
+	"$(ALIEN)" --acr $$TARGET_ARGS --strict-types -O2 --lib-dir src/platform/posix --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file tests/rpc_e2e_test.aln $$OUT_FLAG build/rpc-e2e-test; \
+	"$(ALIEN)" --acr $$TARGET_ARGS --strict-types -O2 --lib-dir src/platform/posix --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file tests/rpc_conformance_test.aln $$OUT_FLAG build/rpc-conformance-test
 
 build: build-binaries build-sandbox
 
@@ -237,7 +238,7 @@ build-win64:
 	mkdir -p build; \
 	"$(ALIEN)" --target win64 --acr --strict-types -O2 --lib-dir src/platform/win --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/main.aln --out-obj build/alien-harness-win64.obj
 
-# Full test suite: template gate + strict pure checks + 35-suite self-test + GC 64 KiB stress + live RPC E2E.
+# Full test suite: template gate + strict pure checks + 35-suite self-test + GC 64 KiB stress + live RPC E2E + recorded-frame RPC conformance.
 test: check build
 	@set -eu; \
 	if [ "$$(uname -s)" = "Linux" ]; then \
@@ -258,7 +259,12 @@ test: check build
 	gc_out="$$(./build/alien-harness --gc-size 65536 --self-test)"; \
 	printf '%s\n' "$$gc_out"; \
 	printf '%s\n' "$$gc_out" | grep -q "Self-test summary: 35/35 passed"; \
-	./build/rpc-e2e-test
+	./build/rpc-e2e-test; \
+	./build/rpc-conformance-test
+
+# Recorded-frame RPC conformance only (fixtures are Linux-labelled and skip elsewhere).
+test-conformance: build
+	./build/rpc-conformance-test
 
 # Run measured AlienDB WAL, BM25 recall, and live actor crash-recovery microbenchmarks.
 bench: build

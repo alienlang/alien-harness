@@ -1,0 +1,24 @@
+{"kind":"scenario","name":"ask_user reset and failover","platform":"linux","description":"A tripped restart budget reports status, asks the host, and a Reset and Failover reply relaunches on the next ladder entry."}
+{"kind":"start","args":["--db","{{DB}}","--no-session","--failover-ladder","openai/test-model,openai/test-model-2"]}
+{"kind":"send","frame":{"id":"ps","type":"prompt","message":"/spawn wb one-for-one"}}
+{"kind":"wait","match":{"type":"agent_settled","aborted":false}}
+{"kind":"send","frame":{"id":"pc1","type":"prompt","message":"/crash wb oom"}}
+{"kind":"wait","match":{"type":"agent_settled","aborted":false}}
+{"kind":"wait","match":{"type":"extension_ui_request","method":"setWidget","widgetKey":"{{LANES}}","widgetLines":[{"$json":{"version":1,"source":"{{SOURCE}}","children":{"$any":{"id":"wb","state":"running","background":true,"agent":"wb (worker g2)"}}}}]}}
+{"kind":"send","frame":{"id":"pc2","type":"prompt","message":"/crash wb oom"}}
+{"kind":"wait","match":{"type":"agent_settled","aborted":false}}
+{"kind":"wait","match":{"type":"extension_ui_request","method":"setWidget","widgetKey":"{{LANES}}","widgetLines":[{"$json":{"version":1,"source":"{{SOURCE}}","children":{"$any":{"id":"wb","state":"running","background":true,"agent":"wb (worker g3)"}}}}]}}
+{"kind":"send","frame":{"id":"pc3","type":"prompt","message":"/crash wb oom"}}
+{"kind":"wait","match":{"type":"agent_settled","aborted":false}}
+{"kind":"wait","match":{"type":"extension_ui_request","method":"setWidget","widgetKey":"{{LANES}}","widgetLines":[{"$json":{"version":1,"source":"{{SOURCE}}","children":{"$any":{"id":"wb","state":"running","background":true,"agent":"wb (worker g4)"}}}}]}}
+{"kind":"send","frame":{"id":"pc4","type":"prompt","message":"/crash wb oom"}}
+{"kind":"wait","match":{"type":"agent_settled","aborted":false}}
+{"kind":"wait","match":{"type":"extension_ui_request","method":"input","title":"{{CALL}}","placeholder":{"$json":{"version":1,"capability":"ask_user","arguments":{"questions":[{"header":"Supervisor","question":{"$contains":"Worker wb tripped restart budget"},"options":[{"label":"Reset and Failover","description":{"$type":"string","$min":1}},{"label":"Keep Stopped","description":{"$type":"string","$min":1}}]}]}}}},"capture":"ask1"}
+{"kind":"expect_sequence","frames":[{"type":"extension_ui_request","method":"input","title":"{{CALL}}","placeholder":{"$json":{"version":1,"capability":"report_status","arguments":{"state":"blocked","headline":{"$contains":"wb"},"attention":"concerned"}}}},{"type":"extension_ui_request","method":"input","title":"{{CALL}}","placeholder":{"$json":{"version":1,"capability":"ask_user"}}}]}
+{"kind":"mark"}
+{"kind":"send","frame":{"id":"{{CAP:ask1}}","type":"extension_ui_response","value":"Reset and Failover"}}
+{"kind":"wait","match":{"type":"extension_ui_request","method":"setWidget","widgetKey":"{{LANES}}","widgetLines":[{"$json":{"version":1,"source":"{{SOURCE}}","children":{"$any":{"id":"wb","state":"running","background":true,"model":"openai/test-model-2"}}}}]}}
+{"kind":"send","frame":{"id":"pf","type":"prompt","message":"/fleet"}}
+{"kind":"wait","match":{"type":"agent_settled","aborted":false}}
+{"kind":"expect_count","match":{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":{"$contains":"wb [running]"}}},"min":1,"sinceMark":true}
+{"kind":"stop"}

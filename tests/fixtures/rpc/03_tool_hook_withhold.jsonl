@@ -1,0 +1,13 @@
+{"kind":"scenario","name":"PostToolUse withholding","platform":"linux","description":"A failing PostToolUse hook means raw bash output is buffered and withheld, never streamed to the host first."}
+{"kind":"file","path":"{{ROOT}}/hooks.json","text":"{\"hooks\": {\"PostToolUse\": [{\"name\": \"failing-post\", \"matcher\": \"bash\", \"command\": \"exit 1\"}]}}"}
+{"kind":"provider","chunks":[{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"tc1","function":{"name":"bash","arguments":"{\"command\": \"printf 'WITHHELD_%s_42' VALUE; sleep 0.4; printf more\"}"}}]},"finish_reason":"tool_calls"}]}]}
+{"kind":"provider","chunks":[{"choices":[{"delta":{"content":"hook-turn-done"},"finish_reason":"stop"}]}]}
+{"kind":"start","args":["--db","{{DB}}","--no-session","--live-llm","--api-base","{{API}}","--allow-bash","--hooks-file","{{ROOT}}/hooks.json"]}
+{"kind":"send","frame":{"id":"p1","type":"prompt","message":"run it"}}
+{"kind":"wait","match":{"type":"agent_settled","aborted":false}}
+{"kind":"expect_count","match":{"type":"tool_execution_update"},"min":0,"max":0}
+{"kind":"expect_absent","text":"WITHHELD_VALUE_42"}
+{"kind":"request_not_contains","index":1,"text":"WITHHELD_VALUE_42"}
+{"kind":"expect_sequence","frames":[{"type":"tool_execution_end","toolCallId":"tc1","isError":true}]}
+{"kind":"expect_sequence","frames":[{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":{"$contains":"hook-turn-done"}}}]}
+{"kind":"stop"}

@@ -1,0 +1,21 @@
+{"kind":"scenario","name":"abort during a worktree batch","platform":"linux","description":"Both lanes prove their commands started. The abort must kill both process groups and skip the batch merge."}
+{"kind":"provider","chunks":[{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"tc-lane","function":{"name":"bash","arguments":"{\"command\": \"touch ./wt-started; sleep 3; touch ./wt-after\"}"}}]},"finish_reason":"tool_calls"}]}]}
+{"kind":"provider","chunks":[{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"tc-lane","function":{"name":"bash","arguments":"{\"command\": \"touch ./wt-started; sleep 3; touch ./wt-after\"}"}}]},"finish_reason":"tool_calls"}]}]}
+{"kind":"provider","chunks":[{"choices":[{"delta":{"content":"worktree-recovered"},"finish_reason":"stop"}]}]}
+{"kind":"git_init"}
+{"kind":"start","args":["--db","{{DB}}","--no-session","--live-llm","--api-base","{{API}}","--allow-bash","--allow-write"]}
+{"kind":"send","frame":{"id":"p1","type":"prompt","message":"/spawn-worktree lane-a:do the first thing ; lane-b:do the second thing"}}
+{"kind":"wait_file","path":"{{WS}}/.alien-worktrees/lane-a/wt-started"}
+{"kind":"wait_file","path":"{{WS}}/.alien-worktrees/lane-b/wt-started"}
+{"kind":"send","frame":{"id":"a1","type":"abort"}}
+{"kind":"wait","match":{"type":"agent_settled","aborted":true}}
+{"kind":"wait","match":{"type":"response","id":"a1","command":"abort","success":true}}
+{"kind":"expect_sequence","frames":[{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":{"$contains":"Batch merge skipped"}}},{"type":"agent_settled","aborted":true},{"type":"response","id":"a1","command":"abort","success":true}]}
+{"kind":"send","frame":{"id":"p2","type":"prompt","message":"carry on"}}
+{"kind":"wait","match":{"type":"agent_settled","aborted":false}}
+{"kind":"expect_sequence","frames":[{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":{"$contains":"worktree-recovered"}}}]}
+{"kind":"sleep_ms","ms":3500}
+{"kind":"file_absent","path":"{{WS}}/.alien-worktrees/lane-a/wt-after"}
+{"kind":"file_absent","path":"{{WS}}/.alien-worktrees/lane-b/wt-after"}
+{"kind":"file_absent","path":"{{WS}}/wt-after"}
+{"kind":"stop"}

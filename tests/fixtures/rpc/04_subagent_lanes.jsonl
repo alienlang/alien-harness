@@ -1,0 +1,47 @@
+{"kind":"scenario","name":"subagent lane snapshots across restart","platform":"linux","description":"Actor, subprocess, and branch lanes through running, completed, failed, and stopped, then a hard kill and rebuild."}
+{"kind":"file","path":"{{WS}}/sleeper.sh","text":"touch {{WS}}/sleeper-started\nsleep 3\ntouch {{WS}}/sleeper-after\n"}
+{"kind":"file","path":"{{WS}}/orphan.sh","text":"touch {{WS}}/orphan-started\nsleep 2\ntouch {{WS}}/orphan-after\n"}
+{"kind":"start","args":["--db","{{DB}}","--no-session","--allow-bash"]}
+{"kind":"send","frame":{"id":"p1","type":"prompt","message":"/spawn w1 one-for-one"}}
+{"kind":"wait","match":{"type":"agent_settled","aborted":false}}
+{"kind":"expect_sequence","frames":[{"type":"extension_ui_request","method":"setWidget","widgetKey":"{{LANES}}","widgetLines":[{"$json":{"version":1,"source":"{{SOURCE}}","children":{"$any":{"id":"w1","state":"running","background":true,"agent":"w1 (worker g1)","model":"openai/test-model"}}}}]}]}
+{"kind":"send","frame":{"id":"p2","type":"prompt","message":"/crash w1 oom"}}
+{"kind":"wait","match":{"type":"agent_settled","aborted":false}}
+{"kind":"wait","match":{"type":"extension_ui_request","method":"setWidget","widgetKey":"{{LANES}}","widgetLines":[{"$json":{"version":1,"source":"{{SOURCE}}","children":{"$any":{"id":"w1","state":"running","background":true,"agent":"w1 (worker g2)"}}}}]}}
+{"kind":"expect_sequence","frames":[{"type":"extension_ui_request","method":"setWidget","widgetKey":"{{LANES}}","widgetLines":[{"$json":{"version":1,"source":"{{SOURCE}}","children":{"$any":{"id":"w1","state":"running","background":true,"agent":"w1 (worker g2)"}}}}]}]}
+{"kind":"send","frame":{"id":"p3","type":"prompt","message":"/spawn done1 one-for-one /bin/sh -c true"}}
+{"kind":"wait","match":{"type":"agent_settled","aborted":false}}
+{"kind":"wait","match":{"type":"extension_ui_request","method":"setWidget","widgetKey":"{{LANES}}","widgetLines":[{"$json":{"version":1,"source":"{{SOURCE}}","children":{"$any":{"id":"done1","state":"completed","background":true}}}}]}}
+{"kind":"send","frame":{"id":"p4","type":"prompt","message":"/spawn bad1 one-for-one /bin/sh -c false"}}
+{"kind":"wait","match":{"type":"agent_settled","aborted":false}}
+{"kind":"wait","match":{"type":"extension_ui_request","method":"setWidget","widgetKey":"{{LANES}}","widgetLines":[{"$json":{"version":1,"source":"{{SOURCE}}","children":{"$any":{"id":"bad1","state":"failed","background":true}}}}]},"timeoutMs":20000}
+{"kind":"send","frame":{"id":"p5","type":"prompt","message":"/spawn-branch br1 check the seed"}}
+{"kind":"wait","match":{"type":"agent_settled","aborted":false}}
+{"kind":"expect_sequence","frames":[{"type":"extension_ui_request","method":"setWidget","widgetKey":"{{ACTIVITY}}","widgetLines":[{"$json":{"version":1,"source":"{{SOURCE}}","children":{"$any":{"id":"br1","activity":{"currentTool":"branch_subagent","turnCount":0}}}}}]},{"type":"extension_ui_request","method":"setWidget","widgetKey":"{{ACTIVITY}}","widgetLines":[{"$json":{"version":1,"source":"{{SOURCE}}","children":{"$any":{"id":"br1","activity":{"currentTool":"branch_subagent","turnCount":1}}}}}]}]}
+{"kind":"expect_count","match":{"type":"extension_ui_request","method":"setWidget","widgetKey":"{{ACTIVITY}}","widgetLines":[{"$json":{"version":1,"source":"{{SOURCE}}","children":{"$any":{"id":"br1"}}}}]},"min":2,"max":2}
+{"kind":"send","frame":{"id":"p6","type":"prompt","message":"/spawn sleeper one-for-one /bin/sh {{WS}}/sleeper.sh"}}
+{"kind":"wait","match":{"type":"agent_settled","aborted":false}}
+{"kind":"wait","match":{"type":"extension_ui_request","method":"setWidget","widgetKey":"{{LANES}}","widgetLines":[{"$json":{"version":1,"source":"{{SOURCE}}","children":{"$any":{"id":"sleeper","state":"running","background":true}}}}]}}
+{"kind":"wait_file","path":"{{WS}}/sleeper-started"}
+{"kind":"send","frame":{"id":"p7","type":"prompt","message":"/stop sleeper"}}
+{"kind":"wait","match":{"type":"agent_settled","aborted":false}}
+{"kind":"expect_sequence","frames":[{"type":"extension_ui_request","method":"setWidget","widgetKey":"{{LANES}}","widgetLines":[{"$json":{"version":1,"source":"{{SOURCE}}","children":{"$any":{"id":"sleeper","state":"stopped","background":true}}}}]}]}
+{"kind":"sleep_ms","ms":3500}
+{"kind":"file_absent","path":"{{WS}}/sleeper-after"}
+{"kind":"send","frame":{"id":"p8","type":"prompt","message":"/spawn sleeper one-for-one /bin/sh {{WS}}/orphan.sh"}}
+{"kind":"wait","match":{"type":"agent_settled","aborted":false}}
+{"kind":"wait","match":{"type":"extension_ui_request","method":"setWidget","widgetKey":"{{LANES}}","widgetLines":[{"$json":{"version":1,"source":"{{SOURCE}}","children":{"$any":{"id":"sleeper","state":"running","background":true}}}}]}}
+{"kind":"wait_file","path":"{{WS}}/orphan-started"}
+{"kind":"kill"}
+{"kind":"start","args":["--db","{{DB}}","--no-session","--allow-bash"]}
+{"kind":"mark"}
+{"kind":"send","frame":{"id":"p9","type":"prompt","message":"/spawn w2 one-for-one"}}
+{"kind":"wait","match":{"type":"agent_settled","aborted":false}}
+{"kind":"expect_count","match":{"type":"extension_ui_request","method":"setWidget","widgetKey":"{{LANES}}","widgetLines":[{"$json":{"version":1,"source":"{{SOURCE}}","children":{"$any":{"id":"w1","state":"running","background":true}}}}]},"min":1,"sinceMark":true}
+{"kind":"expect_count","match":{"type":"extension_ui_request","method":"setWidget","widgetKey":"{{LANES}}","widgetLines":[{"$json":{"version":1,"source":"{{SOURCE}}","children":{"$any":{"id":"w2","state":"running","background":true}}}}]},"min":1,"sinceMark":true}
+{"kind":"expect_count","match":{"type":"extension_ui_request","method":"setWidget","widgetKey":"{{LANES}}","widgetLines":[{"$json":{"version":1,"source":"{{SOURCE}}","children":{"$any":{"id":"sleeper","state":"running","background":true}}}}]},"min":0,"max":0,"sinceMark":true}
+{"kind":"wait_file","path":"{{WS}}/orphan-after"}
+{"kind":"send","frame":{"id":"p10","type":"prompt","message":"/fleet"}}
+{"kind":"wait","match":{"type":"agent_settled","aborted":false}}
+{"kind":"expect_count","match":{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":{"$contains":"w1 [running]"}}},"min":1,"sinceMark":true}
+{"kind":"stop"}

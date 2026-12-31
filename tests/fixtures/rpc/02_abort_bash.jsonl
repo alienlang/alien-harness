@@ -1,0 +1,17 @@
+{"kind":"scenario","name":"abort during foreground bash","platform":"linux","description":"The command proves it started, then the abort must kill its whole process group before it can write its marker."}
+{"kind":"provider","chunks":[{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"tc-slow","function":{"name":"bash","arguments":"{\"command\": \"touch {{WS}}/bash-started; sleep 3; touch {{WS}}/bash-after\"}"}}]},"finish_reason":"tool_calls"}]}]}
+{"kind":"provider","chunks":[{"choices":[{"delta":{"content":"bash-recovered"},"finish_reason":"stop"}]}]}
+{"kind":"start","args":["--db","{{DB}}","--no-session","--live-llm","--api-base","{{API}}","--allow-bash"]}
+{"kind":"send","frame":{"id":"p1","type":"prompt","message":"run the slow command"}}
+{"kind":"wait_file","path":"{{WS}}/bash-started"}
+{"kind":"wait","match":{"type":"tool_execution_start","toolCallId":"tc-slow","toolName":"bash","args":{"command":{"$contains":"bash-started"}}}}
+{"kind":"send","frame":{"id":"a1","type":"abort"}}
+{"kind":"wait","match":{"type":"agent_settled","aborted":true}}
+{"kind":"wait","match":{"type":"response","id":"a1","command":"abort","success":true}}
+{"kind":"expect_sequence","frames":[{"type":"tool_execution_start","toolCallId":"tc-slow"},{"type":"tool_execution_end","toolCallId":"tc-slow","isError":true},{"type":"message_end","message":{"role":"assistant","stopReason":"aborted"}},{"type":"turn_end","message":{"stopReason":"aborted"}},{"type":"agent_settled","aborted":true},{"type":"response","id":"a1","command":"abort","success":true}]}
+{"kind":"send","frame":{"id":"p2","type":"prompt","message":"are you still there"}}
+{"kind":"wait","match":{"type":"agent_settled","aborted":false}}
+{"kind":"expect_sequence","frames":[{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":{"$contains":"bash-recovered"}}}]}
+{"kind":"sleep_ms","ms":3500}
+{"kind":"file_absent","path":"{{WS}}/bash-after"}
+{"kind":"stop"}

@@ -1,0 +1,1781 @@
+;;; tests/rpc_conformance_test.aln -- Recorded-frame conformance suite for the open Pi-compatible
+;;; JSONL RPC protocol, driven entirely by checked-in scenarios in tests/fixtures/rpc/*.jsonl.
+;;;
+;;; The runner is Pure Alien and the fixtures are data. Each fixture records an input command
+;;; script with wait-for-frame barriers, scripted loopback provider responses, and the expected
+;;; ordered frames as structural matchers, so nothing here falls back to substring checks on raw
+;;; stdout. Every scenario runs twice, once with the default wire keys and once with every key
+;;; overridden, because a configurable protocol you only test at its defaults is not configurable
+;;; in any sense that helps a second host.
+;;;
+;;; Fixture shape: one JSON object per line, discriminated by "kind". Setup lines are "scenario",
+;;; "file", "git_init", and "provider". Driving lines are "start", "send", "wait", "wait_file",
+;;; "sleep_ms", "kill", and "stop". Assertion lines are "expect_sequence", "expect_count",
+;;; "expect_absent", "expect_golden", "mark", "file_exists", "file_absent", "file_contains",
+;;; "file_not_contains", "request_contains", "request_not_contains", and "request_match".
+;;;
+;;; A matcher is a partial JSON value. Objects match by subset, arrays match element for element
+;;; at the same length, and scalars must be equal. Dollar keys carry the checks a recorded value
+;;; cannot spell out: $contains, $notContains, $startsWith, $type, $len, $min, $max, $present,
+;;; $any (some array element matches), $all, and $json (the value is a JSON string, as widget
+;;; lines and host-call placeholders are, and its decoded form matches).
+;;;
+;;; Limits worth knowing before adding a scenario. Assertions about lane snapshots use ordered
+;;; subsequences rather than exact transcripts where concurrent lanes can legitimately interleave,
+;;; and the exact golden comparison is reserved for turns whose framing is deterministic. The
+;;; suite also only asserts behavior that exists on this branch: worker-width admission and boot
+;;; survival reporting belong to other v0.10 lanes, so queued lane states get schema-checked
+;;; if they appear but no scenario requires them yet. A brand-new frame type is rejected as
+;;; unknown on purpose: the lane that adds one must teach this suite its schema. The fixtures
+;;; are labelled Linux and skipped elsewhere, because Linux is what they have actually run on.
+;;;
+;;; Command ids must stay unique within a fixture, since correlation reads the whole
+;;; transcript across restarts.
+;;;
+;;; Usage: build/rpc-conformance-test [filter] [default|custom]
+;;; With no arguments it runs every fixture under both wire configurations.
+
+(import json :as js)
+(import sh :as sh)
+(import acr_net :as net)
+
+;; The four configurable wire keys plus a label, so one fixture can run under any host binding.
+(struct Cfg
+  (label str)
+  (lanes str)
+  (activity str)
+  (call str)
+  (source str)
+  (custom bool))
+
+;; Full state of one scenario run: scratch root, mock port, child handle, every frame seen so
+;; far (newest first), accumulated errors, captured frame ids, commands sent for correlation,
+;; claimed frame indexes for waits, and the cursors sequence and golden assertions read from.
+(struct St
+  (cfg Cfg)
+  (name str)
+  (root str)
+  (port i64)
+  (proc i64)
+  (frames (list str))
+  (errs (list str))
+  (caps (map str str))
+  (cmds (list (pair str str)))
+  (claimed (list i64))
+  (cursor i64)
+  (mark i64)
+  (bounds (list i64)))
+
+;; State for the whole-transcript lifecycle check: turn phase, whether a message is open, the
+;; highest contentIndex started and the one currently open, tool calls still executing, and the
+;; last activity sequence number seen per lane.
+(struct VSt
+  (phase i64)
+  (msg-open bool)
+  (last-idx i64)
+  (open-idx i64)
+  (open-kind str)
+  (tools (list str))
+  (seqs (map str i64))
+  (errs (list str)))
+
+;; ---------------------------------------------------------------- small helpers
+
+;; True when haystack contains needle.
+(def- has-sub-p ((haystack str) (needle str)) -> bool
+  (fx>= (string-find haystack needle 0) 0))
+
+;; True when x is one of xs.
+(def- member-p ((x str) (xs (list str))) -> bool
+  (cond ((null xs) nil) ((equal x (car xs)) t) (t (member-p x (cdr xs)))))
+
+;; True when integer x is one of xs.
+(def- member-i-p ((x i64) (xs (list i64))) -> bool
+  (cond ((null xs) nil) ((fx= x (car xs)) t) (t (member-i-p x (cdr xs)))))
+
+;; Drop x from xs, preserving order.
+(def- remove-str ((x str) (xs (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null xs) (reverse acc))
+    ((equal x (car xs)) (remove-str x (cdr xs) acc))
+    (t (remove-str x (cdr xs) (cons (car xs) acc)))))
+
+;; Split a string into non-empty lines, tolerating a missing final newline.
+(def- lines-of ((txt str) (pos i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= pos n)
+    (reverse acc)
+    (let* ((nl (string-find txt "\n" pos))
+           (end (if (fx< nl 0) n nl))
+           (ln (sub txt pos end)))
+      (lines-of txt (if (fx< nl 0) n (fx+ nl 1)) n
+        (if (fx> (len ln) 0) (cons ln acc) acc)))))
+
+;; The element at index i, or a fallback. Lists here are bounded by fixture size.
+(def- nth-or ((xs (list str)) (i i64) (fallback str)) -> str
+  (cond ((null xs) fallback) ((fx<= i 0) (car xs)) (t (nth-or (cdr xs) (fx- i 1) fallback))))
+
+;; Drop the first n elements.
+(def- drop-n ((xs (list str)) (n i64)) -> (list str)
+  (if (or (null xs) (fx<= n 0)) xs (drop-n (cdr xs) (fx- n 1))))
+
+;; Keep the first n elements.
+(def- take-n ((xs (list str)) (n i64) (acc (list str))) -> (list str)
+  (if (or (null xs) (fx<= n 0)) (reverse acc) (take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; True when x starts with prefix.
+(def- starts-with-p ((x str) (prefix str)) -> bool
+  (and (fx>= (len x) (len prefix)) (equal (sub x 0 (len prefix)) prefix)))
+
+;; True when x ends with suffix.
+(def- ends-with-p ((x str) (suffix str)) -> bool
+  (and (fx>= (len x) (len suffix))
+       (equal (sub x (fx- (len x) (len suffix)) (len x)) suffix)))
+
+;; Replace every occurrence of old from pos onward, building the result once.
+(def- replace-from ((x str) (old str) (new str) (pos i64) (sb !strbuf)) -> str
+  (let ((i (if (fx= (len old) 0) -1 (string-find x old pos))))
+    (if (fx< i 0)
+      (strbuf-to-str (strbuf-push-str! sb (sub x pos (len x))))
+      (replace-from x old new (fx+ i (len old))
+        (strbuf-push-str! (strbuf-push-str! sb (sub x pos i)) new)))))
+
+;; Replace every occurrence of old with new.
+(def- replace-all ((x str) (old str) (new str)) -> str
+  (replace-from x old new 0 (strbuf-new (len x))))
+
+;; Compare two strings by bytes, returning t when a sorts before b.
+(def- str-lt ((a str) (b str) (i i64)) -> bool
+  (cond
+    ((fx>= i (len a)) (fx< (len a) (len b)))
+    ((fx>= i (len b)) nil)
+    ((fx< (byte a i) (byte b i)) t)
+    ((fx> (byte a i) (byte b i)) nil)
+    (t (str-lt a b (fx+ i 1)))))
+
+;; Insert one string into a sorted list. Key and fixture lists are tiny.
+(def- insert-str ((x str) (xs (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null xs) (append (reverse acc) (list x)))
+    ((str-lt x (car xs) 0) (append (reverse acc) (cons x xs)))
+    (t (insert-str x (cdr xs) (cons (car xs) acc)))))
+
+;; Sort strings into byte order.
+(def- sort-strings ((xs (list str))) -> (list str)
+  (if (null xs) nil (insert-str (car xs) (sort-strings (cdr xs)) nil)))
+
+;; ---------------------------------------------------------------- JSON access
+
+;; String field k of a JSON object, or "" when the value, field, or type is wrong.
+(def- (jstr a) ((v a) (k str)) -> str
+  (if (and (mapp v) (has v k))
+    (let ((x (get v k))) (if (stringp x) x ""))
+    ""))
+
+;; Integer field k of a JSON object, or a fallback when it is absent or not an integer.
+(def- (jint a) ((v a) (k str) (fallback i64)) -> i64
+  (if (and (mapp v) (has v k))
+    (let ((x (get v k))) (if (fixnump x) x fallback))
+    fallback))
+
+;; True when v is a JSON object carrying k.
+(def- (jhas a) ((v a) (k str)) -> bool
+  (and (mapp v) (has v k)))
+
+;; Object keys as strings, dropping anything the parser should never have produced.
+(def- (keys-str a) ((ks (list a)) (acc (list str))) -> (list str)
+  (if (null ks)
+    (reverse acc)
+    (keys-str (cdr ks) (cons (if (stringp (car ks)) (car ks) "") acc))))
+
+;; True when v is a JSON number, integer or floating point.
+(def- (num-p a) ((v a)) -> bool (or (numberp v) (f64p v)))
+
+;; True when v has the JSON type a matcher named.
+(def- (type-ok-p a) ((want str) (v a)) -> bool
+  (cond
+    ((equal want "object") (mapp v))
+    ((equal want "array") (vecp v))
+    ((equal want "string") (stringp v))
+    ((equal want "int") (fixnump v))
+    ((equal want "number") (num-p v))
+    ((equal want "bool") (js/json-bool-p v))
+    ((equal want "null") (js/json-null-p v))
+    (t nil)))
+
+;; ---------------------------------------------------------------- matcher
+
+;; The dollar keys a matcher object may use instead of a recorded value.
+(def- special-keys () -> (list str)
+  (list "$contains" "$notContains" "$startsWith" "$type" "$len" "$min" "$max"
+        "$present" "$any" "$all" "$subsequence" "$json"))
+
+;; True when the matcher carries any dollar key.
+(def- (special-p a) ((exp a) (ks (list str))) -> bool
+  (cond ((null ks) nil) ((jhas exp (car ks)) t) (t (special-p exp (cdr ks)))))
+
+;; Length a $len, $min, or $max check should read: the integer itself, else container size.
+(def- (size-of a) ((v a)) -> i64
+  (cond
+    ((fixnump v) v)
+    ((or (stringp v) (vecp v)) (len v))
+    ((mapp v) (len (map-keys v)))
+    (t -1)))
+
+;; True when some element of an array matches, reading from index i.
+(def- (any-match a b) ((exp a) (act b) (i i64)) -> bool
+  (if (or (not (vecp act)) (fx>= i (len act)))
+    nil
+    (or (match-val exp (at act i)) (any-match exp act (fx+ i 1)))))
+
+;; True when every element of an array matches, reading from index i.
+(def- (all-match a b) ((exp a) (act b) (i i64)) -> bool
+  (cond
+    ((not (vecp act)) nil)
+    ((fx>= i (len act)) t)
+    (t (and (match-val exp (at act i)) (all-match exp act (fx+ i 1))))))
+
+;; True when matchers in exp appear in order among array elements from index i.
+(def- (subseq-match a b) ((exp a) (k i64) (act b) (i i64)) -> bool
+  (cond
+    ((or (not (vecp exp)) (fx>= k (len exp))) t)
+    ((or (not (vecp act)) (fx>= i (len act))) nil)
+    ((match-val (at exp k) (at act i)) (subseq-match exp (fx+ k 1) act (fx+ i 1)))
+    (t (subseq-match exp k act (fx+ i 1)))))
+
+;; True when every key is a known dollar key, so ordinary keys cannot hide beside one.
+(def- all-special-p ((ks (list str))) -> bool
+  (or (null ks) (and (member-p (car ks) (special-keys)) (all-special-p (cdr ks)))))
+
+;; Check every dollar key present in a matcher object against one actual value.
+(def- (match-special a b) ((exp a) (act b)) -> bool
+  (if (not (mapp exp))
+    nil
+    (and (all-special-p (keys-str (map-keys exp) nil))
+         (if (has exp "$present") (js/json-true-p (get exp "$present")) t)
+         (if (has exp "$contains")
+           (and (stringp act) (has-sub-p act (jstr exp "$contains")))
+           t)
+         (if (has exp "$notContains")
+           (and (stringp act) (not (has-sub-p act (jstr exp "$notContains"))))
+           t)
+         (if (has exp "$startsWith")
+           (and (stringp act) (starts-with-p act (jstr exp "$startsWith")))
+           t)
+         (if (has exp "$type") (type-ok-p (jstr exp "$type") act) t)
+         (if (has exp "$len") (and (fx>= (size-of act) 0) (fx= (size-of act) (jint exp "$len" -2))) t)
+         (if (has exp "$min") (and (fx>= (size-of act) 0) (fx>= (size-of act) (jint exp "$min" 0))) t)
+         (if (has exp "$max") (and (fx>= (size-of act) 0) (fx<= (size-of act) (jint exp "$max" 0))) t)
+         (if (has exp "$any") (any-match (get exp "$any") act 0) t)
+         (if (has exp "$all") (all-match (get exp "$all") act 0) t)
+         (if (has exp "$subsequence") (subseq-match (get exp "$subsequence") 0 act 0) t)
+         (if (has exp "$json")
+           (and (stringp act)
+                (let ((p (js/parse act)))
+                  (and (car p) (match-val (get exp "$json") (cdr p)))))
+           t))))
+
+;; True when a matcher explicitly requires its field to be absent.
+(def- (present-false-p a) ((exp a)) -> bool
+  (and (mapp exp) (has exp "$present") (not (js/json-true-p (get exp "$present")))))
+
+;; Subset-match the listed object keys, so a fixture pins the fields it cares about and stays
+;; silent about ones another lane may legitimately add.
+(def- (match-keys a b) ((ks (list str)) (exp a) (act b)) -> bool
+  (cond
+    ((null ks) t)
+    ((or (not (mapp exp)) (not (mapp act))) nil)
+    ((not (has act (car ks)))
+     (and (present-false-p (get exp (car ks)))
+          (match-keys (cdr ks) exp act)))
+    (t (and (match-val (get exp (car ks)) (get act (car ks)))
+            (match-keys (cdr ks) exp act)))))
+
+;; Match array elements in lockstep from index i, after the lengths already agreed.
+(def- (match-vec a b) ((exp a) (act b) (i i64)) -> bool
+  (cond
+    ((or (not (vecp exp)) (not (vecp act))) nil)
+    ((fx>= i (len exp)) t)
+    (t (and (match-val (at exp i) (at act i)) (match-vec exp act (fx+ i 1))))))
+
+;; True when any key starts with a dollar sign.
+(def- any-dollar-p ((ks (list str))) -> bool
+  (and (not (null ks))
+       (or (starts-with-p (car ks) "$") (any-dollar-p (cdr ks)))))
+
+;; True when an actual JSON value satisfies a recorded matcher.
+(def- (match-val a b) ((exp a) (act b)) -> bool
+  (cond
+    ((and (mapp exp) (any-dollar-p (keys-str (map-keys exp) nil))) (match-special exp act))
+    ((mapp exp)
+     (if (mapp act) (match-keys (keys-str (map-keys exp) nil) exp act) nil))
+    ((vecp exp)
+     (if (vecp act) (and (fx= (len exp) (len act)) (match-vec exp act 0)) nil))
+    (t (equal exp act))))
+
+;; True when a raw stdout line parses as JSON and satisfies a matcher.
+(def- (frame-matches-p a) ((exp a) (line str)) -> bool
+  (let ((p (js/parse line)))
+    (and (car p) (match-val exp (cdr p)))))
+
+;; ---------------------------------------------------------------- state
+
+;; Rebuild state with new frames, errors, and claimed indexes.
+(def- st-with-fec ((st St) (frames (list str)) (errs (list str)) (claimed (list i64))) -> St
+  (make-st (st-cfg st) (st-name st) (st-root st) (st-port st) (st-proc st) frames errs
+    (st-caps st) (st-cmds st) claimed (st-cursor st) (st-mark st) (st-bounds st)))
+
+;; Rebuild state with a new child handle and mock port.
+(def- st-with-proc ((st St) (port i64) (proc i64)) -> St
+  (make-st (st-cfg st) (st-name st) (st-root st) port proc (st-frames st) (st-errs st)
+    (st-caps st) (st-cmds st) (st-claimed st) (st-cursor st) (st-mark st) (st-bounds st)))
+
+;; Rebuild state with new captures and sent commands.
+(def- st-with-caps ((st St) (caps (map str str)) (cmds (list (pair str str)))) -> St
+  (make-st (st-cfg st) (st-name st) (st-root st) (st-port st) (st-proc st) (st-frames st)
+    (st-errs st) caps cmds (st-claimed st) (st-cursor st) (st-mark st) (st-bounds st)))
+
+;; Rebuild state with new sequence and golden cursors.
+(def- st-with-cursors ((st St) (cursor i64) (mark i64)) -> St
+  (make-st (st-cfg st) (st-name st) (st-root st) (st-port st) (st-proc st) (st-frames st)
+    (st-errs st) (st-caps st) (st-cmds st) (st-claimed st) cursor mark (st-bounds st)))
+
+;; Note where a new child process begins, so per-process sequences restart cleanly.
+(def- st-boundary ((st St)) -> St
+  (make-st (st-cfg st) (st-name st) (st-root st) (st-port st) (st-proc st) (st-frames st)
+    (st-errs st) (st-caps st) (st-cmds st) (st-claimed st) (st-cursor st) (st-mark st)
+    (if (null (st-frames st)) (st-bounds st) (cons (len (st-frames st)) (st-bounds st)))))
+
+;; Record a failure. The scenario stops at the first one, since later lines would mostly
+;; restate it, but whole-transcript checks still run at the end.
+(def- st-err ((st St) (msg str)) -> St
+  (st-with-fec st (st-frames st) (cons msg (st-errs st)) (st-claimed st)))
+
+;; The transcript in emission order.
+(def- frames-of ((st St)) -> (list str) (reverse (st-frames st)))
+
+;; Substitute the run's paths and wire keys into one fixture line.
+(def- template ((st St) (txt str)) -> str
+  (let ((r (st-root st)) (c (st-cfg st)))
+    (replace-all
+      (replace-all
+        (replace-all
+          (replace-all
+            (replace-all
+              (replace-all
+                (replace-all
+                  (replace-all txt "{{ROOT}}" r)
+                  "{{WS}}" (cat r "/ws"))
+                "{{DB}}" (cat r "/db"))
+              "{{SESSION}}" (cat r "/db/sess-main.jsonl"))
+            "{{LANES}}" (cfg-lanes c))
+          "{{ACTIVITY}}" (cfg-activity c))
+        "{{CALL}}" (cfg-call c))
+      "{{SOURCE}}" (cfg-source c))))
+
+;; Substitute captured frame ids, which only exist once a scenario is running.
+(def- template-caps ((caps (map str str)) (ks (list str)) (txt str)) -> str
+  (if (null ks)
+    txt
+    (template-caps caps (cdr ks)
+      (replace-all txt (cat "{{CAP:" (car ks) "}}") (get-or caps (car ks) "")))))
+
+;; Template one directive fully, including the mock provider address and captures.
+(def- template-all ((st St) (txt str)) -> str
+  (template-caps (st-caps st) (keys-str (map-keys (st-caps st)) nil)
+    (replace-all (template st txt) "{{API}}"
+      (cat "http://127.0.0.1:" (str (st-port st))))))
+
+;; ---------------------------------------------------------------- mock provider
+
+;; Parse the digits of a Content-Length header starting at i.
+(def- parse-digits ((txt str) (i i64) (n i64) (acc i64)) -> i64
+  (if (or (fx>= i n) (fx< (byte txt i) 48) (fx> (byte txt i) 57))
+    acc
+    (parse-digits txt (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte txt i) 48)))))
+
+;; Bytes one complete HTTP request needs, or -1 while the headers are still arriving.
+(def- request-want ((buf str)) -> i64
+  (let ((he (string-find buf "\r\n\r\n" 0)))
+    (if (fx< he 0)
+      -1
+      (let ((ci (string-find buf "Content-Length: " 0)))
+        (fx+ (fx+ he 4)
+          (if (fx< ci 0) 0 (parse-digits buf (fx+ ci 16) (len buf) 0)))))))
+
+;; Read one whole HTTP request, since assertions inspect the body the harness actually sent.
+(def- read-request ((fd i64) (buf str)) -> str !io
+  (let ((want (request-want buf)))
+    (if (and (fx>= want 0) (fx>= (len buf) want))
+      buf
+      (let ((c (net/acr-tcp-read-opt fd 16384 3000)))
+        (if (or (null c) (fx= (len c) 0)) buf (read-request fd (cat buf c)))))))
+
+;; Serve one scripted response: record the request first, send any chunks scripted before the
+;; delay, then stall if the fixture asked. A mid-stream abort needs real bytes before it.
+(def- serve-one ((root str) (idx i64) (delay-ms i64) (before str) (after str) (cfd i64))
+    -> bool (!io !fs !actors)
+  (let ((req (read-request cfd "")))
+    (write-file (cat root "/request-" (str idx) ".txt") req)
+    (if (fx> (len before) 0) (net/acr-tcp-write-opt cfd before 2000) t)
+    (if (fx> delay-ms 0) (recv-match ((:after delay-ms) t)) t)
+    (net/acr-tcp-write-opt cfd after 2000)
+    (net/acr-tcp-close cfd)))
+
+;; Accept provider connections in scripted order, each on its own actor. Concurrent worktree
+;; lanes need that: a serial mock would turn one lane's stall into every lane's stall.
+(def- serve-mock ((root str) (lfd i64) (items (list (tuple i64 i64 str str)))) -> bool (!io !fs !actors)
+  (if (null items)
+    (net/acr-tcp-close lfd)
+    (let ((cfd (net/acr-tcp-accept-opt lfd 30000)))
+      (if (null cfd)
+        (net/acr-tcp-close lfd)
+        (let ((it (car items)))
+          (spawn (lambda () -> bool
+                   (serve-one root (at it 0) (at it 1) (at it 2) (at it 3) cfd))
+            nil)
+          (serve-mock root lfd (cdr items)))))))
+
+;; Render scripted SSE chunks, keeping each chunk a JSON object in the fixture rather than an
+;; escaped string nobody can review.
+(def- (sse-body a) ((chunks a) (i i64) (sb !strbuf)) -> str
+  (if (or (not (vecp chunks)) (fx>= i (len chunks)))
+    (strbuf-to-str (strbuf-push-str! sb "data: [DONE]\n\n"))
+    (sse-body chunks (fx+ i 1)
+      (strbuf-push-str!
+        (strbuf-push-str! (strbuf-push-str! sb "data: ")
+          (js/json-stringify (at chunks i)))
+        "\n\n"))))
+
+;; Render SSE chunks in [i, upto) without the closing marker.
+(def- (sse-range a) ((chunks a) (i i64) (upto i64) (sb !strbuf)) -> str
+  (if (or (not (vecp chunks)) (fx>= i upto) (fx>= i (len chunks)))
+    (strbuf-to-str sb)
+    (sse-range chunks (fx+ i 1) upto
+      (strbuf-push-str!
+        (strbuf-push-str! (strbuf-push-str! sb "data: ")
+          (js/json-stringify (at chunks i)))
+        "\n\n"))))
+
+;; Turn one provider directive into the exact HTTP response bytes to serve.
+(def- provider-response ((line str)) -> (tuple i64 str str)
+  (let ((p (js/parse line)))
+    (if (not (and (car p) (mapp (cdr p))))
+      (vec 0 "" "")
+      (let* ((d (cdr p))
+             (status (jint d "status" 200))
+             (split (jint d "chunksBeforeDelay" 0))
+             (body (if (has d "chunks") (sse-body (get d "chunks") 0 (strbuf-new 512))
+                       (jstr d "body")))
+             (head (cat "HTTP/1.1 " (str status) " Scripted\r\nContent-Type: "
+                        (if (has d "chunks") "text/event-stream" "application/json")
+                        "\r\nContent-Length: " (str (len body)) "\r\n\r\n"))
+             (early (if (and (has d "chunks") (fx> split 0))
+                      (sse-range (get d "chunks") 0 split (strbuf-new 256))
+                      "")))
+        (if (fx> (len early) 0)
+          (vec (jint d "delayMs" 0) (cat head early) (sub body (len early) (len body)))
+          (vec (jint d "delayMs" 0) "" (cat head body)))))))
+
+;; Collect provider directives with their request indexes, newest first while scanning.
+(def- collect-providers ((st St) (ls (list str)) (idx i64) (acc (list (tuple i64 i64 str str))))
+    -> (list (tuple i64 i64 str str))
+  (if (null ls)
+    (reverse acc)
+    (let* ((line (template st (car ls)))
+           (p (js/parse line))
+           (is-prov (and (car p) (equal (jstr (cdr p) "kind") "provider"))))
+      (if is-prov
+        (let ((r (provider-response line)))
+          (collect-providers st (cdr ls) (fx+ idx 1)
+            (cons (vec idx (at r 0) (at r 1) (at r 2)) acc)))
+        (collect-providers st (cdr ls) idx acc)))))
+
+;; Start the mock provider for a scenario, or report port 0 when it scripts no provider.
+(def- start-mock ((st St) (ls (list str))) -> i64 (!io !fs !actors)
+  (let ((items (collect-providers st ls 0 nil)))
+    (if (null items)
+      0
+      (let ((lp (net/acr-tcp-listen-opt 0)))
+        (if (null lp)
+          -1
+          (progn
+            (spawn (lambda () -> bool (serve-mock (st-root st) (car lp) items)) nil)
+            (cdr lp)))))))
+
+;; ---------------------------------------------------------------- child I/O
+
+;; Read one stdout line with a wall-clock deadline and a fresh correlation ref, so a late reply
+;; from a timed-out read can never be mistaken for the next scenario's first frame.
+(def- read-line-deadline ((ph i64) (ms i64)) -> (tuple sym (? str)) (!io !exec !actors !try)
+  (let ((me (self)) (ref (sys-time-ns)))
+    (spawn (lambda () -> bool
+             (let* ((r (xa-try (lambda () -> (? str) (proc-read-line ph))))
+                    (ln (if (eq (at r 0) 'ok) (at r 1) nil)))
+               (send me (vec 'rl-res ref ln))
+               t))
+      nil)
+    (recv-match
+      ((vec 'rl-res r ln) :when (and (numberp r) (fx= r ref)) (vec 'ok ln))
+      ((:after ms) (vec 'timeout nil)))))
+
+;; Wait for a child with a deadline, killing its process group rather than hanging the suite.
+(def- wait-proc-bounded ((ph i64) (ms i64)) -> i64 (!io !exec !actors !try)
+  (let ((me (self)) (ref (sys-time-ns)))
+    (spawn (lambda () -> bool
+             (let ((wr (xa-try (lambda () -> i64 (proc-wait ph)))))
+               (send me (vec 'pw-res ref (if (eq (at wr 0) 'ok) (at wr 1) 1)))
+               t))
+      nil)
+    (recv-match
+      ((vec 'pw-res r rc) :when (and (numberp r) (fx= r ref)) rc)
+      ((:after ms) (xa-try (lambda () -> bool (proc-kill-pgrp ph))) 1))))
+
+;; Append one freshly read line, flagging non-JSON noise on stdout the moment it appears.
+(def- note-frame ((st St) (line str)) -> St
+  (let ((p (js/parse line)))
+    (st-with-fec st (cons line (st-frames st))
+      (if (and (car p) (mapp (cdr p)))
+        (st-errs st)
+        (cons (cat "stdout line is not a JSON object: " line) (st-errs st)))
+      (st-claimed st))))
+
+;; Index of the first unclaimed frame matching exp, or -1. Waits claim rather than consume, since
+;; an escalation frame can legitimately arrive before the settled frame a script waits for first.
+(def- (find-unclaimed a) ((exp a) (frames (list str)) (i i64) (claimed (list i64))) -> i64
+  (cond
+    ((null frames) -1)
+    ((and (not (member-i-p i claimed)) (frame-matches-p exp (car frames))) i)
+    (t (find-unclaimed exp (cdr frames) (fx+ i 1) claimed))))
+
+;; Read until a matching frame exists, the child exits, or the deadline passes.
+(def- (wait-frame a) ((st St) (exp a) (what str) (dl-ns i64)) -> (pair St i64)
+    (!io !exec !actors !try)
+  (let ((i (find-unclaimed exp (frames-of st) 0 (st-claimed st))))
+    (if (fx>= i 0)
+      (cons (st-with-fec st (st-frames st) (st-errs st) (cons i (st-claimed st))) i)
+      (let ((rem (fx/ (fx- dl-ns (sys-time-ns)) 1000000)))
+        (if (or (fx<= rem 0) (fx< (st-proc st) 0))
+          (cons (st-err st (cat "timed out waiting for " what)) -1)
+          (let ((rr (read-line-deadline (st-proc st) rem)))
+            (cond
+              ((not (eq (at rr 0) 'ok))
+               (cons (st-err st (cat "timed out waiting for " what)) -1))
+              ((null (at rr 1))
+               (cons (st-err st (cat "child exited while waiting for " what)) -1))
+              (t (let ((ln (at rr 1))) (wait-frame (note-frame st (if (null ln) "" ln)) exp what dl-ns))))))))))
+
+;; Drain stdout to EOF after stdin closes, bounded so a wedged child fails instead of hanging.
+(def- drain-child ((st St) (dl-ns i64)) -> St (!io !exec !actors !try)
+  (let ((rem (fx/ (fx- dl-ns (sys-time-ns)) 1000000)))
+    (if (fx<= rem 0)
+      (st-err st "child did not close stdout after stdin closed")
+      (let ((rr (read-line-deadline (st-proc st) rem)))
+        (cond
+          ((not (eq (at rr 0) 'ok)) (st-err st "child did not close stdout after stdin closed"))
+          ((null (at rr 1)) st)
+          (t (let ((ln (at rr 1))) (drain-child (note-frame st (if (null ln) "" ln)) dl-ns))))))))
+
+;; Poll for a file a child process should create, which beats sleeping and hoping.
+(def- wait-file ((p str) (tries i64)) -> bool (!fs-ro !actors)
+  (cond
+    ((sh/exists-p p) t)
+    ((fx<= tries 0) nil)
+    (t (progn (recv-match ((:after 25) t)) (wait-file p (fx- tries 1))))))
+
+;; ---------------------------------------------------------------- frame schema
+
+;; True when a cost object carries every component as a number.
+(def- (cost-ok-p a) ((c a)) -> bool
+  (and (mapp c) (num-p (get c "input")) (num-p (get c "output"))
+       (num-p (get c "cacheRead")) (num-p (get c "cacheWrite"))
+       (num-p (get c "total"))))
+
+;; Required token fields of a usage object, with the total that must equal their sum.
+(def- (check-usage a) ((u a)) -> str
+  (if (not (mapp u))
+    "usage is not an object"
+    (let ((i (jint u "input" -1)) (o (jint u "output" -1))
+          (cr (jint u "cacheRead" -1)) (cw (jint u "cacheWrite" -1))
+          (tot (jint u "totalTokens" -1)))
+      (cond
+        ((or (fx< i 0) (fx< o 0) (fx< cr 0) (fx< cw 0) (fx< tot 0))
+         "usage has missing or negative token counts")
+        ((not (fx= tot (fx+ (fx+ i o) (fx+ cr cw))))
+         "usage totalTokens does not equal the sum of its parts")
+        ((not (mapp (get u "cost"))) "usage cost is not an object")
+        ((not (cost-ok-p (get u "cost")))
+         "usage cost components are not all numbers")
+        (t "")))))
+
+;; True when bytes in [i, upto) are all decimal digits.
+(def- digits-at-p ((x str) (i i64) (upto i64)) -> bool
+  (or (fx>= i upto)
+      (and (fx>= (byte x i) 48) (fx<= (byte x i) 57) (digits-at-p x (fx+ i 1) upto))))
+
+;; Two decimal digits at i as a number, once the digits themselves have been checked.
+(def- num2-at ((x str) (i i64)) -> i64
+  (fx+ (fx* (fx- (byte x i) 48) 10) (fx- (byte x (fx+ i 1)) 48)))
+
+;; True when a string is an RFC 3339 UTC timestamp a host can parse, digits and ranges included.
+(def- rfc3339-p ((x str)) -> bool
+  (and (fx= (len x) 24)
+       (fx= (byte x 4) 45) (fx= (byte x 7) 45) (fx= (byte x 10) 84)
+       (fx= (byte x 13) 58) (fx= (byte x 16) 58) (fx= (byte x 19) 46)
+       (fx= (byte x 23) 90)
+       (digits-at-p x 0 4) (digits-at-p x 5 7) (digits-at-p x 8 10)
+       (digits-at-p x 11 13) (digits-at-p x 14 16) (digits-at-p x 17 19)
+       (digits-at-p x 20 23)
+       (fx>= (num2-at x 5) 1) (fx<= (num2-at x 5) 12)
+       (fx>= (num2-at x 8) 1) (fx<= (num2-at x 8) 31)
+       (fx<= (num2-at x 11) 23) (fx<= (num2-at x 14) 59) (fx<= (num2-at x 17) 60)))
+
+;; Every entry id in a journal, so compaction references can be checked against all of it.
+(def- (entry-ids a) ((ents a) (i i64) (acc (list str))) -> (list str)
+  (if (or (not (vecp ents)) (fx>= i (len ents)))
+    acc
+    (entry-ids ents (fx+ i 1) (cons (jstr (at ents i) "id") acc))))
+
+;; Check journal entries from index i: unique ids, one root whose descendants each name a
+;; parent that already appeared, parseable message timestamps, and compaction references that
+;; resolve. Dangling parents are exactly the corruption resume must never hand back.
+(def- (check-entries a) ((ents a) (i i64) (seen (list str)) (all (list str))) -> str
+  (if (or (not (vecp ents)) (fx>= i (len ents)))
+    ""
+    (let* ((e (at ents i))
+           (id (jstr e "id"))
+           (tsv (if (mapp e) (get e "timestamp") nil)))
+      (cond
+        ((not (mapp e)) "journal entry is not an object")
+        ((fx= (len id) 0) "journal entry has no id")
+        ((member-p id seen) (cat "duplicate journal entry id " id))
+        ((and (fx= i 0) (jhas e "parentId") (not (js/json-null-p (get e "parentId"))))
+         "first journal entry is not a root")
+        ((and (fx> i 0) (not (member-p (jstr e "parentId") seen)))
+         (cat "journal entry " id " does not name an earlier entry as parentId"))
+        ((and (equal (jstr e "type") "message")
+              (not (and (stringp tsv) (rfc3339-p tsv))))
+         (cat "journal message " id " has no RFC 3339 UTC timestamp"))
+        ((and (equal (jstr e "type") "compaction")
+              (not (member-p (jstr e "firstKeptEntryId") all)))
+         (cat "compaction " id " firstKeptEntryId names no journal entry"))
+        (t (check-entries ents (fx+ i 1) (cons id seen) all))))))
+
+;; Length of a JSON array, or -1 when the value is not one.
+(def- (arr-len a) ((v a)) -> i64 (if (vecp v) (len v) -1))
+
+;; Id of the last element of a JSON array, or "".
+(def- (last-entry-id a) ((v a)) -> str
+  (if (and (vecp v) (fx> (len v) 0)) (jstr (at v (fx- (len v) 1)) "id") ""))
+
+;; Type of the first content block in a JSON array, or "".
+(def- (first-block-type a) ((v a)) -> str
+  (if (and (vecp v) (fx> (len v) 0)) (jstr (at v 0) "type") ""))
+
+;; First element of a JSON array when it is a string, else "".
+(def- (first-string a) ((v a)) -> str
+  (if (and (vecp v) (fx> (len v) 0))
+    (let ((x (at v 0))) (if (stringp x) x ""))
+    ""))
+
+;; Check the entries payload of a get_entries response, leaf included.
+(def- (check-get-entries a) ((v a)) -> str
+  (let ((d (if (mapp v) (get v "data") nil)))
+    (if (or (not (mapp d)) (not (vecp (get d "entries"))))
+      "get_entries data.entries is not an array"
+      (let* ((ents (get d "entries"))
+             (err (check-entries ents 0 nil (entry-ids ents 0 nil)))
+             (leaf (get d "leafId")))
+        (cond
+          ((fx> (len err) 0) err)
+          ((and (fx= (arr-len ents) 0) (not (js/json-null-p leaf)))
+           "empty journal must report a null leafId")
+          ((and (fx> (arr-len ents) 0)
+                (not (equal leaf (last-entry-id ents))))
+           "leafId is not the last journal entry")
+          (t ""))))))
+
+;; Lane states a host is allowed to render.
+(def- lane-states () -> (list str)
+  (list "queued" "running" "completed" "stopped" "stopping" "failed"))
+
+;; Check lane children from index i, returning the first problem found.
+(def- (check-lane-children a) ((cs a) (i i64)) -> str
+  (if (or (not (vecp cs)) (fx>= i (len cs)))
+    ""
+    (let ((c (at cs i)))
+      (cond
+        ((not (mapp c)) "lane child is not an object")
+        ((or (fx= (len (jstr c "id")) 0) (fx= (len (jstr c "agent")) 0)
+             (fx= (len (jstr c "model")) 0) (fx= (len (jstr c "thinking")) 0))
+         "lane child is missing id, agent, model, or thinking")
+        ((not (member-p (jstr c "state") (lane-states)))
+         (cat "lane child has unknown state " (jstr c "state")))
+        ((not (js/json-bool-p (get c "background"))) "lane background is not a boolean")
+        (t (check-lane-children cs (fx+ i 1)))))))
+
+;; Count lane children in one state from index i.
+(def- (count-state a) ((cs a) (i i64) (want str) (acc i64)) -> i64
+  (if (or (not (vecp cs)) (fx>= i (len cs)))
+    acc
+    (count-state cs (fx+ i 1) want
+      (if (equal (jstr (at cs i) "state") want) (fx+ acc 1) acc))))
+
+;; Check activity children: sequence numbers and the nested activity record a host renders.
+(def- (check-activity-children a) ((cs a) (i i64)) -> str
+  (if (or (not (vecp cs)) (fx>= i (len cs)))
+    ""
+    (let* ((c (at cs i)) (a0 (if (mapp c) (get c "activity") nil)))
+      (cond
+        ((not (mapp c)) "activity child is not an object")
+        ((or (fx= (len (jstr c "id")) 0) (fx< (jint c "seq" -1) 0)
+             (fx= (len (jstr c "label")) 0))
+         "activity child is missing id, seq, or label")
+        ((not (mapp a0)) "activity record is not an object")
+        ((or (fx= (len (jstr a0 "currentTool")) 0) (fx< (jint a0 "turnCount" -1) 0)
+             (fx< (jint a0 "toolCount" -1) 0) (fx< (jint a0 "lastActivityAt" -1) 0))
+         "activity record is missing tool, counts, or timestamp")
+        (t (check-activity-children cs (fx+ i 1)))))))
+
+;; Decode and check a widget packet. This is where key neutrality is actually enforced: the
+;; configured key and source must match, whatever the scenario happens to emit.
+(def- (check-widget a) ((cfg Cfg) (v a)) -> str
+  (let* ((key (jstr v "widgetKey"))
+         (ls (if (mapp v) (get v "widgetLines") nil)))
+    (cond
+      ((not (or (equal key (cfg-lanes cfg)) (equal key (cfg-activity cfg))))
+       (cat "widgetKey is not a configured key: " key))
+      ((or (not (vecp ls)) (not (fx= (len ls) 1)) (not (stringp (at ls 0))))
+       "widgetLines must hold exactly one string")
+      (t
+       (let ((p (js/parse (first-string ls))))
+         (if (not (and (car p) (mapp (cdr p))))
+           "widget packet is not a JSON object"
+           (let* ((pkt (cdr p))
+                  (cs (get pkt "children")))
+             (cond
+               ((not (fx= (jint pkt "version" -1) 1)) "widget packet version is not 1")
+               ((not (equal (jstr pkt "source") (cfg-source cfg)))
+                (cat "widget source is not the configured source: " (jstr pkt "source")))
+               ((fx= (len (jstr pkt "sessionId")) 0) "widget packet has no sessionId")
+               ((not (vecp cs)) "widget children is not an array")
+               ((equal key (cfg-lanes cfg))
+                (let ((err (check-lane-children cs 0))
+                      (live (jint pkt "live" -1))
+                      (run (count-state cs 0 "running" 0))
+                      (q (count-state cs 0 "queued" 0)))
+                  (cond
+                    ((fx> (len err) 0) err)
+                    ((or (fx< live run) (fx> live (fx+ run q)))
+                     "lane live count disagrees with running and queued lanes")
+                    (t ""))))
+               (t (check-activity-children cs 0))))))))))
+
+;; Check a host-capability call carried in an input dialog placeholder.
+(def- (check-host-call a) ((cfg Cfg) (v a)) -> str
+  (cond
+    ((not (equal (jstr v "title") (cfg-call cfg)))
+     (cat "host call title is not the configured call protocol: " (jstr v "title")))
+    (t
+     (let ((p (js/parse (jstr v "placeholder"))))
+       (if (not (and (car p) (mapp (cdr p))))
+         "host call placeholder is not a JSON object"
+         (let ((pkt (cdr p)))
+           (cond
+             ((not (fx= (jint pkt "version" -1) 1)) "host call version is not 1")
+             ((not (member-p (jstr pkt "capability")
+                     (list "ask_user" "report_status" "send_message")))
+              (cat "unknown host capability " (jstr pkt "capability")))
+             ((not (mapp (get pkt "arguments"))) "host call arguments is not an object")
+             (t ""))))))))
+
+;; Check one assistant or user message object, with pending allowed only where the caller says.
+(def- (check-message a) ((m a) (allow-pending bool)) -> str
+  (cond
+    ((not (mapp m)) "message is not an object")
+    ((not (member-p (jstr m "role") (list "user" "assistant" "toolResult")))
+     (cat "message has unknown role " (jstr m "role")))
+    ((not (vecp (get m "content"))) "message content is not an array")
+    ((fx< (jint m "timestamp" -1) 0) "message timestamp is not a non-negative integer")
+    ((equal (jstr m "role") "assistant")
+     (let ((sr (jstr m "stopReason")) (uerr (check-usage (get m "usage"))))
+       (cond
+         ((fx> (len uerr) 0) uerr)
+         ((not (or (member-p sr (list "stop" "length" "toolUse" "aborted" "error"))
+                   (and allow-pending (equal sr "pending"))))
+          (cat "assistant stopReason is outside the protocol enum: " sr))
+         ((or (fx= (len (jstr m "provider")) 0) (fx= (len (jstr m "model")) 0))
+          "assistant message is missing provider or model")
+         (t ""))))
+    (t "")))
+
+;; Check a tool result payload, which must be a structured result rather than a bare string.
+(def- (check-tool-result a) ((r a)) -> str
+  (cond
+    ((not (mapp r)) "tool result is not an object")
+    ((or (not (vecp (get r "content"))) (fx= (arr-len (get r "content")) 0))
+     "tool result content is not a non-empty array")
+    ((not (mapp (get r "details"))) "tool result details is not an object")
+    ((not (equal (first-block-type (get r "content")) "text"))
+     "tool result first content block is not text")
+    (t "")))
+
+;; Check the messages array of agent_end from index i.
+(def- (check-messages a) ((ms a) (i i64)) -> str
+  (if (or (not (vecp ms)) (fx>= i (len ms)))
+    ""
+    (let ((err (check-message (at ms i) nil)))
+      (if (fx> (len err) 0) err (check-messages ms (fx+ i 1))))))
+
+;; Frame types this protocol version defines. An unknown type is a contract break, not noise a
+;; host should have to guess at.
+(def- known-types () -> (list str)
+  (list "response" "agent_start" "turn_start" "message_start" "message_update" "message_end"
+        "tool_execution_start" "tool_execution_update" "tool_execution_end" "turn_end"
+        "agent_end" "agent_settled" "compaction_start" "compaction_end"
+        "extension_ui_request" "queue_update" "auto_retry_start" "auto_retry_end"))
+
+;; True when a compaction result names its summary, first kept entry, and prior size.
+(def- (compaction-result-ok-p a) ((r a)) -> bool
+  (and (mapp r) (stringp (get r "summary")) (stringp (get r "firstKeptEntryId"))
+       (fx>= (jint r "tokensBefore" -1) 0)))
+
+;; Check one frame against the schema for its type, returning "" when it conforms.
+(def- (check-frame a) ((cfg Cfg) (v (map str a))) -> str
+  (let ((t0 (jstr v "type")))
+    (cond
+      ((not (member-p t0 (known-types))) (cat "unknown frame type: " t0))
+      ((equal t0 "response")
+       (cond
+         ((fx= (len (jstr v "id")) 0) "response has no id")
+         ((fx= (len (jstr v "command")) 0) "response has no command")
+         ((not (js/json-bool-p (get v "success"))) "response success is not a boolean")
+         ((and (js/json-true-p (get v "success")) (not (jhas v "data")))
+          "successful response has no data")
+         ((and (js/json-false-p (get v "success")) (fx= (len (jstr v "error")) 0))
+          "failed response has no error message")
+         ((and (equal (jstr v "command") "get_entries")
+               (js/json-true-p (get v "success")))
+          (check-get-entries v))
+         (t "")))
+      ((or (equal t0 "message_start") (equal t0 "message_end"))
+       (check-message (get v "message") (equal t0 "message_start")))
+      ((equal t0 "message_update")
+       (let* ((e (get v "assistantMessageEvent")) (uerr (check-usage (get v "usage")))
+              (et (jstr e "type")))
+         (cond
+           ((not (mapp e)) "assistantMessageEvent is not an object")
+           ((fx> (len uerr) 0) uerr)
+           ((not (member-p et (list "text_start" "text_delta" "text_end"
+                                    "thinking_start" "thinking_delta" "thinking_end")))
+            (cat "unknown assistantMessageEvent type: " et))
+           ((fx< (jint e "contentIndex" -1) 0) "contentIndex is missing or negative")
+           ((and (has-sub-p et "_delta") (not (stringp (get e "delta"))))
+            "delta event has no string delta")
+           ((and (has-sub-p et "_end") (not (stringp (get e "content"))))
+            "end event has no string content")
+           (t ""))))
+      ((equal t0 "tool_execution_start")
+       (cond
+         ((or (fx= (len (jstr v "toolCallId")) 0) (fx= (len (jstr v "toolName")) 0))
+          "tool_execution_start is missing its call id or name")
+         ((not (mapp (get v "args")))
+          "tool_execution_start args is not an object (double-encoded arguments?)")
+         (t "")))
+      ((equal t0 "tool_execution_update")
+       (if (or (fx= (len (jstr v "toolCallId")) 0) (fx= (len (jstr v "toolName")) 0))
+         "tool_execution_update is missing its call id or name"
+         (check-tool-result (get v "partialResult"))))
+      ((equal t0 "tool_execution_end")
+       (cond
+         ((or (fx= (len (jstr v "toolCallId")) 0) (fx= (len (jstr v "toolName")) 0)) "tool_execution_end is missing its call id or name")
+         ((not (js/json-bool-p (get v "isError"))) "tool_execution_end isError is not a boolean")
+         (t (check-tool-result (get v "result")))))
+      ((equal t0 "turn_end")
+       (let ((err (check-message (get v "message") nil)))
+         (cond
+           ((fx> (len err) 0) err)
+           ((vecp (get v "toolResults")) "")
+           (t "turn_end toolResults is not an array"))))
+      ((equal t0 "agent_end")
+       (if (vecp (get v "messages"))
+         (check-messages (get v "messages") 0)
+         "agent_end messages is not an array"))
+      ((equal t0 "agent_settled")
+       (if (js/json-bool-p (get v "aborted")) "" "agent_settled aborted is not a boolean"))
+      ((equal t0 "compaction_start")
+       (if (fx> (len (jstr v "reason")) 0) "" "compaction_start has no reason"))
+      ((equal t0 "compaction_end")
+       (cond
+         ((fx= (len (jstr v "reason")) 0) "compaction_end has no reason")
+         ((not (js/json-bool-p (get v "aborted"))) "compaction_end aborted is not a boolean")
+         ((not (js/json-bool-p (get v "willRetry"))) "compaction_end willRetry is not a boolean")
+         ((and (jhas v "result") (not (mapp (get v "result"))))
+          "compaction_end result is not an object")
+         ((and (jhas v "result") (not (compaction-result-ok-p (get v "result"))))
+          "compaction result is missing summary, firstKeptEntryId, or tokensBefore")
+         (t "")))
+      ((equal t0 "extension_ui_request")
+       (cond
+         ((fx= (len (jstr v "id")) 0) "extension_ui_request has no id")
+         ((equal (jstr v "method") "setWidget") (check-widget cfg v))
+         ((equal (jstr v "method") "input") (check-host-call cfg v))
+         (t (cat "unknown extension_ui_request method: " (jstr v "method")))))
+      (t ""))))
+
+;; ---------------------------------------------------------------- transcript checks
+
+;; Add an error to the lifecycle state when one was found.
+(def- vst-err ((v VSt) (msg str)) -> VSt
+  (if (fx= (len msg) 0)
+    v
+    (make-vst (vst-phase v) (vst-msg-open v) (vst-last-idx v) (vst-open-idx v) (vst-open-kind v)
+      (vst-tools v) (vst-seqs v) (cons msg (vst-errs v)))))
+
+;; Content block rules for one message_update: blocks start in arrival order, and deltas and
+;; endings belong to the block that is actually open.
+(def- (vst-content a) ((v VSt) (f (map str a))) -> VSt
+  (let* ((e (get f "assistantMessageEvent"))
+         (et (jstr e "type"))
+         (idx (jint e "contentIndex" -1))
+         (kind (if (starts-with-p et "thinking") "thinking" "text")))
+    (cond
+      ((not (vst-msg-open v)) (vst-err v "message_update outside an open message"))
+      ((has-sub-p et "_start")
+       (if (or (fx>= (vst-open-idx v) 0) (fx<= idx (vst-last-idx v)))
+         (vst-err v (cat "content block " et " at index " (str idx)
+                         " does not follow index " (str (vst-last-idx v)) " in arrival order"))
+         (make-vst (vst-phase v) t idx idx kind (vst-tools v) (vst-seqs v) (vst-errs v))))
+      ((or (not (fx= idx (vst-open-idx v))) (not (equal kind (vst-open-kind v))))
+       (vst-err v (cat "content event " et " at index " (str idx)
+                       " while " (vst-open-kind v) " index " (str (vst-open-idx v)) " is open")))
+      ((has-sub-p et "_end")
+       (make-vst (vst-phase v) t (vst-last-idx v) -1 "" (vst-tools v) (vst-seqs v) (vst-errs v)))
+      (t v))))
+
+;; Activity sequence numbers must rise per lane, since a host uses them to drop stale snapshots.
+(def- (vst-activity a) ((v VSt) (cfg Cfg) (f (map str a))) -> VSt
+  (if (not (and (equal (jstr f "method") "setWidget")
+                (equal (jstr f "widgetKey") (cfg-activity cfg))))
+    v
+    (let* ((ls (get f "widgetLines"))
+           (p (if (and (vecp ls) (fx> (len ls) 0) (stringp (at ls 0)))
+                (js/parse (first-string ls))
+                (cons nil nil))))
+      (if (not (and (car p) (mapp (cdr p))))
+        v
+        (vst-activity-children v (get (cdr p) "children") 0)))))
+
+;; Fold one activity packet's children into the per-lane sequence map.
+(def- (vst-activity-children a) ((v VSt) (cs a) (i i64)) -> VSt
+  (if (or (not (vecp cs)) (fx>= i (len cs)))
+    v
+    (let* ((c (at cs i))
+           (id (jstr c "id"))
+           (sq (jint c "seq" -1))
+           (prev (get (vst-seqs v) id)))
+      (vst-activity-children
+        (if (and (not (null prev)) (fx<= sq prev))
+          (vst-err v (cat "activity seq for " id " went from " (str prev) " to " (str sq)))
+          (make-vst (vst-phase v) (vst-msg-open v) (vst-last-idx v) (vst-open-idx v) (vst-open-kind v)
+            (vst-tools v) (put (vst-seqs v) id sq) (vst-errs v)))
+        cs (fx+ i 1)))))
+
+;; Tool execution rules: tools run inside an open assistant message, updates and endings
+;; need a start, a call ends once, and each call reserves the next content index.
+(def- (vst-tool a) ((v VSt) (f (map str a)) (t0 str)) -> VSt
+  (let ((id (jstr f "toolCallId")))
+    (cond
+      ((not (and (fx= (vst-phase v) 2) (vst-msg-open v)))
+       (vst-err v (cat t0 " for tool call " id " outside an open message in a turn")))
+      ((fx>= (vst-open-idx v) 0)
+       (vst-err v (cat t0 " for tool call " id " inside an open content block")))
+      ((equal t0 "tool_execution_start")
+       (if (member-p id (vst-tools v))
+         (vst-err v (cat "tool call " id " started twice"))
+         (make-vst (vst-phase v) (vst-msg-open v) (fx+ (vst-last-idx v) 1) (vst-open-idx v)
+           (vst-open-kind v) (cons id (vst-tools v)) (vst-seqs v) (vst-errs v))))
+      ((not (member-p id (vst-tools v)))
+       (vst-err v (cat t0 " for tool call " id " that is not executing")))
+      ((equal t0 "tool_execution_end")
+       (make-vst (vst-phase v) (vst-msg-open v) (vst-last-idx v) (vst-open-idx v) (vst-open-kind v)
+         (remove-str id (vst-tools v) nil) (vst-seqs v) (vst-errs v)))
+      (t v))))
+
+;; One lifecycle transition. Phases run idle, agent, turn, turn ended, agent ended, and widgets
+;; or responses may appear in any of them because supervision is genuinely concurrent.
+(def- (vst-frame a) ((v VSt) (cfg Cfg) (f (map str a))) -> VSt
+  (let ((t0 (jstr f "type")) (ph (vst-phase v)))
+    (cond
+      ((equal t0 "agent_start")
+       (if (fx= ph 0)
+         (make-vst 1 nil -1 -1 "" nil (vst-seqs v) (vst-errs v))
+         (vst-err v "agent_start inside an unfinished turn")))
+      ((equal t0 "turn_start")
+       (if (fx= ph 1)
+         (make-vst 2 nil -1 -1 "" nil (vst-seqs v) (vst-errs v))
+         (vst-err v "turn_start without a preceding agent_start")))
+      ((equal t0 "message_start")
+       (if (and (fx= ph 2) (not (vst-msg-open v)))
+         (make-vst 2 t -1 -1 "" (vst-tools v) (vst-seqs v) (vst-errs v))
+         (vst-err v "message_start outside a turn or inside another message")))
+      ((equal t0 "message_update") (vst-content v f))
+      ((has-sub-p t0 "tool_execution_") (vst-tool v f t0))
+      ((equal t0 "message_end")
+       (if (and (vst-msg-open v) (fx< (vst-open-idx v) 0))
+         (make-vst ph nil -1 -1 "" (vst-tools v) (vst-seqs v) (vst-errs v))
+         (vst-err v "message_end with no open message or an open content block")))
+      ((equal t0 "turn_end")
+       (if (and (fx= ph 2) (not (vst-msg-open v)) (null (vst-tools v)))
+         (make-vst 3 nil -1 -1 "" nil (vst-seqs v) (vst-errs v))
+         (vst-err v "turn_end with an open message, running tool, or no turn")))
+      ((equal t0 "agent_end")
+       (if (fx= ph 3)
+         (make-vst 4 nil -1 -1 "" nil (vst-seqs v) (vst-errs v))
+         (vst-err v "agent_end without a preceding turn_end")))
+      ((equal t0 "agent_settled")
+       (if (fx= ph 4)
+         (make-vst 0 nil -1 -1 "" nil (vst-seqs v) (vst-errs v))
+         (vst-err v "agent_settled without a preceding agent_end")))
+      ((equal t0 "extension_ui_request") (vst-activity v cfg f))
+      (t v))))
+
+;; Schema and lifecycle errors for a whole transcript, including a turn left unfinished at EOF.
+(def- transcript-errs ((cfg Cfg) (frames (list str)) (i i64) (bounds (list i64)) (v0 VSt)) -> (list str)
+  (let ((v (if (member-i-p i bounds)
+             (make-vst 0 nil -1 -1 "" nil (map)
+               (if (fx= (vst-phase v0) 0)
+                 (vst-errs v0)
+                 (cons "a child process ended inside an unfinished turn" (vst-errs v0))))
+             v0)))
+  (if (null frames)
+    (if (fx= (vst-phase v) 0)
+      (vst-errs v)
+      (cons "transcript ends inside an unfinished turn" (vst-errs v)))
+    (let ((p (js/parse (car frames))))
+      (if (not (and (car p) (mapp (cdr p))))
+        (transcript-errs cfg (cdr frames) (fx+ i 1) bounds
+          (vst-err v (cat "frame " (str i) " is not a JSON object")))
+        (let ((err (check-frame cfg (cdr p))))
+          (transcript-errs cfg (cdr frames) (fx+ i 1) bounds
+            (vst-frame
+              (vst-err v (if (fx> (len err) 0)
+                           (cat "frame " (str i) " (" (jstr (cdr p) "type") "): " err)
+                           ""))
+              cfg (cdr p)))))))))
+
+;; Responses matching one command id and name, counted across the transcript.
+(def- count-responses ((frames (list str)) (id str) (cmd str) (acc i64)) -> i64
+  (if (null frames)
+    acc
+    (let ((p (js/parse (car frames))))
+      (count-responses (cdr frames) id cmd
+        (if (and (car p) (equal (jstr (cdr p) "type") "response")
+                 (equal (jstr (cdr p) "id") id) (equal (jstr (cdr p) "command") cmd))
+          (fx+ acc 1)
+          acc)))))
+
+;; True when a response names a command the fixture actually sent.
+(def- sent-p ((cmds (list (pair str str))) (id str) (cmd str)) -> bool
+  (and (not (null cmds))
+       (or (and (equal (car (car cmds)) id) (equal (cdr (car cmds)) cmd))
+           (sent-p (cdr cmds) id cmd))))
+
+;; Responses to commands nobody sent. Counting expected replies alone would let these through.
+(def- stray-response-errs ((frames (list str)) (cmds (list (pair str str))) (acc (list str)))
+    -> (list str)
+  (if (null frames)
+    acc
+    (let ((p (js/parse (car frames))))
+      (stray-response-errs (cdr frames) cmds
+        (if (and (car p) (equal (jstr (cdr p) "type") "response")
+                 (not (sent-p cmds (jstr (cdr p) "id") (jstr (cdr p) "command"))))
+          (cons (cat "response to a command that was never sent: " (car frames)) acc)
+          acc)))))
+
+;; Every command the fixture sent must get exactly one correlated response. Extension UI
+;; responses are the exception the protocol defines, so the runner never records those.
+(def- correlation-errs ((frames (list str)) (cmds (list (pair str str))) (acc (list str)))
+    -> (list str)
+  (if (null cmds)
+    acc
+    (let ((n (count-responses frames (car (car cmds)) (cdr (car cmds)) 0)))
+      (correlation-errs frames (cdr cmds)
+        (if (fx= n 1)
+          acc
+          (cons (cat "command " (car (car cmds)) " (" (cdr (car cmds)) ") got "
+                     (str n) " correlated responses")
+            acc))))))
+
+;; Default keys that must not survive an override. The source name is checked inside packets
+;; instead, because ordinary reply text legitimately names the product.
+(def- leak-errs ((cfg Cfg) (frames (list str)) (acc (list str))) -> (list str)
+  (if (or (not (cfg-custom cfg)) (null frames))
+    acc
+    (let ((f (car frames)))
+      (leak-errs cfg (cdr frames)
+        (if (or (has-sub-p f "alien.harness.lanes.v1")
+                (has-sub-p f "alien.harness.activity.v1")
+                (has-sub-p f "alien:call:v1"))
+          (cons (cat "default wire key leaked into a custom-config frame: " f) acc)
+          acc)))))
+
+;; ---------------------------------------------------------------- golden
+
+;; Canonicalize one JSON value for exact comparison: volatile fields become a marker and the
+;; scratch root disappears from strings, leaving everything a host could depend on.
+(def- (canon a) ((root str) (v a)) -> str
+  (cond
+    ((mapp v)
+     (cat "{" (canon-keys root (sort-strings (keys-str (map-keys v) nil)) v t) "}"))
+    ((vecp v) (cat "[" (canon-vec root v 0 t) "]"))
+    ((stringp v) (js/json-quote-str (replace-all v root "<ROOT>")))
+    (t (js/json-stringify v))))
+
+;; Canonicalize sorted object keys, so map iteration order cannot flake a golden check.
+(def- (canon-keys a) ((root str) (ks (list str)) (v a) (first bool)) -> str
+  (if (or (null ks) (not (mapp v)))
+    ""
+    (cat (if first "" ",") (js/json-quote-str (car ks)) ":"
+         (if (member-p (car ks) (list "timestamp" "sessionId" "lastActivityAt"))
+           "\"<volatile>\""
+           (canon root (get v (car ks))))
+         (canon-keys root (cdr ks) v nil))))
+
+;; Canonicalize array elements from index i.
+(def- (canon-vec a) ((root str) (v a) (i i64) (first bool)) -> str
+  (if (or (not (vecp v)) (fx>= i (len v)))
+    ""
+    (cat (if first "" ",") (canon root (at v i)) (canon-vec root v (fx+ i 1) nil))))
+
+;; Canonical form of one raw frame line.
+(def- canon-line ((root str) (line str)) -> str
+  (let ((p (js/parse line))) (if (car p) (canon root (cdr p)) line)))
+
+;; ---------------------------------------------------------------- fixture validation
+
+;; True when a path has a control byte.
+(def- control-byte-p ((x str) (i i64)) -> bool
+  (and (fx< i (len x))
+       (or (fx< (byte x i) 32) (fx= (byte x i) 127) (control-byte-p x (fx+ i 1)))))
+
+;; True when a fixture path stays inside the scratch root, traversal included.
+(def- contained-p ((root str) (p str)) -> bool
+  (and (starts-with-p p (cat root "/"))
+       (fx> (len p) (fx+ (len root) 1))
+       (not (has-sub-p p "/../"))
+       (not (ends-with-p p "/.."))
+       (not (control-byte-p p 0))))
+
+;; Validate matcher values in an array from index i.
+(def- (matcher-vec-err a) ((v a) (i i64)) -> str
+  (if (or (not (vecp v)) (fx>= i (len v)))
+    ""
+    (let ((e (matcher-err (at v i))))
+      (if (fx> (len e) 0) e (matcher-vec-err v (fx+ i 1))))))
+
+;; Validate plain matcher object values for the listed keys.
+(def- (matcher-keys-err a) ((ks (list str)) (v a)) -> str
+  (if (or (null ks) (not (mapp v)))
+    ""
+    (let ((e (matcher-err (get v (car ks)))))
+      (if (fx> (len e) 0) e (matcher-keys-err (cdr ks) v)))))
+
+;; Validate one dollar matcher: known keys only, nothing ordinary beside them, sane values.
+(def- (special-err a) ((v a)) -> str
+  (cond
+    ((not (mapp v)) "matcher is not an object")
+    ((not (all-special-p (keys-str (map-keys v) nil)))
+     "matcher mixes unknown or ordinary keys with dollar keys")
+    ((and (has v "$contains") (not (stringp (get v "$contains")))) "$contains needs a string")
+    ((and (has v "$notContains") (not (stringp (get v "$notContains")))) "$notContains needs a string")
+    ((and (has v "$startsWith") (not (stringp (get v "$startsWith")))) "$startsWith needs a string")
+    ((and (has v "$type")
+          (not (member-p (jstr v "$type")
+                 (list "object" "array" "string" "int" "number" "bool" "null"))))
+     "$type names an unknown JSON type")
+    ((and (has v "$len") (fx< (jint v "$len" -1) 0)) "$len needs a non-negative integer")
+    ((and (has v "$min") (fx< (jint v "$min" -1) 0)) "$min needs a non-negative integer")
+    ((and (has v "$max") (fx< (jint v "$max" -1) 0)) "$max needs a non-negative integer")
+    ((and (has v "$present") (not (js/json-bool-p (get v "$present")))) "$present needs a boolean")
+    ((has v "$any") (matcher-err (get v "$any")))
+    ((has v "$all") (matcher-err (get v "$all")))
+    ((has v "$json") (matcher-err (get v "$json")))
+    ((has v "$subsequence")
+     (if (and (vecp (get v "$subsequence")) (fx> (arr-len (get v "$subsequence")) 0))
+       (matcher-vec-err (get v "$subsequence") 0)
+       "$subsequence needs a non-empty array"))
+    (t "")))
+
+;; Validate a recorded matcher before it runs, so a typo fails loudly instead of matching less.
+(def- (matcher-err a) ((v a)) -> str
+  (cond
+    ((mapp v)
+     (if (any-dollar-p (keys-str (map-keys v) nil))
+       (special-err v)
+       (matcher-keys-err (keys-str (map-keys v) nil) v)))
+    ((vecp v) (matcher-vec-err v 0))
+    (t "")))
+
+;; Fields a directive kind may carry, or nil when the kind itself is unknown.
+(def- allowed-fields ((k str)) -> (list str)
+  (cond
+    ((equal k "scenario") (list "kind" "name" "platform" "description"))
+    ((equal k "provider") (list "kind" "chunks" "body" "delayMs" "status" "chunksBeforeDelay"))
+    ((equal k "file") (list "kind" "path" "lines" "text"))
+    ((equal k "start") (list "kind" "args"))
+    ((equal k "stop") (list "kind" "exitCode"))
+    ((equal k "send") (list "kind" "frame"))
+    ((equal k "wait") (list "kind" "match" "timeoutMs" "capture"))
+    ((equal k "wait_file") (list "kind" "path"))
+    ((equal k "sleep_ms") (list "kind" "ms"))
+    ((or (equal k "git_init") (equal k "kill") (equal k "mark")) (list "kind"))
+    ((or (equal k "expect_sequence") (equal k "expect_golden")) (list "kind" "frames"))
+    ((equal k "expect_count") (list "kind" "match" "min" "max" "sinceMark"))
+    ((equal k "expect_absent") (list "kind" "text"))
+    ((or (equal k "file_exists") (equal k "file_absent")) (list "kind" "path"))
+    ((or (equal k "file_contains") (equal k "file_not_contains")) (list "kind" "path" "text"))
+    ((or (equal k "request_contains") (equal k "request_not_contains"))
+     (list "kind" "index" "text"))
+    ((equal k "request_match") (list "kind" "index" "match"))
+    (t nil)))
+
+;; Fields a directive kind must carry.
+(def- required-fields ((k str)) -> (list str)
+  (cond
+    ((equal k "scenario") (list "name" "platform" "description"))
+    ((equal k "file") (list "path"))
+    ((equal k "start") (list "args"))
+    ((equal k "send") (list "frame"))
+    ((equal k "wait") (list "match"))
+    ((equal k "sleep_ms") (list "ms"))
+    ((or (equal k "expect_sequence") (equal k "expect_golden")) (list "frames"))
+    ((equal k "expect_count") (list "match" "min"))
+    ((equal k "expect_absent") (list "text"))
+    ((equal k "request_match") (list "index" "match"))
+    ((or (equal k "request_contains") (equal k "request_not_contains")) (list "index" "text"))
+    ((or (equal k "file_contains") (equal k "file_not_contains")) (list "path" "text"))
+    ((member-p k (list "wait_file" "file_exists" "file_absent")) (list "path"))
+    (t nil)))
+
+;; First listed key missing from a directive, or "".
+(def- (missing-field a) ((ks (list str)) (d (map str a))) -> str
+  (cond ((null ks) "")
+        ((not (has d (car ks))) (car ks))
+        (t (missing-field (cdr ks) d))))
+
+;; First directive key the kind does not allow, or "".
+(def- unknown-field ((ks (list str)) (allowed (list str))) -> str
+  (cond ((null ks) "")
+        ((not (member-p (car ks) allowed)) (car ks))
+        (t (unknown-field (cdr ks) allowed))))
+
+;; True when an optional field is a non-negative integer or absent.
+(def- (opt-nonneg-p a) ((d (map str a)) (k str)) -> bool
+  (or (not (has d k)) (fx>= (jint d k -1) 0)))
+
+;; True when an optional field is a non-empty string or absent.
+(def- (opt-str-p a) ((d (map str a)) (k str)) -> bool
+  (or (not (has d k)) (fx> (len (jstr d k)) 0)))
+
+;; True when every element of an array is a string.
+(def- (str-array-p a) ((v a) (i i64)) -> bool
+  (and (vecp v) (or (fx>= i (len v)) (and (stringp (at v i)) (str-array-p v (fx+ i 1))))))
+
+;; Validate one directive's kind, fields, types, matchers, and paths before executing it.
+(def- (validate-directive a) ((st St) (d (map str a))) -> str
+  (let* ((k (jstr d "kind"))
+         (allowed (allowed-fields k))
+         (unk (unknown-field (keys-str (map-keys d) nil) allowed))
+         (miss (missing-field (required-fields k) d)))
+    (cond
+      ((fx= (len k) 0) "fixture directive has no kind")
+      ((null allowed) (cat "unknown fixture directive kind: " k))
+      ((fx> (len unk) 0) (cat k " directive has unknown field: " unk))
+      ((fx> (len miss) 0) (cat k " directive is missing field: " miss))
+      ((and (has d "path") (not (contained-p (st-root st) (jstr d "path"))))
+       (cat k " path escapes the scratch root: " (jstr d "path")))
+      ((not (and (opt-str-p d "path") (opt-str-p d "text") (opt-str-p d "name")
+                 (opt-str-p d "platform") (opt-str-p d "description") (opt-str-p d "capture")))
+       (cat k " directive has an empty or non-string text field"))
+      ((not (and (opt-nonneg-p d "delayMs") (opt-nonneg-p d "timeoutMs") (opt-nonneg-p d "ms")
+                 (opt-nonneg-p d "index") (opt-nonneg-p d "min") (opt-nonneg-p d "max")
+                 (opt-nonneg-p d "chunksBeforeDelay")))
+       (cat k " directive has a negative or non-integer numeric field"))
+      ((and (equal k "scenario") (not (equal (jstr d "platform") "linux")))
+       "scenario platform must say linux, which is what these fixtures have run on")
+      ((and (equal k "provider")
+            (not (or (and (has d "chunks") (not (has d "body")) (vecp (get d "chunks"))
+                          (fx> (arr-len (get d "chunks")) 0))
+                     (and (has d "body") (not (has d "chunks"))))))
+       "provider needs exactly one of a non-empty chunks array or a body")
+      ((and (equal k "file")
+            (not (or (and (has d "lines") (not (has d "text")) (str-array-p (get d "lines") 0))
+                     (and (has d "text") (not (has d "lines"))))))
+       "file needs exactly one of lines or text")
+      ((and (equal k "start") (not (str-array-p (get d "args") 0)))
+       "start args must be an array of strings")
+      ((and (equal k "send")
+            (or (not (mapp (get d "frame"))) (fx= (len (jstr (get d "frame") "id")) 0)
+                (fx= (len (jstr (get d "frame") "type")) 0)))
+       "send frame needs a non-empty id and type")
+      ((and (member-p k (list "expect_sequence" "expect_golden"))
+            (or (not (vecp (get d "frames"))) (fx= (arr-len (get d "frames")) 0)))
+       (cat k " needs a non-empty frames array"))
+      ((and (equal k "expect_count") (has d "max")
+            (fx< (jint d "max" 0) (jint d "min" 0)))
+       "expect_count max is below min")
+      ((and (has d "sinceMark") (not (js/json-bool-p (get d "sinceMark"))))
+       "sinceMark needs a boolean")
+      ((has d "match") (matcher-err (get d "match")))
+      ((equal k "expect_sequence") (matcher-vec-err (get d "frames") 0))
+      (t ""))))
+
+;; ---------------------------------------------------------------- directives
+
+;; String elements of a JSON array.
+(def- (str-list a) ((v a) (i i64) (acc (list str))) -> (list str)
+  (if (or (not (vecp v)) (fx>= i (len v)))
+    (reverse acc)
+    (str-list v (fx+ i 1)
+      (cons (let ((x (at v i))) (if (stringp x) x "")) acc))))
+
+;; Join strings with a separator.
+(def- join-str ((xs (list str)) (sep str) (first bool)) -> str
+  (if (null xs)
+    ""
+    (cat (if first "" sep) (car xs) (join-str (cdr xs) sep nil))))
+
+;; Directory holding a path, for creating fixture file parents.
+(def- parent-dir ((p str) (i i64)) -> str
+  (cond ((fx< i 0) ".") ((fx= (byte p i) 47) (sub p 0 i)) (t (parent-dir p (fx- i 1)))))
+
+;; Write a fixture file from recorded lines or raw text.
+(def- (do-file a) ((st St) (d (map str a))) -> St (!fs !fs-ro)
+  (let ((p (jstr d "path")))
+    (sh/mkdir-p (parent-dir p (fx- (len p) 1)))
+    (write-file p
+      (if (jhas d "lines")
+        (cat (join-str (str-list (get d "lines") 0 nil) "\n" t) "\n")
+        (jstr d "text")))
+    st))
+
+;; Run one setup command and complain when it fails.
+(def- setup-cmd ((st St) (argv (list str))) -> St (!io !fs !fs-ro !exec !try)
+  (let ((r (sh/exec-env (list (cons "GIT_CONFIG_GLOBAL" "/dev/null") (cons "GIT_CONFIG_SYSTEM" "/dev/null") (cons "HOME" (cat (st-root st) "/home"))) argv "")))
+    (if (fx= (at r 0) 0)
+      st
+      (st-err st (cat "setup command failed (" (join-str argv " " t) "): " (at r 2))))))
+
+;; Initialize the workspace as a git repository with one commit, which worktree lanes require.
+(def- do-git-init ((st St)) -> St (!io !fs !fs-ro !exec !try)
+  (let ((ws (cat (st-root st) "/ws")))
+    (sh/mkdir-p ws)
+    (write-file (cat ws "/seed.txt") "seed\n")
+    (let* ((s1 (setup-cmd st (list "git" "-C" ws "init" "-q")))
+           (s2 (setup-cmd s1 (list "git" "-C" ws "config" "user.email" "test@example.invalid")))
+           (s3 (setup-cmd s2 (list "git" "-C" ws "config" "user.name" "Conformance Test")))
+           (s4 (setup-cmd s3 (list "git" "-C" ws "add" "seed.txt"))))
+      (setup-cmd s4 (list "git" "-C" ws "commit" "-q" "-m" "seed")))))
+
+;; Wire flags for an overridden configuration. The default run passes none, so it tests the
+;; defaults a host actually gets rather than the runner's idea of them.
+(def- wire-args ((cfg Cfg)) -> (list str)
+  (if (cfg-custom cfg)
+    (list "--lanes-widget-key" (cfg-lanes cfg)
+          "--activity-widget-key" (cfg-activity cfg)
+          "--call-protocol" (cfg-call cfg)
+          "--source" (cfg-source cfg))
+    nil))
+
+;; Start the harness with a generic provider and model, an isolated home, and fixture arguments.
+(def- (do-start a) ((st St) (d (map str a)) (bin str)) -> St (!io !fs !fs-ro !exec !actors !try)
+  (if (fx>= (st-proc st) 0)
+    (st-err st "start while a child is already running")
+    (let* ((r (st-root st))
+           (_m (progn (sh/mkdir-p (cat r "/ws")) (sh/mkdir-p (cat r "/home"))))
+           (extra (if (jhas d "args") (str-list (get d "args") 0 nil) nil))
+           (argv (append
+                   (list "/usr/bin/env" "OPENAI_API_KEY=conformance-test-key"
+                         (cat "HOME=" r "/home") bin "--mode" "rpc"
+                         "--provider" "openai" "--model" "test-model"
+                         "--workspace" (cat r "/ws"))
+                   (append (wire-args (st-cfg st)) extra)))
+           (ph (proc-spawn-pgrp argv)))
+      (st-boundary (st-with-proc st (st-port st) ph)))))
+
+;; Close stdin, drain, and require a clean exit unless the fixture recorded another code.
+(def- (do-stop a) ((st St) (d (map str a))) -> St (!io !exec !actors !try)
+  (if (fx< (st-proc st) 0)
+    (st-err st "stop with no running child")
+    (progn
+      (proc-write (st-proc st) nil)
+      (let* ((s1 (drain-child st (fx+ (sys-time-ns) 15000000000)))
+             (rc (wait-proc-bounded (st-proc s1) 5000))
+             (s2 (st-with-proc s1 (st-port s1) -1)))
+        (if (fx= rc (jint d "exitCode" 0))
+          s2
+          (st-err s2 (cat "child exited " (str rc) ", fixture recorded "
+                          (str (jint d "exitCode" 0)))))))))
+
+;; Kill the child's process group the way a crash would, leaving its journal exactly as it fell.
+(def- do-kill ((st St)) -> St (!io !exec !actors !try)
+  (if (fx< (st-proc st) 0)
+    (st-err st "kill with no running child")
+    (progn
+      (xa-try (lambda () -> bool (proc-kill-pgrp (st-proc st))))
+      (wait-proc-bounded (st-proc st) 5000)
+      (st-with-proc st (st-port st) -1))))
+
+;; Send one recorded command, remembering it for response correlation.
+(def- (do-send a) ((st St) (d (map str a))) -> St (!io !exec !try)
+  (if (fx< (st-proc st) 0)
+    (st-err st "send with no running child")
+    (let* ((f (get d "frame"))
+           (_w (proc-write (st-proc st) (cat (js/json-stringify f) "\n")))
+           (id (jstr f "id"))
+           (t0 (jstr f "type")))
+      (if (or (fx= (len id) 0) (equal t0 "extension_ui_response"))
+        st
+        (st-with-caps st (st-caps st) (cons (cons id t0) (st-cmds st)))))))
+
+;; Wait for a recorded frame, optionally capturing its id for a later correlated reply.
+(def- (do-wait a) ((st St) (d (map str a))) -> St (!io !exec !actors !try)
+  (let* ((ms (jint d "timeoutMs" 15000))
+         (r (wait-frame st (get d "match") (js/json-stringify (get d "match"))
+              (fx+ (sys-time-ns) (fx* ms 1000000))))
+         (s1 (car r))
+         (cap (jstr d "capture")))
+    (if (or (fx< (cdr r) 0) (fx= (len cap) 0))
+      s1
+      (let ((p (js/parse (nth-or (frames-of s1) (cdr r) "{}"))))
+        (st-with-caps s1 (put (st-caps s1) cap (jstr (cdr p) "id")) (st-cmds s1))))))
+
+;; Advance an ordered subsequence check across frames, returning the cursor or -1.
+(def- (sequence-from a) ((exp a) (i i64) (frames (list str)) (pos i64)) -> i64
+  (cond
+    ((or (not (vecp exp)) (fx>= i (len exp))) pos)
+    ((null frames) -1)
+    ((frame-matches-p (at exp i) (car frames))
+     (sequence-from exp (fx+ i 1) (cdr frames) (fx+ pos 1)))
+    (t (sequence-from exp i (cdr frames) (fx+ pos 1)))))
+
+;; Assert recorded frames appear in order after the previous sequence check.
+(def- (do-sequence a) ((st St) (d (map str a))) -> St
+  (let ((pos (sequence-from (get d "frames") 0
+               (drop-n (frames-of st) (st-cursor st)) (st-cursor st))))
+    (if (fx< pos 0)
+      (st-err st (cat "expected frame sequence not found in order: "
+                      (js/json-stringify (get d "frames"))))
+      (st-with-cursors st pos (st-mark st)))))
+
+;; Count frames matching one matcher.
+(def- (count-frames a) ((exp a) (frames (list str)) (acc i64)) -> i64
+  (if (null frames)
+    acc
+    (count-frames exp (cdr frames)
+      (if (frame-matches-p exp (car frames)) (fx+ acc 1) acc))))
+
+;; Assert how many frames match, over the whole transcript or only since the last mark.
+(def- (do-count a) ((st St) (d (map str a))) -> St
+  (let* ((frames (if (js/json-true-p (get d "sinceMark"))
+                   (drop-n (frames-of st) (st-mark st))
+                   (frames-of st)))
+         (n (count-frames (get d "match") frames 0))
+         (lo (jint d "min" 0))
+         (hi (jint d "max" 1000000)))
+    (if (and (fx>= n lo) (fx<= n hi))
+      st
+      (st-err st (cat "frame count " (str n) " outside [" (str lo) ", " (str hi) "] for "
+                      (js/json-stringify (get d "match")))))))
+
+;; Assert text never reached stdout, which is how withheld tool output stays withheld.
+(def- (do-absent a) ((st St) (d (map str a))) -> St
+  (let ((txt (jstr d "text")))
+    (if (has-sub-p (join-str (frames-of st) "\n" t) txt)
+      (st-err st (cat "forbidden text reached stdout: " txt))
+      st)))
+
+;; Exact golden comparison of the frames since the last mark, after canonicalization.
+(def- (do-golden a) ((st St) (d (map str a))) -> St
+  (let* ((exp (get d "frames"))
+         (act (drop-n (frames-of st) (st-mark st))))
+    (cond
+      ((not (vecp exp)) (st-err st "golden assertion has no frames array"))
+      ((not (fx= (len act) (len exp)))
+       (st-err st (cat "golden frame count " (str (len act)) " != " (str (len exp))
+                       ": " (join-str act " | " t))))
+      (t (golden-from st exp act 0)))))
+
+;; Compare golden frames one by one so a failure names the frame that drifted.
+(def- (golden-from a) ((st St) (exp a) (act (list str)) (i i64)) -> St
+  (if (or (null act) (not (vecp exp)) (fx>= i (len exp)))
+    st
+    (let ((want (canon (st-root st) (at exp i)))
+          (got (canon-line (st-root st) (car act))))
+      (golden-from
+        (if (equal want got)
+          st
+          (st-err st (cat "golden frame " (str i) " drifted\n  want " want "\n  got  " got)))
+        exp (cdr act) (fx+ i 1)))))
+
+;; Read a file when it exists, else "".
+(def- read-or-empty ((p str)) -> str (!fs-ro !try)
+  (let ((r (xa-try (lambda () -> str (read-file p)))))
+    (if (eq (at r 0) 'ok) (at r 1) "")))
+
+;; Filesystem and captured-request assertions, which prove side effects the frames only claim.
+(def- (do-file-check a) ((st St) (d (map str a)) (kind str)) -> St (!fs-ro !try)
+  (let* ((p (if (has-sub-p kind "request")
+              (cat (st-root st) "/request-" (str (jint d "index" 0)) ".txt")
+              (jstr d "path")))
+         (body (read-or-empty p))
+         (txt (jstr d "text")))
+    (cond
+      ((equal kind "file_exists")
+       (if (sh/exists-p p) st (st-err st (cat "expected file to exist: " p))))
+      ((equal kind "file_absent")
+       (if (sh/exists-p p) (st-err st (cat "file should not exist: " p)) st))
+      ((not (sh/exists-p p)) (st-err st (cat kind " on a file that does not exist: " p)))
+      ((has-sub-p kind "_not_contains")
+       (if (has-sub-p body txt)
+         (st-err st (cat p " should not contain: " txt))
+         st))
+      ((has-sub-p body txt) st)
+      (t (st-err st (cat p " does not contain: " txt))))))
+
+;; Match a captured provider request body as JSON. Substrings would happily accept a tool
+;; result with the wrong role or call id, which is the malformation this exists to catch.
+(def- (do-request-match a) ((st St) (d (map str a))) -> St (!fs-ro !try)
+  (let* ((p (cat (st-root st) "/request-" (str (jint d "index" 0)) ".txt"))
+         (raw (read-or-empty p))
+         (he (string-find raw "\r\n\r\n" 0)))
+    (cond
+      ((not (sh/exists-p p)) (st-err st (cat "request_match on a request that never arrived: " p)))
+      ((fx< he 0) (st-err st (cat "captured request has no HTTP header boundary: " p)))
+      (t
+       (let ((body (js/parse (sub raw (fx+ he 4) (len raw)))))
+         (cond
+           ((not (car body)) (st-err st (cat "captured request body is not JSON: " p)))
+           ((match-val (get d "match") (cdr body)) st)
+           (t (st-err st (cat "provider request does not match " (js/json-stringify (get d "match"))
+                              ": " (sub raw (fx+ he 4) (len raw)))))))))))
+
+;; Execute one fixture directive. Unknown kinds fail, because a typo must not quietly
+;; shrink the suite's coverage.
+(def- (do-directive a) ((st St) (d (map str a)) (bin str)) -> St (!io !fs !fs-ro !exec !actors !try)
+  (let ((k (jstr d "kind")))
+    (cond
+      ((or (equal k "scenario") (equal k "provider")) st)
+      ((equal k "file") (do-file st d))
+      ((equal k "git_init") (do-git-init st))
+      ((equal k "start") (do-start st d bin))
+      ((equal k "stop") (do-stop st d))
+      ((equal k "kill") (do-kill st))
+      ((equal k "send") (do-send st d))
+      ((equal k "wait") (do-wait st d))
+      ((equal k "wait_file")
+       (if (wait-file (jstr d "path") 400)
+         st
+         (st-err st (cat "timed out waiting for file " (jstr d "path")))))
+      ((equal k "sleep_ms")
+       (progn (recv-match ((:after (jint d "ms" 0)) t)) st))
+      ((equal k "mark") (st-with-cursors st (st-cursor st) (len (st-frames st))))
+      ((equal k "expect_sequence") (do-sequence st d))
+      ((equal k "expect_count") (do-count st d))
+      ((equal k "expect_absent") (do-absent st d))
+      ((equal k "expect_golden") (do-golden st d))
+      ((member-p k (list "file_exists" "file_absent" "file_contains" "file_not_contains"
+                         "request_contains" "request_not_contains"))
+       (do-file-check st d k))
+      ((equal k "request_match") (do-request-match st d))
+      (t (st-err st (cat "unknown fixture directive kind: " k))))))
+
+;; Run fixture lines in order, stopping at the first failure. Later lines would mostly
+;; restate it, and a broken widget key should not take minutes of waits to say so.
+(def- run-lines ((st St) (ls (list str)) (bin str)) -> St (!io !fs !fs-ro !exec !actors !try)
+  (if (or (null ls) (not (null (st-errs st))))
+    st
+    (let* ((line (template-all st (car ls)))
+           (p (js/parse line)))
+      (cond
+        ((not (and (car p) (mapp (cdr p))))
+         (st-err st (cat "fixture line is not a JSON object: " line)))
+        ((fx> (len (validate-directive st (cdr p))) 0)
+         (st-err st (cat "invalid fixture line (" (validate-directive st (cdr p)) "): " line)))
+        (t (run-lines (do-directive st (cdr p) bin) (cdr ls) bin))))))
+
+;; ---------------------------------------------------------------- scenario
+
+;; Finish a scenario: close any child the fixture left running, then apply the checks that
+;; only make sense over a complete transcript.
+(def- finish-scenario ((st St)) -> St (!io !exec !actors !try)
+  (let* ((s1 (if (fx>= (st-proc st) 0)
+               (do-stop (if (null (st-errs st))
+                          (st-err st "fixture ended with a child still running")
+                          st)
+                 (cdr (js/parse "{}")))
+               st))
+         (frames (frames-of s1))
+         (extra (append (transcript-errs (st-cfg s1) frames 0 (st-bounds s1)
+                          (make-vst 0 nil -1 -1 "" nil (map) nil))
+                        (append (append (correlation-errs frames (st-cmds s1) nil) (stray-response-errs frames (st-cmds s1) nil))
+                                (leak-errs (st-cfg s1) frames nil)))))
+    (st-with-fec s1 (st-frames s1) (append extra (st-errs s1)) (st-claimed s1))))
+
+;; Print one scenario result, with the transcript when it failed.
+(def- report-scenario ((st St)) -> i64 !io
+  (if (null (st-errs st))
+    (progn
+      (print (cat "[PASS] " (st-name st) " (" (cfg-label (st-cfg st)) ", "
+                  (str (len (st-frames st))) " frames)"))
+      0)
+    (progn
+      (print (cat "[FAIL] " (st-name st) " (" (cfg-label (st-cfg st)) ")"))
+      (print-err (cat "  " (join-str (reverse (st-errs st)) "\n  " t)))
+      (print-err (cat "  transcript:\n" (join-str (frames-of st) "\n" t)))
+      1)))
+
+;; Kinds that assert something. A fixture without one is not a test, whatever it drives.
+(def- assertion-kinds () -> (list str)
+  (list "expect_sequence" "expect_count" "expect_absent" "expect_golden" "file_exists"
+        "file_absent" "file_contains" "file_not_contains" "request_contains"
+        "request_not_contains" "request_match"))
+
+;; Count lines of one kind set, reading kinds without templating the lines first.
+(def- count-kinds ((ls (list str)) (ks (list str)) (acc i64)) -> i64
+  (if (null ls)
+    acc
+    (let ((p (js/parse (car ls))))
+      (count-kinds (cdr ls) ks
+        (if (and (car p) (member-p (jstr (cdr p) "kind") ks)) (fx+ acc 1) acc)))))
+
+;; Reject empty, header-only, and assertion-free fixtures before anything starts.
+(def- fixture-shape-err ((ls (list str))) -> str
+  (cond
+    ((null ls) "fixture is empty or unreadable")
+    ((not (equal (jstr (cdr (js/parse (car ls))) "kind") "scenario"))
+     "first fixture line is not the scenario header")
+    ((not (fx= (count-kinds ls (list "scenario") 0) 1)) "fixture needs exactly one scenario header")
+    ((fx= (count-kinds ls (assertion-kinds) 0) 0) "fixture contains no assertions")
+    (t "")))
+
+;; Run one fixture under one wire configuration in its own scratch root.
+(def- run-scenario ((cfg Cfg) (fname str) (bin str)) -> i64
+    (!io !fs !fs-ro !exec !actors !try)
+  (let* ((body (read-or-empty (cat "tests/fixtures/rpc/" fname)))
+         (ls (lines-of body 0 (len body) nil))
+         (shape (fixture-shape-err ls)))
+    (cond
+      ((fx> (len shape) 0)
+       (print (cat "[FAIL] " fname " (" (cfg-label cfg) "): " shape)) 1)
+      ((not (sh/exists-p "/proc/self/status"))
+       (print (cat "[SKIP] " fname " (" (cfg-label cfg) ", linux fixture on a non-Linux host)")) 0)
+      (t
+       (let* ((root (sh/mktemp-dir (cat "alien-harness-conformance-" (cfg-label cfg) "-")))
+              (_m (sh/mkdir-p (cat root "/ws")))
+              (st0 (make-st cfg fname root 0 -1 nil nil (map) nil nil 0 0 nil))
+              (port (start-mock st0 ls))
+              (st1 (if (fx< port 0)
+                     (st-err st0 "could not start the loopback mock provider")
+                     (st-with-proc st0 port -1)))
+              (done (finish-scenario (run-lines st1 ls bin)))
+              (rc (report-scenario done)))
+         (if (fx= rc 0) (sh/rm-rf root) (print-err (cat "  scratch kept at " root)))
+         rc)))))
+
+;; Run the selected fixtures under the selected configurations, counting failures.
+(def- run-all ((cfgs (list Cfg)) (files (list str)) (bin str) (fails i64)) -> i64
+    (!io !fs !fs-ro !exec !actors !try)
+  (if (null cfgs)
+    fails
+    (run-all (cdr cfgs) files bin
+      (run-files (car cfgs) files bin fails))))
+
+;; Run every selected fixture under one configuration.
+(def- run-files ((cfg Cfg) (files (list str)) (bin str) (fails i64)) -> i64
+    (!io !fs !fs-ro !exec !actors !try)
+  (if (null files)
+    fails
+    (run-files cfg (cdr files) bin
+      (fx+ fails (run-scenario cfg (car files) bin)))))
+
+;; Fixture names in the directory, sorted, optionally filtered by substring.
+(def- fixture-files ((filter str)) -> (list str) (!fs-ro !try)
+  (let* ((r (xa-try (lambda () -> (list str) (sys-readdir "tests/fixtures/rpc"))))
+         (all (if (eq (at r 0) 'ok) (at r 1) nil)))
+    (sort-strings (keep-fixtures all filter nil))))
+
+;; Keep .jsonl names matching the filter.
+(def- keep-fixtures ((xs (list str)) (filter str) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (keep-fixtures (cdr xs) filter
+      (if (and (ends-with-p (car xs) ".jsonl")
+               (or (fx= (len filter) 0) (has-sub-p (car xs) filter)))
+        (cons (car xs) acc)
+        acc))))
+
+;; Matcher, schema, and lifecycle checks against frames that are wrong on purpose. A
+;; conformance suite whose validator cannot fail is just a transcript printer.
+(def- self-check ((cfg Cfg)) -> bool
+  (let ((good (list "{\"type\":\"agent_start\"}"
+                    "{\"type\":\"turn_start\"}"
+                    "{\"type\":\"agent_settled\",\"aborted\":false}"))
+        (bad-args (cdr (js/parse "{\"type\":\"tool_execution_start\",\"toolCallId\":\"t\",\"toolName\":\"bash\",\"args\":\"{}\"}")))
+        (bad-usage (cdr (js/parse "{\"input\":1,\"output\":2,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":9,\"cost\":{}}")))
+        (bad-widget (cdr (js/parse "{\"type\":\"extension_ui_request\",\"id\":\"x\",\"method\":\"setWidget\",\"widgetKey\":\"other.key\",\"widgetLines\":[\"{}\" ]}")))
+        (m1 (cdr (js/parse "{\"a\":{\"$any\":{\"id\":\"w1\"}},\"b\":{\"$json\":{\"v\":1}},\"c\":{\"$present\":false}}")))
+        (v1 (cdr (js/parse "{\"a\":[{\"id\":\"w0\"},{\"id\":\"w1\"}],\"b\":\"{\\\"v\\\":1}\"}")))
+        (v2 (cdr (js/parse "{\"a\":[{\"id\":\"w9\"}],\"b\":\"{\\\"v\\\":1}\"}")))
+        (v3 (cdr (js/parse "{\"a\":[{\"id\":\"w1\"}],\"b\":\"{\\\"v\\\":1}\",\"c\":\"x\"}")))
+        (bad-journal (cdr (js/parse "{\"type\":\"response\",\"id\":\"e\",\"command\":\"get_entries\",\"success\":true,\"data\":{\"leafId\":\"e-2\",\"entries\":[{\"type\":\"compaction\",\"id\":\"c\",\"parentId\":null,\"firstKeptEntryId\":\"nope\"},{\"type\":\"message\",\"id\":\"e-1\",\"parentId\":null,\"timestamp\":1700000000000},{\"type\":\"message\",\"id\":\"e-2\",\"parentId\":null}]}}")))
+        (tool-outside (list "{\"type\":\"tool_execution_start\",\"toolCallId\":\"t\",\"toolName\":\"bash\",\"args\":{}}"))
+        (stray (list "{\"type\":\"response\",\"id\":\"ghost\",\"command\":\"prompt\",\"success\":true,\"data\":{}}")))
+    (and (match-val m1 v1)
+         (not (match-val m1 v2))
+         (not (match-val m1 v3))
+         (not (match-val (cdr (js/parse "{\"n\":{\"$max\":0}}")) (cdr (js/parse "{\"n\":null}"))))
+         (not (match-val (cdr (js/parse "{\"$type\":\"object\",\"model\":\"x\"}")) v1))
+         (fx> (len (matcher-err (cdr (js/parse "{\"$bogus\":1,\"$type\":\"object\"}")))) 0)
+         (fx> (len (check-frame cfg bad-journal)) 0)
+         (not (null (transcript-errs cfg tool-outside 0 nil (make-vst 0 nil -1 -1 "" nil (map) nil))))
+         (not (null (stray-response-errs stray nil nil)))
+         (fx> (len (fixture-shape-err nil)) 0)
+         (fx> (len (check-frame cfg bad-args)) 0)
+         (fx> (len (check-usage bad-usage)) 0)
+         (fx> (len (check-frame cfg bad-widget)) 0)
+         (not (null (transcript-errs cfg good 0 nil (make-vst 0 nil -1 -1 "" nil (map) nil))))
+         (null (transcript-errs cfg nil 0 nil (make-vst 0 nil -1 -1 "" nil (map) nil))))))
+
+;; Entry point: every fixture, both wire configurations, unless arguments narrow it down.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((args (let ((sa (sys-argv))) (if (null sa) nil (cdr sa))))
+         (filter (nth-or args 0 ""))
+         (only (nth-or args 1 ""))
+         (dflt (make-cfg "default" "alien.harness.lanes.v1" "alien.harness.activity.v1"
+                 "alien:call:v1" "alien-harness" nil))
+         (cust (make-cfg "custom" "custom.lanes.v1" "custom.activity.v1"
+                 "custom:call:v1" "custom-host" t))
+         (cfgs (cond ((equal only "default") (list dflt))
+                     ((equal only "custom") (list cust))
+                     (t (list dflt cust))))
+         (files (fixture-files filter))
+         (bin "./build/alien-harness"))
+    (cond
+      ((not (sh/exists-p bin))
+       (print "[FAIL] build/alien-harness is missing; build it first") 1)
+      ((not (self-check dflt))
+       (print "[FAIL] conformance validator self-check failed") 1)
+      ((null files)
+       (print (cat "[FAIL] no conformance fixtures matched '" filter "'")) 1)
+      (t
+       (let ((fails (run-all cfgs files bin 0)))
+         (if (fx= fails 0)
+           (progn
+             (print (cat "[PASS] RPC conformance: " (str (len files))
+                         " fixtures x " (str (len cfgs))
+                         " wire configurations, zero schema, ordering, or leaked-key errors"))
+             0)
+           (progn
+             (print (cat "[FAIL] RPC conformance: " (str fails) " scenario runs failed"))
+             1)))))))

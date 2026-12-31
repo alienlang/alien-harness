@@ -1,0 +1,20 @@
+{"kind":"scenario","name":"send_message outbox acknowledgements","platform":"linux","description":"Only a positive acknowledgement deletes the outbox row. A failure reply replays on reboot, an ack does not."}
+{"kind":"start","args":["--db","{{DB}}","--no-session"]}
+{"kind":"send","frame":{"id":"p1","type":"prompt","message":"/msg remote:peer-1 status hello-outbox"}}
+{"kind":"wait","match":{"type":"agent_settled","aborted":false}}
+{"kind":"wait","match":{"type":"extension_ui_request","method":"input","title":"{{CALL}}","placeholder":{"$json":{"version":1,"capability":"send_message","arguments":{"to":"peer-1","body":{"$contains":"hello-outbox"}}}}},"capture":"m1"}
+{"kind":"send","frame":{"id":"{{CAP:m1}}","type":"extension_ui_response","value":"delivery failed"}}
+{"kind":"stop"}
+{"kind":"start","args":["--db","{{DB}}","--no-session"]}
+{"kind":"mark"}
+{"kind":"wait","match":{"type":"extension_ui_request","method":"input","title":"{{CALL}}","placeholder":{"$json":{"version":1,"capability":"send_message","arguments":{"to":"peer-1","body":{"$contains":"hello-outbox"}}}}},"capture":"m2"}
+{"kind":"send","frame":{"id":"{{CAP:m2}}","type":"extension_ui_response","value":"delivered"}}
+{"kind":"stop"}
+{"kind":"start","args":["--db","{{DB}}","--no-session"]}
+{"kind":"mark"}
+{"kind":"send","frame":{"id":"g1","type":"get_state"}}
+{"kind":"wait","match":{"type":"response","id":"g1","command":"get_state","success":true}}
+{"kind":"send","frame":{"id":"p2","type":"prompt","message":"/fleet"}}
+{"kind":"wait","match":{"type":"agent_settled","aborted":false}}
+{"kind":"expect_count","match":{"type":"extension_ui_request","method":"input","title":"{{CALL}}","placeholder":{"$json":{"version":1,"capability":"send_message","arguments":{"to":"peer-1","body":{"$contains":"hello-outbox"}}}}},"min":0,"max":0,"sinceMark":true}
+{"kind":"stop"}
