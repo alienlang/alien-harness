@@ -1166,8 +1166,9 @@
         (fmt-skills-loop (cdr sks) (strbuf-push-str! out line)))))
 
   ;; Handle `/worktree create|diff|merge|remove|list [id]` slash command outside main.aln.
-  (def handle-worktree-slash ((toks (list str)) (pol tools/ToolPolicy) (sb-pol sb/SandboxPolicy))
-      -> str (!io !fs !fs-ro !exec !actors !try)
+  (def (handle-worktree-slash !e) ((toks (list str)) (pol tools/ToolPolicy) (sb-pol sb/SandboxPolicy)
+                                    (check-abort (fn () bool !e)))
+      -> str (!io !fs !fs-ro !exec !actors !try !e)
     (let* ((op (list-at-or toks 1 "list"))
            (wid (list-at-or toks 2 ""))
            (ws (tools/toolpolicy-workspace pol)))
@@ -1193,7 +1194,7 @@
          (match (wt/worktree-open-ex ws wid sb-pol)
            ((res/Err e) (cat "worktree error: " e))
            ((res/Ok h)
-            (match (wt/worktree-merge-ex h sb-pol)
+            (match (wt/worktree-merge-cancel-ex h sb-pol check-abort)
               ((res/Err e) (cat "worktree error: " e))
               ((res/Ok m) m)))))
         ((equal op "remove")
@@ -1437,8 +1438,9 @@
     (recv-match ((vec 'acp-mode m) m) ((:after 500) fallback)))
 
   ;; Execute spawn_subagent mode='worktree' actions (list/create/diff/merge/remove).
-  (def dispatch-worktree-tool ((pol tools/ToolPolicy) (sb-pol sb/SandboxPolicy) (cid str) (wn str) (args str))
-      -> tools/ToolResult (!io !fs !fs-ro !exec !actors !try)
+  (def (dispatch-worktree-tool !e) ((pol tools/ToolPolicy) (sb-pol sb/SandboxPolicy) (cid str) (wn str) (args str)
+                                     (check-abort (fn () bool !e)))
+      -> tools/ToolResult (!io !fs !fs-ro !exec !actors !try !e)
     (let ((act (tools/extract-json-str-arg args "action" "create"))
           (ws (tools/toolpolicy-workspace pol)))
       (cond
@@ -1469,7 +1471,7 @@
          (match (wt/worktree-open-ex ws wn sb-pol)
            ((res/Err e) (tools/make-toolresult cid nil e nil))
            ((res/Ok h)
-            (match (wt/worktree-merge-ex h sb-pol)
+            (match (wt/worktree-merge-cancel-ex h sb-pol check-abort)
               ((res/Err e) (tools/make-toolresult cid nil e nil))
               ((res/Ok m) (tools/make-toolresult cid t m nil))))))
         ((equal act "remove")

@@ -1,9 +1,10 @@
-;;; src/alien_harness/worktree_patch.aln -- Git diff header parsing for worktree rollback,
-;;; including quoted paths, explicit new modes, and directories a patch can empty.
+;;; src/alien_harness/worktree_patch.aln -- Git diff header parsing and pure rollback decisions,
+;;; including quoted paths, explicit new modes, devices, rename fallbacks, and risky directories.
 
 (module alien_harness.worktree_patch
   (export parse-patch-new-modes-loop parse-patch-risky-loop split-rel-segs list->str-set
-    collect-all-parent-dirs check-empty-type-transitions dedupe-errs format-rollback-err)
+    collect-all-parent-dirs check-empty-type-transitions dedupe-errs format-rollback-err
+    escape-git-glob pdir-other-device-p git-expected-mode rename-fallback-p id-map-matches-p dir-ids->map)
   (import result :as res)
 
   ;; Decode 3-digit octal escape in a C-quoted git diff path.
@@ -268,4 +269,51 @@
         (cat "worktree merge failed and rollback was INCOMPLETE (" (format-err-cap all 20 nil)
              (if (fx> (len bkp-path) 0) (cat "; preimage backups + MANIFEST.txt kept at " bkp-path) "")
              "): " cause))))
+
+  ;; Escape git apply --include glob metacharacters (\ * ? [ ]) so filenames like [id].tsx match literally.
+  (def escape-git-glob ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (string-join (reverse acc) "")
+      (let* ((c (byte s i))
+             (ch (sub s i (fx+ i 1)))
+             (tok (if (or (fx= c 92) (fx= c 42) (fx= c 63) (fx= c 91) (fx= c 93))
+                    (cat "\\" ch)
+                    ch)))
+        (escape-git-glob s (fx+ i 1) n (cons tok acc)))))
+
+  ;; True iff any existing parent directory sits on a device other than base-dev. The snapshot
+  ;; records each real directory's device, so a sub-mount below a same-device root still shows up.
+  (def pdir-other-device-p ((pdirs (list (tuple str bool i64 i64 i64))) (base-dev i64)) -> bool
+    (cond
+      ((null pdirs) nil)
+      ((and (at (car pdirs) 1) (not (equal (at (car pdirs) 3) base-dev))) t)
+      (t (pdir-other-device-p (cdr pdirs) base-dev))))
+
+  ;; Exact POSIX mode git apply writes for a regular file given target-dir effective m777, optional
+  ;; explicit patch `new mode`/`new file mode`, and destination preimage mode `dest-perm`.
+  (def git-expected-mode ((has-pmode bool) (pmode i64) (dest-perm i64) (m777 i64)) -> i64
+    (let ((want-exec (if has-pmode
+                       (not (fx= (fxand pmode 64) 0))
+                       (not (fx= (fxand dest-perm 64) 0)))))
+      (if want-exec m777 (fxand m777 438))))
+
+  ;; True when a backup rename can't carry the entry itself, either because rename flags aren't
+  ;; supported (EINVAL, ENOSYS, EOPNOTSUPP, ENOTSUP) or because the backup and target sit on
+  ;; different devices (EXDEV=-18). Same-directory renames can't meet EXDEV, so sharing the
+  ;; predicate doesn't change directory creation or the private-base probe.
+  (def rename-fallback-p ((rc i64)) -> bool
+    (or (fx= rc -18) (fx= rc -22) (fx= rc -38) (fx= rc -95) (fx= rc -45)))
+
+  ;; True iff identity map m records rel with exactly (dev, ino).
+  (def id-map-matches-p ((m (map str (pair i64 i64))) (rel str) (dev i64) (ino i64)) -> bool
+    (and (has m rel)
+         (let ((pr (get m rel))) (and (equal (car pr) dev) (equal (cdr pr) ino)))))
+
+  ;; Fold (path, dev, ino) directory identities into an identity map, with a newer record for a
+  ;; path replacing an older one whose directory no longer exists under that name.
+  (def dir-ids->map ((xs (list (tuple str i64 i64))) (m (map str (pair i64 i64))))
+      -> (map str (pair i64 i64))
+    (if (null xs)
+      m
+      (dir-ids->map (cdr xs) (put m (at (car xs) 0) (cons (at (car xs) 1) (at (car xs) 2))))))
 )

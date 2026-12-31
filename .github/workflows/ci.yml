@@ -1,5 +1,6 @@
-# Starter CI workflow: checks out alienlang/alien at pinned ALIEN_REV, installs
-# immutable trusted hooks, and runs make check + make test.
+# CI workflow: checks out alienlang/alien at pinned ALIEN_REV, installs
+# immutable trusted hooks, runs make check + make test on Linux, and then
+# links and self-tests the darwin-arm64 binary on macos-15.
 
 name: CI
 
@@ -8,6 +9,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -15,6 +17,9 @@ concurrency:
 
 permissions:
   contents: read
+
+env:
+  LC_ALL: C
 
 jobs:
   check-and-test:
@@ -75,3 +80,56 @@ jobs:
           make ALIEN_DIR="$PWD/_alien" install-hooks
           make ALIEN_DIR="$PWD/_alien" CHECK_HEAD="$CHECK_TARGET" check
           make ALIEN_DIR="$PWD/_alien" CHECK_HEAD="$CHECK_TARGET" test
+
+      - name: Cross-compile darwin-arm64 object
+        run: |
+          set -euo pipefail
+          mkdir -p staged/darwin-arm64
+          _alien/build/alien --target aarch64-apple-darwin --acr --strict-types -O2 \
+            --lib-dir src/platform/posix --lib-dir src --lib-dir _alien/lib \
+            --file src/main.aln --out-obj staged/darwin-arm64/alien-harness.o
+          ls -lh staged/darwin-arm64/alien-harness.o
+
+      - name: Upload darwin-arm64 object
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: darwin-arm64-object
+          path: staged/
+          if-no-files-found: error
+          retention-days: 1
+
+  # The Linux job already built the pinned toolchain, so this job only links
+  # the darwin-arm64 object it cross-compiled and runs the binary. That keeps
+  # the macOS evidence close to the release path without a second toolchain
+  # build or the rest of the release matrix.
+  macos-self-test:
+    name: macOS Self-Test
+    needs: check-and-test
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Download darwin-arm64 object
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: darwin-arm64-object
+          path: staged
+
+      - name: Link and verify native alien-harness binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $(uname -m) == 'arm64' ]]
+          mkdir -p build
+          clang -arch arm64 -Wl,-dead_strip staged/darwin-arm64/alien-harness.o -o build/alien-harness
+          chmod 0755 build/alien-harness
+          want=$(sed -n 's/.*HARNESS-VERSION () -> str "\([^"]*\)".*/\1/p' src/main.aln)
+          [[ -n $want ]]
+          ver=$(./build/alien-harness --version)
+          echo "Built: $ver (source: $want)"
+          [[ $ver == "alien-harness $want" ]]
+          ./build/alien-harness --self-test

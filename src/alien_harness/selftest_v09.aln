@@ -35,18 +35,70 @@
       (if ok 0 (print (cat "[T33 FAIL] " name (if (fx> (len detail) 0) (cat ": " detail) ""))))
       ok))
 
-  ;; Lane mode Git would leave for one file, from that file's own recorded mode.
-  ;; Darwin can grant setuid while refusing setgid in a foreign group outright,
-  ;; so one file's outcome must never choose another file's simulated mode.
-  (def- t33-lane-mode ((mode i64) (m0 i64)) -> i64
-    (cond
-      ((not (fx= (fxand mode 64) 0)) (if (fx= m0 420) 493 448))
-      ((fx= m0 420) 420)
-      (t 384)))
+  ;; The mode this directory actually grants a 0777 creation, measured rather than inferred from
+  ;; an assumed umask. The probe is a real file, so default ACLs count too, and it is removed by
+  ;; the same name it was just created under.
+  (def- t33-probe-m777 ((d str)) -> i64 (!fs !fs-ro)
+    (let* ((p (cat d "/.ah-t33-m777"))
+           (_u (osfd/os-unlinkat -100 p 0))
+           (fd (osfd/os-openat -100 p 77 511))
+           (st (if (fx>= fd 0) (osfd/os-fstat fd) -1))
+           (_c (if (fx>= fd 0) (fd-close fd) 0))
+           (_x (osfd/os-unlinkat -100 p 0)))
+      (if (vecp st) (fxand (at st 3) 511) -1)))
 
-  ;; Octal text for one lane mode from t33-lane-mode.
+  ;; Lane mode Git would leave for one file, from that file's own recorded mode and the probed
+  ;; creation mode. Darwin can grant setuid while refusing setgid in a foreign group outright,
+  ;; so one file's outcome must never choose another file's simulated mode, and no umask is
+  ;; assumed anywhere in the answer.
+  (def- t33-lane-mode ((mode i64) (m777 i64)) -> i64
+    (if (not (fx= (fxand mode 64) 0)) m777 (fxand m777 438)))
+
+  ;; Four-digit octal text for one mode, for chmod.
   (def- t33-lane-mode-text ((mode i64)) -> str
-    (cond ((fx= mode 493) "0755") ((fx= mode 448) "0700") ((fx= mode 420) "0644") (t "0600")))
+    (cat (str (fxand (fxshr mode 9) 7)) (str (fxand (fxshr mode 6) 7))
+         (str (fxand (fxshr mode 3) 7)) (str (fxand mode 7))))
+
+  ;; Write one simulated lane file the way Git writes it, by creating a fresh inode with 0666 or
+  ;; 0777 and letting the kernel apply the umask and any inherited ACL. Overwriting with
+  ;; write-file would keep a 0644 request instead, which only matches Git at a few umasks.
+  (def- t33-write-lane-as ((p str) (data str) (mode i64)) -> bool (!fs !fs-ro)
+    (let* ((_u (osfd/os-unlinkat -100 p 0))
+           (fd (osfd/os-openat -100 p 77 (if (not (fx= (fxand mode 64) 0)) 511 438)))
+           (ok (and (fx>= fd 0) (wrb/write-all-pwrite fd data 0 (len data))))
+           (_c (if (fx>= fd 0) (fd-close fd) 0)))
+      ok))
+
+  ;; Write one non-executable simulated lane file. See t33-write-lane-as.
+  (def- t33-write-lane ((p str) (data str)) -> bool (!fs !fs-ro)
+    (t33-write-lane-as p data 420))
+
+  ;; Our effective uid through the trusted id binary, or -1 when it can't be read.
+  (def- t33-euid () -> i64 (!io !fs-ro !exec !try)
+    (let ((ib (wrb/find-sys-bin "id")))
+      (if (fx= (len ib) 0)
+        -1
+        (let ((r (sh/exec-cmd (list ib "-u") "")))
+          (if (fx= (at r 0) 0) (t35-parse-digits (at r 1) 0 0 nil) -1)))))
+
+  ;; True when this process can open a directory it just set to 0000. Root usually can and a
+  ;; root-squashed mount usually can't, so permission cases ask the kernel instead of trusting
+  ;; the uid alone. Cleanup goes through path chmod, which the owner keeps either way.
+  (def- t33-dac-override-p ((tmp str)) -> bool (!io !fs !fs-ro !exec !try)
+    (let* ((p (cat tmp "/priv-probe"))
+           (_m (t33-mkdir p 448))
+           (_z (t33-chmod-dir p 0))
+           (fd (osfd/os-openat -100 p 576 0))
+           (ok (fx>= fd 0))
+           (_c (if ok (fd-close fd) 0))
+           (_u (sh/exec-cmd (list "chmod" "700" p) ""))
+           (_r (xa-try (lambda () -> bool (sh/rm-rf p)))))
+      ok))
+
+  ;; Say plainly that a case isn't running here, and why. A case whose premise the environment
+  ;; defeats must never read as coverage.
+  (def- t33-stand-down ((name str) (why str)) -> bool !io
+    (progn (print (cat "[T33 note] " name " stands down: " why)) t))
 
   ;; Return true iff string hay contains substring needle.
   (def- has-sub-p ((hay str) (needle str)) -> bool
@@ -368,8 +420,11 @@
            (dirs-ok (t33-git-recreated-dirs-ok tmp))
            (guards-ok (t33-dir-guards-ok tmp))
            (reuse-ok (t33-dir-reuse-setgid-ok tmp))
-           (safe-ok (t33-safety-ownership-ok tmp))
-           (r47-ok (t33-r47-classes-ok tmp))
+           (euid (t33-euid))
+           (dac-p (t33-dac-override-p tmp))
+           (safe-ok (t33-safety-ownership-ok tmp dac-p))
+           (r47-ok (t33-r47-classes-ok tmp dac-p euid))
+           (abortwin-ok (t33-apply-window-abort-ok tmp sb-off))
            ;; Restore restrictive directories before removal, even when a case
            ;; failed partway through, so the self-test doesn't leave litter.
            ;; Path chmod, not t33-chmod-dir, because 0300 and 0000 refuse the open.
@@ -377,8 +432,112 @@
                                    (cat tmp "/rbr47/lane0300") (cat tmp "/rbr47/bad(errno=2)")
                                    (cat tmp "/rbr47/locked2") (cat tmp "/rbr47/ro")) ""))
            (_rm (xa-try (lambda () -> bool (sh/rm-rf tmp)))))
-      (cons (and (t33-check "p-ok" p-ok "") (t33-check "p-dup" p-dup "") (t33-check "ord-ok" ord-ok "") (t33-check "merge-ok" merge-ok "") (t33-check "rb-ok" rb-ok "") (t33-check "fault-ok" fault-ok "") (t33-check "dirs-ok" dirs-ok "") (t33-check "guards-ok" guards-ok "") (t33-check "reuse-ok" reuse-ok "") (t33-check "safe-ok" safe-ok "") (t33-check "r47-ok" r47-ok ""))
+      (cons (and (t33-check "p-ok" p-ok "") (t33-check "p-dup" p-dup "") (t33-check "ord-ok" ord-ok "") (t33-check "merge-ok" merge-ok "") (t33-check "rb-ok" rb-ok "") (t33-check "fault-ok" fault-ok "") (t33-check "dirs-ok" dirs-ok "") (t33-check "guards-ok" guards-ok "") (t33-check "reuse-ok" reuse-ok "") (t33-check "safe-ok" safe-ok "") (t33-check "r47-ok" r47-ok "") (t33-check "abortwin-ok" abortwin-ok ""))
         "T33: Parallel worktree batch parsing, smallest-diff merge ordering, fail-closed errors & multi-lane merge")))
+
+  ;; True when one directory entry names a rollback backup directory.
+  (def- t33-backup-entry-p ((xs (list str))) -> bool
+    (cond
+      ((null xs) nil)
+      ((and (fx>= (len (car xs)) 4) (equal (sub (car xs) 0 4) ".rb-")) t)
+      (t (t33-backup-entry-p (cdr xs)))))
+
+  ;; True while a rollback backup directory exists under root. Its appearance is the first
+  ;; visible sign that the restorability probe has passed, which makes it an exact trigger
+  ;; for an abort inside the window the probe used to leave open.
+  (def- t33-backup-present-p ((root str)) -> bool (!fs !fs-ro !try)
+    (let ((dfd (osfd/os-openat -100 (cat root "/.alien-worktrees") 576 0)))
+      (if (fx< dfd 0)
+        nil
+        (let* ((xs (match (res/from-try (xa-try (lambda () -> (or i64 (list str)) (osfd/os-readdir dfd))))
+                     ((res/Ok v) (if (numberp v) nil v))
+                     ((res/Err _) nil)))
+               (_c (fd-close dfd)))
+          (t33-backup-entry-p xs)))))
+
+  ;; Build one small repository whose lane changes a tracked file and adds an untracked one.
+  (def- t33-window-lane ((tmp str) (name str) (sb-off sb/SandboxPolicy))
+      -> (res/Result wt/WorktreeHandle str) (!io !fs !fs-ro !exec !actors !try)
+    (let* ((d (cat tmp "/" name))
+           (_mk (sh/mkdir-p d))
+           (_g1 (sh/exec-cmd (list "git" "-C" d "init" "-q") ""))
+           (_g2 (sh/exec-cmd (list "git" "-C" d "config" "user.email" "t33@example.com") ""))
+           (_g3 (sh/exec-cmd (list "git" "-C" d "config" "user.name" "T33") ""))
+           (_w (write-file (cat d "/tracked.txt") "tracked-orig\n"))
+           (_g4 (sh/exec-cmd (list "git" "-C" d "add" "-A") ""))
+           (_g5 (sh/exec-cmd (list "git" "-C" d "commit" "-q" "-m" "init") "")))
+      (match (wt/worktree-create-ex d "lane" sb-off)
+        ((res/Err e) (res/Err e))
+        ((res/Ok h)
+         (let* ((wtp (wt/worktreehandle-wt-path h))
+                (_a (write-file (cat wtp "/tracked.txt") "tracked-lane\n"))
+                (_b (write-file (cat wtp "/untracked.txt") "untracked-lane\n")))
+           (res/Ok h))))))
+
+  ;; A stopped merge must leave no backup, no untracked file, and the tracked file original.
+  (def- t33-window-check ((name str) (d str) (h wt/WorktreeHandle) (sb-off sb/SandboxPolicy)
+                          (mr (res/Result str str)) (needle str))
+      -> bool (!io !fs !fs-ro !exec !actors !try)
+    (let* ((left (t33-backup-present-p d))
+           (_r (wt/worktree-remove-ex h sb-off)))
+      (t33-check name (and (not left)
+                           (equal (read-file (cat d "/tracked.txt")) "tracked-orig\n")
+                           (not (sh/exists-p (cat d "/untracked.txt")))
+                           (match mr ((res/Err e) (has-sub-p e needle)) ((res/Ok _) nil)))
+        (match mr ((res/Ok o) o) ((res/Err e) e)))))
+
+  ;; Stay quiet for the first check after the backup appears, which is the final reread guard,
+  ;; then cancel every later check. That puts the cancel inside Git launch preparation itself.
+  (def- t33-launch-cancel-p ((root str) (marker str)) -> bool (!fs !fs-ro !try)
+    (cond
+      ((not (t33-backup-present-p root)) nil)
+      ((sh/exists-p marker) t)
+      (t (write-file marker "seen\n") nil)))
+
+  ;; When the backup appears, wait until four seconds of the deadline remain and still report
+  ;; no cancel. Only the five-second headroom check can stop the merge after that.
+  (def- t33-deadline-wait-p ((root str) (marker str) (dl-ms i64)) -> bool (!io !fs !fs-ro !actors !try)
+    (if (and (t33-backup-present-p root) (not (sh/exists-p marker)))
+      (let* ((_m (write-file marker "seen\n"))
+             (left (fx- (fx- dl-ms 4000) (fx/ (sys-time-ns) 1000000)))
+             (_s (if (fx> left 0) (recv-match ((:after left) t)) t)))
+        nil)
+      nil))
+
+  ;; Cover the whole window between the restorability probe and Git's launch: a batch cancel at
+  ;; the final reread, a single-lane cancel during launch preparation, and a deadline that
+  ;; leaves too little headroom even though nobody cancelled.
+  (def- t33-apply-window-abort-ok ((tmp str) (sb-off sb/SandboxPolicy))
+      -> bool (!io !fs !fs-ro !exec !actors !try)
+    (let* ((final-ok
+             (match (t33-window-lane tmp "abortwin" sb-off)
+               ((res/Err e) (t33-check "apply-window-lane" nil e))
+               ((res/Ok h)
+                (t33-window-check "apply-window-abort" (cat tmp "/abortwin") h sb-off
+                  (wt/worktree-merge-batch-abort-ex (cat tmp "/abortwin") (list "lane") sb-off
+                    (lambda () -> bool (t33-backup-present-p (cat tmp "/abortwin"))))
+                  "after the final ACL and ownership reread"))))
+           (launch-ok
+             (match (t33-window-lane tmp "launchwin" sb-off)
+               ((res/Err e) (t33-check "launch-window-lane" nil e))
+               ((res/Ok h)
+                (t33-window-check "launch-window-abort" (cat tmp "/launchwin") h sb-off
+                  (wt/worktree-merge-cancel-ex h sb-off
+                    (lambda () -> bool
+                      (t33-launch-cancel-p (cat tmp "/launchwin") (cat tmp "/launch-seen"))))
+                  "rolled back cleanly"))))
+           (deadline-ok
+             (match (t33-window-lane tmp "deadlinewin" sb-off)
+               ((res/Err e) (t33-check "deadline-window-lane" nil e))
+               ((res/Ok h)
+                (let ((dl (fx+ (fx/ (sys-time-ns) 1000000) 12000)))
+                (t33-window-check "deadline-window" (cat tmp "/deadlinewin") h sb-off
+                  (wt/worktree-merge-batch-prepped-abort-ex (cat tmp "/deadlinewin") (list "lane")
+                    (list (vec "lane" "task" (res/Ok h))) sb-off dl
+                    (lambda () -> bool
+                      (t33-deadline-wait-p (cat tmp "/deadlinewin") (cat tmp "/deadline-seen") dl)))
+                  "after the final ACL and ownership reread"))))))
+      (and final-ok launch-ok deadline-ok)))
 
   ;; Exercise post-apply rollback fault paths directly via worktree_rb:
   ;; (1) clean multi-file + Git phase-1 unlink restore (`ENOENT` -> `RENAME_NOREPLACE`) + file-to-directory
@@ -432,13 +591,13 @@
                  (match (wrb/materialize-preimage-backups rb1-fd rb1-full pre (map) (map))
                    ((res/Err bp) (wrb/cleanup-backup-dir base-fd rb1-fd rb1-name (cdr bp)) nil)
                    ((res/Ok bmap1)
-                    (let* ((_a1 (write-file (cat d "/f1.txt") "lane-1-full\n"))
+                    (let* ((_a1 (t33-write-lane (cat d "/f1.txt") "lane-1-full\n"))
                            (_a2 (osfd/os-unlinkat ws-fd "f2.txt" 0))
-                           (_a3 (write-file (cat d "/added.txt") "new-lane-file\n"))
+                           (_a3 (t33-write-lane (cat d "/added.txt") "new-lane-file\n"))
                            (_a4 (sh/exec-cmd (list "ln" "-sfn" "f2.txt" (cat d "/sym")) ""))
                            (_af1 (osfd/os-unlinkat ws-fd "f2d" 0))
-                           (_af2 (sh/mkdir-p (cat d "/f2d")))
-                           (_af3 (write-file (cat d "/f2d/child.txt") "dir-child\n"))
+                           (_af2 (t33-mkdir (cat d "/f2d") 0))
+                           (_af3 (t33-write-lane (cat d "/f2d/child.txt") "dir-child\n"))
                            (errs1 (wrb/restore-tracked-preimages "git" ws-fd d rb1-fd bmap1 exp (map) "" pre pdirs1 nil nil (map)))
                            (cl1 (wrb/cleanup-backup-dir base-fd rb1-fd rb1-name bmap1))
                            (rl1 (xa-try (lambda () -> (? str) (sys-readlink (cat d "/sym"))))))
@@ -465,7 +624,7 @@
                            (_c3t (write-file (cat d "/f3.tmp") "user-atomic-save\n"))
                            (_c3r (osfd/os-renameat2 ws-fd "f3.tmp" ws-fd "f3.txt" 0))
                            (_c5 (sh/exec-cmd (list "chmod" "0700" (cat d "/f5.txt")) ""))
-                           (_c6w (write-file (cat d "/f6.txt") "lane-6-full\n"))
+                           (_c6w (t33-write-lane (cat d "/f6.txt") "lane-6-full\n"))
                            (_c6m (sh/exec-cmd (list "chmod" "0700" (cat d "/f6.txt")) ""))
                            (_cet (write-file (cat d "/empty_tr.txt") ""))
                            (ust (match (wrb/write-file-excl-at-stat ws-fd "empty_u.txt" "" 384)
@@ -655,6 +814,11 @@
     (let ((st (osfd/os-fstatat -100 p 1)))
       (if (vecp st) (at st 1) -1)))
 
+  ;; Return the device of a path, or -1 when it can't be statted.
+  (def- t33-path-dev ((p str)) -> i64 !fs-ro
+    (let ((st (osfd/os-fstatat -100 p 1)))
+      (if (vecp st) (at st 0) -1)))
+
   ;; Create one directory, then set its exact mode when mode is positive. A mode of 0 leaves the
   ;; directory at the creation default Git would get from the current umask.
   (def- t33-mkdir ((p str) (mode i64)) -> bool (!fs !fs-ro)
@@ -750,16 +914,16 @@
                               (_s3 (t33-mkdir (cat d "/stage-nest/inner") 0))
                               (_s4 (t33-mkdir (cat d "/stage-dpe") 0))
                               (_s5 (t33-mkdir (cat d "/stage-acld") 0))
-                              (_f1 (write-file (cat d "/stage-ren/new.txt") "ren-lane\n"))
-                              (_f2 (write-file (cat d "/stage-nest/inner/new.txt") "nest-lane\n"))
-                              (_f3 (write-file (cat d "/stage-dpe/keep.txt") keep-post))
-                              (_f4 (write-file (cat d "/stage-acld/new.txt") "acl-lane\n"))
+                              (_f1 (t33-write-lane (cat d "/stage-ren/new.txt") "ren-lane\n"))
+                              (_f2 (t33-write-lane (cat d "/stage-nest/inner/new.txt") "nest-lane\n"))
+                              (_f3 (t33-write-lane (cat d "/stage-dpe/keep.txt") keep-post))
+                              (_f4 (t33-write-lane (cat d "/stage-acld/new.txt") "acl-lane\n"))
                               (_x1 (sh/rm-rf (cat d "/ren")))
                               (_x2 (sh/rm-rf (cat d "/nest")))
                               (_x3 (sh/rm-rf (cat d "/dpe")))
                               (_x4 (sh/rm-rf (cat d "/acld")))
                               (_x5 (sh/rm-rf (cat d "/d2f")))
-                              (_f5 (write-file (cat d "/d2f") "d2f-lane\n"))
+                              (_f5 (t33-write-lane (cat d "/d2f") "d2f-lane\n"))
                               (_r1 (osfd/os-renameat2 ws-fd "stage-ren" ws-fd "ren" 0))
                               (_r2 (osfd/os-renameat2 ws-fd "stage-nest" ws-fd "nest" 0))
                               (_r3 (osfd/os-renameat2 ws-fd "stage-dpe" ws-fd "dpe" 0))
@@ -874,7 +1038,7 @@
                                      (let ((_c (if (at tv 1) (fd-close (at tv 0)) 0))) (at tv 3)))
                                     ((res/Err _) nil)))
                            (_s1 (t33-mkdir (cat d "/n1/n2") 0))
-                           (_f1 (write-file (cat d "/n1/n2/t.txt") "lane-t\n"))
+                           (_f1 (t33-write-lane (cat d "/n1/n2/t.txt") "lane-t\n"))
                            (errs2 (wrb/restore-tracked-preimages "git" ws-fd d rb2-fd bmap2 exp2
                                     (map) "" pre2 pdirs2 cdirs nil (map)))
                            (cl2 (wrb/cleanup-backup-dir base-fd rb2-fd rb2-name bmap2)))
@@ -983,17 +1147,17 @@
                       ((res/Err bp) (wrb/cleanup-backup-dir base-fd rb-fd rb-name (cdr bp)) nil)
                       ((res/Ok bmap)
                        (let* ((_x1 (sh/rm-rf (cat d "/reuse/old.txt")))
-                              (_f1 (write-file (cat d "/reuse/new.txt") "reuse-lane\n"))
+                              (_f1 (t33-write-lane (cat d "/reuse/new.txt") "reuse-lane\n"))
                               (_c1 (t33-chmod-dir (cat d "/reuse") dm))
                               (_ba (if acl-applied
                                      (sh/exec-cmd (list sf-bin "-b" (cat d "/aclr")) "")
                                      (vec 0 "" "")))
                               (_x2 (sh/rm-rf (cat d "/aclr/old.txt")))
-                              (_f2 (write-file (cat d "/aclr/new.txt") "aclr-lane\n"))
+                              (_f2 (t33-write-lane (cat d "/aclr/new.txt") "aclr-lane\n"))
                               (_c2 (t33-chmod-dir (cat d "/aclr") dm))
                               (_s1 (t33-mkdir (cat d "/sg/stage-priv") 0))
                               (sg-default (t33-path-mode (cat d "/sg/stage-priv")))
-                              (_f3 (write-file (cat d "/sg/stage-priv/new.txt") "priv-lane\n"))
+                              (_f3 (t33-write-lane (cat d "/sg/stage-priv/new.txt") "priv-lane\n"))
                               (_x3 (sh/rm-rf (cat d "/sg/priv")))
                               (_r1 (osfd/os-renameat2 ws-fd "sg/stage-priv" ws-fd "sg/priv" 0))
                               (errs (wrb/restore-tracked-preimages "git" ws-fd d rb-fd bmap exp
@@ -1052,7 +1216,7 @@
   ;; Cover permission-denied preflight, default-ACL evidence, and group ownership. The 0300
   ;; directory must refuse by path, a restored default ACL mustn't invalidate a file the dry pass
   ;; verified, and 0770/2770 directories with 0640 files must return under their second group.
-  (def- t33-safety-ownership-ok ((tmp str)) -> bool (!io !fs !fs-ro !exec !try)
+  (def- t33-safety-ownership-ok ((tmp str) (dac-p bool)) -> bool (!io !fs !fs-ro !exec !try)
     (let* ((d (cat tmp "/rbsafe"))
            (_mk (sh/mkdir-p (cat d "/.alien-worktrees")))
            (_l1 (sh/mkdir-p (cat d "/locked/sub")))
@@ -1066,10 +1230,13 @@
                           (put (map) "locked" t) (put (map) "locked/f.txt" t) 0 33554432 0
                           (lambda () -> bool nil) nil))
                (snap-r (wrb/snapshot-parent-dirs ws-fd (list "locked" "locked/sub") (map) nil))
-               (locked-ok (and (match stage-r
-                                 ((res/Err e) (has-sub-p e "locked/f.txt")) ((res/Ok _) nil))
-                               (match snap-r
-                                 ((res/Err e) (has-sub-p e "locked/sub")) ((res/Ok _) nil))))
+               (locked-ok (if dac-p
+                            (t33-stand-down "locked preflight"
+                              "this process can open a 0000 directory, so 0300 can't produce the permission error the case checks")
+                            (and (match stage-r
+                                   ((res/Err e) (has-sub-p e "locked/f.txt")) ((res/Ok _) nil))
+                                 (match snap-r
+                                   ((res/Err e) (has-sub-p e "locked/sub")) ((res/Ok _) nil)))))
                (_l4 (t33-chmod-dir (cat d "/locked") 448))
                (sf-bin (wrb/find-sys-bin "setfacl"))
                (_a1 (t33-mkdir (cat d "/dacl") 448))
@@ -1093,6 +1260,7 @@
                    (let ((r (sh/exec-cmd (list chgrp-bin gid (cat d "/grp") (cat d "/grp/f.txt")
                                            (cat d "/grp2") (cat d "/grp2/f.txt")) "")))
                      (fx= (at r 0) 0))))
+               (_gn (if grp-applied t (t33-stand-down "second-group ownership" "this process has no usable supplementary group to restore")))
                (_g5 (t33-chmod-dir (cat d "/grp") 504))
                ;; Darwin silently drops setgid on a directory, so record the mode the platform
                ;; actually granted. Linux still exercises the full 2770 restoration.
@@ -1126,9 +1294,9 @@
                           (let* ((_s1 (t33-mkdir (cat d "/stage-dacl") 0))
                                  (_s2 (t33-mkdir (cat d "/stage-grp") 0))
                                  (_s3 (t33-mkdir (cat d "/stage-grp2") 0))
-                                 (_f1 (write-file (cat d "/stage-dacl/f.txt") "dacl-lane\n"))
-                                 (_f2 (write-file (cat d "/stage-grp/f.txt") "grp-lane\n"))
-                                 (_f3 (write-file (cat d "/stage-grp2/f.txt") "grp2-lane\n"))
+                                 (_f1 (t33-write-lane (cat d "/stage-dacl/f.txt") "dacl-lane\n"))
+                                 (_f2 (t33-write-lane (cat d "/stage-grp/f.txt") "grp-lane\n"))
+                                 (_f3 (t33-write-lane (cat d "/stage-grp2/f.txt") "grp2-lane\n"))
                                  (_x1 (sh/rm-rf (cat d "/dacl")))
                                  (_x2 (sh/rm-rf (cat d "/grp")))
                                  (_x3 (sh/rm-rf (cat d "/grp2")))
@@ -1157,10 +1325,35 @@
                (_cw (fd-close ws-fd)))
           (and (t33-check "locked-ok" locked-ok "") ok)))))
 
+  ;; A parent on another device must make fresh files get probed, even when the root shares the
+  ;; private base's device. The directory itself is real and restorable, while its file belongs
+  ;; to a group this process can't reproduce, so only the fresh-file probe can refuse the merge.
+  ;; On a filesystem that already lacks rename without replacement that probe always runs, so
+  ;; there the case checks the outcome without separating the two reasons.
+  (def- t33-submount-probe-ok ((ws-fd i64) (base-fd i64) (d str)
+                               (owners (map str (pair str str))) (euid i64))
+      -> bool (!io !fs !fs-ro !exec !try)
+    (if (fx= euid 0)
+      (t33-stand-down "sub-mount fresh-file probe"
+        "root can reproduce the foreign group, so the probe has nothing to refuse")
+      (let* ((uid (car (get owners "par/priv")))
+             (bst (osfd/os-fstat base-fd))
+             (other-dev (if (vecp bst) (fx+ (at bst 0) 1) -1))
+             (r (wrb/probe-restorability ws-fd base-fd d
+                  (list (vec "par/priv/secret.txt" 'reg "x\n" 420))
+                  (list (vec "par/priv" t 488 other-dev 0))
+                  (put (map) "par/priv/secret.txt" (vec 'absent "" 0))
+                  "diff --git a/par/priv/secret.txt b/par/priv/secret.txt\ndeleted file mode 100644\n"
+                  (map) (put owners "par/priv/secret.txt" (cons uid "99999"))
+                  0 (lambda () -> bool nil))))
+        (t33-check "submount-fresh-probe"
+          (match r ((res/Err e) (has-sub-p e "fresh file")) ((res/Ok _) nil))
+          (match r ((res/Ok _) "Ok") ((res/Err e) e))))))
+
   ;; Cover the metadata and error classes together: inherited ACLs, special file bits, a
   ;; mode-only group loss, a symlink transition under a default ACL, lane permission errors,
   ;; errno-shaped names, and a foreign-owned parent.
-  (def- t33-r47-classes-ok ((tmp str)) -> bool (!io !fs !fs-ro !exec !try)
+  (def- t33-r47-classes-ok ((tmp str) (dac-p bool) (euid i64)) -> bool (!io !fs !fs-ro !exec !try)
     (let* ((d (cat tmp "/rbr47"))
            (_mk (sh/mkdir-p (cat d "/.alien-worktrees")))
            (sf-bin (wrb/find-sys-bin "setfacl"))
@@ -1197,6 +1390,7 @@
            (_m1 (write-file (cat d "/modeonly") "same-bytes\n"))
            (grp-applied (and (fx> (len gid) 0) (fx> (len chgrp-bin) 0)
                              (fx= (at (sh/exec-cmd (list chgrp-bin gid (cat d "/modeonly")) "") 0) 0)))
+           (_gn (if grp-applied t (t33-stand-down "mode-only group loss" "this process has no usable supplementary group to restore")))
            (_m2 (sh/exec-cmd (list "chmod" "0755" (cat d "/modeonly")) ""))
            (_e1 (sh/mkdir-p (cat d "/d(errno=1)")))
            (_e2 (write-file (cat d "/d(errno=1)/f.txt") "errno-name\n"))
@@ -1224,7 +1418,7 @@
                (errno-stage (wrb/stage-tracked-preimages ws-fd d (list "d(errno=1)/f.txt")
                               (put (map) "d(errno=1)" t) (put (map) "d(errno=1)/f.txt" t)
                               0 33554432 0 (lambda () -> bool nil) nil))
-               ;; /tmp is owned by root, which makes it a real foreign parent on both platforms.
+               ;; /tmp is owned by root, which makes it a real foreign parent for an unprivileged process.
                (foreign-rel (cat (sub d 1 (len d)) "/modeonly"))
                (foreign-pre (list (vec foreign-rel 'reg "same-bytes\n" 493)))
                (foreign-pdirs (list (vec "tmp" t 1023 0 0)))
@@ -1247,13 +1441,37 @@
                            (put (map) case-rel (vec 'reg "case\n" 420))
                            (cat "diff --git a/" case-rel " b/" case-rel
                              "\ndeleted file mode 100644\n")))
-               (preflight-ok (and (or (not case-folds) (match case-del ((res/Err _) t) ((res/Ok _) nil))) (match sym-stage ((res/Ok _) t) ((res/Err _) nil)) (match lane-r ((res/Err e) (has-sub-p e "lane0300")) ((res/Ok _) nil))
-                                  (not (null bad-errs))
-                                  (match errno-stage ((res/Ok _) t) ((res/Err _) nil))
-                                  (match foreign-edit ((res/Ok _) t) ((res/Err _) nil))
-                                  (match foreign-del ((res/Err _) t) ((res/Ok _) nil))))
+               ;; Root can restore a root-owned parent and read straight through 0300, so
+               ;; those premises don't hold for every process. The uid and the 0000 probe
+               ;; decide, never the result the case happened to get.
+               (tmp-st (osfd/os-fstatat -100 "/tmp" 0))
+               (foreign-p (and (fx> euid 0) (vecp tmp-st) (not (fx= (at tmp-st 2) euid))))
+               (lane-ok (if dac-p
+                          (t33-stand-down "lane 0300 staging"
+                            "this process can open a 0000 directory, so the lane can't be locked against it")
+                          (match lane-r ((res/Err e) (has-sub-p e "lane0300")) ((res/Ok _) nil))))
+               (foreign-ok (if (not foreign-p)
+                             (t33-stand-down "foreign-owned parent"
+                               "this process can't show /tmp is foreign to it, or root can restore its ownership")
+                             (and (match foreign-edit ((res/Ok _) t) ((res/Err _) nil))
+                                  (match foreign-del ((res/Err _) t) ((res/Ok _) nil)))))
+               (case-ok (cond
+                          ((not case-folds) t)
+                          ((not foreign-p)
+                           (t33-stand-down "case-folded foreign parent"
+                             "this process can't show /tmp is foreign to it, or root can restore its ownership"))
+                          (t (match case-del ((res/Err _) t) ((res/Ok _) nil)))))
+               (bad-ok (if dac-p
+                         (t33-stand-down "errno-shaped locked directory"
+                           "this process can open a 0000 directory, so the walk can't meet the permission error the case checks")
+                         (has-sub-p (string-join bad-errs "; ") "unlink-walk bad(errno=2)/f.txt")))
+               (preflight-ok (and case-ok lane-ok foreign-ok
+                                  (match sym-stage ((res/Ok _) t) ((res/Err _) nil))
+                                  bad-ok
+                                  (match errno-stage ((res/Ok _) t) ((res/Err _) nil))))
                (preflight-ok (t33-check "preflight-detail" preflight-ok (cat "case-folds=" (if case-folds "1" "0") " lane=" (match lane-r ((res/Ok _) "Ok") ((res/Err e) e)) " bad=" (string-join bad-errs "; ") " sym=" (match sym-stage ((res/Ok _) "Ok") ((res/Err e) e)) " errno=" (match errno-stage ((res/Ok _) "Ok") ((res/Err e) e)) " foreign-edit=" (match foreign-edit ((res/Ok _) "Ok") ((res/Err e) e)) " foreign-del=" (match foreign-del ((res/Ok _) "Ok") ((res/Err e) e)) " case-del=" (match case-del ((res/Ok _) "Ok") ((res/Err e) e)))))
                (m0 (t33-path-mode (cat d "/par/priv/secret.txt")))
+               (m777 (t33-probe-m777 d))
                (pre (list (vec "par/priv/secret.txt" 'reg "secret-orig\n" m0)
                           (vec "ldir/link" 'lnk "target.txt" 0)
                           (vec "suid" 'reg "suid-orig\n" suid-mode)
@@ -1265,10 +1483,10 @@
                (exp (put (put (put (put (put (put (map)
                                               "par/priv/secret.txt" (vec 'reg "secret-lane\n" 420))
                                          "ldir/link" (vec 'reg "link-lane\n" 420))
-                                    "suid" (vec 'reg "suid-lane\n" (t33-lane-mode suid-mode m0)))
-                               "sgid" (vec 'reg "sgid-lane\n" (t33-lane-mode sgid-mode m0)))
-                          "s640" (vec 'reg "s640-lane\n" 420))
-                      "modeonly" (vec 'reg "same-bytes\n" 493)))
+                                    "suid" (vec 'reg "suid-lane\n" (t33-lane-mode suid-mode m777)))
+                               "sgid" (vec 'reg "sgid-lane\n" (t33-lane-mode sgid-mode m777)))
+                          "s640" (vec 'reg "s640-lane\n" (t33-lane-mode s640-mode m777)))
+                      "modeonly" (vec 'reg "same-bytes\n" (t33-lane-mode 493 m777))))
                (exp (put (put exp "loop.txt" (vec 'lnk "loop.txt" 0))
                       "dangling" (vec 'lnk "nowhere-xyz" 0)))
                (patch (cat "diff --git a/modeonly b/modeonly\nold mode 100644\nnew mode 100755\n"))
@@ -1290,27 +1508,27 @@
                          ((res/Err bp) (wrb/cleanup-backup-dir base-fd rb-fd rb-name (cdr bp)) nil)
                          ((res/Ok bmap)
                           (let* ((_a1 (t33-mkdir (cat d "/par/stage-priv") 0))
-                                 (_a2 (write-file (cat d "/par/stage-priv/secret.txt") "secret-lane\n"))
+                                 (_a2 (t33-write-lane (cat d "/par/stage-priv/secret.txt") "secret-lane\n"))
                                  (_a3 (sh/rm-rf (cat d "/par/priv")))
                                  (_a4 (osfd/os-renameat2 ws-fd "par/stage-priv" ws-fd "par/priv" 0))
                                  (_b1 (t33-mkdir (cat d "/stage-ldir") 0))
-                                 (_b2 (write-file (cat d "/stage-ldir/link") "link-lane\n"))
+                                 (_b2 (t33-write-lane (cat d "/stage-ldir/link") "link-lane\n"))
                                  (_b3 (sh/rm-rf (cat d "/ldir")))
                                  (_b4 (osfd/os-renameat2 ws-fd "stage-ldir" ws-fd "ldir" 0))
-                                 (_c1 (write-file (cat d "/suid") "suid-lane\n"))
-                                 (_c2 (write-file (cat d "/sgid") "sgid-lane\n"))
-                                 (_c3 (write-file (cat d "/s640") "s640-lane\n"))
+                                 (_c1 (t33-write-lane-as (cat d "/suid") "suid-lane\n" suid-mode))
+                                 (_c2 (t33-write-lane-as (cat d "/sgid") "sgid-lane\n" sgid-mode))
+                                 (_c3 (t33-write-lane-as (cat d "/s640") "s640-lane\n" s640-mode))
                                  (_c4 (sh/exec-cmd (list "chmod"
-                                                     (t33-lane-mode-text (t33-lane-mode suid-mode m0))
+                                                     (t33-lane-mode-text (t33-lane-mode suid-mode m777))
                                                      (cat d "/suid")) ""))
                                  (_c4b (sh/exec-cmd (list "chmod"
-                                                      (t33-lane-mode-text (t33-lane-mode sgid-mode m0))
+                                                      (t33-lane-mode-text (t33-lane-mode sgid-mode m777))
                                                       (cat d "/sgid")) ""))
-                                 (_c5 (sh/exec-cmd (list "chmod" (if (fx= m0 420) "0644" "0600")
+                                 (_c5 (sh/exec-cmd (list "chmod" (t33-lane-mode-text (t33-lane-mode s640-mode m777))
                                                      (cat d "/s640")) ""))
                                  (_d1 (osfd/os-unlinkat ws-fd "modeonly" 0))
-                                 (_d2 (write-file (cat d "/modeonly") "same-bytes\n"))
-                                 (_d3 (sh/exec-cmd (list "chmod" (if (fx= m0 420) "0755" "0700") (cat d "/modeonly")) ""))
+                                 (_d2 (t33-write-lane-as (cat d "/modeonly") "same-bytes\n" 493))
+                                 (_d3 (sh/exec-cmd (list "chmod" (t33-lane-mode-text (t33-lane-mode 493 m777)) (cat d "/modeonly")) ""))
                                  (_h6 (osfd/os-unlinkat ws-fd "loop.txt" 0))
                                  (_h7 (sh/exec-cmd (list "ln" "-s" "loop.txt" (cat d "/loop.txt")) ""))
                                  (errs (wrb/restore-tracked-preimages "git" ws-fd d rb-fd bmap exp
@@ -1323,7 +1541,7 @@
                                                     (not (has-sub-p (at gf 1) "default:"))))))
                                  (rl (xa-try (lambda () -> (? str) (sys-readlink (cat d "/ldir/link")))))
                                  (cl (wrb/cleanup-backup-dir base-fd rb-fd rb-name bmap)))
-                            (t33-check "metadata-classes" (and cl acl-ok (null errs)
+                            (t33-check "metadata-classes" (and cl acl-ok (fx> m777 0) (null errs)
                                  (fx= (t33-path-mode (cat d "/par/priv")) 488)
                                  (equal (read-file (cat d "/par/priv/secret.txt")) "secret-orig\n")
                                  (eq (at rl 0) 'ok) (equal (at rl 1) "target.txt")
@@ -1333,6 +1551,9 @@
                                  (equal (read-file (cat d "/loop.txt")) "loop-orig\n")
                                  (or (not grp-applied) (equal (t33-path-gid (cat d "/modeonly")) gid))) (cat "errs=" (string-join errs "; ") " gid=" gid " suid=" (str suid-mode) "/" (str (t33-path-mode (cat d "/suid"))) " sgid=" (str sgid-mode) "/" (str (t33-path-mode (cat d "/sgid"))) " s640=" (str s640-mode) "/" (str (t33-path-mode (cat d "/s640"))) " priv-mode=" (str (t33-path-mode (cat d "/par/priv"))) " modeonly-gid=" (t33-path-gid (cat d "/modeonly"))))))))))))
                (hostile-ok
+                 (if dac-p
+                   (t33-stand-down "hostile locked directory"
+                     "this process can open a 0000 directory, so rollback can't meet the permission error the case checks")
                  (let* ((pre2 (list (vec "locked2/f.txt" 'reg "locked-orig\n" m0)))
                         (exp2 (put (map) "locked2/f.txt" (vec 'reg "locked-lane\n" 420)))
                         (pdirs2 (t33-snapshot ws-fd (list "locked2")))
@@ -1342,41 +1563,44 @@
                             pre2 (map) (map))
                      ((res/Err bp) (wrb/cleanup-backup-dir base-fd rb2 ".rb-hostile" (cdr bp)) nil)
                      ((res/Ok b2)
-                      (let* ((_w (write-file (cat d "/locked2/f.txt") "locked-lane\n"))
+                      (let* ((_w (t33-write-lane (cat d "/locked2/f.txt") "locked-lane\n"))
                              (_c (t33-chmod-dir (cat d "/locked2") 0))
                              (errs2 (wrb/restore-tracked-preimages "git" ws-fd d rb2 b2 exp2
                                       (map) "" pre2 pdirs2 nil nil (map)))
                              (_u (t33-chmod-dir (cat d "/locked2") 448))
                              (cl2 (wrb/cleanup-backup-dir base-fd rb2 ".rb-hostile" b2)))
-                        (t33-check "hostile-locked-dir" (and cl2 (not (null errs2))) (cat "errs=" (string-join errs2 "; "))))))))
+                        (t33-check "hostile-locked-dir" (and cl2 (not (null errs2))) (cat "errs=" (string-join errs2 "; ")))))))))
                ;; A directory in a group this process can't reproduce must refuse before mutation.
                (probe-ok
                  (match own-r
                    ((res/Err _) nil)
                    ((res/Ok owners0)
                     (let* ((uid (car (get owners0 "par/priv")))
+                           (priv-dev (t33-path-dev (cat d "/par/priv")))
+                           (submount-ok (t33-submount-probe-ok ws-fd base-fd d owners0 euid))
                            (pre-p (list (vec "par/priv/secret.txt" 'reg "x\n" 420)))
                            (exp-p (put (map) "par/priv/secret.txt" (vec 'absent "" 0)))
                            (patch-p "diff --git a/par/priv/secret.txt b/par/priv/secret.txt\ndeleted file mode 100644\n")
                            (group-r (wrb/probe-restorability ws-fd base-fd d pre-p
-                                      (list (vec "par/priv" t 504 0 0)) exp-p patch-p (map)
+                                      (list (vec "par/priv" t 504 priv-dev 0)) exp-p patch-p (map)
                                       (put owners0 "par/priv" (cons uid "99999"))
                                       0 (lambda () -> bool nil)))
                            (mode-r (wrb/probe-restorability ws-fd base-fd d pre-p
-                                     (list (vec "par/priv" t 1528 0 0)) exp-p patch-p (map) owners0
+                                     (list (vec "par/priv" t 1528 priv-dev 0)) exp-p patch-p (map) owners0
                                      0 (lambda () -> bool nil)))
                            (pass-r (wrb/probe-restorability ws-fd base-fd d pre-p
-                                     (list (vec "par/priv" t 488 0 0)) exp-p patch-p (map) owners0
+                                     (list (vec "par/priv" t 488 priv-dev 0)) exp-p patch-p (map) owners0
                                      0 (lambda () -> bool nil)))
                            (abort-r (wrb/probe-restorability ws-fd base-fd d pre-p
-                                      (list (vec "par/priv" t 488 0 0)) exp-p patch-p (map) owners0
+                                      (list (vec "par/priv" t 488 priv-dev 0)) exp-p patch-p (map) owners0
                                       0 (lambda () -> bool t)))
                            (_u1 (sh/mkdir-p (cat d "/ro/sub")))
                            (_u2 (write-file (cat d "/ro/sub/f.txt") "x\n"))
+                           (ro-dev (t33-path-dev (cat d "/ro/sub")))
                            (_u3 (t33-chmod-dir (cat d "/ro") 365))
                            (ro-r (wrb/probe-restorability ws-fd base-fd d
                                    (list (vec "ro/sub/f.txt" 'reg "x\n" 420))
-                                   (list (vec "ro/sub" t 493 0 0))
+                                   (list (vec "ro/sub" t 493 ro-dev 0))
                                    (put (map) "ro/sub/f.txt" (vec 'absent "" 0))
                                    "diff --git a/ro/sub/f.txt b/ro/sub/f.txt\ndeleted file mode 100644\n"
                                    (map) (map) 0 (lambda () -> bool nil)))
@@ -1385,23 +1609,30 @@
                                     (sh/exec-cmd (list sf-bin "-m" "u:99:r-x" (cat d "/par/priv")) "")
                                     (vec 0 "" "")))
                            (acl-p (wrb/capture-preimage-acls d nil
-                                    (list (vec "par/priv" t 488 0 0)) (map) ""))
+                                    (list (vec "par/priv" t 488 priv-dev 0)) (map) ""))
                            (acl-r2 (match acl-p
                                      ((res/Ok am)
                                       (wrb/probe-restorability ws-fd base-fd d pre-p
-                                        (list (vec "par/priv" t 488 0 0)) exp-p patch-p am owners0
+                                        (list (vec "par/priv" t 488 priv-dev 0)) exp-p patch-p am owners0
                                         0 (lambda () -> bool nil)))
                                      ((res/Err e) (res/Err e))))
                            (ls-par (sh/exec-cmd (list "/bin/ls" "-a" (cat d "/par")) "")))
-                      (t33-check "restorability-probes" (and (match group-r
-                             ((res/Err e) (or (has-sub-p e "chown") (has-sub-p e "ownership")))
-                             ((res/Ok _) nil))
+                      (t33-check "restorability-probes" (and submount-ok
+                           (if (fx= euid 0)
+                             (t33-stand-down "foreign-group directory probe"
+                               "root can reproduce the group, so the probe has nothing to refuse")
+                             (match group-r
+                               ((res/Err e) (or (has-sub-p e "chown") (has-sub-p e "ownership")))
+                               ((res/Ok _) nil)))
                            (if (fx>= sgid-mode 512)
                              (match mode-r ((res/Ok _) t) ((res/Err _) nil))
                              (match mode-r ((res/Err e) (has-sub-p e "mode")) ((res/Ok _) nil)))
                            (match pass-r ((res/Ok _) t) ((res/Err _) nil))
                            (match abort-r ((res/Err e) (has-sub-p e "aborted")) ((res/Ok _) nil))
-                           (match ro-r ((res/Ok _) t) ((res/Err _) nil))
+                           (if dac-p
+                             (t33-stand-down "read-only parent probe"
+                               "this process can write into a 0555 directory, so the probe can't meet the permission error the case checks")
+                             (match ro-r ((res/Ok _) t) ((res/Err _) nil)))
                            (match acl-r2 ((res/Ok _) t) ((res/Err _) nil))
                            (not (has-sub-p (at ls-par 1) ".ah-"))) (cat "group=" (match group-r ((res/Ok _) "Ok") ((res/Err e) e)) " mode=" (match mode-r ((res/Ok _) "Ok") ((res/Err e) e)) " pass=" (match pass-r ((res/Ok _) "Ok") ((res/Err e) e)) " abort=" (match abort-r ((res/Ok _) "Ok") ((res/Err e) e)) " ro=" (match ro-r ((res/Ok _) "Ok") ((res/Err e) e)) " acl=" (match acl-r2 ((res/Ok _) "Ok") ((res/Err e) e)) " sgid-mode=" (str sgid-mode) " ls-par=" (at ls-par 1)))))))
                (_cb (fd-close base-fd))

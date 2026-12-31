@@ -12,7 +12,7 @@
     worktreehandle-wt-path worktreehandle-base-sha worktreehandle-gen
     valid-worktree-id-p
     worktree-create worktree-diff worktree-merge worktree-remove worktree-list
-    worktree-create-ex worktree-open-ex worktree-diff-ex worktree-merge-ex
+    worktree-create-ex worktree-open-ex worktree-diff-ex worktree-merge-ex worktree-merge-cancel-ex
     worktree-remove-ex worktree-list-ex
     worktree-acquire-lane-lease worktree-release-lane-lease
     parse-worktree-batch worktree-lane-summary plan-merge-order
@@ -745,9 +745,9 @@
   ;; Poll proc-wait actor until subprocess exits, honoring check-abort and full dl-ms wall budget
   ;; (never killing early at 1.5 s if the child closed stdout before exiting, e.g. under Debian/Ubuntu dash).
   (def- (wait-proc-exit-abort !e) ((ph i64) (pgid i64) (wact (pid bool)) (wref i64) (out-s str)
-                                   (dl-ms i64) (check-abort (fn () bool !e)))
+                                   (dl-ms i64) (check-abort (fn () bool !e)) (launch-only bool))
       -> (res/Result (pair i64 str) str) (!io !fs-ro !exec !actors !try !e)
-    (if (or (check-abort) (and (fx> dl-ms 0) (fx>= (fx/ (sys-time-ns) 1000000) dl-ms)))
+    (if (or (and (not launch-only) (check-abort)) (and (fx> dl-ms 0) (fx>= (fx/ (sys-time-ns) 1000000) dl-ms)))
       (let* ((_kp (kill-pgrp-portable ph pgid))
              (_w2 (tools/proc-wait-typed ph 1000))
              (_kw (xa-try (lambda () -> bool (sup/exit-actor wact 'kill)))))
@@ -757,13 +757,13 @@
          (if ok-p
            (res/Ok (cons rc out-s))
            (res/Err "failed waiting for worktree git subprocess exit")))
-        ((:after 40) (wait-proc-exit-abort ph pgid wact wref out-s dl-ms check-abort)))))
+        ((:after 40) (wait-proc-exit-abort ph pgid wact wref out-s dl-ms check-abort launch-only)))))
 
   ;; Poll reader EOF while enforcing cooperative check-abort and optional wall deadline dl-ms (>0).
   (def- (wait-cmd-abort !e) ((ph i64) (pgid i64) (rdr (pid bool)) (wr (? (pid bool))) (ref i64)
-                             (dl-ms i64) (check-abort (fn () bool !e)))
+                             (dl-ms i64) (check-abort (fn () bool !e)) (launch-only bool))
       -> (res/Result (pair i64 str) str) (!io !fs-ro !exec !actors !try !e)
-    (if (or (check-abort) (and (fx> dl-ms 0) (fx>= (fx/ (sys-time-ns) 1000000) dl-ms)))
+    (if (or (and (not launch-only) (check-abort)) (and (fx> dl-ms 0) (fx>= (fx/ (sys-time-ns) 1000000) dl-ms)))
       (let* ((_kp (kill-pgrp-portable ph pgid))
              (_wt (tools/proc-wait-typed ph 1500))
              (_kr (xa-try (lambda () -> bool (sup/exit-actor rdr 'kill))))
@@ -780,8 +780,8 @@
                                             (if (eq (at rv 0) 'ok) (at rv 1) -1)))
                                  t))
                         nil)))
-           (wait-proc-exit-abort ph pgid wact wref out-s dl-ms check-abort)))
-        ((:after 40) (wait-cmd-abort ph pgid rdr wr ref dl-ms check-abort)))))
+           (wait-proc-exit-abort ph pgid wact wref out-s dl-ms check-abort launch-only)))
+        ((:after 40) (wait-cmd-abort ph pgid rdr wr ref dl-ms check-abort launch-only)))))
 
   ;; Read exact raw bytes from a private regular capture file p via O_NOFOLLOW|O_NONBLOCK|O_REGULAR
   ;; (448), so a FIFO in its place fails the open instead of blocking.
@@ -833,22 +833,22 @@
   ;; Read the first PGID line from a POSIX::setsid fallback subprocess while polling cooperative
   ;; check-abort and honoring the remaining wall budget (capped at 3000 ms).
   (def- (wait-pgid-line-abort !e) ((ph i64) (rdr (pid bool)) (ref i64) (dl-ms i64)
-                                   (check-abort (fn () bool !e)))
+                                   (check-abort (fn () bool !e)) (launch-only bool))
       -> i64 (!io !exec !actors !try !e)
-    (if (or (check-abort) (fx>= (fx/ (sys-time-ns) 1000000) dl-ms))
+    (if (or (and (not launch-only) (check-abort)) (fx>= (fx/ (sys-time-ns) 1000000) dl-ms))
       (let ((_kr (xa-try (lambda () -> bool (sup/exit-actor rdr 'kill))))) 0)
       (recv-match
         ((vec 'pgid-line r pg) :when (fx= r ref) pg)
-        ((:after 40) (wait-pgid-line-abort ph rdr ref dl-ms check-abort)))))
+        ((:after 40) (wait-pgid-line-abort ph rdr ref dl-ms check-abort launch-only)))))
 
   ;; Portable process-group spawn returning #(tag handle pgid):
   ;; tries native proc-spawn-pgrp first (pgid=0 -> proc-kill-pgrp); on runtimes where
   ;; proc-spawn-pgrp fails (macOS Darwin pinned runtime), uses proc-spawn + POSIX::setsid
   ;; with emit-pid=t and polls check-abort + remaining dl-ms budget while reading pgid > 1
   ;; so kill-pgrp-portable signals -pgid (killing child & descendants cleanly).
-  (def- (spawn-pgrp-portable !e) ((av (list str)) (dl-ms i64) (check-abort (fn () bool !e)))
+  (def- (spawn-pgrp-portable !e) ((av (list str)) (dl-ms i64) (check-abort (fn () bool !e)) (launch-only bool))
       -> (tuple sym i64 i64) (!io !fs-ro !exec !actors !try !e)
-    (if (or (check-abort) (and (fx> dl-ms 0) (fx>= (fx/ (sys-time-ns) 1000000) dl-ms)))
+    (if (launch-stop-p dl-ms check-abort launch-only)
       (vec 'err -1 0)
       (let ((r1 (xa-try (lambda () -> i64 (proc-spawn-pgrp av)))))
         (if (eq (at r1 0) 'ok)
@@ -871,7 +871,7 @@
                                      (send me (vec 'pgid-line ref pg))
                                      t))
                             nil))
-                     (pg (wait-pgid-line-abort ph rdr ref eff-dl check-abort)))
+                     (pg (wait-pgid-line-abort ph rdr ref eff-dl check-abort launch-only)))
                 (if (fx> pg 1)
                   (vec 'ok ph pg)
                   (let ((_k (if (fx> pg 1) (tools/kill-pgrp! pg) (xa-try (lambda () -> bool (proc-kill-pgrp ph)))))
@@ -881,11 +881,13 @@
   ;; Run one subprocess with single-owner process-group handle, byte-exact fail-closed stdout/stderr
   ;; capture to private 0600 temp files (preserving NULs, newlines, and Landlock compatibility),
   ;; optional async stdin pipe, cooperative check-abort, and optional deadline dl-ms (killing the
-  ;; entire process group within ~40 ms on cancel or timeout on both Linux and macOS).
-  (def- (run-cmd-decoded-abort !e) ((av (list str)) (stdin-s str) (dl-ms i64)
-                                    (check-abort (fn () bool !e)))
+  ;; entire process group within ~40 ms on cancel or timeout on both Linux and macOS). With
+  ;; launch-only set, cancellation and deadline headroom govern only whether the command may
+  ;; spawn. Once a mutating command has launched, the wall deadline alone can still kill it.
+  (def- (run-cmd-decoded-gated !e) ((av (list str)) (stdin-s str) (dl-ms i64)
+                                    (check-abort (fn () bool !e)) (launch-only bool))
       -> (res/Result str str) (!io !fs !fs-ro !exec !actors !try !e)
-    (if (or (check-abort) (and (fx> dl-ms 0) (fx>= (fx/ (sys-time-ns) 1000000) dl-ms)))
+    (if (launch-stop-p dl-ms check-abort launch-only)
       (res/Err "worktree git operation aborted/timed out")
       (let* ((tag (sh/rand-hex 8))
              (out-p (cat "/tmp/ah-wto-" tag))
@@ -902,7 +904,7 @@
                  (_c2 (fd-close efd))
                  (wrap-av (cons "/bin/sh" (cons "-c" (cons "O=\"$1\"; E=\"$2\"; shift 2; \"$@\" >\"$O\" 2>\"$E\"; rc=$?; exit $rc"
                             (cons "_" (cons out-p (cons err-p av)))))))
-                 (sp-r (spawn-pgrp-portable wrap-av dl-ms check-abort)))
+                 (sp-r (spawn-pgrp-portable wrap-av dl-ms check-abort launch-only)))
             (if (not (eq (at sp-r 0) 'ok))
               (let ((_u1 (osfd/os-unlinkat -100 out-p 0))
                     (_u2 (osfd/os-unlinkat -100 err-p 0)))
@@ -923,7 +925,7 @@
                                      (send me (vec 'cmd-eof ref ""))
                                      t))
                             nil))
-                     (wres (wait-cmd-abort ph pgid rdr wr ref dl-ms check-abort))
+                     (wres (wait-cmd-abort ph pgid rdr wr ref dl-ms check-abort launch-only))
                      (out-r (read-temp-file-exact out-p 33554432))
                      (err-s (read-temp-err-snippet err-p 65536))
                      (_u1 (osfd/os-unlinkat -100 out-p 0))
@@ -934,6 +936,12 @@
                    (match out-r
                      ((res/Err ce) (res/Err ce))
                      ((res/Ok out-s) (decode-git-triple (car pr) out-s err-s))))))))))))
+
+  ;; Run one subprocess with cooperative abort active for its whole lifetime.
+  (def- (run-cmd-decoded-abort !e) ((av (list str)) (stdin-s str) (dl-ms i64)
+                                    (check-abort (fn () bool !e)))
+      -> (res/Result str str) (!io !fs !fs-ro !exec !actors !try !e)
+    (run-cmd-decoded-gated av stdin-s dl-ms check-abort nil))
 
   ;; Probe whether unprivileged Linux user+mount namespaces (`unshare --user --map-root-user --mount`) work,
   ;; sharing the caller's cooperative abort & wall deadline budget when use-abort is enabled.
@@ -956,7 +964,7 @@
   (def- (run-git-linux-mounted-ex !e) ((st-ws (vec i64)) (ws-id str) (wt-id str) (in-wt bool) (git str)
                                        (root str) (wtp str) (gname str) (args (list str)) (stdin-s str)
                                        (pol sbx/SandboxPolicy) (unsh str) (mnt str) (stat-bin str)
-                                       (use-abort bool) (dl-ms i64) (check-abort (fn () bool !e)))
+                                       (use-abort bool) (dl-ms i64) (check-abort (fn () bool !e)) (launch-only bool))
       -> (res/Result str str) (!io !fs !fs-ro !exec !actors !try !e)
     (let* ((priv (cat "/tmp/ah-wtv-" (sh/rand-hex 8)))
            (m0 (osfd/os-mkdirat -100 priv 448))
@@ -1006,13 +1014,13 @@
                                         (argv->sh-cmd (sbx/sandboxplan-argv plan) t (strbuf-new 128))))
                                (av (list unsh "--user" "--map-root-user" "--mount" "--" "/bin/sh" "-c" outer))
                                (r (if use-abort
-                                    (run-cmd-decoded-abort av stdin-s dl-ms check-abort)
+                                    (run-cmd-decoded-gated av stdin-s dl-ms check-abort launch-only)
                                     (run-cmd-decoded av stdin-s)))
                                (_cl (sbx/cleanup-sandbox-plan plan)))
                           r))))
                    (let ((av (list unsh "--user" "--map-root-user" "--mount" "--" "/bin/sh" "-c" (cat bind-pfx git-cmd))))
                      (if use-abort
-                       (run-cmd-decoded-abort av stdin-s dl-ms check-abort)
+                       (run-cmd-decoded-gated av stdin-s dl-ms check-abort launch-only)
                        (run-cmd-decoded av stdin-s))))))
           (cleanup-priv-mnt-dir priv)
           res-run))))
@@ -1045,7 +1053,7 @@
   (def- (run-git-verified-cwd-ex !e) ((st-ws (vec i64)) (ws-id str) (wt-id str) (git-id str) (gdir-id str)
                                       (in-wt bool) (is-linux bool) (git str) (root str) (id str) (gname str)
                                       (args (list str)) (stdin-s str) (pol sbx/SandboxPolicy) (stat-bin str)
-                                      (use-abort bool) (dl-ms i64) (check-abort (fn () bool !e)))
+                                      (use-abort bool) (dl-ms i64) (check-abort (fn () bool !e)) (launch-only bool))
       -> (res/Result str str) (!io !fs !fs-ro !exec !actors !try !e)
     (let* ((qroot (sh-quote-loop root 0 (len root) (strbuf-push-str! (strbuf-new 32) "'")))
            (qwsid (sh-quote-loop ws-id 0 (len ws-id) (strbuf-push-str! (strbuf-new 24) "'")))
@@ -1105,21 +1113,22 @@
           ((res/Ok plan)
            (let* ((av (sbx/sandboxplan-argv plan))
                   (r (if use-abort
-                       (run-cmd-decoded-abort av stdin-s dl-ms check-abort)
+                       (run-cmd-decoded-gated av stdin-s dl-ms check-abort launch-only)
                        (run-cmd-decoded av stdin-s)))
                   (_cl (sbx/cleanup-sandbox-plan plan)))
              r)))
         (let ((av (list "/bin/sh" "-c" cmd)))
           (if use-abort
-            (run-cmd-decoded-abort av stdin-s dl-ms check-abort)
+            (run-cmd-decoded-gated av stdin-s dl-ms check-abort launch-only)
             (run-cmd-decoded av stdin-s))))))
 
-  ;; Execute git bound to verified (ws-fd, wt-fd) identities with optional cooperative abort/deadline
-  ;; enforcement for read-only preflight and inspection operations.
-  (def- (run-git-verified-ex !e) ((ws-fd i64) (wt-fd i64) (in-wt bool) (git str) (root str) (id str)
+  ;; Execute git bound to verified (ws-fd, wt-fd) identities. Identity checks, the namespace
+  ;; probe, and sandbox preparation all stay cancellable; launch-only then stops honoring a
+  ;; cooperative cancel once the mutating command itself has spawned.
+  (def- (run-git-verified-gated !e) ((ws-fd i64) (wt-fd i64) (in-wt bool) (git str) (root str) (id str)
                                   (wtp str) (gname str) (args (list str)) (stdin-s str)
                                   (pol sbx/SandboxPolicy) (use-abort bool) (dl-ms i64)
-                                  (check-abort (fn () bool !e)))
+                                  (check-abort (fn () bool !e)) (launch-only bool))
       -> (res/Result str str) (!io !fs !fs-ro !exec !actors !try !e)
     (match (verify-pinned-identities ws-fd wt-fd root id)
       ((res/Err e) (res/Err e))
@@ -1148,17 +1157,15 @@
                                  (can-unsh (and (fx> (len unsh) 0) (fx> (len mnt) 0)
                                                 (unshare-mount-works-abort-p unsh use-abort dl-ms check-abort))))
                             (cond
-                              ((and use-abort
-                                    (or (check-abort)
-                                        (and (fx> dl-ms 0) (fx>= (fx/ (sys-time-ns) 1000000) dl-ms))))
+                              ((and use-abort (launch-stop-p dl-ms check-abort launch-only))
                                (res/Err "worktree git operation aborted/timed out"))
                               (can-unsh
-                               (run-git-linux-mounted-ex st-ws ws-id wt-id in-wt git root wtp gname args stdin-s pol unsh mnt stat-bin use-abort dl-ms check-abort))
+                               (run-git-linux-mounted-ex st-ws ws-id wt-id in-wt git root wtp gname args stdin-s pol unsh mnt stat-bin use-abort dl-ms check-abort launch-only))
                               ((equal (sbx/sandboxpolicy-mode pol) "strict")
                                (res/Err "sandbox strict worktree requires Linux user+mount namespaces (unshare --user --mount unavailable)"))
                               (t
-                               (run-git-verified-cwd-ex st-ws ws-id wt-id git-id gdir-id in-wt t git root id gname args stdin-s pol stat-bin use-abort dl-ms check-abort))))
-                          (run-git-verified-cwd-ex st-ws ws-id wt-id git-id gdir-id in-wt nil git root id gname args stdin-s pol stat-bin use-abort dl-ms check-abort)))
+                               (run-git-verified-cwd-ex st-ws ws-id wt-id git-id gdir-id in-wt t git root id gname args stdin-s pol stat-bin use-abort dl-ms check-abort launch-only))))
+                          (run-git-verified-cwd-ex st-ws ws-id wt-id git-id gdir-id in-wt nil git root id gname args stdin-s pol stat-bin use-abort dl-ms check-abort launch-only)))
                       (post-chk (verify-pinned-identities ws-fd wt-fd root id)))
                  (match raw-res
                    ((res/Ok out)
@@ -1169,6 +1176,14 @@
                     (match post-chk
                       ((res/Err pe) (res/Err (cat ge " (and directory identity changed: " pe ")")))
                       ((res/Ok _) (res/Err ge))))))))))))))
+
+  ;; Execute git with cooperative abort active through preparation and the command itself.
+  (def- (run-git-verified-ex !e) ((ws-fd i64) (wt-fd i64) (in-wt bool) (git str) (root str) (id str)
+                                  (wtp str) (gname str) (args (list str)) (stdin-s str)
+                                  (pol sbx/SandboxPolicy) (use-abort bool) (dl-ms i64)
+                                  (check-abort (fn () bool !e)))
+      -> (res/Result str str) (!io !fs !fs-ro !exec !actors !try !e)
+    (run-git-verified-gated ws-fd wt-fd in-wt git root id wtp gname args stdin-s pol use-abort dl-ms check-abort nil))
 
   ;; Synchronous wrapper around run-git-verified-ex for non-abortable callers.
   (def- run-git-verified ((ws-fd i64) (wt-fd i64) (in-wt bool) (git str) (root str) (id str)
@@ -1262,6 +1277,21 @@
           (parse-numstat-z-paths s nxt n (put seen rel t) (cons rel acc))
           (parse-numstat-z-paths s nxt n seen acc)))))
 
+  ;; True when abort arrived or less than the five seconds of deadline headroom the merge
+  ;; required before the restorability probe remains. The apply window closes on either one,
+  ;; because git apply itself doesn't take a cooperative abort.
+  (def- (apply-window-closed-p !e) ((app-dl i64) (check-abort (fn () bool !e))) -> bool (!io !e)
+    (or (check-abort)
+        (and (fx> app-dl 0) (fx< (fx- app-dl (fx/ (sys-time-ns) 1000000)) 5000))))
+
+  ;; Stop check before a subprocess spawns. A mutating launch also needs its five seconds of
+  ;; headroom, while an ordinary command only stops on abort or a spent deadline.
+  (def- (launch-stop-p !e) ((dl-ms i64) (check-abort (fn () bool !e)) (launch-only bool))
+      -> bool (!io !e)
+    (if launch-only
+      (apply-window-closed-p dl-ms check-abort)
+      (or (check-abort) (and (fx> dl-ms 0) (fx>= (fx/ (sys-time-ns) 1000000) dl-ms)))))
+
   ;; Stage on-disk backups + MANIFEST.txt from the ALREADY-VALIDATED single pre0 snapshot BEFORE the
   ;; first workspace write (commit-staged-untracked / git apply -), re-verify pre0 unchanged immediately
   ;; before invoking git apply - (protecting pre-apply user saves!), and roll back cleanly on failure.
@@ -1283,7 +1313,7 @@
        (match (wrb/probe-restorability ws-fd base-fd root pre0 pdirs0 exp-map patch acl-map owners app-dl check-abort)
          ((res/Err probe-err) (res/Err probe-err))
          ((res/Ok _)
-       (if (or (check-abort) (and (fx> app-dl 0) (fx>= (fx/ (sys-time-ns) 1000000) app-dl)))
+       (if (apply-window-closed-p app-dl check-abort)
          (res/Err "worktree merge aborted/timed out before applying workspace changes")
        (let* ((rb-name (cat ".rb-" id "-" (sh/rand-hex 6)))
               (rb-full (cat root "/.alien-worktrees/" rb-name))
@@ -1315,7 +1345,16 @@
                         (cdirs (at cvec 1))
                         (cstats (at cvec 2))
                         (nnew (len cfiles)))
-                   (match (wrb/verify-preimages-unchanged ws-fd root pre0 pdirs0 acl-map owners exp-map patch)
+                   ;; Backups, the untracked commit, and the ACL reread can all take a while
+                   ;; after the probe, and none of them watches abort. Check again here, where
+                   ;; the error branch already removes the backups and everything the
+                   ;; untracked commit created, so a late cancel never reaches git apply.
+                   (match (match (wrb/verify-preimages-unchanged ws-fd root pre0 pdirs0 acl-map owners exp-map patch)
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok _)
+                             (if (apply-window-closed-p app-dl check-abort)
+                               (res/Err "worktree merge aborted/timed out after the final ACL and ownership reread, before git apply")
+                               (res/Ok t))))
                      ((res/Err chg-err)
                       (let* ((cl-ok (wrb/cleanup-backup-dir base-fd rb-dfd rb-name bkp-map))
                              (ferrs (wrb/rollback-created-files ws-fd cfiles smap cstats nil))
@@ -1325,9 +1364,9 @@
                                    (append ferrs bkp-err) derrs (if cl-ok "" rb-full)))))
                      ((res/Ok _)
                       (let ((app (if (fx> (len patch) 0)
-                                   (run-git-verified-ex ws-fd wt-fd nil git root id wtp gname
+                                   (run-git-verified-gated ws-fd wt-fd nil git root id wtp gname
                                      (list "-c" "apply.whitespace=nowarn" "apply" "--whitespace=nowarn" "-")
-                                     patch pol t app-dl (lambda () -> bool nil))
+                                     patch pol t app-dl check-abort t)
                                    (verify-pinned-identities ws-fd wt-fd root id))))
                         (match app
                           ((res/Err e)
@@ -1500,6 +1539,13 @@
   ;; per-lane kernel flock (.lock-<id>) while verifying checkout generation (.gen-<id>).
   (def worktree-merge-ex ((wt WorktreeHandle) (pol sbx/SandboxPolicy)) -> (res/Result str str) (!io !fs !fs-ro !exec !actors !try)
     (worktree-merge-abort-ex wt pol (fx+ (fx/ (sys-time-ns) 1000000) 60000) (lambda () -> bool nil)))
+
+  ;; Merge one lane under the caller's cooperative cancel, with the usual 60 s wall deadline.
+  ;; Interactive entry points must use this one, since the plain wrapper can't hear a cancel.
+  (def (worktree-merge-cancel-ex !e) ((wt WorktreeHandle) (pol sbx/SandboxPolicy)
+                                       (check-abort (fn () bool !e)))
+      -> (res/Result str str) (!io !fs !fs-ro !exec !actors !try !e)
+    (worktree-merge-abort-ex wt pol (fx+ (fx/ (sys-time-ns) 1000000) 60000) check-abort))
 
   ;; Bounded worktree removal under per-lane kernel flock (.lock-<id>) with wall deadline dl-ms.
   (def- worktree-remove-bounded-ex ((wt WorktreeHandle) (pol sbx/SandboxPolicy) (dl-ms i64))

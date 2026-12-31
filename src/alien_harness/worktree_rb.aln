@@ -131,7 +131,7 @@
                   (if (discard-staging-dir pdfd name fd dev ino)
                     (vec 'exists -1 0 0 0)
                     (vec 'failed -1 0 0 5)))
-                 ((rename-noreplace-unsup-p rrc)
+                 ((wpatch/rename-fallback-p rrc)
                   (if (not (discard-staging-dir pdfd name fd dev ino))
                     (vec 'failed -1 0 0 5)
                     (let ((rc (osfd/os-mkdirat pdfd leaf perm)))
@@ -1451,17 +1451,6 @@
            (rrc (osfd/os-unlinkat base-fd rb-name 512)))
       (or (fx= rrc 0) (fx= rrc -2))))
 
-  ;; Escape git apply --include glob metacharacters (\ * ? [ ]) so filenames like [id].tsx match literally.
-  (def- escape-git-glob ((s str) (i i64) (n i64) (acc (list str))) -> str
-    (if (fx>= i n)
-      (string-join (reverse acc) "")
-      (let* ((c (byte s i))
-             (ch (sub s i (fx+ i 1)))
-             (tok (if (or (fx= c 92) (fx= c 42) (fx= c 63) (fx= c 91) (fx= c 93))
-                    (cat "\\" ch)
-                    ch)))
-        (escape-git-glob s (fx+ i 1) n (cons tok acc)))))
-
   ;; Error-path-only exact post-apply simulator for a single dirty workspace file (glob-escaped).
   (def- simulate-single-file-patch ((git str) (rel str) (pre-raw str) (patch str))
       -> (? str) (!io !fs !fs-ro !exec !try)
@@ -1471,7 +1460,7 @@
         nil
         (let* ((sfd (osfd/os-openat -100 sdir 576 0))
                (segs (split-rel-segs rel 0 (len rel) nil))
-               (inc-pat (escape-git-glob rel 0 (len rel) nil))
+               (inc-pat (wpatch/escape-git-glob rel 0 (len rel) nil))
                (res
                  (if (fx< sfd 0)
                    nil
@@ -1726,13 +1715,17 @@
           ((fx< fd 0) (vec "" fd))
           (t (vec name fd))))))
 
-  ;; True iff rename without replacement isn't supported, proven in the private base when it
-  ;; shares the workspace device. A different device answers conservatively, and only files we
+  ;; True iff rename without replacement isn't supported, proven in the private base when the
+  ;; workspace root and every existing parent directory share its device. Any other device answers
+  ;; conservatively, because a sub-mount can refuse rename flags the root filesystem accepts, and
+  ;; the caller then probes fresh files instead of trusting the root comparison. Only files we
   ;; created, verified by identity, ever get unlinked.
-  (def- rename-noreplace-missing-p ((ws-fd i64) (base-fd i64)) -> (res/Result bool str) (!fs !fs-ro)
+  (def- rename-noreplace-missing-p ((ws-fd i64) (base-fd i64) (pdirs (list (tuple str bool i64 i64 i64))))
+      -> (res/Result bool str) (!fs !fs-ro)
     (let* ((wst (osfd/os-fstat ws-fd))
            (bst (osfd/os-fstat base-fd)))
-      (if (or (not (vecp wst)) (not (vecp bst)) (not (equal (at wst 0) (at bst 0))))
+      (if (or (not (vecp wst)) (not (vecp bst)) (not (equal (at wst 0) (at bst 0)))
+              (wpatch/pdir-other-device-p pdirs (if (vecp bst) (at bst 0) 0)))
         (res/Ok t)
         (let* ((made (make-probe-file base-fd 4))
                (a (at made 0))
@@ -1748,7 +1741,7 @@
                                  (discard-probe-file base-fd b st0)
                                  (discard-probe-file base-fd a st0)))))
               (if clean
-                (res/Ok (rename-noreplace-unsup-p rc))
+                (res/Ok (wpatch/rename-fallback-p rc))
                 (res/Err "refusing merge: rename probe cleanup failed"))))))))
 
   ;; Prove one fresh file beside its target can take the recorded group, ACL state, and full mode.
@@ -1815,7 +1808,7 @@
                 (put seen k t) dl-ms check-abort))))))))
 
   ;; Before mutation, prove at-risk directories can be recreated exactly, and prove fresh files
-  ;; too when this filesystem lacks rename without replacement.
+  ;; too when rename without replacement isn't proven on every device the merge touches.
   (def (probe-restorability !e) ((ws-fd i64) (base-fd i64) (root str) (pre (list (tuple str sym str i64)))
                             (pdirs (list (tuple str bool i64 i64 i64)))
                             (exp-map (map str (tuple sym str i64))) (patch str)
@@ -1830,7 +1823,7 @@
                acl-map owners (map) dl-ms check-abort)
         ((res/Err e) (res/Err e))
         ((res/Ok _)
-         (match (rename-noreplace-missing-p ws-fd base-fd)
+         (match (rename-noreplace-missing-p ws-fd base-fd pdirs)
            ((res/Err e) (res/Err e))
            ((res/Ok missing)
             (if missing
@@ -1912,19 +1905,6 @@
                  (ok (discard-staging-dir pdfd (at sg 1) (at sg 2) (at sg 3) (at sg 4))))
             (if ok m -1))))))
 
-  ;; Exact POSIX mode git apply writes for a regular file given target-dir effective m777, optional
-  ;; explicit patch `new mode`/`new file mode`, and destination preimage mode `dest-perm`.
-  (def- git-expected-mode ((has-pmode bool) (pmode i64) (dest-perm i64) (m777 i64)) -> i64
-    (let ((want-exec (if has-pmode
-                       (not (fx= (fxand pmode 64) 0))
-                       (not (fx= (fxand dest-perm 64) 0)))))
-      (if want-exec m777 (fxand m777 438))))
-
-  ;; True iff renameat2(RENAME_NOREPLACE) failed because the filesystem/kernel does not support rename flags
-  ;; (EINVAL=-22, ENOSYS=-38, EOPNOTSUPP=-95 on Linux, ENOTSUP=-45 on macOS).
-  (def- rename-noreplace-unsup-p ((rc i64)) -> bool
-    (or (fx= rc -22) (fx= rc -38) (fx= rc -95) (fx= rc -45)))
-
   ;; No-overwrite fallback for regular files on NFS/9p/FUSE where RENAME_NOREPLACE is unsupported:
   ;; creates pdfd/leaf directly with O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW (77) so an existing target is NEVER overwritten.
   (def- restore-excl-file-at ((pdfd i64) (leaf str) (full str) (rel str) (raw str) (mode i64) (saved-acl str)
@@ -1963,10 +1943,63 @@
                        (if (fx> mode 0) mode 420) nil st2)
                      (res/Err (cat "noreplace fallback ACL stat failed for " rel))))))))))))))
 
-  ;; Move pre-staged backup into an ABSENT slot strictly with RENAME_NOREPLACE (flags=1), falling back on
-  ;; EINVAL/ENOSYS/ENOTSUP (NFS/9p/FUSE) to kernel-atomic O_EXCL creation for regular files, and failing
-  ;; closed with the staged backup preserved for symlinks (since POSIX has no descriptor-relative symlinkat here
-  ;; and path-based `ln -s` treats an existing destination directory as a container).
+  ;; Restore a symlink the backup rename couldn't carry by staging a fresh link beside the
+  ;; target, verifying it and its ownership through pdfd, then renaming within that directory.
+  ;; The path-based ln runs only while the parent path still names pdfd, and a link that can't
+  ;; be verified through pdfd is never unlinked or published.
+  (def- restore-fresh-link-at ((pdfd i64) (leaf str) (full str) (rel str) (raw str)
+                               (want (? (pair str str))) (flags i64))
+      -> (res/Result bool str) (!io !fs !fs-ro !exec !try)
+    (let* ((tmp (cat ".ah-l-" (sh/rand-hex 6)))
+           (pdir (parent-dir-of full (fx- (len full) 1)))
+           (tfull (cat pdir "/" tmp))
+           (lb (find-sys-bin "ln")))
+      (if (or (fx= (len lb) 0)
+              (not (stat-same-dev-ino-p (osfd/os-fstat pdfd) (osfd/os-fstatat -100 pdir 1))))
+        (res/Err (cat "not restored (can't stage symlink beside its pinned parent) on " rel))
+        (let* ((ex (xa-try (lambda () -> (tuple i64 str str)
+                             (sh/exec-cmd (list lb "-s" "--" raw tfull) ""))))
+               (ok-ln (and (eq (at ex 0) 'ok) (fx= (at (at ex 1) 0) 0)))
+               (st (osfd/os-fstatat pdfd tmp 1))
+               (tgt (if ok-ln (readlink-pinned-verified pdfd tmp tfull) nil)))
+          (cond
+            ((not ok-ln) (res/Err (cat "not restored (symlink staging failed) on " rel)))
+            ((not (and (vecp st) (fx= (fxand (at st 3) 61440) 40960) (equal tgt raw)))
+             (res/Err (cat "not restored (staged symlink couldn't be verified) on " rel)))
+            (t
+             (match (if (null want) (res/Ok t) (restore-owner-at pdfd tmp tfull rel st want nil))
+               ((res/Err e) (osfd/os-unlinkat pdfd tmp 0) (res/Err e))
+               ((res/Ok _)
+                (let ((rrc (osfd/os-renameat2 pdfd tmp pdfd leaf flags)))
+                  (cond
+                    ((fx= rrc 0)
+                     (if (equal (readlink-pinned-verified pdfd leaf full) raw)
+                       (res/Ok t)
+                       (res/Err (cat "restore-symlink verification failed for " rel))))
+                    (t
+                     (osfd/os-unlinkat pdfd tmp 0)
+                     (res/Err (cat "not restored (symlink rename failed, errno="
+                                   (str (fx* rrc -1)) ") on " rel)))))))))))))
+
+  ;; Publish a symlink backup over a verified merge-written entry, staging a fresh link beside
+  ;; the target only when the backup sits on another device.
+  (def- move-link-backup ((rb-dfd i64) (bname str) (pdfd i64) (leaf str) (full str) (rel str)
+                          (raw str) (want (? (pair str str))))
+      -> (res/Result bool str) (!io !fs !fs-ro !exec !try)
+    (if (or (fx< rb-dfd 0) (fx= (len bname) 0))
+      (res/Err (cat "missing preimage backup for " rel))
+      (let ((rrc (osfd/os-renameat2 rb-dfd bname pdfd leaf 0)))
+        (cond
+          ((fx= rrc 0)
+           (if (equal (readlink-pinned-verified pdfd leaf full) raw)
+             (res/Ok t)
+             (res/Err (cat "restore-symlink verification failed for " rel))))
+          ((fx= rrc -18) (restore-fresh-link-at pdfd leaf full rel raw want 0))
+          (t (res/Err (cat "restore-symlink renameat2 failed for " rel)))))))
+
+  ;; Move a backup into an ABSENT slot with RENAME_NOREPLACE. Unsupported flags or another
+  ;; device fall back to an O_EXCL file or a verified link staged beside the target, where the
+  ;; local rename still has to honor no-replacement.
   (def- move-backup-noreplace ((rb-dfd i64) (bname str) (pdfd i64) (leaf str) (full str) (rel str)
                                (is-lnk bool) (raw str) (mode i64) (saved-acl str)
                                (want (? (pair str str))))
@@ -1983,9 +2016,9 @@
                  (res/Err (cat "failed stat after noreplace restore for ACL on " rel))))))
           ((fx= rrc -17)
            (res/Err (cat "not restored (target reappeared before noreplace restore) on " rel)))
-          ((rename-noreplace-unsup-p rrc)
+          ((wpatch/rename-fallback-p rrc)
            (if is-lnk
-             (res/Err (cat "not restored (symlink requires atomic RENAME_NOREPLACE; backup preserved) on " rel))
+             (restore-fresh-link-at pdfd leaf full rel raw want 1)
              (restore-excl-file-at pdfd leaf full rel raw mode saved-acl want)))
           (t
            (res/Err (cat "noreplace restore failed on " rel " (errno=" (str (fx* rrc -1)) ")")))))
@@ -2051,7 +2084,7 @@
                                   (fx= (acl-marker-code markers rel) (at ev-opt 8))
                                   (stat-same-identity-p st1 (osfd/os-fstatat pdfd leaf 1)))))
                     (m777 (if ev-ok 0 (probe-dir-m777 pdfd rb-dfd)))
-                    (gmode (if (and ev-ok (not (null ev-opt))) (at ev-opt 6) (git-expected-mode has-pm pm perm m777)))
+                    (gmode (if (and ev-ok (not (null ev-opt))) (at ev-opt 6) (wpatch/git-expected-mode has-pm pm perm m777)))
                     (ev1 (vec (at st1 0) (at st1 1) (at st1 3) (at st1 4) (at st1 5) cur gmode
                              (current-owner-key current rel) (acl-marker-code markers rel)))
                     (meta-ok (and (or (null want-owner)
@@ -2178,7 +2211,7 @@
                                        ((and (not (null wopt)) (eq (at wopt 0) 'reg)) (at wopt 2))
                                        (t 420)))
                                    (m777 (probe-dir-m777 pdfd rb-dfd))
-                                   (gmode (git-expected-mode t pm 420 m777)))
+                                   (gmode (wpatch/git-expected-mode t pm 420 m777)))
                               (if (or (null wopt) (not (eq (at wopt 0) 'reg)) (fx= (len wraw) 0))
                                 (if (and (not (null wopt)) (eq (at wopt 0) 'reg)
                                          (fx= (len wraw) 0) (vecp st) (fx= (at st 4) 0))
@@ -2192,7 +2225,7 @@
                                             (stat-same-identity-p (at rd 2) (osfd/os-fstatat pdfd leaf 1)))
                                      (let ((urc (osfd/os-unlinkat pdfd leaf 0)))
                                        (cond
-                                         ((fx= urc 0) (vec (dir-ids->map anc updirs) empty errs))
+                                         ((fx= urc 0) (vec (wpatch/dir-ids->map anc updirs) empty errs))
                                          ((or (fx= urc -2) (fx= urc -20)) (vec updirs empty errs))
                                          (t (vec updirs empty (cons (cat "restore-unlink " rel " errno=" (str (fx* urc -1))) errs)))))
                                      (vec updirs empty (cons (cat "not restored (possible concurrent edit preserved) on " rel) errs))))
@@ -2204,7 +2237,7 @@
                                        (equal tgt (at wopt 1)) (stat-same-identity-p st (osfd/os-fstatat pdfd leaf 1)))
                                 (let ((urc (osfd/os-unlinkat pdfd leaf 0)))
                                   (cond
-                                    ((fx= urc 0) (vec (dir-ids->map anc updirs) empty errs))
+                                    ((fx= urc 0) (vec (wpatch/dir-ids->map anc updirs) empty errs))
                                     ((fx= urc -2) (vec updirs empty errs))
                                     (t (vec updirs empty (cons (cat "restore-unlink " rel " errno=" (str (fx* urc -1))) errs)))))
                                 (vec updirs empty (cons (cat "not restored (possible concurrent edit preserved) on " rel) errs)))))
@@ -2213,19 +2246,6 @@
                   (rollback-absent-preimages ws-fd root rb-dfd (cdr pre) exp-map patch-modes enospc-p
                     (at step-r 0) (at step-r 1) (at step-r 2)))))))
           (t (rollback-absent-preimages ws-fd root rb-dfd (cdr pre) exp-map patch-modes enospc-p updirs empty errs))))))
-
-  ;; True iff identity map m records rel with exactly (dev, ino).
-  (def- id-map-matches-p ((m (map str (pair i64 i64))) (rel str) (dev i64) (ino i64)) -> bool
-    (and (has m rel)
-         (let ((pr (get m rel))) (and (equal (car pr) dev) (equal (cdr pr) ino)))))
-
-  ;; Fold (path, dev, ino) directory identities into an identity map, with a newer record for a
-  ;; path replacing an older one whose directory no longer exists under that name.
-  (def- dir-ids->map ((xs (list (tuple str i64 i64))) (m (map str (pair i64 i64))))
-      -> (map str (pair i64 i64))
-    (if (null xs)
-      m
-      (dir-ids->map (cdr xs) (put m (at (car xs) 0) (cons (at (car xs) 1) (at (car xs) 2))))))
 
   ;; One directory removal candidate. An untracked candidate carries its staging-verified
   ;; identity. A patch candidate carries the post-apply snapshot identity, if it has one, and it's
@@ -2370,7 +2390,7 @@
                  (pr (if has-id (get post drel) (cons 0 0))))
             (patch-prune-cands (cdr pdirs-rev) post updirs empty seen
               (cons (make-prunecand drel (car pr) (cdr pr) has-id nil
-                      (and has-id (id-map-matches-p updirs drel (car pr) (cdr pr)))
+                      (and has-id (wpatch/id-map-matches-p updirs drel (car pr) (cdr pr)))
                       (has empty drel) "")
                 acc)))))))
 
@@ -2429,15 +2449,7 @@
              ((and (not (null tgt)) (equal tgt raw) owner-ok) (vec (res/Ok t) nil nil))
              ((and (not (null tgt)) (not (null wopt)) (eq (at wopt 0) 'lnk)
                    (equal tgt (at wopt 1)) (stat-same-identity-p st (osfd/os-fstatat pdfd leaf 1)))
-              (vec
-                (if (and (or dry-p (fx>= rb-dfd 0)) (or dry-p (fx> (len bname) 0))
-                         (fx= (if dry-p 0 (osfd/os-renameat2 rb-dfd bname pdfd leaf 0)) 0))
-                  (let ((st2 (osfd/os-fstatat pdfd leaf 1)))
-                    (if (and (vecp st2) (fx= (fxand (at st2 3) 61440) 40960))
-                      (res/Ok t)
-                      (res/Err (cat "restore-symlink verification failed for " rel))))
-                  (res/Err (cat "restore-symlink renameat2 failed for " rel)))
-                t nil))
+              (vec (if dry-p (res/Ok t) (move-link-backup rb-dfd bname pdfd leaf full rel raw want-owner)) t nil))
              (t (vec (res/Err (cat "not restored (possible concurrent edit preserved) on " rel)) nil nil)))))
         ((fx= (fxand (at st 3) 61440) 32768)
          (let* ((wraw (if (and (not (null wopt)) (eq (at wopt 0) 'reg)) (at wopt 1) ""))
@@ -2466,19 +2478,14 @@
                                      (stat-same-identity-p st1 (osfd/os-fstatat pdfd leaf 1)))))
                        (m777 (if ev-ok 0 (probe-dir-m777 pdfd rb-dfd)))
                        (gmode (if (and ev-ok (not (null ev-opt))) (at ev-opt 6)
-                                  (git-expected-mode t pm 420 m777)))
+                                  (wpatch/git-expected-mode t pm 420 m777)))
                        (ev1 (vec (at st1 0) (at st1 1) (at st1 3) (at st1 4) (at st1 5) cur gmode
                               (current-owner-key current rel) (acl-marker-code markers rel))))
                   (if (or ev-ok
                           (and (merge-wrote-bytes-p cur wraw "" enospc-p)
                                (fx= (at rd 1) gmode)
                                (stat-same-identity-p st1 (osfd/os-fstatat pdfd leaf 1))))
-                    (vec
-                      (if (and (or dry-p (fx>= rb-dfd 0)) (or dry-p (fx> (len bname) 0))
-                               (fx= (if dry-p 0 (osfd/os-renameat2 rb-dfd bname pdfd leaf 0)) 0))
-                        (res/Ok t)
-                        (res/Err (cat "not restored (possible concurrent edit preserved) on " rel)))
-                      t ev1)
+                    (vec (if dry-p (res/Ok t) (move-link-backup rb-dfd bname pdfd leaf full rel raw want-owner)) t ev1)
                     (vec (res/Err (cat "not restored (possible concurrent edit preserved) on " rel)) nil nil))))
                ((res/Err _)
                 (vec (res/Err (cat "not restored (possible concurrent edit preserved) on " rel)) nil nil))))))
@@ -2489,7 +2496,7 @@
                                 (safe (map str (pair i64 i64)))) -> str
     (cond
       ((null anc) "")
-      ((id-map-matches-p safe (at (car anc) 0) (at (car anc) 1) (at (car anc) 2))
+      ((wpatch/id-map-matches-p safe (at (car anc) 0) (at (car anc) 1) (at (car anc) 2))
        (first-unsafe-ancestor (cdr anc) safe))
       (t (at (car anc) 0))))
 
@@ -2528,12 +2535,12 @@
               (restore-existing-pass git ws-fd root rb-dfd bkp-map exp-map patch-modes acl-map patch
                 (cdr pre) enospc-p allow-sim dry-p deferred
                 (cons (cat "restore-dir-parent " rel ": " (at ep 0)) errs)
-                (dir-ids->map (at ep 1) created) verified owners evidence safe current markers))
+                (wpatch/dir-ids->map (at ep 1) created) verified owners evidence safe current markers))
              ((res/Ok tv)
               (let* ((pdfd (at tv 0))
                      (cl-p (at tv 1))
                      (leaf (at tv 2))
-                     (created1 (dir-ids->map (at tv 3) created))
+                     (created1 (wpatch/dir-ids->map (at tv 3) created))
                      (perm (if (fx> mode 0) mode 493))
                      (saved-acl (if (has acl-map rel) (get acl-map rel) ""))
                      (mk-perm 448)
@@ -2589,12 +2596,12 @@
               (restore-existing-pass git ws-fd root rb-dfd bkp-map exp-map patch-modes acl-map patch
                 (cdr pre) enospc-p allow-sim dry-p deferred
                 (cons (cat "restore-dir " rel ": " (at ep 0)) errs)
-                (dir-ids->map (at ep 1) created) verified owners evidence safe current markers))
+                (wpatch/dir-ids->map (at ep 1) created) verified owners evidence safe current markers))
              ((res/Ok tv)
               (let* ((pdfd (at tv 0))
                      (cl-p (at tv 1))
                      (leaf (at tv 2))
-                     (created1 (dir-ids->map (at tv 3) created))
+                     (created1 (wpatch/dir-ids->map (at tv 3) created))
                      (unsafe (if dry-p "" (first-unsafe-ancestor (at tv 4) safe)))
                      (rr (if (fx> (len unsafe) 0)
                            (vec (res/Err (cat "not restored (backup kept private because parent dir '"
@@ -2603,7 +2610,7 @@
                              wopt patch-modes acl-map enospc-p allow-sim dry-p
                              (if (has evidence rel) (get evidence rel) nil)
                              owners current markers)))
-                     (verified1 (if (at rr 1) (dir-ids->map (at tv 4) verified) verified))
+                     (verified1 (if (at rr 1) (wpatch/dir-ids->map (at tv 4) verified) verified))
                      (ev-new (at rr 2))
                      (evidence1 (if (null ev-new) evidence (put evidence rel ev-new)))
                      (_c (if cl-p (fd-close pdfd) 0)))
@@ -2621,12 +2628,12 @@
               (restore-existing-pass git ws-fd root rb-dfd bkp-map exp-map patch-modes acl-map patch
                 (cdr pre) enospc-p allow-sim dry-p deferred
                 (cons (cat "restore-lnk-dir " rel ": " (at ep 0)) errs)
-                (dir-ids->map (at ep 1) created) verified owners evidence safe current markers))
+                (wpatch/dir-ids->map (at ep 1) created) verified owners evidence safe current markers))
              ((res/Ok tv)
               (let* ((pdfd (at tv 0))
                      (cl-p (at tv 1))
                      (leaf (at tv 2))
-                     (created1 (dir-ids->map (at tv 3) created))
+                     (created1 (wpatch/dir-ids->map (at tv 3) created))
                      (unsafe (if dry-p "" (first-unsafe-ancestor (at tv 4) safe)))
                      (rr (if (fx> (len unsafe) 0)
                            (vec (res/Err (cat "not restored (backup kept private because parent dir '"
@@ -2635,7 +2642,7 @@
                              patch-modes enospc-p dry-p
                              (if (has evidence rel) (get evidence rel) nil)
                              owners current markers)))
-                     (verified1 (if (at rr 1) (dir-ids->map (at tv 4) verified) verified))
+                     (verified1 (if (at rr 1) (wpatch/dir-ids->map (at tv 4) verified) verified))
                      (ev-new (at rr 2))
                      (evidence1 (if (null ev-new) evidence (put evidence rel ev-new)))
                      (_c (if cl-p (fd-close pdfd) 0)))
@@ -2801,12 +2808,12 @@
                           (widened (and same-dir (fx>= dm 0) (fx= cm dm)
                                         (fx= (fxand cm dmode) dmode) (fx> cm dmode)))
                           (git-recreated (and (vecp st) (fx>= dm 0) (fx= cm dm)
-                                              (id-map-matches-p post drel cdev cino)
-                                              (id-map-matches-p verified drel cdev cino)))
+                                              (wpatch/id-map-matches-p post drel cdev cino)
+                                              (wpatch/id-map-matches-p verified drel cdev cino)))
                           (claimed (and (vecp st)
                                         (or widened git-recreated
-                                            (id-map-matches-p created drel cdev cino)
-                                            (id-map-matches-p restored drel cdev cino))))
+                                            (wpatch/id-map-matches-p created drel cdev cino)
+                                            (wpatch/id-map-matches-p restored drel cdev cino))))
                           (owner-ok (or (not (has owners drel))
                                         (and (has current drel)
                                              (equal (get current drel) (get owners drel)))))

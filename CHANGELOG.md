@@ -2,6 +2,10 @@
 
 All notable changes to `alien-harness` are grouped by calendar date (`America/Los_Angeles`).
 
+## 2026-12-31
+
+- `v0.9.2`: Closed the cancellation window between a worktree merge's restorability probe and `git apply`, so a late cancel or a nearly spent deadline stops the merge before Git runs and removes what the merge had staged. The probe also checks fresh files whenever a parent directory sits on another device, ordinary CI now links and self-tests the macOS binary, and T33 runs honestly under root and uncommon umasks.
+
 ## 2026-12-30
 
 - `v0.9.1`: Fixed the T33 self-test on macOS 15, where Darwin refuses a setgid chmod in a foreign group instead of stripping the bit, and named each T33 subcase on failure. No product behavior changed.
