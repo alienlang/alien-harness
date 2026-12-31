@@ -871,7 +871,10 @@
                        (daemoncfg-api-key-env cfg) (daemoncfg-embed-key-env cfg))
                 ((res/Err e) (vec ss order seq (res/Err e)))
                 ((res/Ok _)
-                 (let ((sid (cat "sess-" (sh/rand-hex 4))))
+                 (match (check-daemon-ws-oauth workspace)
+                   ((res/Err e) (vec ss order seq (res/Err e)))
+                   ((res/Ok _)
+                    (let ((sid (cat "sess-" (sh/rand-hex 4))))
                    (match (da/open-private-subdir-at srfd sid (cat (daemoncfg-sess-root cfg) "/" sid))
                      ((res/Err e) (vec ss order seq (res/Err e)))
                      ((res/Ok sfd)
@@ -917,7 +920,32 @@
                                           (ss2 (put ss sid s))
                                           (ord2 (append order (list sid))))
                                      (vec ss2 ord2 (fx+ seq 1)
-                                          (res/Ok (cat "{\"ok\":true,\"session\":" (encode-session-json s) "}"))))))))))))))))))))))))
+                                          (res/Ok (cat "{\"ok\":true,\"session\":" (encode-session-json s) "}"))))))))))))))))))))))))))
+
+  ;; True iff canonical path p equals root or lies strictly beneath root/.
+  (def- dm-path-under-p ((p str) (root str)) -> bool
+    (let ((rp (len p)) (rr (len root)))
+      (cond
+        ((or (fx= rp 0) (fx= rr 0)) nil)
+        ((equal p root) t)
+        ((equal root "/") (and (fx> rp 0) (fx= (byte p 0) 47)))
+        ((fx<= rp rr) nil)
+        (t (and (string-eq-at p 0 root) (fx= (byte p rr) 47))))))
+
+  ;; Refuse creating a daemon session whose workspace contains ALIEN_MCP_OAUTH_TOKEN_FILE.
+  (def- check-daemon-ws-oauth ((ws str)) -> (res/Result bool str) (!fs-ro !exec !try)
+    (let ((tf (sh/getenv "ALIEN_MCP_OAUTH_TOKEN_FILE")))
+      (if (or (null tf) (fx= (len tf) 0))
+        (res/Ok t)
+        (let* ((ctf (if (sh/exists-p tf)
+                      (sb/canonicalize-path tf)
+                      (let* ((d (sh/dirname tf)) (b (sh/basename tf))
+                             (rd (sb/canonicalize-path (if (fx> (len d) 0) d "."))))
+                        (if (equal rd "/") (cat "/" b) (cat rd "/" b)))))
+               (cws (sb/canonicalize-path ws)))
+          (if (dm-path-under-p ctf cws)
+            (res/Err (cat "refusing daemon session workspace containing ALIEN_MCP_OAUTH_TOKEN_FILE (" ctf ")"))
+            (res/Ok t))))))
 
   ;; Convert list of BranchSummary into list of branch names.
   (def- branch-summary-names ((bs (list mext/BranchSummary)) (acc (list str))) -> (list str)
@@ -1313,7 +1341,7 @@
         ((MgrHealth r reply)
          (let* ((hub (daemoncfg-hub cfg))
                 (mcp-n (if (null hub) 0 (mcp/mcp-hub-count hub)))
-                (raw (cat "{\"ok\":true,\"version\":\"0.8.0\",\"port\":" (str port)
+                (raw (cat "{\"ok\":true,\"version\":\"0.9.0\",\"port\":" (str port)
                           ",\"sessions\":" (str (len order))
                           ",\"mcp_servers\":" (str mcp-n)
                           ",\"hooks_active\":" (str (hooks/hook-set-count (daemoncfg-base-hs cfg)))
@@ -1843,7 +1871,7 @@
                                  (let* ((bp (exclhttpserver-port srv))
                                         (_ps (send pbox (PortSet bp)))
                                         (_mp (send mgr (MgrSetPort bp)))
-                                        (info (make-daemoninfo bp tok 0 started "0.8.0")))
+                                        (info (make-daemoninfo bp tok 0 started "0.9.0")))
                                    (match (da/write-daemon-info-at sdfd sbase info)
                                      ((res/Err e)
                                       (excl-http-stop srv)

@@ -21,7 +21,8 @@
     build-seatbelt-profile build-seatbelt-profile-full
     probe-sandbox-backend prepare-sandbox-plan prepare-sandbox-plan-pinned
     prepare-sandbox-plan-aliased
-    cleanup-sandbox-plan sandbox-summary-line sandbox-summary-line-for-ws)
+    cleanup-sandbox-plan sandbox-summary-line sandbox-summary-line-for-ws
+    find-bad-ancestor explain-sandbox-helper-failure)
 
   (import sh :as sh)
   (import alien_harness.os_fd :as osfd)
@@ -461,12 +462,12 @@
                                          "--kill-child=SIGKILL" "--" "/bin/sh" "-c" "exit 0") "")))))
         (and (eq (at ex 0) 'ok) (fx= (at (at ex 1) 0) 0)))))
 
-  ;; Verify every ancestor directory of abs-dir up to "/" is a real directory that is neither
-  ;; group-writable nor world-writable (except root-owned sticky directories such as /tmp).
-  (def- ancestors-non-writable-p ((dir str) (depth i64)) -> bool !fs-ro
+  ;; Return the first ancestor directory of dir (up to "/") that is not a real directory or is
+  ;; group/world-writable (excluding root-owned sticky dirs like /tmp), or "" if all ancestors are safe.
+  (def find-bad-ancestor ((dir str) (depth i64)) -> str !fs-ro
     (cond
-      ((fx> depth 64) nil)
-      ((or (fx= (len dir) 0) (equal dir "/")) t)
+      ((fx> depth 64) dir)
+      ((or (fx= (len dir) 0) (equal dir "/")) "")
       (t
        (let ((st (osfd/os-fstatat -100 dir 1)))
          (if (and (vecp st)
@@ -474,8 +475,41 @@
                   (or (fx= (fxand (at st 3) 18) 0)
                       (and (not (fx= (fxand (at st 3) 512) 0)) (fx= (at st 2) 0))))
            (let ((par (sh/dirname dir)))
-             (if (equal par dir) t (ancestors-non-writable-p par (fx+ depth 1))))
-           nil)))))
+             (if (equal par dir) "" (find-bad-ancestor par (fx+ depth 1))))
+           dir)))))
+
+  ;; Verify every ancestor directory of abs-dir up to "/" is a real directory that is neither
+  ;; group-writable nor world-writable (except root-owned sticky directories such as /tmp).
+  (def- ancestors-non-writable-p ((dir str) (depth i64)) -> bool !fs-ro
+    (fx= (len (find-bad-ancestor dir depth)) 0))
+
+  ;; Return a diagnostic reason why candidate path p was rejected by resolve-safe-helper (or "" if missing).
+  (def- diagnose-helper-cand ((p str) (rw-roots (list str))) -> str (!fs-ro !exec !try)
+    (if (not (valid-abs-path-p p))
+      ""
+      (let* ((cp (canonicalize-path p))
+             (st (if (valid-abs-path-p cp) (osfd/os-fstatat -100 cp 1) -2)))
+        (if (not (vecp st))
+          ""
+          (let ((bad-anc (find-bad-ancestor (sh/dirname cp) 0)))
+            (cond
+              ((not (fx= (fxand (at st 3) 61440) 32768)) (cat "not a regular file: " cp))
+              ((fx= (fxand (at st 3) 73) 0) (cat "not executable: " cp))
+              ((not (fx= (fxand (at st 3) 18) 0)) (cat "helper is group/world-writable: " cp))
+              ((fx> (len bad-anc) 0) (cat "helper ancestor directory is group/world-writable: " bad-anc))
+              ((any-path-under-any-p (list cp) rw-roots) (cat "helper is inside writable root: " cp))
+              (t "")))))))
+
+  ;; Inspect ordered helper candidates and return the first concrete rejection reason (or generic fallback).
+  (def- explain-helper-loop ((cands (list str)) (rw-roots (list str))) -> str (!fs-ro !exec !try)
+    (if (null cands)
+      "alien-sandbox helper missing or outside trusted non-writable directories"
+      (let ((d (diagnose-helper-cand (car cands) rw-roots)))
+        (if (fx> (len d) 0) d (explain-helper-loop (cdr cands) rw-roots)))))
+
+  ;; Explain why find-sandbox-helper-for-rw returned empty for the given writable roots.
+  (def explain-sandbox-helper-failure ((rw-roots (list str))) -> str (!fs-ro !exec !try)
+    (explain-helper-loop (sandbox-helper-candidates) rw-roots))
 
   ;; Resolve candidate alien-sandbox helper ONCE, verify regular executable + non-group/world-writable
   ;; file and ancestors + outside all writable roots, and return that exact checked canonical path.
@@ -614,7 +648,8 @@
                             " cannot enforce --sandbox-net deny without alien-sandbox seccomp-BPF or bwrap/unshare"))))
                   (make-sandboxprobe os "none" nil nil
                     (if (fx= (len sbx) 0)
-                      "no trusted alien-sandbox helper outside writable paths and no bwrap/unshare available"
+                      (cat "no trusted alien-sandbox helper (" (explain-sandbox-helper-failure rw-roots)
+                           ") and no bwrap/unshare available")
                       "no Linux kernel sandbox backend available (need bwrap, unshare+setpriv, or alien-sandbox with Landlock ABI >= 3)"))))))))
         (t
          (make-sandboxprobe os "none" nil nil (cat "unsupported OS for kernel sandbox: " os))))))
@@ -880,8 +915,13 @@
                  ((not (sandboxprobe-available pr))
                   (res/Err (cat "sandbox (" mode ") failed closed: " (sandboxprobe-detail pr))))
                  ((and (not (sandboxpolicy-net-allow pol)) (not (sandboxprobe-net-enforced pr)))
-                  (res/Err (cat "sandbox (" mode ") cannot enforce --sandbox-net deny with backend '"
-                                bk "' (trusted alien-sandbox helper outside writable paths + kernel netns/seccomp required)")))
+                  (let ((sbx-diag (if (and (equal (sandboxprobe-os pr) "linux")
+                                           (fx= (len (find-sandbox-helper-for-rw rw-roots)) 0))
+                                    (cat "; helper rejected: " (explain-sandbox-helper-failure rw-roots))
+                                    "")))
+                    (res/Err (cat "sandbox (" mode ") cannot enforce --sandbox-net deny with backend '"
+                                  bk "' (trusted alien-sandbox helper outside writable paths + kernel netns/seccomp required"
+                                  sbx-diag ")"))))
                  ((fx> (len in-deny) 0)
                   (res/Err (cat "sandbox refuses grant inside denied credential/state path: " in-deny)))
                  ((fx> (len bad-ro-tgt) 0)
@@ -906,7 +946,7 @@
                       ((fx> (len abs-deny) 0)
                        (res/Err (cat "sandbox bwrap refuses mounted grant overlapping absent deny path: " abs-deny)))
                       ((and (not (sandboxpolicy-net-allow pol)) (fx= (len sbx) 0))
-                       (res/Err "sandbox bwrap refuses alien-sandbox helper inside writable workspace/rw path or missing"))
+                       (res/Err (cat "sandbox bwrap helper rejected: " (explain-sandbox-helper-failure rw-roots))))
                       (t
                        (let ((empty-dir (make-priv-dir "ah-bwempty")))
                          (if (null empty-dir)
@@ -926,7 +966,7 @@
                       ((fx> (len abs-deny) 0)
                        (res/Err (cat "sandbox unshare refuses mounted grant overlapping absent deny path: " abs-deny)))
                       ((and (not (sandboxpolicy-net-allow pol)) (fx= (len sbx) 0))
-                       (res/Err "sandbox unshare refuses alien-sandbox helper inside writable workspace/rw path or missing"))
+                       (res/Err (cat "sandbox unshare helper rejected: " (explain-sandbox-helper-failure rw-roots))))
                       ((fx= (len setpriv) 0)
                        (res/Err "sandbox unshare requires setpriv for capability drop"))
                       ((fx= (len st-root) 0)
@@ -943,7 +983,7 @@
                          (sbx (find-sandbox-helper-for-rw rw-roots)))
                     (cond
                       ((fx= (len sbx) 0)
-                       (res/Err "sandbox landlock refuses alien-sandbox helper inside writable workspace/rw path or missing"))
+                       (res/Err (cat "sandbox landlock helper rejected: " (explain-sandbox-helper-failure rw-roots))))
                       ((and (not (sandboxpolicy-net-allow pol)) (not (sandboxprobe-net-enforced pr)))
                        (res/Err "sandbox landlock cannot enforce --sandbox-net deny without alien-sandbox seccomp-BPF"))
                       ((any-path-overlaps-any-p denies all-granted)

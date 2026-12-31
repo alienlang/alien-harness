@@ -9,15 +9,27 @@
 (module alien_harness.worktree
   (export
     WorktreeHandle make-worktreehandle worktreehandle-id worktreehandle-repo-root
-    worktreehandle-wt-path worktreehandle-base-sha
+    worktreehandle-wt-path worktreehandle-base-sha worktreehandle-gen
     valid-worktree-id-p
     worktree-create worktree-diff worktree-merge worktree-remove worktree-list
     worktree-create-ex worktree-open-ex worktree-diff-ex worktree-merge-ex
-    worktree-remove-ex worktree-list-ex)
+    worktree-remove-ex worktree-list-ex
+    worktree-acquire-lane-lease worktree-release-lane-lease
+    parse-worktree-batch worktree-lane-summary plan-merge-order
+    worktree-merge-batch-ex worktree-merge-batch-abort-ex
+    worktree-merge-batch-prepped-ex worktree-merge-batch-prepped-abort-ex
+    WtCancelMsg WtCancelQuery WtCancelSetPg WtCancelClearPg WtCancelAcquireApprove WtCancelReleaseApprove
+    WtCancelTrip WtCancelLaneDone WtCancelParentDone
+    wt-cancel-start wt-cancel-is-tripped wt-cancel-clear-pg wt-cancel-acquire-approve wt-cancel-release-approve
+    prepare-worktree-lanes
+    collect-worktree-lanes-abort)
 
   (import result :as res)
   (import alien_harness.os_fd :as osfd)
   (import alien_harness.sandbox :as sbx)
+  (import alien_harness.tools :as tools)
+  (import alien_harness.worktree_rb :as wrb)
+  (import acr_supervisor :as sup)
   (import sh :as sh)
 
   ;; Metadata handle for an isolated git worktree backing a parallel coding subagent.
@@ -25,13 +37,16 @@
     (id str)
     (repo-root str)
     (wt-path str)
-    (base-sha str))
+    (base-sha str)
+    (gen str))
 
-  ;; Result of committing staged untracked files with created files and newly created directories tracked.
+  ;; Result of committing staged untracked files, carrying created files, the exact (path, dev, ino)
+  ;; of every directory its own mkdir created, and the inode stat of every created file.
   (struct UntrCommitErr
     (msg str)
     (files (list str))
-    (dirs (list str)))
+    (dirs (list (tuple str i64 i64)))
+    (stats (map str (vec i64))))
 
   ;; Check that every character of s[i..n) is ASCII [A-Za-z0-9_-].
   (def- valid-id-chars-p ((s str) (i i64) (n i64)) -> bool
@@ -75,10 +90,10 @@
   ;; Locate git executable from standard system paths (never untrusted relative PATH).
   (def- find-git-exe () -> str !fs-ro
     (cond
-      ((sh/exists-p "/usr/bin/git") "/usr/bin/git")
-      ((sh/exists-p "/usr/local/bin/git") "/usr/local/bin/git")
-      ((sh/exists-p "/opt/homebrew/bin/git") "/opt/homebrew/bin/git")
-      ((sh/exists-p "/bin/git") "/bin/git")
+      ((vecp (osfd/os-fstatat -100 "/usr/bin/git" 0)) "/usr/bin/git")
+      ((vecp (osfd/os-fstatat -100 "/usr/local/bin/git" 0)) "/usr/local/bin/git")
+      ((vecp (osfd/os-fstatat -100 "/opt/homebrew/bin/git" 0)) "/opt/homebrew/bin/git")
+      ((vecp (osfd/os-fstatat -100 "/bin/git" 0)) "/bin/git")
       (t "")))
 
   ;; Locate trusted absolute system utility binary (never relying on inherited PATH).
@@ -86,8 +101,8 @@
     (let ((p1 (cat "/usr/bin/" name))
           (p2 (cat "/bin/" name)))
       (cond
-        ((sh/exists-p p1) p1)
-        ((sh/exists-p p2) p2)
+        ((vecp (osfd/os-fstatat -100 p1 0)) p1)
+        ((vecp (osfd/os-fstatat -100 p2 0)) p2)
         (t ""))))
 
   ;; POSIX single-quote one argument for safe shell invocation inside kernel sandbox.
@@ -236,9 +251,11 @@
     (let ((st (osfd/os-fstatat -100 p 1)))
       (and (vecp st) (fx= (fxand (at st 3) 61440) 32768))))
 
-  ;; Read regular file relative to dirfd dfd with O_RDONLY | O_NOFOLLOW (64), returning (bytes . mode).
-  (def- read-reg-at-with-mode ((dfd i64) (leaf str) (max-bytes i64)) -> (res/Result (pair str i64) str) (!fs !fs-ro)
-    (let ((fd (osfd/os-openat dfd leaf 64 0)))
+  ;; Read a regular file relative to dirfd dfd, returning (bytes . mode). Flags 448 add O_NONBLOCK
+  ;; and O_REGULAR to O_NOFOLLOW, so a FIFO leaf fails the open instead of blocking. The descriptor
+  ;; stat below still checks the type before any read.
+  (def- read-reg-at-with-mode ((dfd i64) (leaf str) (max-bytes i64)) -> (res/Result (pair str i64) str) (!fs !fs-ro !try)
+    (let ((fd (osfd/os-openat dfd leaf 448 0)))
       (if (fx< fd 0)
         (res/Err (cat "failed opening regular file without following symlinks: " leaf))
         (let ((st (osfd/os-fstat fd)))
@@ -248,9 +265,10 @@
             ((fx> (at st 4) max-bytes)
              (let ((_c (fd-close fd))) (res/Err (cat "file exceeds merge size limit: " leaf))))
             (t
-             (let* ((mode (fxand (at st 3) 511))
+             (let* ((mode (fxand (at st 3) 4095))
                     (sz (at st 4))
-                    (data (if (fx= sz 0) "" (fd-pread fd sz 0)))
+                    (rd (if (fx= sz 0) (vec 'ok "") (xa-try (lambda () -> str (fd-pread fd sz 0)))))
+                    (data (if (eq (at rd 0) 'ok) (at rd 1) ""))
                     (_c (fd-close fd)))
                (if (fx= (len data) sz)
                  (res/Ok (cons data mode))
@@ -289,13 +307,29 @@
                (_c (fd-close fd)))
           (if ok (res/Ok t) (res/Err "failed writing worktree base SHA metadata"))))))
 
-  ;; Canonicalize workspace, verify .git/config safety when unsandboxed, and require workspace == repo root.
-  (def- resolve-repo-root ((git str) (ws str) (pol sbx/SandboxPolicy)) -> (res/Result str str) (!fs !fs-ro !exec !try)
+  ;; Write/replace checkout generation token (.gen-<id>) via O_WRONLY|O_CREAT|O_TRUNC|O_NOFOLLOW (mode 0600).
+  (def- write-gen-at ((base-fd i64) (id str) (gen str)) -> (res/Result bool str) (!fs !fs-ro)
+    (let ((fd (osfd/os-openat base-fd (cat ".gen-" id) 85 384)))
+      (if (fx< fd 0)
+        (res/Err "failed persisting worktree generation token")
+        (let* ((ok (write-all-pwrite fd gen 0 (len gen)))
+               (_c (fd-close fd)))
+          (if ok (res/Ok t) (res/Err "failed writing worktree generation token"))))))
+
+  ;; Canonicalize workspace, verify .git/config safety when unsandboxed, and require workspace == repo root,
+  ;; with optional cooperative abort & deadline enforcement.
+  (def- (resolve-repo-root-abort !e) ((git str) (ws str) (pol sbx/SandboxPolicy)
+                                      (use-abort bool) (dl-ms i64) (check-abort (fn () bool !e)))
+      -> (res/Result str str) (!io !fs !fs-ro !exec !actors !try !e)
     (let ((cws (sbx/canonicalize-path ws)))
-      (match (check-git-config-safe git cws pol)
+      (match (if use-abort
+               (check-git-config-safe-abort-ex git cws pol dl-ms check-abort)
+               (check-git-config-safe git cws pol))
         ((res/Err e) (res/Err e))
         ((res/Ok _)
-         (match (run-git-pol git cws (list "rev-parse" "--show-toplevel") "" pol cws)
+         (match (if use-abort
+                  (run-git-pol-abort-ex git cws (list "rev-parse" "--show-toplevel") pol dl-ms check-abort)
+                  (run-git-pol git cws (list "rev-parse" "--show-toplevel") "" pol cws))
            ((res/Err e) (res/Err (cat "workspace is not a git repository: " e)))
            ((res/Ok raw-root)
             (let ((croot (sbx/canonicalize-path (trim-end-nl raw-root))))
@@ -303,6 +337,10 @@
                 (res/Ok croot)
                 (res/Err (cat "worktree requires workspace to be the git repository root (root="
                               croot ", workspace=" cws ")"))))))))))
+
+  ;; Synchronous wrapper for resolve-repo-root-abort.
+  (def- resolve-repo-root ((git str) (ws str) (pol sbx/SandboxPolicy)) -> (res/Result str str) (!io !fs !fs-ro !exec !actors !try)
+    (resolve-repo-root-abort git ws pol nil 0 (lambda () -> bool nil)))
 
   ;; Check whether porcelain output from `git worktree list --porcelain` registers exact path target.
   (def- porcelain-has-wt-p ((s str) (target str) (pos i64) (n i64)) -> bool
@@ -318,9 +356,10 @@
 
   ;; Open and retain pinned #(ws-fd wt-fd gitdir-name) component-by-component via openat(O_DIRECTORY|O_NOFOLLOW),
   ;; verify .git gitfile on the pinned wt-fd, verify root/.git/worktrees/<gitdir-name> is a real dir via ws-fd,
-  ;; and verify registration in `git worktree list --porcelain`.
-  (def- open-and-verify-wt-fds ((git str) (root str) (id str) (wtp str) (pol sbx/SandboxPolicy))
-      -> (res/Result (tuple i64 i64 str) str) (!fs !fs-ro !exec !try)
+  ;; and verify registration in `git worktree list --porcelain` (with optional abort/deadline enforcement).
+  (def- (open-and-verify-wt-fds-abort !e) ((git str) (root str) (id str) (wtp str) (pol sbx/SandboxPolicy)
+                                           (use-abort bool) (dl-ms i64) (check-abort (fn () bool !e)))
+      -> (res/Result (tuple i64 i64 str) str) (!io !fs !fs-ro !exec !actors !try !e)
     (let ((ws-fd (osfd/os-openat -100 root 576 0)))
       (if (fx< ws-fd 0)
         (res/Err (cat "refusing symlinked or inaccessible workspace root: " root))
@@ -358,7 +397,9 @@
                                 (let ((_c1 (fd-close wt-fd)) (_c2 (fd-close ws-fd)))
                                   (res/Err "worktree gitdir is not a real directory"))
                                 (let ((_cg (fd-close gfd)))
-                                  (match (run-git-pol git root (list "worktree" "list" "--porcelain") "" pol root)
+                                  (match (if use-abort
+                                           (run-git-pol-abort-ex git root (list "worktree" "list" "--porcelain") pol dl-ms check-abort)
+                                           (run-git-pol git root (list "worktree" "list" "--porcelain") "" pol root))
                                     ((res/Err e)
                                      (let ((_c1 (fd-close wt-fd)) (_c2 (fd-close ws-fd)))
                                        (res/Err (cat "git worktree list failed: " e))))
@@ -368,18 +409,26 @@
                                        (let ((_c1 (fd-close wt-fd)) (_c2 (fd-close ws-fd)))
                                          (res/Err (cat "path is not a registered git worktree of this repository: " wtp)))))))))))))))))))))))
 
-  ;; Validate id, verify pinned worktree registration & .git integrity, and load persisted base-sha via pinned FD.
-  (def worktree-open-ex ((ws str) (id str) (pol sbx/SandboxPolicy)) -> (res/Result WorktreeHandle str) (!fs !fs-ro !exec !try)
+  ;; Synchronous wrapper for open-and-verify-wt-fds-abort.
+  (def- open-and-verify-wt-fds ((git str) (root str) (id str) (wtp str) (pol sbx/SandboxPolicy))
+      -> (res/Result (tuple i64 i64 str) str) (!io !fs !fs-ro !exec !actors !try)
+    (open-and-verify-wt-fds-abort git root id wtp pol nil 0 (lambda () -> bool nil)))
+
+  ;; Validate id, verify pinned worktree registration & .git integrity, and load persisted base-sha via pinned FD,
+  ;; threading optional cooperative abort & deadline through all Git preflight commands.
+  (def- (worktree-open-abort-ex !e) ((ws str) (id str) (pol sbx/SandboxPolicy)
+                                     (use-abort bool) (dl-ms i64) (check-abort (fn () bool !e)))
+      -> (res/Result WorktreeHandle str) (!io !fs !fs-ro !exec !actors !try !e)
     (if (not (valid-worktree-id-p id))
       (res/Err (cat "invalid worktree id: " id))
       (let ((git (find-git-exe)))
         (if (fx= (len git) 0)
           (res/Err "git binary not found")
-          (match (resolve-repo-root git ws pol)
+          (match (resolve-repo-root-abort git ws pol use-abort dl-ms check-abort)
             ((res/Err e) (res/Err e))
             ((res/Ok root)
              (let ((wtp (cat root "/.alien-worktrees/" id)))
-               (match (open-and-verify-wt-fds git root id wtp pol)
+               (match (open-and-verify-wt-fds-abort git root id wtp pol use-abort dl-ms check-abort)
                  ((res/Err e) (res/Err e))
                  ((res/Ok fds)
                   (let* ((ws-fd (at fds 0))
@@ -390,18 +439,26 @@
                     (if (fx< base-fd 0)
                       (res/Err "failed reopening .alien-worktrees metadata dir")
                       (let* ((rd (read-reg-at-with-mode base-fd (cat ".base-" id) 128))
+                             (rg (read-reg-at-with-mode base-fd (cat ".gen-" id) 64))
                              (_cb (fd-close base-fd)))
                         (match rd
                           ((res/Err _)
                            (res/Err (cat "missing or invalid base SHA metadata for worktree: " id)))
                           ((res/Ok pr)
-                           (let ((sha (trim-end-nl (car pr))))
+                           (let ((sha (trim-end-nl (car pr)))
+                                 (gen (match rg ((res/Ok gpr) (trim-end-nl (car gpr))) ((res/Err _) ""))))
                              (if (valid-hex-sha-p sha 0)
-                               (res/Ok (make-worktreehandle id root wtp sha))
+                               (res/Ok (make-worktreehandle id root wtp sha gen))
                                (res/Err (cat "corrupt base SHA metadata for worktree: " id))))))))))))))))))
 
+  ;; Validate id, verify pinned worktree registration & .git integrity, and load persisted base-sha via pinned FD.
+  (def worktree-open-ex ((ws str) (id str) (pol sbx/SandboxPolicy))
+      -> (res/Result WorktreeHandle str) (!io !fs !fs-ro !exec !actors !try)
+    (worktree-open-abort-ex ws id pol nil 0 (lambda () -> bool nil)))
+
   ;; Create an isolated detached-HEAD git worktree at <repo-root>/.alien-worktrees/<id>.
-  (def worktree-create-ex ((ws str) (id str) (pol sbx/SandboxPolicy)) -> (res/Result WorktreeHandle str) (!fs !fs-ro !exec !try)
+  ;; Holds per-lane kernel flock (.lock-<id>) across absence check, creation, metadata write, and error cleanup.
+  (def worktree-create-ex ((ws str) (id str) (pol sbx/SandboxPolicy)) -> (res/Result WorktreeHandle str) (!io !fs !fs-ro !exec !actors !try)
     (if (not (valid-worktree-id-p id))
       (res/Err (cat "invalid worktree id: " id))
       (let ((git (find-git-exe)))
@@ -421,8 +478,6 @@
                      (res/Err "invalid HEAD commit SHA"))
                     ((not (path-absent-or-real-dir-p base-dir))
                      (res/Err "refusing symlinked or non-directory .alien-worktrees"))
-                    ((not (path-strictly-absent-p wt-path))
-                     (res/Err (cat "worktree path already exists: " wt-path)))
                     (t
                      (let ((ws-fd (osfd/os-openat -100 root 576 0)))
                        (if (fx< ws-fd 0)
@@ -432,15 +487,51 @@
                                 (_cw (fd-close ws-fd)))
                            (if (fx< base-fd 0)
                              (res/Err "failed to prepare .alien-worktrees directory")
-                             (match (run-git-pol git root (list "worktree" "add" "--detach" wt-path sha) "" pol root)
-                               ((res/Err e)
-                                (let ((_cb (fd-close base-fd))) (res/Err (cat "git worktree add failed: " e))))
-                               ((res/Ok _)
-                                (let* ((wb (write-base-sha-at base-fd id sha))
-                                       (_cb (fd-close base-fd)))
-                                  (match wb
-                                    ((res/Err e) (res/Err e))
-                                    ((res/Ok _) (res/Ok (make-worktreehandle id root wt-path sha))))))))))))))))))))))
+                             (let* ((lfd (osfd/os-openat base-fd (cat ".lock-" id) 70 384))
+                                    (flk (if (fx>= lfd 0) (osfd/os-flock lfd 6) -1)))
+                               (cond
+                                 ((or (fx< lfd 0) (fx< flk 0))
+                                  (let ((_cl (if (fx>= lfd 0) (fd-close lfd) 0))
+                                        (_cb (fd-close base-fd)))
+                                    (res/Err (cat "worktree lane is already being created: " id))))
+                                 ((not (path-strictly-absent-p wt-path))
+                                  (let ((_cl (fd-close lfd))
+                                        (_cb (fd-close base-fd)))
+                                    (res/Err (cat "worktree path already exists: " wt-path))))
+                                 (t
+                                  (match (git-worktree-add-retry git root wt-path sha pol 3)
+                                    ((res/Err e)
+                                     (let ((_cu (cleanup-partial-worktree git root wt-path pol))
+                                           (_cl (fd-close lfd))
+                                           (_cb (fd-close base-fd)))
+                                       (res/Err (cat "git worktree add failed: " e))))
+                                    ((res/Ok _)
+                                     (let* ((gen (sh/rand-hex 8))
+                                            (wb (write-base-sha-at base-fd id sha))
+                                            (wg (match wb ((res/Ok _) (write-gen-at base-fd id gen)) ((res/Err e) (res/Err e)))))
+                                       (match wg
+                                         ((res/Err e)
+                                          (let ((_cu (cleanup-partial-worktree git root wt-path pol))
+                                                (_u1 (osfd/os-unlinkat base-fd (cat ".base-" id) 0))
+                                                (_u2 (osfd/os-unlinkat base-fd (cat ".gen-" id) 0))
+                                                (_cl (fd-close lfd))
+                                                (_cb (fd-close base-fd)))
+                                            (res/Err e)))
+                                         ((res/Ok _)
+                                          (let ((_cl (fd-close lfd))
+                                                (_cb (fd-close base-fd)))
+                                            (res/Ok (make-worktreehandle id root wt-path sha gen))))))))))))))))))))))))))
+
+  ;; Run `git worktree add --detach` with bounded retry on transient `.git/worktrees/*/commondir` races.
+  (def- git-worktree-add-retry ((git str) (root str) (wt-path str) (sha str)
+                                (pol sbx/SandboxPolicy) (tries i64))
+      -> (res/Result str str) (!fs !fs-ro !exec !try)
+    (match (run-git-pol git root (list "worktree" "add" "--detach" wt-path sha) "" pol root)
+      ((res/Ok out) (res/Ok out))
+      ((res/Err e)
+       (if (and (fx> tries 1) (fx>= (string-find e "commondir" 0) 0))
+         (git-worktree-add-retry git root wt-path sha pol (fx- tries 1))
+         (res/Err e)))))
 
   ;; Find first NUL byte in s[i..n), returning n if absent.
   (def- find-nul-byte ((s str) (i i64) (n i64)) -> i64
@@ -478,28 +569,30 @@
           nil
           (valid-rel-segs-p (cdr segs))))))
 
-  ;; Walk from pinned root-fd (never closing root-fd itself!) via O_DIRECTORY|O_NOFOLLOW (576),
-  ;; optionally creating missing dirs and recording newly created relative dirs in created-dirs (deepest first).
-  ;; Returns #(parent-dfd close-parent? leaf created-dirs) or (Err #(msg created-dirs)).
+  ;; Walk from pinned root-fd (never closing root-fd itself!) via O_DIRECTORY|O_NOFOLLOW (576).
+  ;; Directory creation goes through the shared helper, whose direct fallback covers
+  ;; filesystems without rename flags and carries the descriptor identity it opened.
   (def- walk-from-pinned-fd ((dfd i64) (close-cur bool) (segs (list str)) (create-p bool)
-                             (pfx str) (cdirs (list str)))
-      -> (res/Result (tuple i64 bool str (list str)) (pair str (list str))) (!fs !fs-ro)
+                            (pfx str) (cdirs (list (tuple str i64 i64))))
+      -> (res/Result (tuple i64 bool str (list (tuple str i64 i64)))
+           (tuple str (list (tuple str i64 i64)) i64)) (!fs !fs-ro)
     (cond
       ((null segs)
        (if close-cur (fd-close dfd) 0)
-       (res/Err (cons "empty relative path" cdirs)))
+       (res/Err (vec "empty relative path" cdirs 22)))
       ((null (cdr segs))
        (res/Ok (vec dfd close-cur (car segs) cdirs)))
       (t
        (let* ((seg (car segs))
               (rel-dir (if (fx= (len pfx) 0) seg (cat pfx "/" seg)))
-              (nxt0 (osfd/os-openat dfd seg 576 0))
-              (mk-rc (if (and create-p (fx= nxt0 -2)) (osfd/os-mkdirat dfd seg 493) -1))
-              (cdirs1 (if (fx= mk-rc 0) (cons rel-dir cdirs) cdirs))
-              (nxt (if (and create-p (fx= nxt0 -2)) (osfd/os-openat dfd seg 576 0) nxt0))
+              (op (wrb/open-or-create-dir-at dfd seg rel-dir create-p cdirs))
+              (nxt (car op))
+              (cdirs1 (cdr op))
               (_c (if close-cur (fd-close dfd) 0)))
          (if (fx< nxt 0)
-           (res/Err (cons (cat "refusing symlinked or inaccessible directory component: " seg) cdirs1))
+           (res/Err (vec (cat "refusing symlinked or inaccessible directory component: " seg
+                            " (errno=" (str (fx* nxt -1)) ")")
+                      cdirs1 (fx* nxt -1)))
            (walk-from-pinned-fd nxt t (cdr segs) create-p rel-dir cdirs1))))))
 
   ;; Check destination rel does not exist (and has no symlink ancestors) from pinned ws-fd (never closes ws-fd).
@@ -525,11 +618,13 @@
                  (res/Err (cat "failed opening destination directory ancestor: " seg))
                  (check-dst-absent-walk nxt t (cdr segs))))))))))
 
-  ;; Pre-validate and pre-read every untracked regular file strictly via pinned ws-fd & wt-fd (preserving exec bit).
-  (def- stage-untracked-files ((ws-fd i64) (wt-fd i64) (rels (list str)) (acc (list (tuple str str i64))))
-      -> (res/Result (list (tuple str str i64)) str) (!fs !fs-ro)
+  ;; Pre-validate and pre-read every untracked regular file strictly via pinned ws-fd & wt-fd
+  ;; (preserving exec bit), enforcing both the 16 MiB per-file limit AND the shared 32 MiB aggregate budget.
+  (def- stage-untracked-files ((ws-fd i64) (wt-fd i64) (rels (list str)) (tot-b i64) (max-b i64)
+                               (acc (list (tuple str str i64))))
+      -> (res/Result (pair (list (tuple str str i64)) i64) str) (!fs !fs-ro !try)
     (if (null rels)
-      (res/Ok (reverse acc))
+      (res/Ok (cons (reverse acc) tot-b))
       (let* ((rel (car rels))
              (segs (split-rel-segs rel 0 (len rel) nil)))
         (if (or (null segs) (fx= (byte rel 0) 47) (not (valid-rel-segs-p segs)))
@@ -538,60 +633,31 @@
             ((res/Err e) (res/Err e))
             ((res/Ok _)
              (match (walk-from-pinned-fd wt-fd nil segs nil "" nil)
-               ((res/Err ep) (res/Err (cat "refusing untracked source '" rel "': " (car ep))))
+               ((res/Err ep) (res/Err (cat "refusing untracked source '" rel "': " (at ep 0))))
                ((res/Ok tv)
                 (let* ((pdfd (at tv 0))
                        (cl-p (at tv 1))
                        (leaf (at tv 2))
-                       (res-rd (read-reg-at-with-mode pdfd leaf 16777216))
+                       (rem-b (fx- max-b tot-b))
+                       (cap-b (if (fx< rem-b 16777216) rem-b 16777216))
+                       (res-rd (if (fx< cap-b 0)
+                                 (res/Err "exceeds 32 MiB aggregate rollback budget")
+                                 (read-reg-at-with-mode pdfd leaf cap-b)))
                        (_c (if cl-p (fd-close pdfd) 0)))
                   (match res-rd
-                    ((res/Err e) (res/Err (cat "refusing untracked source '" rel "': " e)))
+                    ((res/Err e)
+                     (if (and (fx< rem-b 16777216) (fx>= (string-find e "exceeds merge size limit" 0) 0))
+                       (res/Err (cat "refusing merge: untracked files exceed 32 MiB aggregate rollback budget at " rel))
+                       (res/Err (cat "refusing untracked source '" rel "': " e))))
                     ((res/Ok pr)
-                     (let* ((src-m (cdr pr))
+                     (let* ((raw (car pr))
+                            (ntot (fx+ tot-b (len raw)))
+                            (src-m (cdr pr))
                             (perm (if (not (fx= (fxand src-m 64) 0)) 493 384)))
-                       (stage-untracked-files ws-fd wt-fd (cdr rels)
-                         (cons (vec rel (car pr) perm) acc))))))))))))))
-
-  ;; Unlink created untracked files from pinned ws-fd, collecting any failures honestly.
-  (def- rollback-created-files ((ws-fd i64) (created (list str)) (errs (list str))) -> (list str) (!fs !fs-ro)
-    (if (null created)
-      (reverse errs)
-      (let* ((rel (car created))
-             (segs (split-rel-segs rel 0 (len rel) nil)))
-        (match (walk-from-pinned-fd ws-fd nil segs nil "" nil)
-          ((res/Err ep)
-           (rollback-created-files ws-fd (cdr created) (cons (cat "unlink-walk " rel ": " (car ep)) errs)))
-          ((res/Ok tv)
-           (let* ((pdfd (at tv 0))
-                  (cl-p (at tv 1))
-                  (leaf (at tv 2))
-                  (rc (osfd/os-unlinkat pdfd leaf 0))
-                  (_c (if cl-p (fd-close pdfd) 0))
-                  (errs1 (if (or (fx= rc 0) (fx= rc -2))
-                           errs
-                           (cons (cat "unlink " rel " errno=" (str (fx* rc -1))) errs))))
-             (rollback-created-files ws-fd (cdr created) errs1)))))))
-
-  ;; Remove newly created directories deepest-first via unlinkat(..., AT_REMOVEDIR=512), collecting any failures.
-  (def- rollback-created-dirs ((ws-fd i64) (cdirs (list str)) (errs (list str))) -> (list str) (!fs !fs-ro)
-    (if (null cdirs)
-      (reverse errs)
-      (let* ((rel (car cdirs))
-             (segs (split-rel-segs rel 0 (len rel) nil)))
-        (match (walk-from-pinned-fd ws-fd nil segs nil "" nil)
-          ((res/Err ep)
-           (rollback-created-dirs ws-fd (cdr cdirs) (cons (cat "rmdir-walk " rel ": " (car ep)) errs)))
-          ((res/Ok tv)
-           (let* ((pdfd (at tv 0))
-                  (cl-p (at tv 1))
-                  (leaf (at tv 2))
-                  (rc (osfd/os-unlinkat pdfd leaf 512))
-                  (_c (if cl-p (fd-close pdfd) 0))
-                  (errs1 (if (or (fx= rc 0) (fx= rc -2))
-                           errs
-                           (cons (cat "rmdir " rel " errno=" (str (fx* rc -1))) errs))))
-             (rollback-created-dirs ws-fd (cdr cdirs) errs1)))))))
+                       (if (fx> ntot max-b)
+                         (res/Err (cat "refusing merge: untracked files exceed 32 MiB aggregate rollback budget at " rel))
+                         (stage-untracked-files ws-fd wt-fd (cdr rels) ntot max-b
+                           (cons (vec rel raw perm) acc)))))))))))))))
 
   ;; Verify pinned ws-fd and wt-fd still match the (dev, ino) identities at root and root/.alien-worktrees/id.
   (def- verify-pinned-identities ((ws-fd i64) (wt-fd i64) (root str) (id str)) -> (res/Result bool str) (!fs !fs-ro)
@@ -657,20 +723,241 @@
         (let ((t3 (at ex 1)))
           (decode-git-triple (at t3 0) (at t3 1) (at t3 2))))))
 
-  ;; Probe whether unprivileged Linux user+mount namespaces (`unshare --user --map-root-user --mount`) work.
-  (def- unshare-mount-works-p ((unsh str)) -> bool (!exec !try)
-    (if (fx= (len unsh) 0)
-      nil
-      (let ((ex (xa-try (lambda () -> (tuple i64 str str)
-                          (sh/exec-cmd (list unsh "--user" "--map-root-user" "--mount" "--" "/bin/true") "")))))
-        (and (eq (at ex 0) 'ok) (fx= (at (at ex 1) 0) 0)))))
+  ;; Parse decimal PGID emitted by POSIX::setsid wrapper (returns 0 on malformed/empty input).
+  (def- parse-pgid-line ((s str) (i i64) (n i64) (acc i64) (any bool)) -> i64
+    (if (fx>= i n)
+      (if any acc 0)
+      (let ((c (byte s i)))
+        (cond
+          ((and (fx>= c 48) (fx<= c 57))
+           (parse-pgid-line s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)) t))
+          ((or (fx= c 10) (fx= c 13)) (if any acc 0))
+          (t 0)))))
+
+  ;; Kill the entire process group for a portable handle: uses tools/kill-pgrp! (-pgid) when spawned
+  ;; via POSIX::setsid fallback (macOS), or native proc-kill-pgrp when spawned via proc-spawn-pgrp.
+  (def- kill-pgrp-portable ((ph i64) (pgid i64)) -> bool (!fs-ro !exec !try)
+    (if (fx> pgid 1)
+      (tools/kill-pgrp! pgid)
+      (let ((r (xa-try (lambda () -> bool (proc-kill-pgrp ph)))))
+        (and (eq (at r 0) 'ok) (at r 1)))))
+
+  ;; Poll proc-wait actor until subprocess exits, honoring check-abort and full dl-ms wall budget
+  ;; (never killing early at 1.5 s if the child closed stdout before exiting, e.g. under Debian/Ubuntu dash).
+  (def- (wait-proc-exit-abort !e) ((ph i64) (pgid i64) (wact (pid bool)) (wref i64) (out-s str)
+                                   (dl-ms i64) (check-abort (fn () bool !e)))
+      -> (res/Result (pair i64 str) str) (!io !fs-ro !exec !actors !try !e)
+    (if (or (check-abort) (and (fx> dl-ms 0) (fx>= (fx/ (sys-time-ns) 1000000) dl-ms)))
+      (let* ((_kp (kill-pgrp-portable ph pgid))
+             (_w2 (tools/proc-wait-typed ph 1000))
+             (_kw (xa-try (lambda () -> bool (sup/exit-actor wact 'kill)))))
+        (res/Err "worktree git operation aborted/timed out"))
+      (recv-match
+        ((vec 'cmd-wait r ok-p rc) :when (fx= r wref)
+         (if ok-p
+           (res/Ok (cons rc out-s))
+           (res/Err "failed waiting for worktree git subprocess exit")))
+        ((:after 40) (wait-proc-exit-abort ph pgid wact wref out-s dl-ms check-abort)))))
+
+  ;; Poll reader EOF while enforcing cooperative check-abort and optional wall deadline dl-ms (>0).
+  (def- (wait-cmd-abort !e) ((ph i64) (pgid i64) (rdr (pid bool)) (wr (? (pid bool))) (ref i64)
+                             (dl-ms i64) (check-abort (fn () bool !e)))
+      -> (res/Result (pair i64 str) str) (!io !fs-ro !exec !actors !try !e)
+    (if (or (check-abort) (and (fx> dl-ms 0) (fx>= (fx/ (sys-time-ns) 1000000) dl-ms)))
+      (let* ((_kp (kill-pgrp-portable ph pgid))
+             (_wt (tools/proc-wait-typed ph 1500))
+             (_kr (xa-try (lambda () -> bool (sup/exit-actor rdr 'kill))))
+             (_kw (if (not (null wr)) (xa-try (lambda () -> bool (sup/exit-actor wr 'kill))) (vec 'ok t))))
+        (res/Err "worktree git operation aborted/timed out"))
+      (recv-match
+        ((vec 'cmd-eof r out-s) :when (fx= r ref)
+         (let* ((_kw (if (not (null wr)) (xa-try (lambda () -> bool (sup/exit-actor wr 'kill))) (vec 'ok t)))
+                (me (self))
+                (wref (sys-time-ns))
+                (wact (spawn (lambda () -> bool
+                               (let ((rv (xa-try (lambda () -> i64 (proc-wait ph)))))
+                                 (send me (vec 'cmd-wait wref (eq (at rv 0) 'ok)
+                                            (if (eq (at rv 0) 'ok) (at rv 1) -1)))
+                                 t))
+                        nil)))
+           (wait-proc-exit-abort ph pgid wact wref out-s dl-ms check-abort)))
+        ((:after 40) (wait-cmd-abort ph pgid rdr wr ref dl-ms check-abort)))))
+
+  ;; Read exact raw bytes from a private regular capture file p via O_NOFOLLOW|O_NONBLOCK|O_REGULAR
+  ;; (448), so a FIFO in its place fails the open instead of blocking.
+  ;; Reads true file size from fstat slot 4 (NOT slot 2 uid!) and FAILS CLOSED on stat error,
+  ;; non-regular file, size > max-b, or short read so partial git output is NEVER silently used.
+  (def- read-temp-file-exact ((p str) (max-b i64)) -> (res/Result str str) (!fs !fs-ro !try)
+    (let ((fd (osfd/os-openat -100 p 448 0)))
+      (if (fx< fd 0)
+        (res/Err "failed opening git capture file")
+        (let* ((st (osfd/os-fstat fd))
+               (sz
+                 (if (and (vecp st) (fx= (fxand (at st 3) 61440) 32768))
+                   (at st 4)
+                   -1)))
+          (cond
+            ((fx< sz 0)
+             (let ((_c (xa-try (lambda () -> i64 (fd-close fd)))))
+               (res/Err "git capture file stat failed")))
+            ((fx> sz max-b)
+             (let ((_c (xa-try (lambda () -> i64 (fd-close fd)))))
+               (res/Err (cat "git output exceeded " (str max-b) "-byte capture limit"))))
+            ((fx= sz 0)
+             (let ((_c (xa-try (lambda () -> i64 (fd-close fd)))))
+               (res/Ok "")))
+            (t
+             (let* ((rd (xa-try (lambda () -> str (fd-pread fd sz 0))))
+                    (_c (xa-try (lambda () -> i64 (fd-close fd)))))
+               (cond
+                 ((not (eq (at rd 0) 'ok)) (res/Err "failed reading git capture file"))
+                 ((not (fx= (len (at rd 1)) sz)) (res/Err "incomplete git capture read"))
+                 (t (res/Ok (at rd 1)))))))))))
+
+  ;; Best-effort bounded read of a stderr capture snippet (up to max-b bytes) for diagnostics,
+  ;; using O_NOFOLLOW|O_NONBLOCK|O_REGULAR (448) so a FIFO cannot block the read.
+  (def- read-temp-err-snippet ((p str) (max-b i64)) -> str (!fs !fs-ro !try)
+    (let ((fd (osfd/os-openat -100 p 448 0)))
+      (if (fx< fd 0)
+        ""
+        (let* ((st (osfd/os-fstat fd))
+               (sz0
+                 (if (and (vecp st) (fx= (fxand (at st 3) 61440) 32768))
+                   (at st 4)
+                   0))
+               (sz (cond ((fx<= sz0 0) 0) ((fx> sz0 max-b) max-b) (t sz0)))
+               (rd (if (fx= sz 0) (vec 'ok "") (xa-try (lambda () -> str (fd-pread fd sz 0)))))
+               (_c (xa-try (lambda () -> i64 (fd-close fd)))))
+          (if (eq (at rd 0) 'ok) (at rd 1) "")))))
+
+  ;; Read the first PGID line from a POSIX::setsid fallback subprocess while polling cooperative
+  ;; check-abort and honoring the remaining wall budget (capped at 3000 ms).
+  (def- (wait-pgid-line-abort !e) ((ph i64) (rdr (pid bool)) (ref i64) (dl-ms i64)
+                                   (check-abort (fn () bool !e)))
+      -> i64 (!io !exec !actors !try !e)
+    (if (or (check-abort) (fx>= (fx/ (sys-time-ns) 1000000) dl-ms))
+      (let ((_kr (xa-try (lambda () -> bool (sup/exit-actor rdr 'kill))))) 0)
+      (recv-match
+        ((vec 'pgid-line r pg) :when (fx= r ref) pg)
+        ((:after 40) (wait-pgid-line-abort ph rdr ref dl-ms check-abort)))))
+
+  ;; Portable process-group spawn returning #(tag handle pgid):
+  ;; tries native proc-spawn-pgrp first (pgid=0 -> proc-kill-pgrp); on runtimes where
+  ;; proc-spawn-pgrp fails (macOS Darwin pinned runtime), uses proc-spawn + POSIX::setsid
+  ;; with emit-pid=t and polls check-abort + remaining dl-ms budget while reading pgid > 1
+  ;; so kill-pgrp-portable signals -pgid (killing child & descendants cleanly).
+  (def- (spawn-pgrp-portable !e) ((av (list str)) (dl-ms i64) (check-abort (fn () bool !e)))
+      -> (tuple sym i64 i64) (!io !fs-ro !exec !actors !try !e)
+    (if (or (check-abort) (and (fx> dl-ms 0) (fx>= (fx/ (sys-time-ns) 1000000) dl-ms)))
+      (vec 'err -1 0)
+      (let ((r1 (xa-try (lambda () -> i64 (proc-spawn-pgrp av)))))
+        (if (eq (at r1 0) 'ok)
+          (vec 'ok (at r1 1) 0)
+          (let ((r2 (xa-try (lambda () -> i64 (proc-spawn (tools/wrap-setsid-argv av t))))))
+            (if (not (eq (at r2 0) 'ok))
+              (vec 'err -1 0)
+              (let* ((ph (at r2 1))
+                     (now-ms (fx/ (sys-time-ns) 1000000))
+                     (cap-dl (fx+ now-ms 3000))
+                     (eff-dl (if (and (fx> dl-ms 0) (fx< dl-ms cap-dl)) dl-ms cap-dl))
+                     (ref (sys-time-ns))
+                     (me (self))
+                     (rdr (spawn (lambda () -> bool
+                                   (let* ((lr (xa-try (lambda () -> (? str) (proc-read-line ph))))
+                                          (s (if (eq (at lr 0) 'ok)
+                                               (let ((v (at lr 1))) (if (null v) "" v))
+                                               ""))
+                                          (pg (parse-pgid-line s 0 (len s) 0 nil)))
+                                     (send me (vec 'pgid-line ref pg))
+                                     t))
+                            nil))
+                     (pg (wait-pgid-line-abort ph rdr ref eff-dl check-abort)))
+                (if (fx> pg 1)
+                  (vec 'ok ph pg)
+                  (let ((_k (if (fx> pg 1) (tools/kill-pgrp! pg) (xa-try (lambda () -> bool (proc-kill-pgrp ph)))))
+                        (_w (tools/proc-wait-typed ph 1000)))
+                    (vec 'err -1 0))))))))))
+
+  ;; Run one subprocess with single-owner process-group handle, byte-exact fail-closed stdout/stderr
+  ;; capture to private 0600 temp files (preserving NULs, newlines, and Landlock compatibility),
+  ;; optional async stdin pipe, cooperative check-abort, and optional deadline dl-ms (killing the
+  ;; entire process group within ~40 ms on cancel or timeout on both Linux and macOS).
+  (def- (run-cmd-decoded-abort !e) ((av (list str)) (stdin-s str) (dl-ms i64)
+                                    (check-abort (fn () bool !e)))
+      -> (res/Result str str) (!io !fs !fs-ro !exec !actors !try !e)
+    (if (or (check-abort) (and (fx> dl-ms 0) (fx>= (fx/ (sys-time-ns) 1000000) dl-ms)))
+      (res/Err "worktree git operation aborted/timed out")
+      (let* ((tag (sh/rand-hex 8))
+             (out-p (cat "/tmp/ah-wto-" tag))
+             (err-p (cat "/tmp/ah-wte-" tag))
+             (ofd (osfd/os-openat -100 out-p 77 384))
+             (efd (if (fx>= ofd 0) (osfd/os-openat -100 err-p 77 384) -1)))
+        (if (or (fx< ofd 0) (fx< efd 0))
+          (let ((_c1 (if (fx>= ofd 0) (fd-close ofd) 0))
+                (_c2 (if (fx>= efd 0) (fd-close efd) 0))
+                (_u1 (osfd/os-unlinkat -100 out-p 0))
+                (_u2 (osfd/os-unlinkat -100 err-p 0)))
+            (res/Err "git spawn failed: cannot create private capture files"))
+          (let* ((_c1 (fd-close ofd))
+                 (_c2 (fd-close efd))
+                 (wrap-av (cons "/bin/sh" (cons "-c" (cons "O=\"$1\"; E=\"$2\"; shift 2; \"$@\" >\"$O\" 2>\"$E\"; rc=$?; exit $rc"
+                            (cons "_" (cons out-p (cons err-p av)))))))
+                 (sp-r (spawn-pgrp-portable wrap-av dl-ms check-abort)))
+            (if (not (eq (at sp-r 0) 'ok))
+              (let ((_u1 (osfd/os-unlinkat -100 out-p 0))
+                    (_u2 (osfd/os-unlinkat -100 err-p 0)))
+                (res/Err "git spawn failed"))
+              (let* ((ph (at sp-r 1))
+                     (pgid (at sp-r 2))
+                     (ref (sys-time-ns))
+                     (me (self))
+                     (wr (if (fx> (len stdin-s) 0)
+                           (spawn (lambda () -> bool
+                                    (let ((_w (xa-try (lambda () -> bool (proc-write ph stdin-s))))
+                                          (_c (xa-try (lambda () -> bool (proc-write ph nil)))))
+                                      t))
+                             nil)
+                           (let ((_c (xa-try (lambda () -> bool (proc-write ph nil))))) nil)))
+                     (rdr (spawn (lambda () -> bool
+                                   (let ((_d (git-drain-stdout ph (strbuf-new 16))))
+                                     (send me (vec 'cmd-eof ref ""))
+                                     t))
+                            nil))
+                     (wres (wait-cmd-abort ph pgid rdr wr ref dl-ms check-abort))
+                     (out-r (read-temp-file-exact out-p 33554432))
+                     (err-s (read-temp-err-snippet err-p 65536))
+                     (_u1 (osfd/os-unlinkat -100 out-p 0))
+                     (_u2 (osfd/os-unlinkat -100 err-p 0)))
+                (match wres
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok pr)
+                   (match out-r
+                     ((res/Err ce) (res/Err ce))
+                     ((res/Ok out-s) (decode-git-triple (car pr) out-s err-s))))))))))))
+
+  ;; Probe whether unprivileged Linux user+mount namespaces (`unshare --user --map-root-user --mount`) work,
+  ;; sharing the caller's cooperative abort & wall deadline budget when use-abort is enabled.
+  (def- (unshare-mount-works-abort-p !e) ((unsh str) (use-abort bool) (dl-ms i64)
+                                          (check-abort (fn () bool !e))) -> bool (!io !fs !fs-ro !exec !actors !try !e)
+    (cond
+      ((fx= (len unsh) 0) nil)
+      (use-abort
+       (match (run-cmd-decoded-abort (list unsh "--user" "--map-root-user" "--mount" "--" "/bin/true")
+                "" dl-ms check-abort)
+         ((res/Ok _) t)
+         ((res/Err _) nil)))
+      (t
+       (let ((ex (xa-try (lambda () -> (tuple i64 str str)
+                           (sh/exec-cmd (list unsh "--user" "--map-root-user" "--mount" "--" "/bin/true") "")))))
+         (and (eq (at ex 0) 'ok) (fx= (at (at ex 1) 0) 0))))))
 
   ;; Execute git inside a private Linux mount namespace (bind-mounting verified ws-fd and wt-fd inodes
   ;; via `mount --no-canonicalize --bind .` onto a private 0700 directory with post-mount stat checks).
-  (def- run-git-linux-mounted ((st-ws (vec i64)) (ws-id str) (wt-id str) (in-wt bool) (git str)
-                               (root str) (wtp str) (gname str) (args (list str)) (stdin-s str)
-                               (pol sbx/SandboxPolicy) (unsh str) (mnt str) (stat-bin str))
-      -> (res/Result str str) (!fs !fs-ro !exec !try)
+  (def- (run-git-linux-mounted-ex !e) ((st-ws (vec i64)) (ws-id str) (wt-id str) (in-wt bool) (git str)
+                                       (root str) (wtp str) (gname str) (args (list str)) (stdin-s str)
+                                       (pol sbx/SandboxPolicy) (unsh str) (mnt str) (stat-bin str)
+                                       (use-abort bool) (dl-ms i64) (check-abort (fn () bool !e)))
+      -> (res/Result str str) (!io !fs !fs-ro !exec !actors !try !e)
     (let* ((priv (cat "/tmp/ah-wtv-" (sh/rand-hex 8)))
            (m0 (osfd/os-mkdirat -100 priv 448))
            (pws (cat priv "/ws"))
@@ -717,12 +1004,16 @@
                        ((res/Ok plan)
                         (let* ((outer (cat bind-pfx "cd " qpws " && exec "
                                         (argv->sh-cmd (sbx/sandboxplan-argv plan) t (strbuf-new 128))))
-                               (r (run-cmd-decoded (list unsh "--user" "--map-root-user" "--mount"
-                                                     "--" "/bin/sh" "-c" outer) stdin-s))
+                               (av (list unsh "--user" "--map-root-user" "--mount" "--" "/bin/sh" "-c" outer))
+                               (r (if use-abort
+                                    (run-cmd-decoded-abort av stdin-s dl-ms check-abort)
+                                    (run-cmd-decoded av stdin-s)))
                                (_cl (sbx/cleanup-sandbox-plan plan)))
                           r))))
-                   (run-cmd-decoded (list unsh "--user" "--map-root-user" "--mount"
-                                      "--" "/bin/sh" "-c" (cat bind-pfx git-cmd)) stdin-s))))
+                   (let ((av (list unsh "--user" "--map-root-user" "--mount" "--" "/bin/sh" "-c" (cat bind-pfx git-cmd))))
+                     (if use-abort
+                       (run-cmd-decoded-abort av stdin-s dl-ms check-abort)
+                       (run-cmd-decoded av stdin-s))))))
           (cleanup-priv-mnt-dir priv)
           res-run))))
 
@@ -751,10 +1042,11 @@
   ;; opens), binds .git / .git/worktrees/<gname> / worktree via /proc/self/fd/{3,4,5} on Linux when
   ;; /proc/self/fd is accessible, and falls back to verified CWD-relative GIT_COMMON_DIR + --git-dir
   ;; when /proc is hidden (Linux Landlock under --sandbox auto) or on macOS.
-  (def- run-git-verified-cwd ((st-ws (vec i64)) (ws-id str) (wt-id str) (git-id str) (gdir-id str)
-                              (in-wt bool) (is-linux bool) (git str) (root str) (id str) (gname str)
-                              (args (list str)) (stdin-s str) (pol sbx/SandboxPolicy) (stat-bin str))
-      -> (res/Result str str) (!fs !fs-ro !exec !try)
+  (def- (run-git-verified-cwd-ex !e) ((st-ws (vec i64)) (ws-id str) (wt-id str) (git-id str) (gdir-id str)
+                                      (in-wt bool) (is-linux bool) (git str) (root str) (id str) (gname str)
+                                      (args (list str)) (stdin-s str) (pol sbx/SandboxPolicy) (stat-bin str)
+                                      (use-abort bool) (dl-ms i64) (check-abort (fn () bool !e)))
+      -> (res/Result str str) (!io !fs !fs-ro !exec !actors !try !e)
     (let* ((qroot (sh-quote-loop root 0 (len root) (strbuf-push-str! (strbuf-new 32) "'")))
            (qwsid (sh-quote-loop ws-id 0 (len ws-id) (strbuf-push-str! (strbuf-new 24) "'")))
            (qwtid (sh-quote-loop wt-id 0 (len wt-id) (strbuf-push-str! (strbuf-new 24) "'")))
@@ -775,7 +1067,7 @@
                  (cat "set -eu; unset CDPATH; export PATH=/usr/bin:/bin GIT_CONFIG_NOSYSTEM=1 GIT_NO_REPLACE_OBJECTS=1; "
                       "cd -P -- " qroot " || exit 97; "
                       "[ \"$(" qstat " -c '%d:%i' .)\" = " qwsid " ] || exit 98; "
-                      "if [ -d /proc/self/fd ] && [ -r /proc/self/fd ]; then "
+                      "if /bin/ls /proc/self/fd >/dev/null 2>&1 || /usr/bin/ls /proc/self/fd >/dev/null 2>&1; then "
                       "exec 3<./.git; "
                       "[ \"$(" qstat " -L -c '%d:%i' /proc/self/fd/3)\" = " qgitid " ] || exit 98; "
                       (if in-wt
@@ -811,18 +1103,24 @@
         (match (sbx/prepare-sandbox-plan-pinned pol root (at st-ws 0) (at st-ws 1) cmd)
           ((res/Err e) (res/Err (cat "sandboxed git plan failed: " e)))
           ((res/Ok plan)
-           (let* ((r (run-cmd-decoded (sbx/sandboxplan-argv plan) stdin-s))
+           (let* ((av (sbx/sandboxplan-argv plan))
+                  (r (if use-abort
+                       (run-cmd-decoded-abort av stdin-s dl-ms check-abort)
+                       (run-cmd-decoded av stdin-s)))
                   (_cl (sbx/cleanup-sandbox-plan plan)))
              r)))
-        (run-cmd-decoded (list "/bin/sh" "-c" cmd) stdin-s))))
+        (let ((av (list "/bin/sh" "-c" cmd)))
+          (if use-abort
+            (run-cmd-decoded-abort av stdin-s dl-ms check-abort)
+            (run-cmd-decoded av stdin-s))))))
 
-  ;; Execute git bound to verified (ws-fd, wt-fd) identities: uses a private Linux mount namespace
-  ;; whenever user+mount namespaces are available, fails closed under --sandbox strict when unavailable,
-  ;; and falls back to FD-anchored verified-CWD execution on macOS or userns-restricted Linux under
-  ;; --sandbox off/auto. Re-checks identities on both Ok and Err outcomes.
-  (def- run-git-verified ((ws-fd i64) (wt-fd i64) (in-wt bool) (git str) (root str) (id str)
-                          (wtp str) (gname str) (args (list str)) (stdin-s str) (pol sbx/SandboxPolicy))
-      -> (res/Result str str) (!fs !fs-ro !exec !try)
+  ;; Execute git bound to verified (ws-fd, wt-fd) identities with optional cooperative abort/deadline
+  ;; enforcement for read-only preflight and inspection operations.
+  (def- (run-git-verified-ex !e) ((ws-fd i64) (wt-fd i64) (in-wt bool) (git str) (root str) (id str)
+                                  (wtp str) (gname str) (args (list str)) (stdin-s str)
+                                  (pol sbx/SandboxPolicy) (use-abort bool) (dl-ms i64)
+                                  (check-abort (fn () bool !e)))
+      -> (res/Result str str) (!io !fs !fs-ro !exec !actors !try !e)
     (match (verify-pinned-identities ws-fd wt-fd root id)
       ((res/Err e) (res/Err e))
       ((res/Ok _)
@@ -842,19 +1140,25 @@
                       (wt-id (cat (str (at st-wt 0)) ":" (str (at st-wt 1))))
                       (git-id (car gids))
                       (gdir-id (cdr gids))
-                      (is-linux (sh/exists-p "/proc/self/exe"))
+                      (is-linux (vecp (osfd/os-fstatat -100 "/proc/self/exe" 1)))
                       (raw-res
                         (if is-linux
-                          (let ((unsh (find-sys-bin "unshare"))
-                                (mnt (find-sys-bin "mount")))
+                          (let* ((unsh (find-sys-bin "unshare"))
+                                 (mnt (find-sys-bin "mount"))
+                                 (can-unsh (and (fx> (len unsh) 0) (fx> (len mnt) 0)
+                                                (unshare-mount-works-abort-p unsh use-abort dl-ms check-abort))))
                             (cond
-                              ((and (fx> (len unsh) 0) (fx> (len mnt) 0) (unshare-mount-works-p unsh))
-                               (run-git-linux-mounted st-ws ws-id wt-id in-wt git root wtp gname args stdin-s pol unsh mnt stat-bin))
+                              ((and use-abort
+                                    (or (check-abort)
+                                        (and (fx> dl-ms 0) (fx>= (fx/ (sys-time-ns) 1000000) dl-ms))))
+                               (res/Err "worktree git operation aborted/timed out"))
+                              (can-unsh
+                               (run-git-linux-mounted-ex st-ws ws-id wt-id in-wt git root wtp gname args stdin-s pol unsh mnt stat-bin use-abort dl-ms check-abort))
                               ((equal (sbx/sandboxpolicy-mode pol) "strict")
                                (res/Err "sandbox strict worktree requires Linux user+mount namespaces (unshare --user --mount unavailable)"))
                               (t
-                               (run-git-verified-cwd st-ws ws-id wt-id git-id gdir-id in-wt t git root id gname args stdin-s pol stat-bin))))
-                          (run-git-verified-cwd st-ws ws-id wt-id git-id gdir-id in-wt nil git root id gname args stdin-s pol stat-bin)))
+                               (run-git-verified-cwd-ex st-ws ws-id wt-id git-id gdir-id in-wt t git root id gname args stdin-s pol stat-bin use-abort dl-ms check-abort))))
+                          (run-git-verified-cwd-ex st-ws ws-id wt-id git-id gdir-id in-wt nil git root id gname args stdin-s pol stat-bin use-abort dl-ms check-abort)))
                       (post-chk (verify-pinned-identities ws-fd wt-fd root id)))
                  (match raw-res
                    ((res/Ok out)
@@ -866,12 +1170,21 @@
                       ((res/Err pe) (res/Err (cat ge " (and directory identity changed: " pe ")")))
                       ((res/Ok _) (res/Err ge))))))))))))))
 
-  ;; Write pre-buffered untracked files strictly via pinned ws-fd, tracking created files AND newly created dirs.
+  ;; Synchronous wrapper around run-git-verified-ex for non-abortable callers.
+  (def- run-git-verified ((ws-fd i64) (wt-fd i64) (in-wt bool) (git str) (root str) (id str)
+                          (wtp str) (gname str) (args (list str)) (stdin-s str) (pol sbx/SandboxPolicy))
+      -> (res/Result str str) (!io !fs !fs-ro !exec !actors !try)
+    (run-git-verified-ex ws-fd wt-fd in-wt git root id wtp gname args stdin-s pol nil 0 (lambda () -> bool nil)))
+
+  ;; Write pre-buffered untracked files strictly via pinned ws-fd, returning #(created-files created-dirs created-stats)
+  ;; so rollback verifies exact created inode ownership (protecting even atomically replaced 0-byte files).
   (def- commit-staged-untracked ((ws-fd i64) (staged (list (tuple str str i64)))
-                                 (cfiles (list str)) (cdirs (list str)))
-      -> (res/Result i64 UntrCommitErr) (!fs !fs-ro)
+                                 (cfiles (list str)) (cdirs (list (tuple str i64 i64)))
+                                 (cstats (map str (vec i64))))
+      -> (res/Result (tuple (list str) (list (tuple str i64 i64)) (map str (vec i64)))
+           UntrCommitErr) (!fs !fs-ro)
     (if (null staged)
-      (res/Ok (len cfiles))
+      (res/Ok (vec cfiles cdirs cstats))
       (let* ((item (car staged))
              (rel (at item 0))
              (data (at item 1))
@@ -879,22 +1192,23 @@
              (segs (split-rel-segs rel 0 (len rel) nil)))
         (match (walk-from-pinned-fd ws-fd nil segs t "" cdirs)
           ((res/Err ep)
-           (res/Err (make-untrcommiterr (car ep) cfiles (cdr ep))))
+           (res/Err (make-untrcommiterr (at ep 0) cfiles (at ep 1) cstats)))
           ((res/Ok tv)
            (let* ((pdfd (at tv 0))
                   (cl-p (at tv 1))
                   (leaf (at tv 2))
                   (cdirs1 (at tv 3))
-                  (wr (write-file-excl-at pdfd leaf data perm))
+                  (wr (wrb/write-file-excl-at-stat pdfd leaf data perm))
                   (_c (if cl-p (fd-close pdfd) 0)))
              (match wr
                ((res/Err ep)
-                (let ((cfiles1 (if (cdr ep) (cons rel cfiles) cfiles)))
-                  (res/Err (make-untrcommiterr (car ep) cfiles1 cdirs1))))
-               ((res/Ok _) (commit-staged-untracked ws-fd (cdr staged) (cons rel cfiles) cdirs1)))))))))
+                (let ((cfiles1 (if (at ep 1) (cons rel cfiles) cfiles)))
+                  (res/Err (make-untrcommiterr (at ep 0) cfiles1 cdirs1 cstats))))
+               ((res/Ok st)
+                (commit-staged-untracked ws-fd (cdr staged) (cons rel cfiles) cdirs1 (put cstats rel st))))))))))
 
   ;; Compute full diff (committed + uncommitted since base-sha) plus untracked files summary.
-  (def worktree-diff-ex ((wt WorktreeHandle) (pol sbx/SandboxPolicy)) -> (res/Result str str) (!fs !fs-ro !exec !try)
+  (def worktree-diff-ex ((wt WorktreeHandle) (pol sbx/SandboxPolicy)) -> (res/Result str str) (!io !fs !fs-ro !exec !actors !try)
     (let ((git (find-git-exe))
           (id (worktreehandle-id wt))
           (root (worktreehandle-repo-root wt))
@@ -916,7 +1230,8 @@
                       (gname (at fds 2))
                       (out
                         (match (run-git-verified ws-fd wt-fd t git root id wtp gname
-                                 (list "diff" "--no-ext-diff" "--no-textconv" sha) "" pol)
+                                 (list "-c" "diff.mnemonicPrefix=false" "-c" "diff.noprefix=false"
+                                  "diff" "--no-color" "--src-prefix=a/" "--dst-prefix=b/" "--no-ext-diff" "--no-textconv" sha) "" pol)
                           ((res/Err e) (res/Err e))
                           ((res/Ok diff-s)
                            (match (run-git-verified ws-fd wt-fd t git root id wtp gname
@@ -932,118 +1247,322 @@
                       (_c2 (fd-close ws-fd)))
                  out)))))))))
 
-  ;; Format an honest merge rollback error reporting whether file/dir/patch rollback succeeded or was incomplete.
-  (def- format-rollback-err ((cause str) (ferrs (list str)) (derrs (list str)) (perr str)) -> str
-    (let* ((all0 (append ferrs derrs))
-           (all (if (fx> (len perr) 0) (append all0 (list (cat "reverse-apply: " perr))) all0)))
-      (if (null all)
-        (cat "worktree merge rolled back cleanly after untracked write error: " cause)
-        (cat "worktree merge failed and rollback was INCOMPLETE (" (string-join all "; ") "): " cause))))
+  ;; Parse `git apply --numstat -z -` output (`<add>\t<del>\t<relpath>\0...`) into unique relative paths.
+  (def- parse-numstat-z-paths ((s str) (pos i64) (n i64) (seen (map str bool)) (acc (list str)))
+      -> (list str)
+    (if (fx>= pos n)
+      (reverse acc)
+      (let* ((nul (find-nul-byte s pos n))
+             (end (if (fx< nul 0) n nul))
+             (nxt (if (fx< nul 0) n (fx+ nul 1)))
+             (t1 (string-find s "\t" pos))
+             (t2 (if (and (fx>= t1 0) (fx< t1 end)) (string-find s "\t" (fx+ t1 1)) -1))
+             (rel (if (and (fx>= t2 0) (fx< t2 end)) (sub s (fx+ t2 1) end) "")))
+        (if (and (fx> (len rel) 0) (not (has seen rel)))
+          (parse-numstat-z-paths s nxt n (put seen rel t) (cons rel acc))
+          (parse-numstat-z-paths s nxt n seen acc)))))
 
-  ;; Merge committed + uncommitted tracked diff and pre-buffered untracked regular files using retained
-  ;; pinned ws-fd & wt-fd, rolling back files, created dirs, and tracked patch honestly on late error.
-  (def worktree-merge-ex ((wt WorktreeHandle) (pol sbx/SandboxPolicy)) -> (res/Result str str) (!fs !fs-ro !exec !try)
+  ;; Stage on-disk backups + MANIFEST.txt from the ALREADY-VALIDATED single pre0 snapshot BEFORE the
+  ;; first workspace write (commit-staged-untracked / git apply -), re-verify pre0 unchanged immediately
+  ;; before invoking git apply - (protecting pre-apply user saves!), and roll back cleanly on failure.
+  (def- (apply-patch-with-backups !e) ((base-fd i64) (ws-fd i64) (wt-fd i64) (git str) (root str)
+                                  (id str) (wtp str) (gname str) (patch str)
+                                  (pre0 (list (tuple str sym str i64)))
+                                  (pdirs0 (list (tuple str bool i64 i64 i64)))
+                                  (exp-map (map str (tuple sym str i64)))
+                                  (staged (list (tuple str str i64)))
+                                  (smap (map str str))
+                                  (pol sbx/SandboxPolicy) (app-dl i64) (check-abort (fn () bool !e)))
+      -> (res/Result str str) (!io !fs !fs-ro !exec !actors !try !e)
+    (match (wrb/capture-preimage-acls root pre0 pdirs0 exp-map patch)
+      ((res/Err acl-err) (res/Err acl-err))
+      ((res/Ok acl-map)
+       (match (wrb/capture-preimage-ownership root pre0 pdirs0 exp-map patch)
+         ((res/Err own-err) (res/Err own-err))
+         ((res/Ok owners)
+       (match (wrb/probe-restorability ws-fd base-fd root pre0 pdirs0 exp-map patch acl-map owners app-dl check-abort)
+         ((res/Err probe-err) (res/Err probe-err))
+         ((res/Ok _)
+       (if (or (check-abort) (and (fx> app-dl 0) (fx>= (fx/ (sys-time-ns) 1000000) app-dl)))
+         (res/Err "worktree merge aborted/timed out before applying workspace changes")
+       (let* ((rb-name (cat ".rb-" id "-" (sh/rand-hex 6)))
+              (rb-full (cat root "/.alien-worktrees/" rb-name))
+              (mk-rc (osfd/os-mkdirat base-fd rb-name 448))
+              (rb-dfd (if (fx= mk-rc 0) (osfd/os-openat base-fd rb-name 576 0) -1)))
+         (if (fx< rb-dfd 0)
+           (let* ((rm-rc (if (fx= mk-rc 0) (osfd/os-unlinkat base-fd rb-name 512) 0))
+                  (rm-ok (or (fx= rm-rc 0) (fx= rm-rc -2)))
+                  (bkp-err (if rm-ok nil (list (cat "residual backup dir at " rb-full)))))
+             (res/Err (wrb/format-rollback-err "failed creating rollback backup directory"
+                        bkp-err nil (if rm-ok "" rb-full))))
+           (match (wrb/materialize-preimage-backups rb-dfd rb-full pre0 acl-map owners)
+             ((res/Err bpair)
+              (let* ((cl-ok (wrb/cleanup-backup-dir base-fd rb-dfd rb-name (cdr bpair)))
+                     (bkp-err (if cl-ok nil (list (cat "residual backup dir at " rb-full)))))
+                (res/Err (wrb/format-rollback-err (car bpair) bkp-err nil (if cl-ok "" rb-full)))))
+             ((res/Ok bkp-map)
+              (match (commit-staged-untracked ws-fd staged nil nil (map))
+                ((res/Err uerr)
+                 (let* ((cl-ok (wrb/cleanup-backup-dir base-fd rb-dfd rb-name bkp-map))
+                        (ferrs (wrb/rollback-created-files ws-fd (untrcommiterr-files uerr)
+                                 smap (untrcommiterr-stats uerr) nil))
+                        (derrs (wrb/rollback-created-dirs ws-fd (untrcommiterr-dirs uerr) nil))
+                        (bkp-err (if cl-ok nil (list (cat "residual backup dir at " rb-full)))))
+                   (res/Err (wrb/format-rollback-err (untrcommiterr-msg uerr)
+                              (append ferrs bkp-err) derrs (if cl-ok "" rb-full)))))
+                ((res/Ok cvec)
+                 (let* ((cfiles (at cvec 0))
+                        (cdirs (at cvec 1))
+                        (cstats (at cvec 2))
+                        (nnew (len cfiles)))
+                   (match (wrb/verify-preimages-unchanged ws-fd root pre0 pdirs0 acl-map owners exp-map patch)
+                     ((res/Err chg-err)
+                      (let* ((cl-ok (wrb/cleanup-backup-dir base-fd rb-dfd rb-name bkp-map))
+                             (ferrs (wrb/rollback-created-files ws-fd cfiles smap cstats nil))
+                             (derrs (wrb/rollback-created-dirs ws-fd cdirs nil))
+                             (bkp-err (if cl-ok nil (list (cat "residual backup dir at " rb-full)))))
+                        (res/Err (wrb/format-rollback-err chg-err
+                                   (append ferrs bkp-err) derrs (if cl-ok "" rb-full)))))
+                     ((res/Ok _)
+                      (let ((app (if (fx> (len patch) 0)
+                                   (run-git-verified-ex ws-fd wt-fd nil git root id wtp gname
+                                     (list "-c" "apply.whitespace=nowarn" "apply" "--whitespace=nowarn" "-")
+                                     patch pol t app-dl (lambda () -> bool nil))
+                                   (verify-pinned-identities ws-fd wt-fd root id))))
+                        (match app
+                          ((res/Err e)
+                           (let* ((enospc-p (or (fx>= (string-find e "No space left on device" 0) 0)
+                                                (wrb/probe-disk-full-p rb-dfd)))
+                                  (ferrs (wrb/rollback-created-files ws-fd cfiles smap cstats nil))
+                                  (rerrs (wrb/restore-tracked-preimages git ws-fd root rb-dfd bkp-map exp-map
+                                           acl-map patch pre0 pdirs0 cdirs enospc-p owners))
+                                  (all-errs (append ferrs rerrs)))
+                             (if (null all-errs)
+                               (let ((cl-ok (wrb/cleanup-backup-dir base-fd rb-dfd rb-name bkp-map)))
+                                 (if cl-ok
+                                   (res/Err (wrb/format-rollback-err (cat "worktree apply failed: " e) nil nil ""))
+                                   (res/Err (wrb/format-rollback-err (cat "worktree apply failed: " e)
+                                              (list (cat "residual backup dir at " rb-full)) nil rb-full))))
+                               (let ((_cl (fd-close rb-dfd)))
+                                 (res/Err (wrb/format-rollback-err (cat "worktree apply failed: " e) all-errs nil rb-full))))))
+                          ((res/Ok _)
+                           (let ((cl-ok (wrb/cleanup-backup-dir base-fd rb-dfd rb-name bkp-map)))
+                             (if (not (fx= nnew (len staged)))
+                               (res/Err (cat "worktree merge count mismatch (expected "
+                                          (str (len staged)) " new files, applied " (str nnew) ")"
+                                          (if cl-ok "" (cat "; residual backup dir at " rb-full))))
+                               (res/Ok (cat "merged worktree '" id
+                                         "' (patch_bytes=" (str (len patch))
+                                         ", new_files=" (str nnew) ")"
+                                         (if cl-ok
+                                           ""
+                                           (cat "; warning: merge applied but cleanup failed, residual backup dir at " rb-full))))))))))))))))))))))))))
+
+  ;; Inner merge execution held under workspace-wide .merge.lock and per-lane .lock-<id>:
+  ;; enforces a single validated pre0 snapshot, combined 32 MiB preimage + postimage rollback budget,
+  ;; and hard-link preflight BEFORE mutating the workspace, then delegates backup staging + commit + apply.
+  (def- (worktree-merge-locked-ex !e) ((base-fd i64) (ws-fd i64) (wt-fd i64) (git str) (root str) (id str)
+                                       (wtp str) (gname str) (sha str) (pol sbx/SandboxPolicy)
+                                       (dl-ms i64) (check-abort (fn () bool !e)))
+      -> (res/Result str str) (!io !fs !fs-ro !exec !actors !try !e)
+    (match (run-git-verified-ex ws-fd wt-fd t git root id wtp gname
+             (list "-c" "diff.mnemonicPrefix=false" "-c" "diff.noprefix=false"
+               "diff" "--no-color" "--src-prefix=a/" "--dst-prefix=b/" "--binary" "--no-ext-diff" "--no-textconv" "--no-renames" sha)
+             "" pol t dl-ms check-abort)
+      ((res/Err e) (res/Err (cat "worktree diff failed: " e)))
+      ((res/Ok patch)
+       (match (run-git-verified-ex ws-fd wt-fd t git root id wtp gname
+                (list "ls-files" "--others" "--exclude-standard" "-z") "" pol t dl-ms check-abort)
+         ((res/Err e) (res/Err (cat "worktree untracked scan failed: " e)))
+         ((res/Ok untr-z)
+          (let ((untr (split-nul-paths untr-z 0 (len untr-z) nil)))
+            (match (stage-untracked-files ws-fd wt-fd untr 0 33554432 nil)
+              ((res/Err e) (res/Err e))
+              ((res/Ok st-pr)
+               (let ((staged (car st-pr))
+                     (rem-after-untr (fx- 33554432 (cdr st-pr))))
+                 (match (if (fx> (len patch) 0)
+                          (run-git-verified-ex ws-fd wt-fd nil git root id wtp gname
+                            (list "-c" "apply.whitespace=nowarn" "apply" "--whitespace=nowarn" "--numstat" "-z" "-")
+                            patch pol t dl-ms check-abort)
+                          (res/Ok ""))
+                   ((res/Err e) (res/Err (cat "worktree patch path scan failed: " e)))
+                   ((res/Ok ns-z)
+                    (let* ((p-rels (parse-numstat-z-paths ns-z 0 (len ns-z) (map) nil))
+                           (all-pdirs (wrb/collect-all-parent-dirs p-rels (map) nil))
+                           (anc-set (wrb/list->str-set all-pdirs (map)))
+                           (smap (wrb/staged->bytes-map staged (map))))
+                      (match (wrb/stage-tracked-preimages ws-fd root p-rels anc-set (wrb/list->str-set p-rels (map)) 0 rem-after-untr dl-ms check-abort nil)
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok pre0)
+                         (let ((rem-post (fx- rem-after-untr (wrb/preimage-total-bytes pre0 0))))
+                           (match (wrb/stage-lane-expected wt-fd wtp p-rels (wrb/list->str-set p-rels (map)) 0 rem-post (map))
+                           ((res/Err ee) (res/Err ee))
+                           ((res/Ok exp-map)
+                            (match (wrb/check-empty-type-transitions pre0 exp-map)
+                             ((res/Err ee) (res/Err ee))
+                             ((res/Ok _)
+                            (match (wrb/check-no-hardlinks-at root pre0)
+                              ((res/Err hle) (res/Err hle))
+                              ((res/Ok _)
+                               (let ((chk (if (fx> (len patch) 0)
+                                            (run-git-verified-ex ws-fd wt-fd nil git root id wtp gname
+                                              (list "-c" "apply.whitespace=nowarn" "apply" "--whitespace=nowarn" "--check" "-")
+                                             patch pol t dl-ms check-abort)
+                                            (verify-pinned-identities ws-fd wt-fd root id))))
+                                 (match chk
+                                   ((res/Err e) (res/Err (cat "worktree merge conflict (dry-run failed): " e)))
+                                   ((res/Ok _)
+                                    (let ((now-ap (fx/ (sys-time-ns) 1000000)))
+                                      (if (or (check-abort)
+                                              (and (fx> dl-ms 0) (fx< (fx- dl-ms now-ap) 5000)))
+                                        (res/Err "worktree merge aborted/timed out before applying workspace changes")
+                                        (match (wrb/snapshot-parent-dirs ws-fd all-pdirs
+                                                 (wrb/list->str-set p-rels (map)) nil)
+                                          ((res/Err e) (res/Err e))
+                                          ((res/Ok pdirs0)
+                                           (let ((app-dl (if (fx> dl-ms 0) dl-ms (fx+ now-ap 60000))))
+                                             (apply-patch-with-backups base-fd ws-fd wt-fd git root id wtp gname patch
+                                               pre0 pdirs0 exp-map staged smap pol app-dl check-abort))))))))))))))))))))))))))))))
+
+  ;; Merge committed + uncommitted tracked diff and pre-buffered untracked regular files under BOTH
+  ;; a workspace-wide merge lock (.merge.lock) and the per-lane kernel flock (.lock-<id>) while
+  ;; verifying checkout generation (.gen-<id>).
+  (def- (worktree-merge-abort-ex !e) ((wt WorktreeHandle) (pol sbx/SandboxPolicy) (dl-ms i64)
+                                      (check-abort (fn () bool !e)))
+      -> (res/Result str str) (!io !fs !fs-ro !exec !actors !try !e)
     (let ((git (find-git-exe))
           (id (worktreehandle-id wt))
           (root (worktreehandle-repo-root wt))
           (wtp (worktreehandle-wt-path wt))
-          (sha (worktreehandle-base-sha wt)))
+          (sha (worktreehandle-base-sha wt))
+          (want-gen (worktreehandle-gen wt)))
       (cond
         ((not (valid-worktree-id-p id)) (res/Err (cat "invalid worktree id: " id)))
         ((not (valid-hex-sha-p sha 0)) (res/Err "invalid worktree base SHA"))
         ((fx= (len git) 0) (res/Err "git binary not found"))
         (t
-         (match (check-git-config-safe git root pol)
+         (match (check-git-config-safe-abort-ex git root pol dl-ms check-abort)
            ((res/Err e) (res/Err e))
            ((res/Ok _)
-            (match (open-and-verify-wt-fds git root id wtp pol)
-              ((res/Err e) (res/Err e))
-              ((res/Ok fds)
-               (let* ((ws-fd (at fds 0))
-                      (wt-fd (at fds 1))
-                      (gname (at fds 2))
-                      (out
-                        (match (run-git-verified ws-fd wt-fd t git root id wtp gname
-                                 (list "diff" "--binary" "--no-ext-diff" "--no-textconv" sha) "" pol)
-                          ((res/Err e) (res/Err (cat "worktree diff failed: " e)))
-                          ((res/Ok patch)
-                           (match (run-git-verified ws-fd wt-fd t git root id wtp gname
-                                    (list "ls-files" "--others" "--exclude-standard" "-z") "" pol)
-                             ((res/Err e) (res/Err (cat "worktree untracked scan failed: " e)))
-                             ((res/Ok untr-z)
-                              (let ((untr (split-nul-paths untr-z 0 (len untr-z) nil)))
-                                (match (stage-untracked-files ws-fd wt-fd untr nil)
-                                  ((res/Err e) (res/Err e))
-                                  ((res/Ok staged)
-                                   (let ((chk (if (fx> (len patch) 0)
-                                                (run-git-verified ws-fd wt-fd nil git root id wtp gname
-                                                  (list "apply" "--check" "-") patch pol)
-                                                (verify-pinned-identities ws-fd wt-fd root id))))
-                                     (match chk
-                                       ((res/Err e) (res/Err (cat "worktree merge conflict (dry-run failed): " e)))
-                                       ((res/Ok _)
-                                        (let ((app (if (fx> (len patch) 0)
-                                                     (run-git-verified ws-fd wt-fd nil git root id wtp gname
-                                                       (list "apply" "-") patch pol)
-                                                     (verify-pinned-identities ws-fd wt-fd root id))))
-                                          (match app
-                                            ((res/Err e)
-                                             (res/Err (cat "worktree apply failed (workspace may have partial tracked changes): " e)))
-                                            ((res/Ok _)
-                                             (match (commit-staged-untracked ws-fd staged nil nil)
-                                               ((res/Err uerr)
-                                                (let* ((ferrs (rollback-created-files ws-fd (untrcommiterr-files uerr) nil))
-                                                       (derrs (rollback-created-dirs ws-fd (untrcommiterr-dirs uerr) nil))
-                                                       (perr (if (fx> (len patch) 0)
-                                                               (match (run-git-verified ws-fd wt-fd nil git root id wtp gname
-                                                                        (list "apply" "-R" "-") patch pol)
-                                                                 ((res/Ok _) "")
-                                                                 ((res/Err re) re))
-                                                               "")))
-                                                  (res/Err (format-rollback-err (untrcommiterr-msg uerr) ferrs derrs perr))))
-                                               ((res/Ok nnew)
-                                                (res/Ok (cat "merged worktree '" id
-                                                          "' (patch_bytes=" (str (len patch))
-                                                          ", new_files=" (str nnew) ")"))))))))))))))))))
-                      (_c1 (fd-close wt-fd))
-                      (_c2 (fd-close ws-fd)))
-                 (match out
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok msg)
-                    (let ((_rm (worktree-remove-ex wt pol)))
-                      (res/Ok msg)))))))))))))
+            (let ((ws-fd0 (osfd/os-openat -100 root 576 0)))
+              (if (fx< ws-fd0 0)
+                (res/Err "failed pinning workspace root fd")
+                (let* ((base-fd (osfd/os-openat ws-fd0 ".alien-worktrees" 576 0))
+                       (_c0 (fd-close ws-fd0)))
+                  (if (fx< base-fd 0)
+                    (res/Err "missing .alien-worktrees directory")
+                    (let* ((mfd (osfd/os-openat base-fd ".merge.lock" 70 384))
+                           (mflk (if (fx>= mfd 0) (osfd/os-flock mfd 6) -1)))
+                      (if (or (fx< mfd 0) (fx< mflk 0))
+                        (let ((_cm (if (fx>= mfd 0) (fd-close mfd) 0))
+                              (_cb (fd-close base-fd)))
+                          (res/Err "another worktree merge is already in progress for this workspace"))
+                        (let* ((lfd (osfd/os-openat base-fd (cat ".lock-" id) 70 384))
+                               (flk (if (fx>= lfd 0) (osfd/os-flock lfd 6) -1)))
+                          (if (or (fx< lfd 0) (fx< flk 0))
+                            (let ((_cl (if (fx>= lfd 0) (fd-close lfd) 0))
+                                  (_cm (fd-close mfd))
+                                  (_cb (fd-close base-fd)))
+                              (res/Err (cat "worktree lane is currently busy: " id)))
+                            (let ((disk-gen (match (read-reg-at-with-mode base-fd (cat ".gen-" id) 64)
+                                              ((res/Ok gpr) (trim-end-nl (car gpr)))
+                                              ((res/Err _) ""))))
+                              (if (and (fx> (len want-gen) 0) (not (equal want-gen disk-gen)))
+                                (let ((_cl (fd-close lfd)) (_cm (fd-close mfd)) (_cb (fd-close base-fd)))
+                                  (res/Err (cat "stale worktree handle (lane was recreated before merge): " id)))
+                                (match (open-and-verify-wt-fds-abort git root id wtp pol t dl-ms check-abort)
+                                  ((res/Err e)
+                                   (let ((_cl (fd-close lfd)) (_cm (fd-close mfd)) (_cb (fd-close base-fd))) (res/Err e)))
+                                  ((res/Ok fds)
+                                   (let* ((ws-fd (at fds 0))
+                                          (wt-fd (at fds 1))
+                                          (gname (at fds 2))
+                                          (out (worktree-merge-locked-ex base-fd ws-fd wt-fd git root id wtp gname sha pol dl-ms check-abort))
+                                          (_c1 (fd-close wt-fd))
+                                          (_c2 (fd-close ws-fd))
+                                          (_cl (fd-close lfd))
+                                          (_cm (fd-close mfd))
+                                          (_cb (fd-close base-fd)))
+                                     (match out
+                                       ((res/Err e) (res/Err e))
+                                       ((res/Ok msg)
+                                        ;; Bounded post-merge cleanup (uses remaining caller budget capped to 15 s, min 5 s).
+                                        (let* ((now-ms (fx/ (sys-time-ns) 1000000))
+                                               (rem-ms (if (fx> dl-ms 0) (fx- dl-ms now-ms) 15000))
+                                               (cl-ms (cond ((fx< rem-ms 5000) 5000) ((fx> rem-ms 15000) 15000) (t rem-ms))))
+                                          (match (worktree-remove-bounded-ex wt pol (fx+ now-ms cl-ms))
+                                            ((res/Ok _) (res/Ok msg))
+                                            ((res/Err rme)
+                                             (res/Err (cat msg "; cleanup failed (workspace changes WERE applied; residual worktree kept at " wtp "): " rme))))))))))))))))))))))))))
 
-  ;; Force-remove a validated, registered worktree, unlink .base-<id> via pinned FD, and prune git metadata.
-  (def worktree-remove-ex ((wt WorktreeHandle) (pol sbx/SandboxPolicy)) -> (res/Result bool str) (!fs !fs-ro !exec !try)
+  ;; Merge committed + uncommitted tracked diff and pre-buffered untracked regular files under the
+  ;; per-lane kernel flock (.lock-<id>) while verifying checkout generation (.gen-<id>).
+  (def worktree-merge-ex ((wt WorktreeHandle) (pol sbx/SandboxPolicy)) -> (res/Result str str) (!io !fs !fs-ro !exec !actors !try)
+    (worktree-merge-abort-ex wt pol (fx+ (fx/ (sys-time-ns) 1000000) 60000) (lambda () -> bool nil)))
+
+  ;; Bounded worktree removal under per-lane kernel flock (.lock-<id>) with wall deadline dl-ms.
+  (def- worktree-remove-bounded-ex ((wt WorktreeHandle) (pol sbx/SandboxPolicy) (dl-ms i64))
+      -> (res/Result bool str) (!io !fs !fs-ro !exec !actors !try)
     (let ((git (find-git-exe))
           (id (worktreehandle-id wt))
           (root (worktreehandle-repo-root wt))
-          (wtp (worktreehandle-wt-path wt)))
+          (wtp (worktreehandle-wt-path wt))
+          (no-ab (lambda () -> bool nil)))
       (cond
         ((not (valid-worktree-id-p id)) (res/Err (cat "invalid worktree id: " id)))
         ((fx= (len git) 0) (res/Err "git binary not found"))
         (t
-         (match (check-git-config-safe git root pol)
+         (match (check-git-config-safe-abort-ex git root pol dl-ms no-ab)
            ((res/Err e) (res/Err e))
            ((res/Ok _)
-            (match (open-and-verify-wt-fds git root id wtp pol)
-              ((res/Err e) (res/Err e))
-              ((res/Ok fds)
-               (let* ((ws-fd (at fds 0))
-                      (_c1 (fd-close (at fds 1)))
-                      (base-fd (osfd/os-openat ws-fd ".alien-worktrees" 576 0))
-                      (_c2 (fd-close ws-fd))
-                      (r1 (run-git-pol git root (list "worktree" "remove" "--force" wtp) "" pol root))
-                      (_r2 (run-git-pol git root (list "worktree" "prune") "" pol root))
-                      (_ub (if (fx>= base-fd 0)
-                             (let* ((_u (osfd/os-unlinkat base-fd (cat ".base-" id) 0)) (_cb (fd-close base-fd))) _u)
-                             -1)))
-                 (match r1
-                   ((res/Ok _) (res/Ok t))
-                   ((res/Err e)
-                    (if (path-strictly-absent-p wtp)
-                      (res/Ok t)
-                      (res/Err (cat "git worktree remove failed: " e))))))))))))))
+            (let ((ws-fd0 (osfd/os-openat -100 root 576 0)))
+              (if (fx< ws-fd0 0)
+                (res/Err "failed pinning workspace root fd")
+                (let* ((base-fd (osfd/os-openat ws-fd0 ".alien-worktrees" 576 0))
+                       (_c0 (fd-close ws-fd0)))
+                  (if (fx< base-fd 0)
+                    (res/Err "missing .alien-worktrees directory")
+                    (let* ((lfd (osfd/os-openat base-fd (cat ".lock-" id) 70 384))
+                           (flk (if (fx>= lfd 0) (osfd/os-flock lfd 6) -1)))
+                      (if (or (fx< lfd 0) (fx< flk 0))
+                        (let ((_cl (if (fx>= lfd 0) (fd-close lfd) 0))
+                              (_cb (fd-close base-fd)))
+                          (res/Err (cat "worktree lane is currently busy: " id)))
+                        (let* ((want-gen (worktreehandle-gen wt))
+                               (disk-gen (match (read-reg-at-with-mode base-fd (cat ".gen-" id) 64)
+                                           ((res/Ok gpr) (trim-end-nl (car gpr)))
+                                           ((res/Err _) ""))))
+                          (if (and (fx> (len want-gen) 0) (not (equal want-gen disk-gen)))
+                            (let ((_cl (fd-close lfd)) (_cb (fd-close base-fd)))
+                              (res/Err (cat "stale worktree handle (lane was recreated): " id)))
+                            (match (open-and-verify-wt-fds-abort git root id wtp pol t dl-ms no-ab)
+                              ((res/Err e)
+                               (let ((_cl (fd-close lfd)) (_cb (fd-close base-fd))) (res/Err e)))
+                              ((res/Ok fds)
+                               (let* ((_c1 (fd-close (at fds 0)))
+                                      (_c2 (fd-close (at fds 1)))
+                                      (r1 (run-git-pol-abort-ex git root (list "worktree" "remove" "--force" "--force" wtp) pol dl-ms no-ab))
+                                      (_r2 (run-git-pol-abort-ex git root (list "worktree" "prune") pol dl-ms no-ab))
+                                      (removed-p (match r1
+                                                   ((res/Ok _) t)
+                                                   ((res/Err _) (path-strictly-absent-p wtp))))
+                                      ;; Retain .base-<id> and .gen-<id> if removal failed so residual checkout remains recoverable!
+                                      (_u1 (if removed-p (osfd/os-unlinkat base-fd (cat ".base-" id) 0) 0))
+                                      (_u2 (if removed-p (osfd/os-unlinkat base-fd (cat ".gen-" id) 0) 0))
+                                      (_cl (fd-close lfd))
+                                      (_cb (fd-close base-fd)))
+                                 (match r1
+                                   ((res/Ok _) (res/Ok t))
+                                   ((res/Err e)
+                                    (if removed-p
+                                      (res/Ok t)
+                                      (res/Err (cat "git worktree remove failed: " e))))))))))))))))))))))
+
+  ;; Force-remove a validated, registered worktree under the per-lane kernel flock (.lock-<id>),
+  ;; bounded by a 15 s wall deadline so cleanup never hangs indefinitely.
+  (def worktree-remove-ex ((wt WorktreeHandle) (pol sbx/SandboxPolicy)) -> (res/Result bool str) (!io !fs !fs-ro !exec !actors !try)
+    (worktree-remove-bounded-ex wt pol (fx+ (fx/ (sys-time-ns) 1000000) 15000)))
 
   ;; Filter out hidden .base-* metadata entries when listing worktrees.
   (def- filter-worktree-names ((xs (list str)) (acc (list str))) -> (list str)
@@ -1056,7 +1575,7 @@
             acc)))))
 
   ;; List active subagent worktree IDs under <repo-root>/.alien-worktrees.
-  (def worktree-list-ex ((ws str) (pol sbx/SandboxPolicy)) -> (res/Result (list str) str) (!fs !fs-ro !exec !try)
+  (def worktree-list-ex ((ws str) (pol sbx/SandboxPolicy)) -> (res/Result (list str) str) (!io !fs !fs-ro !exec !actors !try)
     (let ((git (find-git-exe)))
       (if (fx= (len git) 0)
         (res/Err "git binary not found")
@@ -1072,22 +1591,748 @@
                    (res/Err "failed listing .alien-worktrees"))))))))))
 
   ;; Default-policy convenience wrappers (used by self-tests without an active sandbox policy).
-  (def worktree-create ((ws str) (id str)) -> (res/Result WorktreeHandle str) (!fs !fs-ro !exec !try)
+  (def worktree-create ((ws str) (id str)) -> (res/Result WorktreeHandle str) (!io !fs !fs-ro !exec !actors !try)
     (worktree-create-ex ws id (sbx/default-sandbox-policy)))
 
   ;; Compute diff using default (non-sandboxed) policy.
-  (def worktree-diff ((wt WorktreeHandle)) -> (res/Result str str) (!fs !fs-ro !exec !try)
+  (def worktree-diff ((wt WorktreeHandle)) -> (res/Result str str) (!io !fs !fs-ro !exec !actors !try)
     (worktree-diff-ex wt (sbx/default-sandbox-policy)))
 
   ;; Merge worktree using default (non-sandboxed) policy.
-  (def worktree-merge ((wt WorktreeHandle)) -> (res/Result str str) (!fs !fs-ro !exec !try)
+  (def worktree-merge ((wt WorktreeHandle)) -> (res/Result str str) (!io !fs !fs-ro !exec !actors !try)
     (worktree-merge-ex wt (sbx/default-sandbox-policy)))
 
   ;; Remove worktree using default (non-sandboxed) policy.
-  (def worktree-remove ((wt WorktreeHandle)) -> (res/Result bool str) (!fs !fs-ro !exec !try)
+  (def worktree-remove ((wt WorktreeHandle)) -> (res/Result bool str) (!io !fs !fs-ro !exec !actors !try)
     (worktree-remove-ex wt (sbx/default-sandbox-policy)))
 
   ;; List worktrees using default (non-sandboxed) policy.
-  (def worktree-list ((ws str)) -> (res/Result (list str) str) (!fs !fs-ro !exec !try)
+  (def worktree-list ((ws str)) -> (res/Result (list str) str) (!io !fs !fs-ro !exec !actors !try)
     (worktree-list-ex ws (sbx/default-sandbox-policy)))
-)
+
+  ;; Trim leading and trailing ASCII whitespace for worktree batch parsing.
+  (def- trim-bt ((s str)) -> str
+    (let* ((n (len s))
+           (lo (trim-bt-lo s 0 n))
+           (hi (trim-bt-hi s lo n)))
+      (sub s lo hi)))
+
+  ;; Advance past leading ASCII whitespace.
+  (def- trim-bt-lo ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (let ((b (byte s i))) (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))))
+      (trim-bt-lo s (fx+ i 1) n) i))
+
+  ;; Retreat past trailing ASCII whitespace.
+  (def- trim-bt-hi ((s str) (lo i64) (hi i64)) -> i64
+    (if (and (fx> hi lo) (let ((b (byte s (fx- hi 1)))) (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))))
+      (trim-bt-hi s lo (fx- hi 1)) hi))
+
+  ;; Parse semicolon-separated "id:task ; id2:task2" batch into unique validated (id . task) pairs (<= 8 lanes).
+  (def- parse-batch-loop ((s str) (pos i64) (n i64) (seen (map str bool)) (cnt i64)
+                          (acc (list (pair str str)))) -> (res/Result (list (pair str str)) str)
+    (if (fx>= pos n)
+      (if (null acc) (res/Err "empty worktree batch (expected id1:task1 ; id2:task2)") (res/Ok (reverse acc)))
+      (let* ((sc (string-find s ";" pos))
+             (end (if (fx< sc 0) n sc))
+             (nxt (if (fx< sc 0) n (fx+ sc 1)))
+             (seg (trim-bt (sub s pos end))))
+        (cond
+          ((fx= (len seg) 0) (parse-batch-loop s nxt n seen cnt acc))
+          ((fx>= cnt 8)
+           (res/Err "parallel worktree batch cap exceeded (max 8 lanes)"))
+          (t
+           (let ((co (string-find seg ":" 0)))
+             (if (fx<= co 0)
+               (res/Err (cat "invalid worktree lane spec (expected id:task): " seg))
+               (let ((id (trim-bt (sub seg 0 co)))
+                     (task (trim-bt (sub seg (fx+ co 1) (len seg)))))
+                 (cond
+                   ((not (valid-worktree-id-p id)) (res/Err (cat "invalid worktree id in batch: " id)))
+                   ((has seen id) (res/Err (cat "duplicate worktree id in batch: " id)))
+                   ((fx= (len task) 0) (res/Err (cat "empty task for worktree lane: " id)))
+                   (t (parse-batch-loop s nxt n (put seen id t) (fx+ cnt 1) (cons (cons id task) acc))))))))))))
+
+  ;; Parse a parallel worktree batch spec ("id1:task1 ; id2:task2") into validated unique lanes.
+  (def parse-worktree-batch ((spec str)) -> (res/Result (list (pair str str)) str)
+    (parse-batch-loop spec 0 (len spec) (map) 0 nil))
+
+  ;; Acquire a shared per-lane execution lease (LOCK_SH|LOCK_NB = 5 on .lock-<id>) while verifying
+  ;; that .gen-<id> still matches wt's creation generation and wt-path is a real directory!
+  ;; Prevents remove/recreate races during lane execution and blocks writes into recreated checkouts.
+  (def worktree-acquire-lane-lease ((wt WorktreeHandle)) -> (res/Result i64 str) (!fs !fs-ro !try)
+    (let ((id (worktreehandle-id wt))
+          (root (worktreehandle-repo-root wt))
+          (wtp (worktreehandle-wt-path wt))
+          (want-gen (worktreehandle-gen wt)))
+      (if (not (valid-worktree-id-p id))
+        (res/Err (cat "invalid worktree id: " id))
+        (let ((ws-fd (osfd/os-openat -100 root 576 0)))
+          (if (fx< ws-fd 0)
+            (res/Err "failed pinning workspace root fd for lane lease")
+            (let* ((base-fd (osfd/os-openat ws-fd ".alien-worktrees" 576 0))
+                   (_cw (fd-close ws-fd)))
+              (if (fx< base-fd 0)
+                (res/Err "missing .alien-worktrees directory")
+                (let* ((lfd (osfd/os-openat base-fd (cat ".lock-" id) 70 384))
+                       (flk (if (fx>= lfd 0) (osfd/os-flock lfd 5) -1)))
+                  (if (or (fx< lfd 0) (fx< flk 0))
+                    (let ((_cl (if (fx>= lfd 0) (fd-close lfd) 0))
+                          (_cb (fd-close base-fd)))
+                      (res/Err (cat "worktree lane is locked for maintenance/removal: " id)))
+                    (let* ((disk-gen (match (read-reg-at-with-mode base-fd (cat ".gen-" id) 64)
+                                       ((res/Ok gpr) (trim-end-nl (car gpr)))
+                                       ((res/Err _) "")))
+                           (wt-ok (path-real-dir-p wtp))
+                           (_cb (fd-close base-fd)))
+                      (cond
+                        ((and (fx> (len want-gen) 0) (not (equal want-gen disk-gen)))
+                         (let ((_cl (fd-close lfd)))
+                           (res/Err (cat "stale worktree handle (lane was recreated before execution): " id))))
+                        ((not wt-ok)
+                         (let ((_cl (fd-close lfd)))
+                           (res/Err (cat "worktree checkout disappeared or became symlink: " wtp))))
+                        (t (res/Ok lfd)))))))))))))
+
+  ;; Release a lane execution lease acquired via worktree-acquire-lane-lease.
+  (def worktree-release-lane-lease ((lfd i64)) -> i64 (!fs !fs-ro)
+    (if (fx>= lfd 0) (fd-close lfd) 0))
+
+  ;; Validate readability AND sum actual byte sizes of untracked regular files via pinned wt-fd
+  ;; sharing the EXACT read-reg-at-with-mode check as stage-untracked-files (safe relative path,
+  ;; no symlinks/special files, openable/readable without EACCES, <= 16 MiB per file) so invalid
+  ;; later lanes ALWAYS fail closed BEFORE any earlier lane is applied!
+  (def- sum-untracked-bytes ((wt-fd i64) (rels (list str)) (acc i64)) -> (res/Result i64 str) (!fs !fs-ro !try)
+    (if (null rels)
+      (res/Ok acc)
+      (let* ((rel (car rels))
+             (segs (split-rel-segs rel 0 (len rel) nil)))
+        (if (or (null segs) (fx= (byte rel 0) 47) (not (valid-rel-segs-p segs)))
+          (res/Err (cat "unsafe untracked relative path: " rel))
+          (match (walk-from-pinned-fd wt-fd nil segs nil "" nil)
+            ((res/Err ep) (res/Err (cat "refusing untracked source '" rel "': " (at ep 0))))
+            ((res/Ok tv)
+             (let* ((pdfd (at tv 0))
+                    (cl-p (at tv 1))
+                    (leaf (at tv 2))
+                    (res-rd (read-reg-at-with-mode pdfd leaf 16777216))
+                    (_c (if cl-p (fd-close pdfd) 0)))
+               (match res-rd
+                 ((res/Err e) (res/Err (cat "refusing untracked source '" rel "': " e)))
+                 ((res/Ok pr)
+                  (sum-untracked-bytes wt-fd (cdr rels) (fx+ acc (len (car pr)))))))))))))
+
+  ;; Measure TRUE merge payload size with cooperative abort & deadline on read-only git calls.
+  (def- (worktree-merge-payload-bytes-abort-ex !e) ((wt WorktreeHandle) (pol sbx/SandboxPolicy)
+                                                    (use-abort bool) (dl-ms i64)
+                                                    (check-abort (fn () bool !e)))
+      -> (res/Result i64 str) (!io !fs !fs-ro !exec !actors !try !e)
+    (let ((git (find-git-exe))
+          (id (worktreehandle-id wt))
+          (root (worktreehandle-repo-root wt))
+          (wtp (worktreehandle-wt-path wt))
+          (sha (worktreehandle-base-sha wt)))
+      (cond
+        ((not (valid-worktree-id-p id)) (res/Err (cat "invalid worktree id: " id)))
+        ((not (valid-hex-sha-p sha 0)) (res/Err "invalid worktree base SHA"))
+        ((fx= (len git) 0) (res/Err "git binary not found"))
+        (t
+         (match (if use-abort
+                  (check-git-config-safe-abort-ex git root pol dl-ms check-abort)
+                  (check-git-config-safe git root pol))
+           ((res/Err e) (res/Err e))
+           ((res/Ok _)
+            (match (open-and-verify-wt-fds-abort git root id wtp pol use-abort dl-ms check-abort)
+              ((res/Err e) (res/Err e))
+              ((res/Ok fds)
+               (let* ((ws-fd (at fds 0))
+                      (wt-fd (at fds 1))
+                      (gname (at fds 2))
+                      (out
+                        (match (run-git-verified-ex ws-fd wt-fd t git root id wtp gname
+                                 (list "-c" "diff.mnemonicPrefix=false" "-c" "diff.noprefix=false"
+                                  "diff" "--no-color" "--src-prefix=a/" "--dst-prefix=b/" "--binary" "--no-ext-diff" "--no-textconv" "--no-renames" sha)
+                                "" pol use-abort dl-ms check-abort)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok patch-s)
+                           (match (run-git-verified-ex ws-fd wt-fd t git root id wtp gname
+                                    (list "ls-files" "--others" "--exclude-standard" "-z") "" pol use-abort dl-ms check-abort)
+                             ((res/Err e) (res/Err e))
+                             ((res/Ok untr-z)
+                              (let ((untr (split-nul-paths untr-z 0 (len untr-z) nil)))
+                                (match (sum-untracked-bytes wt-fd untr 0)
+                                  ((res/Err ue) (res/Err ue))
+                                  ((res/Ok ubytes)
+                                   ;; Empty untracked files still count as >=1 byte so they merge!
+                                   (res/Ok (fx+ (len patch-s) (if (and (not (null untr)) (fx= ubytes 0)) 1 ubytes)))))))))))
+                      (_c1 (fd-close wt-fd))
+                      (_c2 (fd-close ws-fd)))
+                 out)))))))))
+
+  ;; Lexicographic byte-wise a <= b comparator for deterministic merge tie-breaking on lane IDs.
+  (def- str-le-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+    (cond
+      ((fx>= i na) t)
+      ((fx>= i nb) nil)
+      (t
+       (let ((ca (byte a i)) (cb (byte b i)))
+         (cond
+           ((fx< ca cb) t)
+           ((fx> ca cb) nil)
+           (t (str-le-loop a b (fx+ i 1) na nb)))))))
+
+  ;; Inspect one worktree lane verifying optional generation token with abort & deadline on git calls.
+  (def- (worktree-lane-summary-gen-abort !e) ((ws str) (id str) (want-gen str) (pol sbx/SandboxPolicy)
+                                              (use-abort bool) (dl-ms i64) (check-abort (fn () bool !e)))
+      -> (tuple str bool str i64) (!io !fs !fs-ro !exec !actors !try !e)
+    (match (worktree-open-abort-ex ws id pol use-abort dl-ms check-abort)
+      ((res/Err e) (vec id nil e 0))
+      ((res/Ok h)
+       (if (and (fx> (len want-gen) 0) (not (equal want-gen (worktreehandle-gen h))))
+         (vec id nil (cat "stale worktree handle (lane was recreated): " id) 0)
+         (match (worktree-merge-payload-bytes-abort-ex h pol use-abort dl-ms check-abort)
+           ((res/Err e) (vec id nil e 0))
+           ((res/Ok nb)
+            (vec id t (if (fx= nb 0) "clean (no changes)" (cat (str nb) " payload bytes")) nb)))))))
+
+  ;; Inspect one worktree lane and return #(id ok summary diff-bytes).
+  (def worktree-lane-summary ((ws str) (id str) (pol sbx/SandboxPolicy))
+      -> (tuple str bool str i64) (!io !fs !fs-ro !exec !actors !try)
+    (worktree-lane-summary-gen-abort ws id "" pol nil 0 (lambda () -> bool nil)))
+
+  ;; Insert lane summary in ascending true-payload-bytes order with deterministic lane-ID tie-break.
+  (def- insert-lane-asc ((it (tuple str bool str i64)) (xs (list (tuple str bool str i64)))) -> (list (tuple str bool str i64))
+    (cond
+      ((null xs) (list it))
+      ((or (fx< (at it 3) (at (car xs) 3))
+           (and (fx= (at it 3) (at (car xs) 3))
+                (str-le-loop (at it 0) (at (car xs) 0) 0 (len (at it 0)) (len (at (car xs) 0)))))
+       (cons it xs))
+      (t (cons (car xs) (insert-lane-asc it (cdr xs))))))
+
+  ;; Sort valid non-empty lanes by ascending diff size and return ordered merge IDs.
+  (def- sort-lanes-loop ((xs (list (tuple str bool str i64))) (acc (list (tuple str bool str i64))))
+      -> (list (tuple str bool str i64))
+    (if (null xs)
+      acc
+      (let ((it (car xs)))
+        (if (and (at it 1) (fx> (at it 3) 0))
+          (sort-lanes-loop (cdr xs) (insert-lane-asc it acc))
+          (sort-lanes-loop (cdr xs) acc)))))
+
+  ;; Extract ordered lane IDs from sorted lane summaries.
+  (def- lane-ids-loop ((xs (list (tuple str bool str i64))) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (lane-ids-loop (cdr xs) (cons (at (car xs) 0) acc))))
+
+  ;; Compute deterministic smallest-diff-first merge order for healthy non-empty worktree lanes.
+  (def plan-merge-order ((lanes (list (tuple str bool str i64)))) -> (list str)
+    (lane-ids-loop (sort-lanes-loop lanes nil) nil))
+
+  ;; Merge ordered worktree IDs sequentially checking cooperative abort and deadline before EVERY
+  ;; lane, stopping at first conflict or cancellation and honestly reporting any already-applied lanes.
+  (def- (merge-batch-loop-gen-abort !e) ((ws str) (ids (list str)) (gens (map str str))
+                                         (pol sbx/SandboxPolicy) (dl-ms i64)
+                                         (check-abort (fn () bool !e)) (sb !strbuf)) -> (res/Result str str) (!io !fs !fs-ro !exec !actors !try !e)
+    (cond
+      ((null ids) (res/Ok (strbuf-to-str sb)))
+      ((or (check-abort) (and (fx> dl-ms 0) (fx>= (fx/ (sys-time-ns) 1000000) dl-ms)))
+       (let ((done-s (strbuf-to-str sb)))
+         (res/Err (if (fx> (len done-s) 0)
+                    (cat done-s "STOPPED before " (car ids) ": batch merge aborted/timed out (above lanes already applied)")
+                    "batch merge aborted/timed out before applying any lanes"))))
+      (t
+       (let* ((id (car ids))
+              (wg (get-or gens id "")))
+         (match (worktree-open-abort-ex ws id pol t dl-ms check-abort)
+           ((res/Err e) (res/Err (cat (strbuf-to-str sb) "STOPPED at " id ": " e)))
+           ((res/Ok h0)
+            (let ((h (if (fx> (len wg) 0)
+                       (make-worktreehandle (worktreehandle-id h0) (worktreehandle-repo-root h0)
+                         (worktreehandle-wt-path h0) (worktreehandle-base-sha h0) wg)
+                       h0)))
+              (match (worktree-merge-abort-ex h pol dl-ms check-abort)
+                ((res/Err e) (res/Err (cat (strbuf-to-str sb) "CONFLICT/ERROR at " id ": " e)))
+                ((res/Ok msg)
+                 (merge-batch-loop-gen-abort ws (cdr ids) gens pol dl-ms check-abort
+                   (strbuf-push-str! sb (cat "- " id ": " msg "\n"))))))))))))
+
+  ;; Collect worktree lane summaries across ids verifying optional generation tokens, abort, & deadline.
+  (def- (collect-lane-summaries-gen-abort !e) ((ws str) (ids (list str)) (gens (map str str))
+                                               (pol sbx/SandboxPolicy) (dl-ms i64)
+                                               (check-abort (fn () bool !e))
+                                               (acc (list (tuple str bool str i64))))
+      -> (res/Result (list (tuple str bool str i64)) str) (!io !fs !fs-ro !exec !actors !try !e)
+    (cond
+      ((or (check-abort) (and (fx> dl-ms 0) (fx>= (fx/ (sys-time-ns) 1000000) dl-ms)))
+       (res/Err "batch merge aborted/timed out before applying any lanes"))
+      ((null ids) (res/Ok (reverse acc)))
+      (t
+       (let ((id (car ids)))
+         (collect-lane-summaries-gen-abort ws (cdr ids) gens pol dl-ms check-abort
+           (cons (worktree-lane-summary-gen-abort ws id (get-or gens id "") pol t dl-ms check-abort) acc))))))
+
+  ;; Collect failed-inspection lane errors so batch merge never silently drops an unhealthy lane.
+  (def- collect-lane-errors ((xs (list (tuple str bool str i64))) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str sb)
+      (let ((it (car xs)))
+        (collect-lane-errors (cdr xs)
+          (if (at it 1)
+            sb
+            (strbuf-push-str! sb (cat "- " (at it 0) ": inspection failed: " (at it 2) "\n")))))))
+
+  ;; Build id -> generation map from prepped lane handles so auto-merge only merges exact completed checkouts.
+  (def- build-prepped-gen-map ((prepped (list (tuple str str (res/Result WorktreeHandle str))))
+                               (acc (map str str))) -> (map str str)
+    (if (null prepped)
+      acc
+      (let ((it (car prepped)))
+        (build-prepped-gen-map (cdr prepped)
+          (match (at it 2)
+            ((res/Ok h) (put acc (at it 0) (worktreehandle-gen h)))
+            ((res/Err _) acc))))))
+
+  ;; Return the first duplicate lane id in ids, or "" if all lane ids are unique.
+  (def- find-dup-lane-id ((ids (list str)) (seen (map str bool))) -> str
+    (if (null ids)
+      ""
+      (let ((id (car ids)))
+        (if (has seen id) id (find-dup-lane-id (cdr ids) (put seen id t))))))
+
+  ;; Merge a batch of worktrees in deterministic smallest-diff-first order, checking duplicate IDs,
+  ;; abort/deadline before preflight, after preflight, and before every lane apply, failing closed.
+  (def- (worktree-merge-batch-gen-abort-ex !e) ((ws str) (ids (list str)) (gens (map str str))
+                                                (pol sbx/SandboxPolicy) (dl-ms i64)
+                                                (check-abort (fn () bool !e)))
+      -> (res/Result str str) (!io !fs !fs-ro !exec !actors !try !e)
+    (let ((dup (find-dup-lane-id ids (map))))
+      (if (fx> (len dup) 0)
+        (res/Err (cat "duplicate worktree lane id in batch merge: " dup))
+        (match (collect-lane-summaries-gen-abort ws ids gens pol dl-ms check-abort nil)
+          ((res/Err ae) (res/Err ae))
+          ((res/Ok summaries)
+           (let* ((errs (collect-lane-errors summaries (strbuf-new 128)))
+                  (order (plan-merge-order summaries)))
+             (cond
+               ((or (check-abort) (and (fx> dl-ms 0) (fx>= (fx/ (sys-time-ns) 1000000) dl-ms)))
+                (res/Err "batch merge aborted/timed out before applying any lanes"))
+               ((fx> (len errs) 0)
+                (res/Err (cat "worktree batch inspection failed:\n" errs)))
+               ((null order)
+                (res/Ok "no non-empty worktree diffs to merge"))
+               (t
+                (merge-batch-loop-gen-abort ws order gens pol dl-ms check-abort (strbuf-new 256))))))))))
+
+  ;; Merge pre-created batch worktrees pinning generation and respecting cooperative abort + deadline.
+  (def (worktree-merge-batch-prepped-abort-ex !e) ((ws str) (ids (list str))
+                                                   (prepped (list (tuple str str (res/Result WorktreeHandle str))))
+                                                   (pol sbx/SandboxPolicy) (dl-ms i64)
+                                                   (check-abort (fn () bool !e)))
+      -> (res/Result str str) (!io !fs !fs-ro !exec !actors !try !e)
+    (worktree-merge-batch-gen-abort-ex ws ids (build-prepped-gen-map prepped (map)) pol dl-ms check-abort))
+
+  ;; Merge pre-created batch worktrees pinning each lane to its exact creation generation token.
+  (def worktree-merge-batch-prepped-ex ((ws str) (ids (list str))
+                                        (prepped (list (tuple str str (res/Result WorktreeHandle str))))
+                                        (pol sbx/SandboxPolicy))
+      -> (res/Result str str) (!io !fs !fs-ro !exec !actors !try)
+    (worktree-merge-batch-gen-abort-ex ws ids (build-prepped-gen-map prepped (map)) pol 0 (lambda () -> bool nil)))
+
+  ;; Merge a batch of worktrees by ID respecting cooperative abort and a 60 s wall deadline
+  ;; (manual /spawn-worktree merge).
+  (def (worktree-merge-batch-abort-ex !e) ((ws str) (ids (list str)) (pol sbx/SandboxPolicy)
+                                           (check-abort (fn () bool !e)))
+      -> (res/Result str str) (!io !fs !fs-ro !exec !actors !try !e)
+    (let ((dl-ms (fx+ (fx/ (sys-time-ns) 1000000) 60000)))
+      (worktree-merge-batch-gen-abort-ex ws ids (map) pol dl-ms check-abort)))
+
+  ;; Merge a batch of worktrees by ID in deterministic smallest-diff-first order with a 60 s deadline.
+  (def worktree-merge-batch-ex ((ws str) (ids (list str)) (pol sbx/SandboxPolicy))
+      -> (res/Result str str) (!io !fs !fs-ro !exec !actors !try)
+    (let ((dl-ms (fx+ (fx/ (sys-time-ns) 1000000) 60000)))
+      (worktree-merge-batch-gen-abort-ex ws ids (map) pol dl-ms (lambda () -> bool nil))))
+
+  ;; Messages for per-batch worktree cancellation + approval-serialization actor.
+  ;; Tracks active PGIDs strictly per lane (deregistered on reap) and stays alive until both
+  ;; parent AND all spawned lanes finish so late-unwinding lanes never lose cancellation checks.
+  (data WtCancelMsg
+    (WtCancelQuery (ref i64) (reply (pid (tuple sym i64 bool))))
+    (WtCancelSetPg (lid str) (pg i64))
+    (WtCancelClearPg (lid str) (ref i64) (reply (pid (tuple sym i64 bool))))
+    (WtCancelAcquireApprove (ref i64) (reply (pid (tuple sym i64 bool))))
+    (WtCancelReleaseApprove)
+    (WtCancelTrip)
+    (WtCancelLaneDone)
+    (WtCancelParentDone))
+
+  ;; Kill every currently-active process group in pgs on worktree batch abort/timeout.
+  (def- wt-kill-pgids ((pgs (list i64))) -> bool (!fs-ro !exec !try)
+    (if (null pgs)
+      t
+      (let* ((pg (car pgs))
+             (_k (if (fx> pg 1)
+                   (let ((_t (xa-try (lambda () -> i64 (at (sh/exec-cmd (tools/kill-pgrp-argv "TERM" pg) "") 0))))
+                         (_k2 (xa-try (lambda () -> i64 (at (sh/exec-cmd (tools/kill-pgrp-argv "KILL" pg) "") 0)))))
+                     t)
+                   t)))
+        (wt-kill-pgids (cdr pgs)))))
+
+  ;; Remove lane id lid from active (lid . pgid) assoc list.
+  (def- wt-assoc-del ((xs (list (pair str i64))) (lid str) (acc (list (pair str i64))))
+      -> (list (pair str i64))
+    (if (null xs)
+      (reverse acc)
+      (let ((it (car xs)))
+        (wt-assoc-del (cdr xs) lid (if (equal (car it) lid) acc (cons it acc))))))
+
+  ;; Set or replace (lid . pg) in active assoc list.
+  (def- wt-assoc-set ((xs (list (pair str i64))) (lid str) (pg i64)) -> (list (pair str i64))
+    (cons (cons lid pg) (wt-assoc-del xs lid nil)))
+
+  ;; Kill every currently-active process group stored in active assoc list.
+  (def- wt-kill-active ((xs (list (pair str i64)))) -> bool (!fs-ro !exec !try)
+    (if (null xs)
+      t
+      (let* ((pg (cdr (car xs)))
+             (_k (if (fx> pg 1) (wt-kill-pgids (list pg)) t)))
+        (wt-kill-active (cdr xs)))))
+
+  ;; Deny all queued approval waiters immediately when batch cancellation trips.
+  (def- wt-deny-waiters ((ws (list (pair i64 (pid (tuple sym i64 bool)))))) -> bool !actors
+    (if (null ws)
+      t
+      (progn
+        (send (cdr (car ws)) (vec 'wt-app-ans (car (car ws)) nil))
+        (wt-deny-waiters (cdr ws)))))
+
+  ;; Actor holding shared cancellation state, per-lane active PGIDs, approval mutex, and live lane count.
+  (def- wt-cancel-loop ((cancelled bool) (active (list (pair str i64))) (live-lanes i64) (parent-done bool)
+                        (app-busy bool) (app-waiters (list (pair i64 (pid (tuple sym i64 bool))))))
+      -> bool (!fs-ro !exec !actors !try)
+    (if (and parent-done (fx<= live-lanes 0))
+      (progn (wt-deny-waiters app-waiters) t)
+      (recv-match
+        ((WtCancelQuery ref reply)
+         (send reply (vec 'wt-cancel-ans ref cancelled))
+         (wt-cancel-loop cancelled active live-lanes parent-done app-busy app-waiters))
+        ((WtCancelSetPg lid pg)
+         (cond
+           ((fx<= pg 1)
+            (wt-cancel-loop cancelled (wt-assoc-del active lid nil) live-lanes parent-done app-busy app-waiters))
+           (cancelled
+            (let ((_k (wt-kill-pgids (list pg))))
+              (wt-cancel-loop t (wt-assoc-del active lid nil) live-lanes parent-done app-busy app-waiters)))
+           (t (wt-cancel-loop nil (wt-assoc-set active lid pg) live-lanes parent-done app-busy app-waiters))))
+        ((WtCancelClearPg lid ref reply)
+         (send reply (vec 'wt-pg-cleared ref t))
+         (wt-cancel-loop cancelled (wt-assoc-del active lid nil) live-lanes parent-done app-busy app-waiters))
+        ((WtCancelAcquireApprove ref reply)
+         (cond
+           (cancelled
+            (send reply (vec 'wt-app-ans ref nil))
+            (wt-cancel-loop t active live-lanes parent-done app-busy app-waiters))
+           ((not app-busy)
+            (send reply (vec 'wt-app-ans ref t))
+            (wt-cancel-loop nil active live-lanes parent-done t app-waiters))
+           (t
+            (wt-cancel-loop nil active live-lanes parent-done t
+              (append app-waiters (list (cons ref reply)))))))
+        ((WtCancelReleaseApprove)
+         (cond
+           ((null app-waiters)
+            (wt-cancel-loop cancelled active live-lanes parent-done nil nil))
+           (cancelled
+            (wt-deny-waiters app-waiters)
+            (wt-cancel-loop t active live-lanes parent-done nil nil))
+           (t
+            (let ((nxt (car app-waiters)))
+              (send (cdr nxt) (vec 'wt-app-ans (car nxt) t))
+              (wt-cancel-loop nil active live-lanes parent-done t (cdr app-waiters))))))
+        ((WtCancelTrip)
+         (let ((_k (wt-kill-active active))
+               (_dw (wt-deny-waiters app-waiters)))
+           (wt-cancel-loop t nil live-lanes parent-done app-busy nil)))
+        ((WtCancelLaneDone)
+         (wt-cancel-loop cancelled active (fx- live-lanes 1) parent-done app-busy app-waiters))
+        ((WtCancelParentDone)
+         (wt-cancel-loop cancelled active live-lanes t app-busy app-waiters)))))
+
+  ;; Spawn a worktree batch cancellation + approval broker actor tracking n-lanes live lanes.
+  (def wt-cancel-start ((n-lanes i64)) -> (pid WtCancelMsg) (!fs-ro !exec !actors !try)
+    (spawn (lambda () -> bool (wt-cancel-loop nil nil n-lanes nil nil nil)) nil))
+
+  ;; Query whether worktree batch cancellation has tripped (strictly ref-correlated; never steals messages).
+  (def wt-cancel-is-tripped ((cpid (pid WtCancelMsg))) -> bool (!io !actors)
+    (let ((ref (sys-time-ns)))
+      (send cpid (WtCancelQuery ref (self)))
+      (recv-match
+        ((vec 'wt-cancel-ans r flag) :when (fx= r ref) flag)
+        ((:after 500) t))))
+
+  ;; Synchronously deregister lane lid's active PGID BEFORE reaping the child process so no queued
+  ;; or in-flight WtCancelTrip can ever signal a recycled PGID. Monitors cpid instead of failing open
+  ;; on timeout: returns ONLY after cpid confirms removal or exits ('DOWN), guaranteeing single-owner
+  ;; handoff before proc-wait-typed can reap the child.
+  (def wt-cancel-clear-pg ((cpid (pid WtCancelMsg)) (lid str)) -> bool (!io !actors)
+    (let ((ref (sys-time-ns))
+          (mref (monitor cpid)))
+      (send cpid (WtCancelClearPg lid ref (self)))
+      (recv-match
+        ((vec 'wt-pg-cleared r _) :when (fx= r ref) t)
+        ((vec 'DOWN mr _ _ _) :when (fx= mr mref) t))))
+
+  ;; Acquire serialized interactive approval turn for a worktree lane (returns nil immediately on cancel).
+  (def wt-cancel-acquire-approve ((cpid (pid WtCancelMsg))) -> bool (!io !actors)
+    (let ((ref (sys-time-ns)))
+      (send cpid (WtCancelAcquireApprove ref (self)))
+      (recv-match
+        ((vec 'wt-app-ans r ok) :when (fx= r ref) ok)
+        ((:after 120000) nil))))
+
+  ;; Read all stdout lines from ph until EOF (NEVER calls proc-wait, so caller retains sole ownership
+  ;; of ph for reliable proc-kill-pgrp on abort/timeout!).
+  (def- git-drain-stdout ((ph i64) (acc !strbuf)) -> str (!io !exec !try)
+    (let ((r (xa-try (lambda () -> (? str) (proc-read-line ph)))))
+      (if (not (eq (at r 0) 'ok))
+        (strbuf-to-str acc)
+        (let ((ln (at r 1)))
+          (if (null ln)
+            (strbuf-to-str acc)
+            (git-drain-stdout ph (strbuf-push-str! acc ln)))))))
+
+  ;; Run one hardened git command with portable process-group kill, byte-exact capture, cooperative
+  ;; check-abort, and optional deadline dl-ms (no WtCancelMsg required).
+  (def- (run-git-pol-abort-ex !e) ((git str) (cwd str) (args (list str)) (pol sbx/SandboxPolicy)
+                                   (dl-ms i64) (check-abort (fn () bool !e)))
+      -> (res/Result str str) (!io !fs !fs-ro !exec !actors !try !e)
+    (if (or (check-abort) (and (fx> dl-ms 0) (fx>= (fx/ (sys-time-ns) 1000000) dl-ms)))
+      (res/Err "aborted/timed out before git command")
+      (let* ((av (build-hardened-git-argv git cwd args))
+             (plan-r (if (sbx/sandbox-enabled-p pol)
+                       (sbx/prepare-sandbox-plan pol cwd
+                         (cat "GIT_CONFIG_NOSYSTEM=1 exec " (argv->sh-cmd av t (strbuf-new 128))))
+                       (res/Ok (sbx/make-sandboxplan "none" av "" nil)))))
+        (match plan-r
+          ((res/Err e) (res/Err (cat "sandboxed git plan failed: " e)))
+          ((res/Ok plan)
+           (let* ((run-av (if (equal (sbx/sandboxplan-backend plan) "none") av (sbx/sandboxplan-argv plan)))
+                  (r (run-cmd-decoded-abort run-av "" dl-ms check-abort))
+                  (_cl (sbx/cleanup-sandbox-plan plan)))
+             r))))))
+
+  ;; Run one hardened git command bound to a batch WtCancelMsg (tripping cpid on abort/timeout).
+  (def- (run-git-pol-abort !e) ((git str) (cwd str) (args (list str)) (pol sbx/SandboxPolicy)
+                                (dl-ms i64) (cpid (pid WtCancelMsg)) (check-abort (fn () bool !e)))
+      -> (res/Result str str) (!io !fs !fs-ro !exec !actors !try !e)
+    (match (run-git-pol-abort-ex git cwd args pol dl-ms check-abort)
+      ((res/Ok s) (res/Ok s))
+      ((res/Err e)
+       (if (or (check-abort) (and (fx> dl-ms 0) (fx>= (fx/ (sys-time-ns) 1000000) dl-ms)))
+         (progn (send cpid (WtCancelTrip)) (res/Err e))
+         (res/Err e)))))
+
+  ;; Abort-aware & deadline-bounded local .git/config safety verification (no WtCancelMsg required).
+  (def- (check-git-config-safe-abort-ex !e) ((git str) (root str) (pol sbx/SandboxPolicy) (dl-ms i64)
+                                             (check-abort (fn () bool !e)))
+      -> (res/Result bool str) (!io !fs !fs-ro !exec !actors !try !e)
+    (cond
+      ((or (check-abort) (and (fx> dl-ms 0) (fx>= (fx/ (sys-time-ns) 1000000) dl-ms)))
+       (res/Err "aborted/timed out during git config verification"))
+      ((sbx/sandbox-enabled-p pol) (res/Ok t))
+      ((not (path-real-reg-p (cat root "/.git/config")))
+       (res/Err "refusing missing or symlinked .git/config"))
+      (t
+       (match (run-git-pol-abort-ex git root (list "config" "--local" "--list" "--name-only" "-z") pol dl-ms check-abort)
+         ((res/Err e) (res/Err (cat "refusing unreadable or invalid .git/config: " e)))
+         ((res/Ok raw)
+          (let ((bad (first-risky-config-key (split-nul-paths raw 0 (len raw) nil))))
+            (if (fx> (len bad) 0)
+              (res/Err (cat "refusing unsandboxed worktree git due to local config key '" bad "' (enable --sandbox)"))
+              (res/Ok t))))))))
+
+  ;; Abort-aware & deadline-bounded local .git/config safety verification for worktree preparation.
+  (def- (check-git-config-safe-abort !e) ((git str) (root str) (pol sbx/SandboxPolicy) (dl-ms i64)
+                                          (cpid (pid WtCancelMsg)) (check-abort (fn () bool !e)))
+      -> (res/Result bool str) (!io !fs !fs-ro !exec !actors !try !e)
+    (match (check-git-config-safe-abort-ex git root pol dl-ms check-abort)
+      ((res/Ok v) (res/Ok v))
+      ((res/Err e)
+       (if (or (check-abort) (and (fx> dl-ms 0) (fx>= (fx/ (sys-time-ns) 1000000) dl-ms)))
+         (progn (send cpid (WtCancelTrip)) (res/Err e))
+         (res/Err e)))))
+
+  ;; Run one hardened git command with a standalone wall deadline dl-ms (for bounded cleanup).
+  (def- run-git-pol-bounded ((git str) (cwd str) (args (list str)) (pol sbx/SandboxPolicy) (dl-ms i64))
+      -> (res/Result str str) (!io !fs !fs-ro !exec !actors !try)
+    (let* ((av (build-hardened-git-argv git cwd args))
+           (no-ab (lambda () -> bool nil)))
+      (if (sbx/sandbox-enabled-p pol)
+        (match (sbx/prepare-sandbox-plan pol cwd
+                 (cat "GIT_CONFIG_NOSYSTEM=1 exec " (argv->sh-cmd av t (strbuf-new 128))))
+          ((res/Err e) (res/Err e))
+          ((res/Ok plan)
+           (let* ((r (run-cmd-decoded-abort (sbx/sandboxplan-argv plan) "" dl-ms no-ab))
+                  (_cl (sbx/cleanup-sandbox-plan plan)))
+             r)))
+        (run-cmd-decoded-abort av "" dl-ms no-ab))))
+
+  ;; Best-effort BOUNDED (5s separate budget) cleanup of a half-created worktree OWNED by this
+  ;; creation attempt after abort or failed `git worktree add` (uses proc-spawn-pgrp deadlines for
+  ;; git remove, git prune, and residual directory removal so cleanup never hangs past its budget).
+  (def- cleanup-partial-worktree ((git str) (root str) (wt-path str) (pol sbx/SandboxPolicy))
+      -> bool (!io !fs !fs-ro !exec !actors !try)
+    (let* ((cdl (fx+ (fx/ (sys-time-ns) 1000000) 5000))
+           (no-ab (lambda () -> bool nil))
+           (_r1 (run-git-pol-bounded git root (list "worktree" "remove" "--force" "--force" wt-path) pol cdl))
+           (_r2 (run-git-pol-bounded git root (list "worktree" "prune") pol cdl))
+           (rm-bin (find-sys-bin "rm"))
+           (_r3 (if (and (vecp (osfd/os-fstatat -100 wt-path 1)) (fx> (len rm-bin) 0))
+                  (let ((_ (run-cmd-decoded-abort (list rm-bin "-rf" "--" wt-path) "" cdl no-ab))) t)
+                  t)))
+      t))
+
+  ;; Run one cancellable `git worktree add --detach` subprocess bounded by shared batch deadline dl-ms,
+  ;; automatically removing ONLY our own partial checkout under a separate bounded 5s cleanup budget.
+  (def- (run-git-wt-add-cancellable !e) ((git str) (root str) (wt-path str) (sha str)
+                                         (pol sbx/SandboxPolicy) (dl-ms i64)
+                                         (cpid (pid WtCancelMsg)) (check-abort (fn () bool !e)))
+      -> (res/Result str str) (!io !fs !fs-ro !exec !actors !try !e)
+    (match (run-git-pol-abort git root (list "worktree" "add" "--detach" wt-path sha) pol dl-ms cpid check-abort)
+      ((res/Ok s) (res/Ok s))
+      ((res/Err e)
+       (let ((_cl (cleanup-partial-worktree git root wt-path pol)))
+         (res/Err e)))))
+
+  ;; Create one worktree sequentially with per-lane kernel flock reservation (preventing concurrent
+  ;; same-ID attempts from deleting another session's successful checkout!), cooperative abort, and
+  ;; shared deadline enforcement on BOTH preflight checks and checkout.
+  (def- (worktree-create-cancellable !e) ((ws str) (id str) (pol sbx/SandboxPolicy) (dl-ms i64)
+                                          (cpid (pid WtCancelMsg)) (check-abort (fn () bool !e)))
+      -> (res/Result WorktreeHandle str) (!io !fs !fs-ro !exec !actors !try !e)
+    (cond
+      ((or (check-abort) (fx>= (fx/ (sys-time-ns) 1000000) dl-ms))
+       (res/Err "aborted/timed out before worktree creation"))
+      ((not (valid-worktree-id-p id))
+       (res/Err (cat "invalid worktree id (allowed [A-Za-z0-9._-], max 64): " id)))
+      (t
+       (let ((git (find-git-exe))
+             (cws (sbx/canonicalize-path ws)))
+         (if (fx= (len git) 0)
+           (res/Err "git executable not found")
+           (match (check-git-config-safe-abort git cws pol dl-ms cpid check-abort)
+             ((res/Err e) (res/Err e))
+             ((res/Ok _)
+              (match (run-git-pol-abort git cws (list "rev-parse" "--show-toplevel") pol dl-ms cpid check-abort)
+                ((res/Err e) (res/Err (cat "not a git repository: " e)))
+                ((res/Ok root-raw)
+                 (let ((root (sbx/canonicalize-path (trim-end-nl root-raw))))
+                   (if (not (equal root cws))
+                     (res/Err (cat "worktree requires workspace to be the git repository root (root="
+                                   root ", workspace=" cws ")"))
+                     (match (run-git-pol-abort git root (list "rev-parse" "HEAD") pol dl-ms cpid check-abort)
+                       ((res/Err e) (res/Err (cat "cannot resolve HEAD commit: " e)))
+                       ((res/Ok sha-raw)
+                        (let* ((sha (trim-end-nl sha-raw))
+                               (base-dir (cat root "/.alien-worktrees"))
+                               (wt-path (cat base-dir "/" id)))
+                          (cond
+                            ((not (valid-hex-sha-p sha 0)) (res/Err "invalid HEAD commit SHA"))
+                            ((not (path-absent-or-real-dir-p base-dir))
+                             (res/Err "refusing symlinked or non-directory .alien-worktrees"))
+                            (t
+                             (let ((ws-fd (osfd/os-openat -100 root 576 0)))
+                               (if (fx< ws-fd 0)
+                                 (res/Err "failed pinning workspace root fd")
+                                 (let* ((_mk (osfd/os-mkdirat ws-fd ".alien-worktrees" 448))
+                                        (base-fd (osfd/os-openat ws-fd ".alien-worktrees" 576 0))
+                                        (_cw (fd-close ws-fd)))
+                                   (if (fx< base-fd 0)
+                                     (res/Err "failed to prepare .alien-worktrees directory")
+                                     (let* ((lfd (osfd/os-openat base-fd (cat ".lock-" id) 70 384))
+                                            (flk (if (fx>= lfd 0) (osfd/os-flock lfd 6) -1)))
+                                       (cond
+                                         ((or (fx< lfd 0) (fx< flk 0))
+                                          (let ((_cl (if (fx>= lfd 0) (fd-close lfd) 0))
+                                                (_cb (fd-close base-fd)))
+                                            (res/Err (cat "worktree lane is already being created: " id))))
+                                         ((not (path-strictly-absent-p wt-path))
+                                          (let ((_cl (fd-close lfd))
+                                                (_cb (fd-close base-fd)))
+                                            (res/Err (cat "worktree path already exists: " wt-path))))
+                                         (t
+                                          (match (run-git-wt-add-cancellable git root wt-path sha pol dl-ms cpid check-abort)
+                                            ((res/Err e)
+                                             (let ((_cl (fd-close lfd))
+                                                   (_cb (fd-close base-fd)))
+                                               (res/Err e)))
+                                            ((res/Ok _)
+                                             (let* ((gen (sh/rand-hex 8))
+                                                    (wb (write-base-sha-at base-fd id sha))
+                                                    (wg (match wb ((res/Ok _) (write-gen-at base-fd id gen)) ((res/Err e) (res/Err e)))))
+                                               (match wg
+                                                 ((res/Err e)
+                                                  (let ((_cu (cleanup-partial-worktree git root wt-path pol))
+                                                        (_u1 (osfd/os-unlinkat base-fd (cat ".base-" id) 0))
+                                                        (_u2 (osfd/os-unlinkat base-fd (cat ".gen-" id) 0))
+                                                        (_cl (fd-close lfd))
+                                                        (_cb (fd-close base-fd)))
+                                                    (res/Err e)))
+                                                 ((res/Ok _)
+                                                  (let ((_cl (fd-close lfd))
+                                                        (_cb (fd-close base-fd)))
+                                                    (res/Ok (make-worktreehandle id root wt-path sha gen)))))))))))))))))))))))))))))))
+
+  ;; Pre-create git worktrees sequentially under shared batch deadline dl-ms and cooperative abort
+  ;; before spawning parallel subagent lane actors.
+  (def (prepare-worktree-lanes !e) ((ws str) (lanes (list (pair str str))) (sb-pol sbx/SandboxPolicy)
+                                    (dl-ms i64) (cpid (pid WtCancelMsg))
+                                    (check-abort (fn () bool !e))
+                                    (acc (list (tuple str str (res/Result WorktreeHandle str)))))
+      -> (list (tuple str str (res/Result WorktreeHandle str))) (!io !fs !fs-ro !exec !actors !try !e)
+    (if (null lanes)
+      (reverse acc)
+      (let* ((ln (car lanes))
+             (hr (worktree-create-cancellable ws (car ln) sb-pol dl-ms cpid check-abort)))
+        (prepare-worktree-lanes ws (cdr lanes) sb-pol dl-ms cpid check-abort
+          (cons (vec (car ln) (cdr ln) hr) acc)))))
+
+  ;; Release serialized interactive approval turn for a worktree lane.
+  (def wt-cancel-release-approve ((cpid (pid WtCancelMsg))) -> bool !actors
+    (send cpid (WtCancelReleaseApprove))
+    t)
+
+  ;; Briefly drain lane replies for up to deadline-ms after WtCancelTrip so killed lanes unwind cleanly.
+  (def- drain-wt-after-cancel ((ref str) (rem i64) (acc (list (tuple str bool str))) (deadline-ms i64))
+      -> (list (tuple str bool str)) (!io !actors)
+    (if (fx<= rem 0)
+      (reverse acc)
+      (let ((left (fx- deadline-ms (fx/ (sys-time-ns) 1000000))))
+        (if (fx<= left 0)
+          (reverse acc)
+          (recv-match
+            ((vec 'wt-lane-done r item) :when (equal r ref)
+             (drain-wt-after-cancel ref (fx- rem 1) (cons item acc) deadline-ms))
+            ((:after (if (fx> left 200) 200 left))
+             (drain-wt-after-cancel ref rem acc deadline-ms)))))))
+
+  ;; Collect n concurrent worktree lane completions matching ref with cooperative abort & deadline.
+  ;; Checks abort/deadline even when rem == 0 so a cancel arriving with the final lane still trips!
+  (def (collect-worktree-lanes-abort !e) ((ref str) (rem i64) (acc (list (tuple str bool str)))
+                                          (deadline-ms i64) (cpid (pid WtCancelMsg))
+                                          (check-abort (fn () bool !e)))
+      -> (pair (list (tuple str bool str)) bool) (!io !actors !e)
+    (let* ((now-ms (fx/ (sys-time-ns) 1000000))
+           (ab (or (check-abort) (fx>= now-ms deadline-ms))))
+      (cond
+        ((fx<= rem 0)
+         (if ab (progn (send cpid (WtCancelTrip)) (cons (reverse acc) t)) (cons (reverse acc) nil)))
+        (ab
+         (send cpid (WtCancelTrip))
+         (cons (drain-wt-after-cancel ref rem acc (fx+ now-ms 2500)) t))
+        (t
+         (let* ((left (fx- deadline-ms now-ms))
+                (step (if (fx> left 100) 100 left)))
+           (recv-match
+             ((vec 'wt-lane-done r item) :when (equal r ref)
+              (collect-worktree-lanes-abort ref (fx- rem 1) (cons item acc) deadline-ms cpid check-abort))
+             ((:after step)
+              (collect-worktree-lanes-abort ref rem acc deadline-ms cpid check-abort)))))))))

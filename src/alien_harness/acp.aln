@@ -163,14 +163,16 @@
     (acp-encode-msg-chunk sid "agent_message_chunk" text))
 
   ;; Encode an ACP `session/update` tool_call / tool_call_update notification.
+  ;; Pass status="streaming" to emit an in-progress `tool_call_update` chunk.
   (def acp-encode-tool-call ((sid str) (call-id str) (name str) (status str) (detail str)) -> str
-    (let ((kind (if (equal status "in_progress") "tool_call" "tool_call_update")))
+    (let ((kind (if (equal status "in_progress") "tool_call" "tool_call_update"))
+          (wire-status (if (equal status "streaming") "in_progress" status)))
       (acp-encode-notification "session/update"
         (cat "{\"sessionId\":" (js/json-quote-str sid)
              ",\"update\":{\"sessionUpdate\":" (js/json-quote-str kind)
              ",\"toolCallId\":" (js/json-quote-str call-id)
              ",\"title\":" (js/json-quote-str name)
-             ",\"status\":" (js/json-quote-str status)
+             ",\"status\":" (js/json-quote-str wire-status)
              ",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":"
              (js/json-quote-str detail) "}}]}}"))))
 
@@ -190,7 +192,7 @@
   (def- acp-initialize-result () -> str
     (cat "{\"protocolVersion\":" (str (ACP-PROTOCOL-VERSION))
          ",\"agentCapabilities\":{\"loadSession\":true,\"promptCapabilities\":{\"image\":true,\"embeddedContext\":false}}"
-         ",\"agentInfo\":{\"name\":\"alien-harness\",\"version\":\"0.8.0\"}"
+         ",\"agentInfo\":{\"name\":\"alien-harness\",\"version\":\"0.9.0\"}"
          ",\"authMethods\":[]}"))
 
   ;; Encode session/new and session/load result with modes (plan / ask / auto), current model,

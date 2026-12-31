@@ -1,0 +1,738 @@
+(module alien_harness.mcp_auth
+  (import result :as res)
+  (import json :as js)
+  (import sh :as sh)
+  (import crypto_hash :as ch)
+  (import alien_harness.os_fd :as osfd)
+  (import alien_harness.llm :as llm)
+  (import alien_harness.llm_http :as lh)
+  (export
+    PkcePair make-pkcepair pkcepair-verifier pkcepair-challenge pkcepair-method
+    OAuthToken make-oauthtoken oauthtoken-access oauthtoken-refresh
+    oauthtoken-expires-at-ms oauthtoken-token-type oauthtoken-scope
+    McpResource make-mcpresource mcpresource-uri mcpresource-name
+    mcpresource-description mcpresource-mime-type
+    McpPrompt make-mcpprompt mcpprompt-name mcpprompt-description
+    base64url-encode-str
+    pkce-challenge-s256
+    pkce-generate
+    valid-oauth-endpoint-p
+    build-oauth-authorize-url
+    oauth-token-expired-p
+    oauth-token-save
+    oauth-token-save-bound
+    oauth-save-pkce-state
+    oauth-token-load
+    oauth-token-load-for-server
+    oauth-url-matches-target-p
+    mcp-method-idempotent-p
+    mcp-backoff-ms
+    mcp-retryable-status-p
+    mcp-http-rpc-retry
+    mcp-http-rpc-retry-ex
+    encode-resources-list-params
+    decode-resources-list
+    encode-resource-read-params
+    decode-resource-read
+    encode-prompts-list-params
+    decode-prompts-list
+    encode-prompt-get-params
+    decode-prompt-get)
+
+  ;; ================================================================
+  ;; OAuth 2.1 / PKCE S256 (RFC 7636) + Mode-0600 Token Store +
+  ;; MCP Resources/Prompts Codecs + Bounded Idempotent HTTP Retry
+  ;; ================================================================
+
+  (struct PkcePair
+    (verifier str)
+    (challenge str)
+    (method str))
+
+  (struct OAuthToken
+    (access str)
+    (refresh str)
+    (expires-at-ms i64)
+    (token-type str)
+    (scope str))
+
+  (struct McpResource
+    (uri str)
+    (name str)
+    (description str)
+    (mime-type str))
+
+  (struct McpPrompt
+    (name str)
+    (description str))
+
+  ;; Return base64url alphabet character (RFC 4648 Section 5, no '=' padding) for 6-bit value v.
+  (def- b64u-char ((v i64)) -> str
+    (sub "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_" v (fx+ v 1)))
+
+  ;; Encode raw byte string s to RFC 4648 base64url without padding.
+  (def- b64u-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let* ((rem (fx- n i))
+             (b0 (byte s i))
+             (b1 (if (fx>= rem 2) (byte s (fx+ i 1)) 0))
+             (b2 (if (fx>= rem 3) (byte s (fx+ i 2)) 0))
+             (c0 (fx/ b0 4))
+             (c1 (fx+ (fx* (fxand b0 3) 16) (fx/ b1 16)))
+             (c2 (fx+ (fx* (fxand b1 15) 4) (fx/ b2 64)))
+             (c3 (fxand b2 63))
+             ((sb1 !strbuf) (strbuf-push-str! (strbuf-push-str! sb (b64u-char c0)) (b64u-char c1)))
+             ((sb2 !strbuf) (if (fx>= rem 2) (strbuf-push-str! sb1 (b64u-char c2)) sb1))
+             ((sb3 !strbuf) (if (fx>= rem 3) (strbuf-push-str! sb2 (b64u-char c3)) sb2)))
+        (b64u-loop s (fx+ i 3) n sb3))))
+
+  ;; Public RFC 4648 Section 5 base64url encoder (no padding).
+  (def base64url-encode-str ((s str)) -> str
+    (b64u-loop s 0 (len s) (strbuf-new (fx+ (fx* (fx/ (len s) 3) 4) 8))))
+
+  ;; Compute RFC 7636 PKCE S256 challenge = BASE64URL(SHA256(ASCII(verifier))).
+  ;; crypto_hash/digest already returns the raw 32-byte SHA-256 digest.
+  (def pkce-challenge-s256 ((verifier str)) -> str
+    (base64url-encode-str (ch/digest verifier)))
+
+  ;; Generate a fresh 64-character high-entropy PKCE verifier and its S256 challenge.
+  (def pkce-generate () -> PkcePair !fs-ro
+    (let* ((v (cat (sh/rand-hex 16) (sh/rand-hex 16)))
+           (c (pkce-challenge-s256 v)))
+      (make-pkcepair v c "S256")))
+
+  ;; Find first index of any authority terminator ('/', '?', '#') starting at pos, or n.
+  (def- find-auth-end ((u str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((c (byte u i)))
+        (if (or (fx= c 47) (fx= c 63) (fx= c 35))
+          i
+          (find-auth-end u (fx+ i 1) n)))))
+
+  ;; Return true iff string s has no whitespace or control bytes (<= 32 or 127).
+  (def- no-ctrl-ws-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((c (byte s i)))
+        (if (or (fx<= c 32) (fx= c 127)) nil (no-ctrl-ws-p s (fx+ i 1) n)))))
+
+  ;; Parse decimal port string strictly in range 1..65535.
+  (def- valid-port-str-p ((p str) (i i64) (n i64) (acc i64)) -> bool
+    (cond
+      ((fx= n 0) nil)
+      ((fx>= i n) (and (fx>= acc 1) (fx<= acc 65535)))
+      (t
+       (let ((c (byte p i)))
+         (if (and (fx>= c 48) (fx<= c 57) (fx<= n 5))
+           (valid-port-str-p p (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
+           nil)))))
+
+  ;; Split authority (already checked free of '@') into (ok host-lower).
+  ;; Handles bracketed IPv6 "[::1]:8080" and host[:port].
+  (def- parse-authority-host ((auth str)) -> (pair bool str)
+    (let ((n (len auth)))
+      (cond
+        ((or (fx= n 0) (not (no-ctrl-ws-p auth 0 n)) (fx>= (string-find auth "@" 0) 0))
+         (cons nil ""))
+        ((fx= (byte auth 0) 91)
+         ;; Bracketed IPv6 literal: must contain ']' followed by end or ':port'
+         (let ((rb (string-find auth "]" 1)))
+           (cond
+             ((fx< rb 2) (cons nil ""))
+             ((fx= (fx+ rb 1) n) (cons t (string-downcase (sub auth 0 (fx+ rb 1)))))
+             ((and (fx= (byte auth (fx+ rb 1)) 58)
+                   (valid-port-str-p (sub auth (fx+ rb 2) n) 0 (fx- n (fx+ rb 2)) 0))
+              (cons t (string-downcase (sub auth 0 (fx+ rb 1)))))
+             (t (cons nil "")))))
+        (t
+         (let ((col (string-find auth ":" 0)))
+           (if (fx< col 0)
+             (cons t (string-downcase auth))
+             (let ((h (sub auth 0 col))
+                   (pt (sub auth (fx+ col 1) n)))
+               (if (and (fx> (len h) 0) (valid-port-str-p pt 0 (len pt) 0))
+                 (cons t (string-downcase h))
+                 (cons nil "")))))))))
+
+  ;; Validate OAuth endpoint URL: requires https:// OR exact http:// loopback authority
+  ;; (localhost, 127.0.0.1, or [::1]) with optional valid port; rejects userinfo '@' and
+  ;; lookalike hosts such as http://localhost.evil.com or http://127.0.0.1@evil.com.
+  (def valid-oauth-endpoint-p ((url str)) -> bool
+    (let ((u (string-downcase url))
+          (n (len url)))
+      (cond
+        ((or (fx< n 10) (not (no-ctrl-ws-p url 0 n))) nil)
+        ((and (fx> n 8) (equal (sub u 0 8) "https://"))
+         (let* ((aend (find-auth-end u 8 n))
+                (hp (parse-authority-host (sub u 8 aend))))
+           (and (car hp) (fx> (len (cdr hp)) 0))))
+        ((and (fx> n 7) (equal (sub u 0 7) "http://"))
+         (let* ((aend (find-auth-end u 7 n))
+                (hp (parse-authority-host (sub u 7 aend)))
+                (h (cdr hp)))
+           (and (car hp) (or (equal h "localhost") (equal h "127.0.0.1") (equal h "[::1]")))))
+        (t nil))))
+
+  ;; Percent-encode one query component byte-by-byte (RFC 3986 unreserved bytes pass through).
+  (def- pct-enc-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((c (byte s i)))
+        (if (or (and (fx>= c 65) (fx<= c 90))
+                (and (fx>= c 97) (fx<= c 122))
+                (and (fx>= c 48) (fx<= c 57))
+                (fx= c 45) (fx= c 46) (fx= c 95) (fx= c 126))
+          (pct-enc-loop s (fx+ i 1) n (strbuf-push-byte! sb c))
+          (let* ((hx "0123456789ABCDEF")
+                 (hi (sub hx (fx/ c 16) (fx+ (fx/ c 16) 1)))
+                 (lo (sub hx (fxand c 15) (fx+ (fxand c 15) 1))))
+            (pct-enc-loop s (fx+ i 1) n (strbuf-push-str! sb (cat "%" hi lo))))))))
+
+  ;; Build an OAuth 2.1 authorization URL with PKCE S256 parameters (RFC 6749 s3.1 forbids '#' fragment).
+  (def build-oauth-authorize-url ((auth-endpoint str) (client-id str) (redirect-uri str)
+                                  (scope str) (state str) (pkce PkcePair)) -> (res/Result str str)
+    (cond
+      ((or (not (valid-oauth-endpoint-p auth-endpoint))
+           (fx>= (string-find auth-endpoint "#" 0) 0))
+       (res/Err "OAuth authorization endpoint must use https:// or exact http:// loopback without '#' fragment"))
+      ((or (not (valid-oauth-endpoint-p redirect-uri))
+           (fx>= (string-find redirect-uri "#" 0) 0))
+       (res/Err "OAuth redirect URI must use https:// or exact http:// loopback without '#' fragment"))
+      ((or (fx= (len client-id) 0) (fx= (len state) 0))
+       (res/Err "OAuth client_id and state are required"))
+      (t
+       (let ((sep (if (fx>= (string-find auth-endpoint "?" 0) 0) "&" "?")))
+         (res/Ok
+           (cat auth-endpoint sep
+             "response_type=code"
+             "&client_id=" (pct-enc-loop client-id 0 (len client-id) (strbuf-new 32))
+             "&redirect_uri=" (pct-enc-loop redirect-uri 0 (len redirect-uri) (strbuf-new 48))
+             "&scope=" (pct-enc-loop scope 0 (len scope) (strbuf-new 32))
+             "&state=" (pct-enc-loop state 0 (len state) (strbuf-new 32))
+             "&code_challenge=" (pkcepair-challenge pkce)
+             "&code_challenge_method=" (pkcepair-method pkce)))))))
+
+  ;; Return true iff token is missing/invalid expiry (<= 0) or expired (within skew-ms of now-ms).
+  (def oauth-token-expired-p ((tok OAuthToken) (now-ms i64) (skew-ms i64)) -> bool
+    (let ((exp (oauthtoken-expires-at-ms tok)))
+      (or (fx<= exp 0) (fx>= (fx+ now-ms skew-ms) exp))))
+
+  ;; Write all bytes of body to fd via fd-pwrite loop.
+  (def- pwrite-all ((fd i64) (body str) (off i64) (n i64)) -> bool !fs
+    (if (fx>= off n)
+      t
+      (let* ((chunk (if (fx= off 0) body (sub body off n)))
+             (w (fd-pwrite fd chunk off)))
+        (if (fx<= w 0) nil (pwrite-all fd body (fx+ off w) n)))))
+
+  ;; Return parent directory of path (or ".").
+  (def- parent-dir-of ((p str)) -> str
+    (sh/dirname p))
+
+  ;; Return t iff path contains ambiguous dot-segments ('.' or '..') or percent-encoded slash/dot tricks.
+  (def- has-ambiguous-path-p ((p str)) -> bool
+    (let ((pl (string-downcase p)))
+      (or (fx>= (string-find pl "/../" 0) 0)
+          (fx>= (string-find pl "/./" 0) 0)
+          (fx>= (string-find pl "%2f" 0) 0)
+          (fx>= (string-find pl "%2e" 0) 0)
+          (fx>= (string-find pl "\\" 0) 0)
+          (and (fx>= (len pl) 3) (equal (sub pl (fx- (len pl) 3) (len pl)) "/.."))
+          (and (fx>= (len pl) 2) (equal (sub pl (fx- (len pl) 2) (len pl)) "/.")))))
+
+  ;; Canonicalize an OAuth/MCP resource URL: reject '#' fragments and ambiguous dot-segments,
+  ;; lowercase scheme+authority, normalize empty path to "/", preserve trailing slashes verbatim
+  ;; (since /mcp and /mcp/ are distinct request targets), and preserve '?query' verbatim.
+  (def- normalize-oauth-target ((url str)) -> str
+    (if (fx>= (string-find url "#" 0) 0)
+      ""
+      (let* ((q (string-find url "?" 0))
+             (base0 (if (fx>= q 0) (sub url 0 q) url))
+             (qry (if (fx>= q 0) (sub url q (len url)) ""))
+             (spos (string-find base0 "://" 0)))
+        (if (fx< spos 0)
+          ""
+          (let* ((aend (find-auth-end base0 (fx+ spos 3) (len base0)))
+                 (prefix (string-downcase (sub base0 0 aend)))
+                 (raw-path (sub base0 aend (len base0)))
+                 (path (if (fx= (len raw-path) 0) "/" raw-path)))
+            (if (has-ambiguous-path-p path)
+              ""
+              (cat prefix path qry)))))))
+
+  ;; Return t iff target-url matches the token's bound-url canonically (exact scheme, authority,
+  ;; path, and query; rejects fragments, dot-segments, query drift, and cross-path prefix widening).
+  (def oauth-url-matches-target-p ((bound-url str) (target-url str)) -> bool
+    (if (or (not (valid-oauth-endpoint-p bound-url)) (not (valid-oauth-endpoint-p target-url)))
+      nil
+      (let ((nb (normalize-oauth-target bound-url))
+            (nt (normalize-oauth-target target-url)))
+        (and (fx> (len nb) 0) (equal nb nt)))))
+
+  ;; Atomically save ephemeral PKCE flow state (state + verifier + endpoints) to a private mode-0600
+  ;; file via O_CREAT|O_EXCL|O_NOFOLLOW with fsync + dir fsync (refuses Win64 where 0600 is unavailable).
+  (def oauth-save-pkce-state ((path str) (state str) (verifier str) (auth-url str) (redirect-uri str))
+      -> (res/Result bool str) (!fs !fs-ro !try)
+    (if (osfd/windows-p)
+      (res/Err "PKCE 0600 private state storage requires POSIX permissions (not enforced on Win64)")
+      (let* ((dir (parent-dir-of path))
+             (body (cat "{\"state\":" (js/json-quote-str state)
+                     ",\"code_verifier\":" (js/json-quote-str verifier)
+                     ",\"auth_endpoint\":" (js/json-quote-str auth-url)
+                     ",\"redirect_uri\":" (js/json-quote-str redirect-uri) "}\n"))
+             (wr (xa-try (lambda () -> (res/Result bool str)
+                           (let ((fd (osfd/os-openat -100 path 77 384)))
+                             (if (fx< fd 0)
+                               (res/Err (cat "open PKCE state file failed (errno=" (str (fx* fd -1)) ")"))
+                               (let* ((ok-w (pwrite-all fd body 0 (len body)))
+                                      (ch-rc (if ok-w (osfd/os-fchmod fd 384) -1))
+                                      (fs-rc (if (and ok-w (fx= ch-rc 0)) (fd-fsync fd) -1))
+                                      (_c (fd-close fd)))
+                                 (cond
+                                   ((not ok-w) (osfd/os-unlinkat -100 path 0) (res/Err "PKCE state write failed"))
+                                   ((not (fx= ch-rc 0)) (osfd/os-unlinkat -100 path 0) (res/Err "PKCE state chmod 0600 failed"))
+                                   ((not (fx= fs-rc 0)) (osfd/os-unlinkat -100 path 0) (res/Err "PKCE state fsync failed"))
+                                   ((not (fx= (osfd/os-fsync-dir dir) 0)) (res/Err "PKCE state parent directory fsync failed"))
+                                   (t (res/Ok t))))))))))
+        (if (eq (at wr 0) 'ok) (at wr 1) (res/Err (cat "PKCE state save fault: " (str (at wr 1))))))))
+
+  ;; Atomically save OAuth token JSON bound to server-url with mode 0600, O_NOFOLLOW, fsync + dir fsync.
+  (def oauth-token-save-bound ((path str) (tok OAuthToken) (server-url str))
+      -> (res/Result bool str) (!fs !fs-ro !try)
+    (cond
+      ((osfd/windows-p)
+       (res/Err "OAuth 0600 private token store requires POSIX permissions (not enforced on Win64)"))
+      ((and (fx> (len server-url) 0) (not (valid-oauth-endpoint-p server-url)))
+       (res/Err "OAuth server_url must be https:// or exact http:// loopback"))
+      (t
+       (let* ((dir (parent-dir-of path))
+              (tmp (cat path ".tmp-" (sh/rand-hex 6)))
+              (srv-f (if (fx> (len server-url) 0)
+                       (cat ",\"server_url\":" (js/json-quote-str server-url))
+                       ""))
+              (body (cat "{\"access_token\":" (js/json-quote-str (oauthtoken-access tok))
+                      ",\"refresh_token\":" (js/json-quote-str (oauthtoken-refresh tok))
+                      ",\"expires_at_ms\":" (str (oauthtoken-expires-at-ms tok))
+                      ",\"token_type\":" (js/json-quote-str (oauthtoken-token-type tok))
+                      ",\"scope\":" (js/json-quote-str (oauthtoken-scope tok))
+                      srv-f "}\n"))
+              (wr (xa-try (lambda () -> (res/Result bool str)
+                            (let ((fd (osfd/os-openat -100 tmp 77 384)))
+                              (if (fx< fd 0)
+                                (res/Err (cat "open OAuth token temp failed (errno=" (str (fx* fd -1)) ")"))
+                                (let* ((ok-w (pwrite-all fd body 0 (len body)))
+                                       (ch-rc (if ok-w (osfd/os-fchmod fd 384) -1))
+                                       (fs-rc (if (and ok-w (fx= ch-rc 0)) (fd-fsync fd) -1))
+                                       (_c (fd-close fd)))
+                                  (cond
+                                    ((not ok-w)
+                                     (let ((_u (osfd/os-unlinkat -100 tmp 0)))
+                                       (res/Err "OAuth token write failed")))
+                                    ((not (fx= ch-rc 0))
+                                     (let ((_u (osfd/os-unlinkat -100 tmp 0)))
+                                       (res/Err "OAuth token chmod 0600 failed")))
+                                    ((not (fx= fs-rc 0))
+                                     (let ((_u (osfd/os-unlinkat -100 tmp 0)))
+                                       (res/Err "OAuth token fsync failed")))
+                                    (t
+                                     (let ((rn (osfd/os-renameat2 -100 tmp -100 path 0)))
+                                       (if (not (fx= rn 0))
+                                         (let ((_u (osfd/os-unlinkat -100 tmp 0)))
+                                           (res/Err "OAuth token atomic rename failed"))
+                                         (if (fx= (osfd/os-fsync-dir dir) 0)
+                                           (res/Ok t)
+                                           (res/Err "OAuth token parent directory fsync failed")))))))))))))
+         (if (eq (at wr 0) 'ok) (at wr 1) (res/Err (cat "OAuth token save fault: " (str (at wr 1)))))))))
+
+  ;; Atomically save OAuth token JSON at path with mode 0600, O_NOFOLLOW, fsync + parent dir fsync.
+  ;; Fails closed on chmod/fsync/rename errors and refuses Win64 where POSIX 0600 is unavailable.
+  (def oauth-token-save ((path str) (tok OAuthToken)) -> (res/Result bool str) (!fs !fs-ro !try)
+    (oauth-token-save-bound path tok ""))
+
+  ;; Read and parse OAuth token JSON from path via O_NOFOLLOW, enforcing mode 0600 & <= 64 KiB.
+  ;; Returns Ok (OAuthToken . bound-server-url-str).
+  (def- read-oauth-token-parsed ((path str)) -> (res/Result (pair OAuthToken str) str) (!fs !fs-ro !try)
+    (let* ((flags (if (osfd/windows-p) 0 448))
+           (rfd (xa-try (lambda () -> i64 (fd-open path flags 0))))
+           (fd (if (eq (at rfd 0) 'ok) (at rfd 1) -1)))
+      (if (fx< fd 0)
+        (res/Err "OAuth token file not found or symlink rejected")
+        (let* ((st (osfd/os-fstat fd))
+               (mode (if (vecp st) (at st 3) 0))
+               (sz (if (vecp st) (at st 4) 0))
+               (is-reg (and (vecp st) (fx= (fxand mode 61440) 32768)))
+               (perm-ok (or (osfd/windows-p) (fx= (fxand mode 63) 0)))
+               (size-ok (and (fx>= sz 0) (fx<= sz 65536)))
+               (rd (if (and is-reg perm-ok size-ok)
+                     (xa-try (lambda () -> str (fd-pread fd 65537 0)))
+                     (vec 'err "")))
+               (_c (xa-try (lambda () -> i64 (fd-close fd)))))
+          (cond
+            ((not is-reg) (res/Err "OAuth token path must be a regular file"))
+            ((not perm-ok) (res/Err "OAuth token file permissions too open (require 0600)"))
+            ((not size-ok) (res/Err "OAuth token file exceeds 64 KiB limit"))
+            ((not (eq (at rd 0) 'ok)) (res/Err "failed reading OAuth token file"))
+            ((fx> (len (at rd 1)) 65536) (res/Err "OAuth token file exceeds 64 KiB limit"))
+            (t
+             (let ((pr (js/parse (at rd 1))))
+               (if (or (not (car pr)) (not (mapp (cdr pr))))
+                 (res/Err "malformed OAuth token JSON")
+                 (let* ((o (cdr pr))
+                        (tok (make-oauthtoken
+                               (js/json-get-str o "access_token" "")
+                               (js/json-get-str o "refresh_token" "")
+                               (js/json-get-int o "expires_at_ms" 0)
+                               (js/json-get-str o "token_type" "Bearer")
+                               (js/json-get-str o "scope" "")))
+                        (b1 (js/json-get-str o "server_url" ""))
+                        (b2 (if (fx> (len b1) 0) b1 (js/json-get-str o "resource" "")))
+                        (bound (if (fx> (len b2) 0) b2 (js/json-get-str o "audience" ""))))
+                   (res/Ok (cons tok bound)))))))))))
+
+  ;; Load OAuth token JSON from path via O_NOFOLLOW read-only open; refuses symlinks, oversized (>64 KiB)
+  ;; files, and group/world-accessible modes on POSIX.
+  (def oauth-token-load ((path str)) -> (res/Result OAuthToken str) (!fs !fs-ro !try)
+    (match (read-oauth-token-parsed path)
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr) (res/Ok (car pr)))))
+
+  ;; Load OAuth token strictly bound to server-url: enforces POSIX mode 0600 (fails closed on Win64),
+  ;; HTTPS or exact loopback transport, non-expiration, and exact canonical server_url/resource/audience match.
+  (def oauth-token-load-for-server ((path str) (server-url str))
+      -> (res/Result OAuthToken str) (!io !fs !fs-ro !try)
+    (cond
+      ((osfd/windows-p)
+       (res/Err "OAuth 0600 private token store requires POSIX permissions (refused on Win64)"))
+      ((not (valid-oauth-endpoint-p server-url))
+       (res/Err (cat "refusing OAuth token on non-HTTPS non-loopback endpoint: " server-url)))
+      (t
+       (match (read-oauth-token-parsed path)
+         ((res/Err e) (res/Err e))
+         ((res/Ok pr)
+          (let* ((tok (car pr))
+                 (bound (cdr pr))
+                 (acc (oauthtoken-access tok))
+                 (exp (oauthtoken-expires-at-ms tok))
+                 (now (fx* (sys-wall-seconds) 1000)))
+            (cond
+              ((fx= (len acc) 0) (res/Err "OAuth token JSON missing access_token"))
+              ((fx<= exp now)
+               (res/Err "OAuth token missing valid future expires_at_ms or expired"))
+              ((fx= (len bound) 0)
+               (res/Err "OAuth token JSON missing required server_url/resource/audience binding"))
+              ((not (oauth-url-matches-target-p bound server-url))
+               (res/Err (cat "OAuth token bound to " bound " does not match MCP server " server-url)))
+              (t (res/Ok tok)))))))))
+
+  ;; ================================================================
+  ;; MCP Bounded Exponential-Backoff Idempotent HTTP Retry
+  ;; ================================================================
+
+  ;; Return true iff MCP JSON-RPC method is safe to retry automatically on transient 429/5xx.
+  ;; Excludes session-creating "initialize" (which may allocate server-side state on first attempt).
+  (def mcp-method-idempotent-p ((method str)) -> bool
+    (or (equal method "ping")
+        (equal method "tools/list")
+        (equal method "resources/list")
+        (equal method "resources/read")
+        (equal method "prompts/list")
+        (equal method "prompts/get")))
+
+  ;; Compute bounded exponential backoff delay in ms for retry attempt (0 -> 200, 1 -> 400, ..., cap 4000).
+  (def mcp-backoff-ms ((attempt i64)) -> i64
+    (cond
+      ((fx<= attempt 0) 200)
+      ((fx= attempt 1) 400)
+      ((fx= attempt 2) 800)
+      ((fx= attempt 3) 1600)
+      ((fx= attempt 4) 3200)
+      (t 4000)))
+
+  ;; Return true iff HTTP status code is transient and eligible for bounded retry.
+  (def mcp-retryable-status-p ((st i64)) -> bool
+    (or (fx= st 408) (fx= st 429) (fx= st 500) (fx= st 502) (fx= st 503) (fx= st 504)))
+
+  ;; Truncate error response body snippet to 256 bytes so error messages stay bounded.
+  (def- clip-err-body ((s str)) -> str
+    (if (fx<= (len s) 256) s (cat (sub s 0 256) "...(truncated)")))
+
+  ;; Check if JSON-RPC payload string has numeric id matching want-id.
+  (def- jsonrpc-has-id-p ((s str) (want-id i64)) -> bool
+    (let ((pr (js/parse s)))
+      (and (car pr) (mapp (cdr pr)) (fx= (js/json-get-int (cdr pr) "id" -999999) want-id))))
+
+  ;; Extract matching JSON-RPC object from SSE `data:` frames or raw JSON body.
+  (def- extract-sse-loop ((body str) (pos i64) (n i64) (want-id i64)) -> (? str)
+    (if (fx>= pos n)
+      nil
+      (let* ((nl (string-find body "\n" pos))
+             (end (if (fx< nl 0) n nl))
+             (ln0 (sub body pos end))
+             (ln (if (and (fx> (len ln0) 0) (fx= (byte ln0 (fx- (len ln0) 1)) 13))
+                   (sub ln0 0 (fx- (len ln0) 1))
+                   ln0))
+             (nxt (if (fx< nl 0) n (fx+ nl 1))))
+        (if (and (fx>= (len ln) 5) (equal (sub ln 0 5) "data:"))
+          (let* ((raw (sub ln 5 (len ln)))
+                 (pay (if (and (fx> (len raw) 0) (fx= (byte raw 0) 32)) (sub raw 1 (len raw)) raw)))
+            (if (jsonrpc-has-id-p pay want-id)
+              pay
+              (extract-sse-loop body nxt n want-id)))
+          (extract-sse-loop body nxt n want-id)))))
+
+  ;; Match JSON-RPC response payload by id from direct JSON or SSE framing.
+  (def- match-jsonrpc-payload ((body str) (want-id i64)) -> (? str)
+    (if (jsonrpc-has-id-p body want-id)
+      body
+      (extract-sse-loop body 0 (len body) want-id)))
+
+  ;; Internal retry loop for Streamable HTTP MCP JSON-RPC calls sharing ONE wall-clock deadline dl-ms,
+  ;; allocating a fresh request ID `(fx+ base-id attempt)` on every attempt. It reports an aborted
+  ;; ID as in flight only when the transport says bytes may have been dispatched, so aborting during
+  ;; backoff or before the write worker spawns never cancels an ID the server cannot have seen. The
+  ;; returned ID still covers every allocated attempt, so callers always advance next-id past it.
+  (def- (mcp-http-retry-loop !e) ((url str) (hdrs (list (pair str str))) (method str) (params-json str)
+                                  (base-id i64) (last-sent i64) (dl-ms i64) (attempt i64) (max-retries i64)
+                                  (sid str) (can-retry bool) (abort-check (fn () bool !e)))
+      -> (res/Result (tuple str str i64) (tuple str i64 bool)) (!io !fs-ro !actors !try !e)
+    (let* ((now-ms (fx/ (sys-time-ns) 1000000))
+           (rem-ms (fx- dl-ms now-ms)))
+      (cond
+        ((abort-check) (res/Err (vec "aborted" last-sent nil)))
+        ((fx<= rem-ms 0) (res/Err (vec "MCP HTTP request timed out" last-sent nil)))
+        (t
+         (let* ((req-id (fx+ base-id attempt))
+                (req (cat "{\"jsonrpc\":\"2.0\",\"id\":" (str req-id) ",\"method\":" (js/json-quote-str method)
+                       ",\"params\":" params-json "}")))
+           (match (llm/http-post-sse-until-abort-ex url hdrs req rem-ms
+                    (lambda ((ev str)) -> (? str) (match-jsonrpc-payload ev req-id))
+                    abort-check)
+             ((res/Err de)
+              (let ((e (llm/dispatcherr-err de)))
+              (match e
+                ((lh/LlmAborted _ _)
+                 (res/Err (vec "aborted" req-id (llm/dispatcherr-may-have-dispatched de))))
+                (_
+                 (let ((rem2 (fx- dl-ms (fx/ (sys-time-ns) 1000000))))
+                   (if (and can-retry (fx< attempt max-retries) (fx> rem2 50))
+                     (let* ((bk (mcp-backoff-ms attempt))
+                            (sl (if (fx> bk (fx- rem2 25)) (fx- rem2 25) bk))
+                            (_sl (recv-match ((:after sl) t))))
+                       (mcp-http-retry-loop url hdrs method params-json base-id req-id dl-ms
+                         (fx+ attempt 1) max-retries sid can-retry abort-check))
+                     (res/Err (vec (llm/llm-error-msg e) req-id nil))))))))
+             ((res/Ok t3)
+              (let ((st (at t3 0))
+                    (rh (at t3 1))
+                    (body (at t3 2)))
+                (cond
+                  ((and (fx>= st 200) (fx< st 300))
+                   (let ((matched (match-jsonrpc-payload body req-id)))
+                     (if (null matched)
+                       (res/Err (vec (cat "MCP HTTP response missing matching JSON-RPC id " (str req-id)) req-id nil))
+                       (res/Ok (vec (get-or rh "mcp-session-id" sid) matched req-id)))))
+                  ((and can-retry (mcp-retryable-status-p st) (fx< attempt max-retries))
+                   (let ((rem2 (fx- dl-ms (fx/ (sys-time-ns) 1000000))))
+                     (if (fx<= rem2 50)
+                       (res/Err (vec (cat "MCP HTTP status " (str st) " (deadline exhausted)") req-id nil))
+                       (let* ((bk (mcp-backoff-ms attempt))
+                              (sl (if (fx> bk (fx- rem2 25)) (fx- rem2 25) bk))
+                              (_sl (recv-match ((:after sl) t))))
+                         (mcp-http-retry-loop url hdrs method params-json base-id req-id dl-ms
+                           (fx+ attempt 1) max-retries sid can-retry abort-check)))))
+                  (t (res/Err (vec (cat "MCP HTTP status " (str st) ": " (clip-err-body body)) req-id nil))))))))))))
+
+  ;; Send an MCP JSON-RPC 2.0 request over Streamable HTTP with bounded exponential backoff,
+  ;; allocating a fresh request ID per attempt and returning (err-msg last-sent-id in-flight-p) on Err.
+  (def (mcp-http-rpc-retry-ex !e) ((url str) (headers (list (pair str str))) (sid str) (pver str)
+                                   (id i64) (method str) (params-json str) (timeout-ms i64)
+                                   (max-retries i64) (abort-check (fn () bool !e)))
+      -> (res/Result (tuple str str i64) (tuple str i64 bool)) (!io !fs-ro !actors !try !e)
+    (let* ((tmo (if (fx<= timeout-ms 0) 15000 timeout-ms))
+           (dl-ms (fx+ (fx/ (sys-time-ns) 1000000) tmo))
+           (cap-r (if (and (mcp-method-idempotent-p method) (fx> max-retries 0))
+                    (if (fx> max-retries 3) 3 max-retries)
+                    0))
+           (h1 (cons (cons "content-type" "application/json")
+                 (cons (cons "accept" "application/json, text/event-stream") headers)))
+           (h2 (if (fx> (len sid) 0) (cons (cons "mcp-session-id" sid) h1) h1))
+           (h3 (if (fx> (len pver) 0) (cons (cons "mcp-protocol-version" pver) h2) h2)))
+      (mcp-http-retry-loop url h3 method params-json id 0 dl-ms 0 cap-r sid (fx> cap-r 0) abort-check)))
+
+  ;; Compatibility wrapper returning (next-sid . matched-body) or error string.
+  (def (mcp-http-rpc-retry !e) ((url str) (headers (list (pair str str))) (sid str) (pver str)
+                                (id i64) (method str) (params-json str) (timeout-ms i64)
+                                (max-retries i64) (abort-check (fn () bool !e)))
+      -> (res/Result (pair str str) str) (!io !fs-ro !actors !try !e)
+    (match (mcp-http-rpc-retry-ex url headers sid pver id method params-json timeout-ms max-retries abort-check)
+      ((res/Ok tu) (res/Ok (cons (at tu 0) (at tu 1))))
+      ((res/Err et) (res/Err (at et 0)))))
+
+  ;; ================================================================
+  ;; MCP Resources & Prompts JSON-RPC 2.0 Codecs
+  ;; ================================================================
+
+  ;; Encode params for MCP `resources/list` (optional pagination cursor).
+  (def encode-resources-list-params ((cursor str)) -> str
+    (if (fx= (len cursor) 0) "{}" (cat "{\"cursor\":" (js/json-quote-str cursor) "}")))
+
+  ;; Parse vector of MCP resource descriptor objects.
+  (def- (parse-res-vec v) ((vs (vec v)) (i i64) (n i64) (acc (list McpResource))) -> (list McpResource)
+    (if (fx>= i n)
+      (reverse acc)
+      (let ((it (at vs i)))
+        (if (mapp it)
+          (parse-res-vec vs (fx+ i 1) n
+            (cons (make-mcpresource
+                    (js/json-get-str it "uri" "")
+                    (js/json-get-str it "name" "")
+                    (js/json-get-str it "description" "")
+                    (js/json-get-str it "mimeType" ""))
+              acc))
+          (parse-res-vec vs (fx+ i 1) n acc)))))
+
+  ;; Decode MCP `resources/list` JSON-RPC response -> (resources . nextCursor).
+  (def decode-resources-list ((resp-json str)) -> (res/Result (pair (list McpResource) str) str)
+    (let ((pr (js/parse resp-json)))
+      (if (or (not (car pr)) (not (mapp (cdr pr))))
+        (res/Err "invalid MCP resources/list JSON")
+        (let* ((root (cdr pr))
+               (err (get root "error"))
+               (res0 (get root "result")))
+          (cond
+            ((mapp err) (res/Err (cat "MCP resources/list error: " (js/json-get-str err "message" "unknown"))))
+            ((not (mapp res0)) (res/Err "MCP resources/list missing result object"))
+            (t
+             (let* ((rv (get res0 "resources"))
+                    (xs (if (vecp rv) (parse-res-vec rv 0 (len rv) nil) nil))
+                    (nc (js/json-get-str res0 "nextCursor" "")))
+               (res/Ok (cons xs nc)))))))))
+
+  ;; Encode params for MCP `resources/read`.
+  (def encode-resource-read-params ((uri str)) -> str
+    (cat "{\"uri\":" (js/json-quote-str uri) "}"))
+
+  ;; Render one MCP resource content object strictly by field presence (`text` before `blob`) so
+  ;; valid empty text resources render as "" instead of being mislabeled as binary resources.
+  (def- (render-res-item v) ((it v)) -> str
+    (cond
+      ((not (mapp it)) "")
+      ((and (has it "text") (stringp (get it "text"))) (js/json-get-str it "text" ""))
+      ((and (has it "blob") (stringp (get it "blob")))
+       (cat "[binary resource: " (js/json-get-str it "mimeType" "application/octet-stream") "]"))
+      (t (cat "[unsupported resource content: " (js/json-get-str it "mimeType" "unknown") "]"))))
+
+  ;; Concatenate text/blob entries from `resources/read` contents vector.
+  (def- (join-res-contents v) ((vs (vec v)) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let* ((txt (render-res-item (at vs i)))
+             ((sb1 !strbuf) (if (fx> i 0) (strbuf-push-str! sb "\n") sb)))
+        (join-res-contents vs (fx+ i 1) n (strbuf-push-str! sb1 txt)))))
+
+  ;; Decode MCP `resources/read` JSON-RPC response -> concatenated text.
+  (def decode-resource-read ((resp-json str)) -> (res/Result str str)
+    (let ((pr (js/parse resp-json)))
+      (if (or (not (car pr)) (not (mapp (cdr pr))))
+        (res/Err "invalid MCP resources/read JSON")
+        (let* ((root (cdr pr))
+               (err (get root "error"))
+               (res0 (get root "result")))
+          (cond
+            ((mapp err) (res/Err (cat "MCP resources/read error: " (js/json-get-str err "message" "unknown"))))
+            ((not (mapp res0)) (res/Err "MCP resources/read missing result object"))
+            (t
+             (let ((cv (get res0 "contents")))
+               (if (vecp cv)
+                 (res/Ok (join-res-contents cv 0 (len cv) (strbuf-new 256)))
+                 (res/Err "MCP resources/read missing contents array")))))))))
+
+  ;; Encode params for MCP `prompts/list`.
+  (def encode-prompts-list-params ((cursor str)) -> str
+    (if (fx= (len cursor) 0) "{}" (cat "{\"cursor\":" (js/json-quote-str cursor) "}")))
+
+  ;; Parse vector of MCP prompt descriptor objects.
+  (def- (parse-prompt-vec v) ((vs (vec v)) (i i64) (n i64) (acc (list McpPrompt))) -> (list McpPrompt)
+    (if (fx>= i n)
+      (reverse acc)
+      (let ((it (at vs i)))
+        (if (mapp it)
+          (parse-prompt-vec vs (fx+ i 1) n
+            (cons (make-mcpprompt
+                    (js/json-get-str it "name" "")
+                    (js/json-get-str it "description" ""))
+              acc))
+          (parse-prompt-vec vs (fx+ i 1) n acc)))))
+
+  ;; Decode MCP `prompts/list` JSON-RPC response -> (prompts . nextCursor).
+  (def decode-prompts-list ((resp-json str)) -> (res/Result (pair (list McpPrompt) str) str)
+    (let ((pr (js/parse resp-json)))
+      (if (or (not (car pr)) (not (mapp (cdr pr))))
+        (res/Err "invalid MCP prompts/list JSON")
+        (let* ((root (cdr pr))
+               (err (get root "error"))
+               (res0 (get root "result")))
+          (cond
+            ((mapp err) (res/Err (cat "MCP prompts/list error: " (js/json-get-str err "message" "unknown"))))
+            ((not (mapp res0)) (res/Err "MCP prompts/list missing result object"))
+            (t
+             (let* ((pv (get res0 "prompts"))
+                    (xs (if (vecp pv) (parse-prompt-vec pv 0 (len pv) nil) nil))
+                    (nc (js/json-get-str res0 "nextCursor" "")))
+               (res/Ok (cons xs nc)))))))))
+
+  ;; Encode params for MCP `prompts/get` with optional pre-encoded JSON arguments object.
+  (def encode-prompt-get-params ((name str) (args-json str)) -> str
+    (if (fx= (len args-json) 0)
+      (cat "{\"name\":" (js/json-quote-str name) "}")
+      (cat "{\"name\":" (js/json-quote-str name) ",\"arguments\":" args-json "}")))
+
+  ;; Render one MCP prompt message content object by variant (`text`, embedded `resource`, `image`,
+  ;; `audio`) and explicitly flag unsupported variants rather than silently dropping content.
+  (def- (render-prompt-content v) ((ct v)) -> str
+    (cond
+      ((stringp ct) ct)
+      ((not (mapp ct)) "[unsupported prompt content: non-object]")
+      (t
+       (let ((ctype (js/json-get-str ct "type" "")))
+         (cond
+           ((or (equal ctype "text") (and (fx= (len ctype) 0) (has ct "text") (stringp (get ct "text"))))
+            (js/json-get-str ct "text" ""))
+           ((and (equal ctype "resource") (mapp (get ct "resource")))
+            (render-res-item (get ct "resource")))
+           ((equal ctype "image")
+            (cat "[image: " (js/json-get-str ct "mimeType" "application/octet-stream") "]"))
+           ((equal ctype "audio")
+            (cat "[audio: " (js/json-get-str ct "mimeType" "application/octet-stream") "]"))
+           (t
+            (cat "[unsupported prompt content: " (if (fx> (len ctype) 0) ctype "unknown") "]")))))))
+
+  ;; Concatenate rendered message content entries from `prompts/get` messages vector.
+  (def- (join-prompt-msgs v) ((vs (vec v)) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let* ((it (at vs i))
+             (role (if (mapp it) (js/json-get-str it "role" "user") "user"))
+             (ct (if (mapp it) (get it "content") nil))
+             (txt (render-prompt-content ct))
+             ((sb1 !strbuf) (if (fx> i 0) (strbuf-push-str! sb "\n") sb)))
+        (join-prompt-msgs vs (fx+ i 1) n (strbuf-push-str! sb1 (cat "[" role "] " txt))))))
+
+  ;; Decode MCP `prompts/get` JSON-RPC response -> concatenated rendered prompt text.
+  (def decode-prompt-get ((resp-json str)) -> (res/Result str str)
+    (let ((pr (js/parse resp-json)))
+      (if (or (not (car pr)) (not (mapp (cdr pr))))
+        (res/Err "invalid MCP prompts/get JSON")
+        (let* ((root (cdr pr))
+               (err (get root "error"))
+               (res0 (get root "result")))
+          (cond
+            ((mapp err) (res/Err (cat "MCP prompts/get error: " (js/json-get-str err "message" "unknown"))))
+            ((not (mapp res0)) (res/Err "MCP prompts/get missing result object"))
+            (t
+             (let ((mv (get res0 "messages")))
+               (if (vecp mv)
+                 (res/Ok (join-prompt-msgs mv 0 (len mv) (strbuf-new 256)))
+                 (res/Err "MCP prompts/get missing messages array"))))))))))

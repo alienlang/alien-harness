@@ -12,11 +12,11 @@
     turnsummary-elapsed-ms turnsummary-branch turnsummary-aborted
     TuiHooks make-tuihooks tuihooks-on-prompt tuihooks-on-slash tuihooks-on-abort
     TuiStreamEv EvThinking EvText EvToolStart EvToolEnd EvFlush EvStop
-    ApprovalReq AppCheck AppGrantAlways AppStop
+    ApprovalReq AppCheck AppGrantAlways AppReset AppStop
     sanitize-term-text sanitize-term-single-line escape-term-lossless ansi-wrap format-cost-usd format-banner format-thinking-delta
     format-markdown-line format-tool-header format-tool-result
     format-colored-diff format-turn-footer
-    approval-start approval-check approval-grant-always approval-prompt
+    approval-start approval-check approval-grant-always approval-reset approval-prompt
     approval-prompt-synced approval-stop flush-render-actor
     tui-run tui-run-callbacks)
 
@@ -65,6 +65,7 @@
   (data ApprovalReq
     (AppCheck (ref i64) (tool str) (reply (pid (tuple sym i64 bool))))
     (AppGrantAlways (ref i64) (tool str) (reply (pid (tuple sym i64 sym))))
+    (AppReset (ref i64) (reply (pid (tuple sym i64 sym))))
     (AppStop (ref i64) (reply (pid (tuple sym i64 sym)))))
 
   ;; ================================================================
@@ -473,6 +474,9 @@
       ((AppGrantAlways ref tool reply)
        (send reply (vec 'app-grant ref 'ok))
        (approval-loop (put always tool t)))
+      ((AppReset ref reply)
+       (send reply (vec 'app-reset ref 'ok))
+       (approval-loop (map)))
       ((AppStop ref reply)
        (send reply (vec 'app-stop ref 'stopped))
        'stopped)))
@@ -497,6 +501,15 @@
       (send app (AppGrantAlways ref tool me))
       (recv-match
         ((vec 'app-grant r status) :when (and (numberp r) (fx= r ref)) status)
+        ((:after 5000) 'timeout))))
+
+  ;; Clear all cached session-wide "always" approvals when switching sessions (monotonic ref-correlated).
+  (def approval-reset ((app (pid ApprovalReq))) -> sym (!io !actors)
+    (let (((me (pid (tuple sym i64 sym))) (self))
+          (ref (tui-fresh-ref)))
+      (send app (AppReset ref me))
+      (recv-match
+        ((vec 'app-reset r status) :when (and (numberp r) (fx= r ref)) status)
         ((:after 5000) 'timeout))))
 
   ;; Synchronously flush any buffered output on renderer actor rp before displaying an interactive prompt.
@@ -640,6 +653,14 @@
           (write-stdout (if ends-nl out (cat out "\n")))
           t))))
 
+  ;; Strip only trailing CR/LF from raw terminal input (preserving significant trailing spaces
+  ;; on commands such as `/allow add write:two  spaces  `).
+  (def- strip-crlf ((s str)) -> str
+    (let ((n (len s)))
+      (if (and (fx> n 0) (or (fx= (byte s (fx- n 1)) 10) (fx= (byte s (fx- n 1)) 13)))
+        (strip-crlf (sub s 0 (fx- n 1)))
+        s)))
+
   ;; Tail-recursive interactive prompt loop passing callbacks directly (no escaping closures).
   (def- (tui-loop-cb !e1 !e2 !e3) ((color bool)
                                    (on-prompt (fn (str (pid TuiStreamEv)) TurnSummary !e1))
@@ -649,7 +670,8 @@
     (let ((raw (read-line)))
       (if (null raw)
         (progn (write-stdout "\n") 0)
-        (let ((line (trim-ascii raw)))
+        (let* ((line (trim-ascii raw))
+               (raw-nl (strip-crlf raw)))
           (cond
             ((fx= (len line) 0)
              (tui-loop-cb color on-prompt on-slash on-abort))
@@ -657,13 +679,16 @@
              0)
             ((equal line "/abort")
              (let ((ab (funcall on-abort)))
-               (print-slash-out (if ab "abort requested" "no active turn to abort"))
+               (print-slash-out
+                 (if ab
+                   "abort requested"
+                   "no active turn to abort (TUI runs turns and slash commands synchronously; use --mode rpc or --mode acp for mid-command abort)"))
                (tui-loop-cb color on-prompt on-slash on-abort)))
             ((and (fx>= (len line) 7) (string-eq-at line 0 "/skill:"))
              (run-tui-turn-cb color on-prompt line)
              (tui-loop-cb color on-prompt on-slash on-abort))
             ((fx= (byte line 0) 47)
-             (let ((res (funcall on-slash line)))
+             (let ((res (funcall on-slash raw-nl)))
                (print-slash-out (cdr res))
                (if (car res)
                  (tui-loop-cb color on-prompt on-slash on-abort)

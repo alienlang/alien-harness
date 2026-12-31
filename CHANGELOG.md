@@ -2,9 +2,9 @@
 
 All notable changes to `alien-harness` are grouped by calendar date (`America/Los_Angeles`).
 
-## Unreleased
+## 2026-12-30
 
-- Preparing `v0.9.0` with live streaming `bash`, background `/jobs`, parallel `/spawn-worktree` batch orchestration, fuzzy `/resume`, session-scoped `/allow`, MCP `resources`/`prompts` with OAuth 2.1 PKCE `0600` token store, structured compaction checkpoints, prompt-cache hit-rate telemetry, and hardening fixes.
+- `v0.9.0`: Live streaming `bash`, background `/jobs`, parallel `/spawn-worktree` batch orchestration, fuzzy `/resume`, session-scoped `/allow`, MCP `resources`/`prompts` with OAuth 2.1 PKCE `0600` token store, structured compaction checkpoints, prompt-cache hit-rate telemetry, dispatch-aware MCP cancellation, and identity-verified rollback of failed worktree merges, which restores file and directory permissions, ownership, ACLs, and special mode bits, and reports anything it cannot restore. Merges that touch a file owned by another user are now refused.
 
 ## 2026-12-29
 

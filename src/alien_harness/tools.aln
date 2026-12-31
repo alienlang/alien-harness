@@ -14,8 +14,9 @@
     core-tool-specs subagent-tool-specs all-builtin-tool-specs
     build-clean-env-argv build-clean-env-argv-ex kill-pgrp-argv kill-pgrp! wrap-setsid-argv
     resolve-safe-path read-raw-file-bounded
-    tool-read tool-read-image tool-write tool-edit tool-bash tool-bash-ex tool-bash-sandboxed tool-grep tool-find
-    execute-core-tool execute-core-tool-ex execute-core-tool-sandboxed
+    tool-read tool-read-image tool-write tool-edit tool-bash tool-bash-ex tool-bash-sandboxed
+    tool-bash-stream-ex tool-bash-sandboxed-stream tool-grep tool-find
+    execute-core-tool execute-core-tool-ex execute-core-tool-sandboxed execute-core-tool-sandboxed-stream
     tool-read-only-p
     ToolBatchCall make-toolbatchcall toolbatchcall-p
     toolbatchcall-call-id toolbatchcall-name toolbatchcall-args-json
@@ -27,7 +28,7 @@
     scan-workspace-code-files scan-workspace-code-files-ex
     extract-json-str-arg extract-json-int-arg extract-json-bool-arg
     require-json-str-arg validate-json-object-str
-    proc-read-line-deadline proc-wait-typed)
+    proc-read-line-deadline proc-wait-typed sanitize-utf8-str)
 
   (import result :as res)
   (import alien_harness.os_fd :as osfd)
@@ -562,6 +563,10 @@
            (sanitize-utf8-loop s (fx+ i 4) n (strbuf-push-str! sb (sub s i (fx+ i 4)))))
           (t (sanitize-utf8-loop s (fx+ i 1) n (strbuf-push-byte! sb 63)))))))
 
+  ;; Replace invalid UTF-8 sequences or embedded NUL bytes with '?' so output is valid UTF-8.
+  (def sanitize-utf8-str ((s str)) -> str
+    (sanitize-utf8-loop s 0 (len s) (strbuf-new (len s))))
+
   ;; Read at most max-bytes from an open fd via fd-pread without loading whole files into RAM.
   (def- pread-bounded-loop ((fd i64) (off i64) (rem i64) (sb !strbuf)) -> (pair bool str) (!fs-ro !try)
     (if (fx<= rem 0)
@@ -954,11 +959,15 @@
         (let ((v (parse-dec-loop raw 0 end 0)))
           (if (fx>= v 0) v fallback)))))
 
-  ;; Build a clean-env POSIX shell builtin kill argv with explicit `--` before the negative PGID so
-  ;; inherited shell functions cannot shadow `kill` and every platform targets strictly `-pgid`.
+  ;; Build a clean-env process-group kill argv (POSIX shell builtin `kill -- -pgid`, or Windows
+  ;; `taskkill /F /T /PID` / `taskkill /T /PID` for full process-tree cleanup on Win64).
   (def kill-pgrp-argv ((sig str) (pgid i64)) -> (list str) (!fs-ro !try)
-    (let ((env-bin (resolve-sys-exe (list "/usr/bin/env" "/bin/env"))))
-      (list env-bin "-i" "/bin/sh" "-c" (cat "kill -s " sig " -- \"-$1\"") "_" (str pgid))))
+    (if (osfd/windows-p)
+      (if (equal sig "KILL")
+        (list "taskkill" "/F" "/T" "/PID" (str pgid))
+        (list "taskkill" "/T" "/PID" (str pgid)))
+      (let ((env-bin (resolve-sys-exe (list "/usr/bin/env" "/bin/env"))))
+        (list env-bin "-i" "/bin/sh" "-c" (cat "kill -s " sig " -- \"-$1\"") "_" (str pgid)))))
 
   ;; Wrap a child argv in a clean-environment `/usr/bin/env -i /usr/bin/perl -MPOSIX` setsid()
   ;; bootstrap for platforms where native proc-spawn-pgrp is unavailable; exits 127 on setsid/write failure.
@@ -1075,45 +1084,194 @@
     (let ((st (safe-fstatat -100 p 1)))
       (if (vecp st) (at st 4) 0)))
 
-  ;; Poll running bash wrapper via one background EOF/DONE reader actor, checking abort,
-  ;; deadline, and hard 4 MiB output kill cap every 25 ms; returns 'done/'aborted/'timeout/'outcap.
-  (def- (wait-bash-done !e) ((done-ch-ref i64) (dl-ns i64) (out-path str) (hard-cap i64)
-                             (abort-check (fn () bool !e))) -> sym (!io !fs-ro !actors !try !e)
-    (cond
-      ((abort-check) 'aborted)
-      ((fx>= (sys-time-ns) dl-ns) 'timeout)
-      ((fx> (tmp-file-size out-path) hard-cap) 'outcap)
-      (t
+  ;; Scan backward up to 3 bytes from end of slice s[0..n) to detect a split UTF-8 sequence.
+  (def- utf8-scan-tail ((s str) (n i64) (back i64)) -> i64
+    (if (or (fx> back 3) (fx> back n))
+      n
+      (let ((b (byte s (fx- n back))))
+        (cond
+          ((fx< b 128) n)
+          ((fx= (fxand b 192) 128) (utf8-scan-tail s n (fx+ back 1)))
+          (t
+           (let ((need (cond
+                         ((fx= (fxand b 224) 192) 2)
+                         ((fx= (fxand b 240) 224) 3)
+                         ((fx= (fxand b 248) 240) 4)
+                         (t 1))))
+             (if (fx< back need) (fx- n back) n)))))))
+
+  ;; Return largest byte prefix length <= n that does not end inside an incomplete UTF-8 sequence.
+  ;; When at-eof is true, returns n unchanged so trailing invalid bytes are sanitized rather than dropped.
+  (def- utf8-safe-prefix-len ((s str) (n i64) (at-eof bool)) -> i64
+    (if (or at-eof (fx= n 0)) n (utf8-scan-tail s n 1)))
+
+  ;; Read up to want-max bytes from out-path starting at off, advancing only over complete UTF-8 sequences
+  ;; (flushing trailing incomplete bytes ONLY when at-eof is true AND this read reaches actual file EOF).
+  ;; Returns (sanitized-chunk . next-offset).
+  (def- read-stream-delta ((out-path str) (off i64) (want-max i64) (at-eof bool)) -> (pair str i64) (!fs !fs-ro !try)
+    (let* ((sz (tmp-file-size out-path))
+           (avail (if (fx> sz off) (fx- sz off) 0))
+           (want (if (fx> avail want-max) want-max avail))
+           (final-slice (and at-eof (fx<= avail want-max))))
+      (if (fx<= want 0)
+        (cons "" off)
+        (let* ((flags (if (osfd/windows-p) 0 448))
+               (r (xa-try (lambda () -> i64 (fd-open out-path flags 0)))))
+          (if (or (not (eq (at r 0) 'ok)) (fx< (at r 1) 0))
+            (cons "" off)
+            (let* ((fd (at r 1))
+                   (pr (xa-try (lambda () -> str (fd-pread fd want off))))
+                   (_cl (close-fd-quiet fd)))
+              (if (eq (at pr 0) 'ok)
+                (let* ((raw0 (at pr 1))
+                       (safe-n (utf8-safe-prefix-len raw0 (len raw0) final-slice))
+                       (raw (if (fx= safe-n (len raw0)) raw0 (sub raw0 0 safe-n)))
+                       (clean (sanitize-utf8-loop raw 0 (len raw) (strbuf-new (len raw)))))
+                  (cons clean (fx+ off safe-n)))
+                (cons "" off))))))))
+
+  ;; Drain fresh output bytes from out-path starting at off in up to 16 KiB chunks, emitting each
+  ;; chunk via on-chunk up to budget-bytes total. Stops immediately if on-chunk returns nil, abort-check
+  ;; trips, or dl-ns expires; returns (next-off . stream-live).
+  (def- (drain-stream-deltas !e1 !e2) ((out-path str) (off i64) (budget i64) (at-eof bool) (dl-ns i64)
+                                       (stream-live bool) (abort-check (fn () bool !e1))
+                                       (on-chunk (fn (str) bool !e2))) -> (pair i64 bool) (!io !fs !fs-ro !try !e1 !e2)
+    (if (or (fx<= budget 0) (not stream-live)
+            (and (not at-eof) (or (abort-check) (and (fx> dl-ns 0) (fx>= (sys-time-ns) dl-ns)))))
+      (cons off stream-live)
+      (let* ((step (if (fx> budget 16384) 16384 budget))
+             (ch-r (read-stream-delta out-path off step at-eof))
+             (delta (car ch-r))
+             (next-off (cdr ch-r)))
+        (if (fx<= next-off off)
+          (cons off stream-live)
+          (let ((ok-em (if (fx> (len delta) 0) (on-chunk delta) t)))
+            (if (not ok-em)
+              (cons next-off nil)
+              (drain-stream-deltas out-path next-off (fx- budget (fx- next-off off))
+                at-eof dl-ns t abort-check on-chunk)))))))
+
+  ;; Independent deadline watchdog actor: notifies parent ('bash-wd-killed wref t nil) BEFORE
+  ;; killing so parent never confuses a timeout with early completion, finishes killing, and ALWAYS
+  ;; sends ('bash-wd-stopped wref t nil) before exit so parent NEVER reaps the PGID leader while
+  ;; the watchdog could still send a delayed SIGKILL to a reused PGID.
+  (def- bash-deadline-watchdog ((me (pid (tuple sym i64 bool bool))) (dl-ns i64) (pgid i64) (ph i64) (wref i64))
+      -> bool (!io !fs-ro !exec !actors !try)
+    (let ((rem-ms (fx/ (fx- dl-ns (sys-time-ns)) 1000000)))
+      (if (fx<= rem-ms 0)
+        (recv-match
+          ((vec 'wd-stop r) :when (fx= r wref)
+           (send me (vec 'bash-wd-stopped wref t nil))
+           t)
+          ((:after 0)
+           (send me (vec 'bash-wd-killed wref t nil))
+           (xa-try (lambda () -> bool (proc-kill-pgrp ph)))
+           (kill-pgrp! pgid)
+           (send me (vec 'bash-wd-stopped wref t nil))
+           t))
+        (let ((wait-ms (if (fx> rem-ms 50) 50 rem-ms)))
+          (recv-match
+            ((vec 'wd-stop r) :when (fx= r wref)
+             (send me (vec 'bash-wd-stopped wref t nil))
+             t)
+            ((:after wait-ms)
+             (bash-deadline-watchdog me dl-ns pgid ph wref)))))))
+
+  ;; Non-blocking check for watchdog timeout vs already-completed command so a slow on-chunk consumer
+  ;; can NEVER turn a fast command that already finished (exit 0) into a false timeout (exit 124).
+  (def- check-bash-mailbox-now ((done-ch-ref i64)) -> sym !actors
+    (recv-match
+      ((vec 'bash-wd-killed r _ _) :when (fx= r done-ch-ref) 'timeout)
+      ((:after 0)
        (recv-match
          ((vec 'bash-done r _ _) :when (fx= r done-ch-ref) 'done)
-         ((:after 25) (wait-bash-done done-ch-ref dl-ns out-path hard-cap abort-check))))))
+         ((:after 0) 'running)))))
 
-  ;; Drain control pipe FD 3: notify bash-done on DONE, track CAPEOF, and send (bash-eof ref clean-eof saw-capeof).
-  (def- bash-ctrl-read-loop ((ph i64) (me (pid (tuple sym i64 bool bool))) (dref i64)
+  ;; Poll running bash wrapper via one background EOF/DONE reader actor, checking abort and deadline
+  ;; BEFORE emitting fresh output deltas so consumer backpressure cannot delay cancellation, and
+  ;; bounding cumulative streamed bytes strictly by stream-cap (max-output-bytes).
+  ;; Returns (status . (last-streamed-byte-offset . stream-live)).
+  (def- (wait-bash-done-stream !e1 !e2) ((done-ch-ref i64) (dl-ns i64) (out-path str) (hard-cap i64)
+                                        (stream-cap i64) (stream-off i64) (stream-live bool)
+                                        (abort-check (fn () bool !e1)) (on-chunk (fn (str) bool !e2)))
+      -> (pair sym (pair i64 bool)) (!io !fs !fs-ro !actors !try !e1 !e2)
+    (let ((mb0 (check-bash-mailbox-now done-ch-ref)))
+      (cond
+        ((abort-check) (cons 'aborted (cons stream-off stream-live)))
+        ((eq mb0 'timeout) (cons 'timeout (cons stream-off stream-live)))
+        ((eq mb0 'done)
+         (let* ((rem1 (if (fx> stream-cap stream-off) (fx- stream-cap stream-off) 0))
+                (bud1 (if (fx> rem1 65536) 65536 rem1))
+                (fin (drain-stream-deltas out-path stream-off bud1 nil 0 stream-live abort-check on-chunk)))
+           (cons 'done fin)))
+        ((fx>= (sys-time-ns) dl-ns) (cons 'timeout (cons stream-off stream-live)))
+        ((fx> (tmp-file-size out-path) hard-cap) (cons 'outcap (cons stream-off stream-live)))
+        (t
+         (let* ((rem0 (if (fx> stream-cap stream-off) (fx- stream-cap stream-off) 0))
+                (bud0 (if (fx> rem0 65536) 65536 rem0))
+                (dr (drain-stream-deltas out-path stream-off bud0 nil dl-ns stream-live abort-check on-chunk))
+                (next-off (car dr))
+                (live1 (cdr dr))
+                (mb1 (check-bash-mailbox-now done-ch-ref)))
+           (cond
+             ((abort-check) (cons 'aborted (cons next-off live1)))
+             ((eq mb1 'timeout) (cons 'timeout (cons next-off live1)))
+             ((eq mb1 'done)
+              (let* ((rem1 (if (fx> stream-cap next-off) (fx- stream-cap next-off) 0))
+                     (bud1 (if (fx> rem1 65536) 65536 rem1))
+                     (fin (drain-stream-deltas out-path next-off bud1 nil 0 live1 abort-check on-chunk)))
+                (cons 'done fin)))
+             ((fx>= (sys-time-ns) dl-ns) (cons 'timeout (cons next-off live1)))
+             ((fx> (tmp-file-size out-path) hard-cap) (cons 'outcap (cons next-off live1)))
+             (t
+              (recv-match
+                ((vec 'bash-wd-killed r _ _) :when (fx= r done-ch-ref)
+                 (cons 'timeout (cons next-off live1)))
+                ((vec 'bash-done r _ _) :when (fx= r done-ch-ref)
+                 (let* ((rem1 (if (fx> stream-cap next-off) (fx- stream-cap next-off) 0))
+                        (bud1 (if (fx> rem1 65536) 65536 rem1))
+                        (fin (drain-stream-deltas out-path next-off bud1 nil 0 live1 abort-check on-chunk)))
+                   (cons 'done fin)))
+                ((:after 25)
+                 (wait-bash-done-stream done-ch-ref dl-ns out-path hard-cap stream-cap next-off live1
+                   abort-check on-chunk))))))))))
+
+  ;; Drain control pipe FD 3: stop deadline watchdog & notify bash-done on DONE, track CAPEOF, and send bash-eof.
+  (def- bash-ctrl-read-loop ((ph i64) (me (pid (tuple sym i64 bool bool)))
+                             (wd (? (pid (tuple sym i64)))) (dref i64)
                              (sent-done bool) (saw-cap bool))
       -> bool (!io !exec !actors !try)
     (let ((r (xa-try (lambda () -> (? str) (proc-read-line ph)))))
       (if (not (eq (at r 0) 'ok))
-        (progn (send me (vec 'bash-eof dref nil saw-cap)) t)
+        (progn
+          (if (null wd) t (progn (send wd (vec 'wd-stop dref)) t))
+          (send me (vec 'bash-eof dref nil saw-cap))
+          t)
         (let ((ln (at r 1)))
           (cond
             ((or (null ln) (equal ln ""))
-             (if (not sent-done) (send me (vec 'bash-done dref t nil)) t)
+             (if (not sent-done)
+               (progn
+                 (if (null wd) t (progn (send wd (vec 'wd-stop dref)) t))
+                 (send me (vec 'bash-done dref t nil)))
+               t)
              (send me (vec 'bash-eof dref t saw-cap))
              t)
             ((and (not sent-done) (equal ln "DONE"))
+             (if (null wd) t (progn (send wd (vec 'wd-stop dref)) t))
              (send me (vec 'bash-done dref t nil))
-             (bash-ctrl-read-loop ph me dref t saw-cap))
+             (bash-ctrl-read-loop ph me wd dref t saw-cap))
             ((equal ln "CAPEOF")
-             (bash-ctrl-read-loop ph me dref sent-done t))
-            (t (bash-ctrl-read-loop ph me dref sent-done saw-cap)))))))
+             (bash-ctrl-read-loop ph me wd dref sent-done t))
+            (t (bash-ctrl-read-loop ph me wd dref sent-done saw-cap)))))))
 
   ;; Execute an inner command argv inside pinned dir verified against root-fd (dev, ino),
-  ;; enforcing writer-capped capture, PGID tracking, abort, timeout, and confirmed CAPEOF reap.
-  (def- (tool-bash-exec-argv !e1 !e2) ((root-fd i64) (dir str) (root-id str) (inner-argv (list str))
-                                       (timeout-s i64) (max-bytes i64) (exclude-env (list str))
-                                       (on-pgid (fn (i64) bool !e1)) (abort-check (fn () bool !e2)))
-      -> ToolResult (!io !fs !fs-ro !exec !actors !try !e1 !e2)
+  ;; enforcing writer-capped capture, streaming deltas, PGID tracking, abort, timeout, and CAPEOF reap.
+  (def- (tool-bash-exec-argv !e1 !e2 !e3) ((root-fd i64) (dir str) (root-id str) (inner-argv (list str))
+                                           (timeout-s i64) (max-bytes i64) (exclude-env (list str))
+                                           (on-pgid (fn (i64) bool !e1)) (abort-check (fn () bool !e2))
+                                           (on-chunk (fn (str) bool !e3)))
+      -> ToolResult (!io !fs !fs-ro !exec !actors !try !e1 !e2 !e3)
     (let* ((secs (cond ((fx<= timeout-s 0) 30) ((fx> timeout-s 300) 300) (t timeout-s)))
            (cap (if (fx<= max-bytes 0) 65536 max-bytes))
            (hard-cap
@@ -1169,17 +1327,31 @@
                    (_reg (if (fx> pgid 1) (on-pgid pgid) t))
                    (me (self))
                    (dref (sys-time-ns))
-                   (rdr (spawn (lambda () -> bool (bash-ctrl-read-loop ph me dref nil nil)) nil))
-                   (status0 (if (eq (at hdr-r 0) 'timeout)
-                              'timeout
-                              (wait-bash-done dref dl-ns out-file hard-cap abort-check)))
-                   (early-st (if (eq status0 'done)
+                   (wd (if (eq (at hdr-r 0) 'timeout)
+                         nil
+                         (spawn (lambda () -> bool (bash-deadline-watchdog me dl-ns pgid ph dref)) nil)))
+                   (rdr (spawn (lambda () -> bool (bash-ctrl-read-loop ph me wd dref nil nil)) nil))
+                   (st-pr (if (eq (at hdr-r 0) 'timeout)
+                            (cons 'timeout (cons 0 t))
+                            (wait-bash-done-stream dref dl-ns out-file hard-cap cap 0 t abort-check on-chunk)))
+                   (wd-stopped-ok
+                     (if (null wd)
+                       t
+                       (progn
+                         (send wd (vec 'wd-stop dref))
+                         (recv-match
+                           ((vec 'bash-wd-stopped r _ _) :when (fx= r dref) t)
+                           ((:after 5000) nil)))))
+                   (status0 (car st-pr))
+                   (streamed-off (car (cdr st-pr)))
+                   (stream-live (cdr (cdr st-pr)))
+                   (early-st (if (and wd-stopped-ok (eq status0 'done))
                                (recv-match
                                  ((vec 'bash-eof r clean saw-cap) :when (fx= r dref)
                                   (if (and clean saw-cap) 'ok-cap 'early-fail))
                                  ((:after 250) 'still-open))
                                'still-open))
-                   (term-st (if (and (eq status0 'done) (eq early-st 'still-open))
+                   (term-st (if (and wd-stopped-ok (eq status0 'done) (eq early-st 'still-open))
                               (let ((_tm (kill-pgrp-term! pgid)))
                                 (recv-match
                                   ((vec 'bash-eof r clean saw-cap) :when (fx= r dref)
@@ -1188,9 +1360,11 @@
                               early-st))
                    (_kill-h (xa-try (lambda () -> bool (proc-kill-pgrp ph))))
                    (_kill (kill-pgrp! pgid))
-                   (_clr (if (fx> pgid 1) (on-pgid 0) t))
-                   (wres (proc-wait-typed ph 1000))
+                   (_clr (if (and wd-stopped-ok (fx> pgid 1)) (on-pgid 0) t))
+                   ;; FAIL CLOSED: NEVER reap ph if watchdog did not confirm stop (keeps numeric PGID pinned!).
+                   (wres (if wd-stopped-ok (proc-wait-typed ph 1000) (vec 'err -1)))
                    (eof-ok (cond
+                             ((not wd-stopped-ok) nil)
                              ((eq term-st 'ok-cap) t)
                              ((eq term-st 'early-fail) nil)
                              (t (recv-match
@@ -1198,12 +1372,18 @@
                                    (if (eq status0 'done) (and clean saw-cap) clean))
                                   ((:after 500) nil)))))
                    (_krdr (xa-try (lambda () -> bool (sup/exit-actor rdr 'kill))))
-                   (reaped-ok (and (eq (at wres 0) 'ok) eof-ok))
+                   (reaped-ok (and wd-stopped-ok (eq (at wres 0) 'ok) eof-ok))
                    (wrc (at wres 1)))
               (if (not reaped-ok)
                 (let ((_u1 (unlink-quiet out-file)) (_u2 (unlink-quiet rc-file)))
-                  (make-toolresult "" nil "bash cleanup error: failed to confirm capture writer exit and reap" nil))
-                (let* ((status (if (and (eq status0 'done) (fx> (tmp-file-size out-file) hard-cap))
+                  (make-toolresult "" nil
+                    (if (not wd-stopped-ok)
+                      "bash cleanup error: deadline watchdog did not confirm stop before reap"
+                      "bash cleanup error: failed to confirm capture writer exit and reap")
+                    nil))
+                (let* ((rem-eof (if (fx> cap streamed-off) (fx- cap streamed-off) 0))
+                       (_tf (drain-stream-deltas out-file streamed-off rem-eof t 0 stream-live abort-check on-chunk))
+                       (status (if (and (eq status0 'done) (fx> (tmp-file-size out-file) hard-cap))
                                  'outcap
                                  status0))
                        (rc-txt (car (read-bounded-tmp rc-file 32)))
@@ -1227,11 +1407,13 @@
                                (if trunc "\n...[truncated]" ""))))
                   (make-toolresult "" ok body trunc)))))))))
 
-  ;; Execute a shell command verified against root-fd's kernel (dev, ino) with optional OS kernel sandboxing.
-  (def- (tool-bash-impl !e1 !e2) ((root-fd i64) (root str) (cmd str) (timeout-s i64) (max-bytes i64)
-                                  (exclude-env (list str)) (sb-pol sb/SandboxPolicy)
-                                  (on-pgid (fn (i64) bool !e1)) (abort-check (fn () bool !e2)))
-      -> ToolResult (!io !fs !fs-ro !exec !actors !try !e1 !e2)
+  ;; Execute a shell command verified against root-fd's kernel (dev, ino) with optional OS kernel sandboxing
+  ;; and live incremental stdout/stderr streaming via on-chunk.
+  (def- (tool-bash-impl-stream !e1 !e2 !e3) ((root-fd i64) (root str) (cmd str) (timeout-s i64) (max-bytes i64)
+                                             (exclude-env (list str)) (sb-pol sb/SandboxPolicy)
+                                             (on-pgid (fn (i64) bool !e1)) (abort-check (fn () bool !e2))
+                                             (on-chunk (fn (str) bool !e3)))
+      -> ToolResult (!io !fs !fs-ro !exec !actors !try !e1 !e2 !e3)
     (let* ((root-st (if (fx>= root-fd 0) (safe-fstat root-fd) nil))
            (root-id (if (vecp root-st) (stat-dev-ino-str root-st) "")))
       (cond
@@ -1252,9 +1434,33 @@
              ((res/Err e) (make-toolresult "" nil e nil))
              ((res/Ok plan)
               (let* ((res (tool-bash-exec-argv root-fd dir root-id (sb/sandboxplan-argv plan)
-                            timeout-s max-bytes exclude-env on-pgid abort-check))
+                            timeout-s max-bytes exclude-env on-pgid abort-check on-chunk))
                      (_cl (sb/cleanup-sandbox-plan plan)))
                 res))))))))
+
+  ;; Backwards-compatible non-streaming bash implementation wrapper.
+  (def- (tool-bash-impl !e1 !e2) ((root-fd i64) (root str) (cmd str) (timeout-s i64) (max-bytes i64)
+                                  (exclude-env (list str)) (sb-pol sb/SandboxPolicy)
+                                  (on-pgid (fn (i64) bool !e1)) (abort-check (fn () bool !e2)))
+      -> ToolResult (!io !fs !fs-ro !exec !actors !try !e1 !e2)
+    (tool-bash-impl-stream root-fd root cmd timeout-s max-bytes exclude-env sb-pol
+      on-pgid abort-check (lambda ((_ch str)) -> bool t)))
+
+  ;; Execute a shell command inside workspace under an explicit OS kernel SandboxPolicy with live streaming.
+  (def (tool-bash-sandboxed-stream !e1 !e2 !e3) ((root str) (cmd str) (timeout-s i64) (max-bytes i64)
+                                                 (sb-pol sb/SandboxPolicy)
+                                                 (on-pgid (fn (i64) bool !e1)) (abort-check (fn () bool !e2))
+                                                 (on-chunk (fn (str) bool !e3)))
+      -> ToolResult (!io !fs !fs-ro !exec !actors !try !e1 !e2 !e3)
+    (tool-bash-impl-stream -1 root cmd timeout-s max-bytes nil sb-pol on-pgid abort-check on-chunk))
+
+  ;; Execute a shell command inside workspace with live incremental output streaming via on-chunk.
+  (def (tool-bash-stream-ex !e1 !e2 !e3) ((root str) (cmd str) (timeout-s i64) (max-bytes i64)
+                                          (on-pgid (fn (i64) bool !e1)) (abort-check (fn () bool !e2))
+                                          (on-chunk (fn (str) bool !e3)))
+      -> ToolResult (!io !fs !fs-ro !exec !actors !try !e1 !e2 !e3)
+    (tool-bash-impl-stream -1 root cmd timeout-s max-bytes nil (sb/default-sandbox-policy)
+      on-pgid abort-check on-chunk))
 
   ;; Execute a shell command inside workspace under an explicit OS kernel SandboxPolicy.
   (def (tool-bash-sandboxed !e1 !e2) ((root str) (cmd str) (timeout-s i64) (max-bytes i64)
@@ -1688,12 +1894,13 @@
                (make-toolresult cid nil (cat "policy denied edit to " p) nil)))))))))
 
   ;; Execute one of the 6 core coding tools with pinned workspace root-fd, optional OS kernel sandbox,
-  ;; and abort/PGID tracking hooks.
-  (def (execute-core-tool-sandboxed !e1 !e2 !e3) ((pol ToolPolicy) (sb-pol sb/SandboxPolicy) (call ToolCall)
-                                                  (confirm-fn (fn (str str) bool !e1))
-                                                  (on-pgid (fn (i64) bool !e2))
-                                                  (abort-check (fn () bool !e3)))
-      -> ToolResult (!io !fs !fs-ro !exec !actors !try !e1 !e2 !e3)
+  ;; live streaming bash delta callback, and abort/PGID tracking hooks.
+  (def (execute-core-tool-sandboxed-stream !e1 !e2 !e3 !e4) ((pol ToolPolicy) (sb-pol sb/SandboxPolicy) (call ToolCall)
+                                                             (confirm-fn (fn (str str) bool !e1))
+                                                             (on-pgid (fn (i64) bool !e2))
+                                                             (abort-check (fn () bool !e3))
+                                                             (on-chunk (fn (str) bool !e4)))
+      -> ToolResult (!io !fs !fs-ro !exec !actors !try !e1 !e2 !e3 !e4)
     (let* ((cid (toolcall-id call))
            (name (toolcall-name call))
            (args (toolcall-args-json call))
@@ -1716,8 +1923,9 @@
                   ((res/Err e) (make-toolresult cid nil e nil))
                   ((res/Ok cmd)
                    (if (check-policy (toolpolicy-bash-mode pol) "bash" cmd confirm-fn)
-                     (tool-bash-impl rfd root cmd (extract-json-int-arg args "timeout" (toolpolicy-bash-timeout-s pol))
-                       max-b excl sb-pol on-pgid abort-check)
+                     (tool-bash-impl-stream rfd root cmd
+                       (extract-json-int-arg args "timeout" (toolpolicy-bash-timeout-s pol))
+                       max-b excl sb-pol on-pgid abort-check on-chunk)
                      (make-toolresult cid nil "policy denied bash execution" nil)))))
                ((equal name "grep")
                 (match (require-json-str-arg args "pattern")
@@ -1735,6 +1943,15 @@
                (t
                 (make-toolresult cid nil (cat "unknown core tool: " name) nil)))))
       (make-toolresult cid (toolresult-ok res) (toolresult-output res) (toolresult-truncated res))))
+
+  ;; Execute one of the 6 core coding tools with pinned workspace root-fd, optional OS kernel sandbox,
+  ;; and abort/PGID tracking hooks (non-streaming convenience wrapper).
+  (def (execute-core-tool-sandboxed !e1 !e2 !e3) ((pol ToolPolicy) (sb-pol sb/SandboxPolicy) (call ToolCall)
+                                                  (confirm-fn (fn (str str) bool !e1))
+                                                  (on-pgid (fn (i64) bool !e2))
+                                                  (abort-check (fn () bool !e3)))
+      -> ToolResult (!io !fs !fs-ro !exec !actors !try !e1 !e2 !e3)
+    (execute-core-tool-sandboxed-stream pol sb-pol call confirm-fn on-pgid abort-check (lambda ((_c str)) -> bool t)))
 
   ;; Execute one of the 6 core coding tools with pinned workspace root-fd, abort & PGID tracking hooks.
   (def (execute-core-tool-ex !e1 !e2 !e3) ((pol ToolPolicy) (call ToolCall)

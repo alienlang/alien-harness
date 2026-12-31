@@ -17,11 +17,12 @@
     encode-simple-resp encode-switch-session-resp
     encode-set-model-resp encode-compaction-start encode-compaction-end encode-compaction-end-ex
     encode-compact-resp encode-clear-queue-resp
-    encode-prompt-resp encode-queued-resp encode-get-entries-resp encode-journal-entry
+    encode-prompt-resp encode-queued-resp encode-get-entries-resp
+    encode-journal-entry encode-journal-entry-ex
     encode-agent-start encode-turn-start encode-user-msg-start encode-user-msg-end
     encode-assistant-start encode-text-start encode-text-start-at encode-text-delta
     encode-text-delta-at encode-thinking-start encode-thinking-delta encode-thinking-end
-    encode-text-end encode-text-end-at encode-tool-exec-start encode-tool-exec-end
+    encode-text-end encode-text-end-at encode-tool-exec-start encode-tool-exec-update encode-tool-exec-end
     map-stop-reason
     encode-assistant-end encode-assistant-end-usage encode-assistant-end-full encode-assistant-end-blocks
     encode-assistant-end-blocks-ex encode-assistant-end-blocks-cost
@@ -267,7 +268,13 @@
           (push-cmd-item t "diff" "Show row-level diff counts between two copy-on-write session branches")
           (push-cmd-item t "merge" "Perform a 3-way row-level merge of two branches into a target branch")
           (push-cmd-item t "rewind" "Time-travel restore a branch snapshot as of a historical LSN")
-          (push-cmd-item t "mcp" "List connected MCP servers and discovered tools")
+          (push-cmd-item t "mcp" "List connected MCP servers, resources, prompts, and discovered tools")
+          (push-cmd-item t "bg" "Run a shell command in the background with live log capture")
+          (push-cmd-item t "jobs" "List, tail, or kill session background shell jobs")
+          (push-cmd-item t "resume" "Fuzzy search and resume a persisted workspace session journal")
+          (push-cmd-item t "allow" "Add, list, or clear session-scoped tool approval allowlist rules")
+          (push-cmd-item t "spawn-worktree" "Run parallel git worktree subagent lanes with smallest-diff merge")
+          (push-cmd-item t "compact" "Compact earlier session history into a structured Markdown checkpoint")
           (push-skill-cmds skills)
           (sb-raw "]}}"))))
 
@@ -446,9 +453,11 @@
            (pad-zeros hh 2) ":" (pad-zeros mm 2) ":" (pad-zeros ss 2) "."
            (pad-zeros ms-rem 3) "Z")))
 
-  ;; Encode one message journal entry object for `get_entries` with ISO 8601 UTC timestamp.
-  (def encode-journal-entry ((entry-id str) (parent-id str) (role str) (text str) (ts-ms i64)) -> str
-    (let (((base !strbuf) (sb-> (strbuf-new (fx+ (len text) 192))
+  ;; Encode one message journal entry object for `get_entries` with ISO 8601 UTC timestamp
+  ;; and optional `"untrusted":true` external-output provenance tag.
+  (def encode-journal-entry-ex ((entry-id str) (parent-id str) (role str) (text str)
+                                (ts-ms i64) (untrusted bool)) -> str
+    (let (((base !strbuf) (sb-> (strbuf-new (fx+ (len text) 216))
                               (sb-raw "{\"type\":\"message\"")
                               (sb-field-str t "id" entry-id))))
       (strbuf-to-str
@@ -460,7 +469,11 @@
             (sb-field-str t "text" text)
             (sb-raw "}]")
             (sb-field-i64 t "timestamp" ts-ms)
-            (sb-raw "}}")))))
+            (sb-raw (if untrusted ",\"untrusted\":true}}" "}}"))))))
+
+  ;; Encode one message journal entry object for `get_entries` with ISO 8601 UTC timestamp.
+  (def encode-journal-entry ((entry-id str) (parent-id str) (role str) (text str) (ts-ms i64)) -> str
+    (encode-journal-entry-ex entry-id parent-id role text ts-ms nil))
 
   ;; Encode a `get_entries` response with leafId and serialized entries array.
   (def encode-get-entries-resp ((id str) (leaf-id str) (entries-json str)) -> str
@@ -637,6 +650,17 @@
             (sb-raw ",\"args\":")
             (sb-raw args-obj)
             (sb-raw "}")))))
+
+  ;; Encode `tool_execution_update` RPC event for live streaming bash output deltas.
+  (def encode-tool-exec-update ((call-id str) (tool-name str) (delta str)) -> str
+    (strbuf-to-str
+      (sb-> (strbuf-new (fx+ (len delta) 192))
+          (sb-raw "{\"type\":\"tool_execution_update\"")
+          (sb-field-str t "toolCallId" call-id)
+          (sb-field-str t "toolName" tool-name)
+          (sb-raw ",\"partialResult\":{\"content\":[{\"type\":\"text\"")
+          (sb-field-str t "text" delta)
+          (sb-raw "}],\"details\":{}}}"))))
 
   ;; Encode `tool_execution_end` RPC event emitting structured Pi `AgentToolResult`.
   (def encode-tool-exec-end ((call-id str) (tool-name str) (ok bool) (output str)) -> str

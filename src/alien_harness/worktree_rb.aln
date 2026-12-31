@@ -1,0 +1,2987 @@
+;;; src/alien_harness/worktree_rb.aln -- Descriptor-pinned worktree preimage staging, on-disk backup
+;;; materialization, hard-link preflight, and strict content/identity-verified rollback.
+
+(module alien_harness.worktree_rb
+  (export
+    trim-end-nl find-sys-bin find-nul-byte split-rel-segs valid-rel-segs-p
+    walk-from-pinned-fd create-dir-at-verified open-or-create-dir-at check-empty-type-transitions read-reg-at-with-mode read-reg-at-with-stat stat-same-identity-p
+    write-all-pwrite write-file-excl-at write-file-excl-at-stat verify-fd-mode-p list->str-set
+    preimage-total-bytes probe-disk-full-p capture-preimage-acls capture-preimage-ownership verify-preimages-unchanged
+    staged->bytes-map rollback-created-files rollback-created-dirs
+    collect-all-parent-dirs snapshot-parent-dirs
+    stage-tracked-preimages stage-lane-expected check-no-hardlinks-at
+    materialize-preimage-backups cleanup-backup-dir probe-restorability
+    restore-tracked-preimages format-rollback-err)
+
+  (import result :as res)
+  (import json :as js)
+  (import sh :as sh)
+  (import alien_harness.os_fd :as osfd)
+  (import alien_harness.worktree_patch :as wpatch)
+
+  ;; Trim trailing CR/LF characters from a string.
+  (def trim-end-nl ((s str)) -> str
+    (let ((n (len s)))
+      (if (fx= n 0)
+        ""
+        (let ((c (byte s (fx- n 1))))
+          (if (or (fx= c 10) (fx= c 13))
+            (trim-end-nl (sub s 0 (fx- n 1)))
+            s)))))
+
+  ;; Find a trusted system binary in fixed standard paths (never trusting PATH).
+  (def find-sys-bin ((name str)) -> str !fs-ro
+    (cond
+      ((vecp (osfd/os-fstatat -100 (cat "/usr/bin/" name) 0)) (cat "/usr/bin/" name))
+      ((vecp (osfd/os-fstatat -100 (cat "/bin/" name) 0)) (cat "/bin/" name))
+      ((vecp (osfd/os-fstatat -100 (cat "/usr/sbin/" name) 0)) (cat "/usr/sbin/" name))
+      ((vecp (osfd/os-fstatat -100 (cat "/sbin/" name) 0)) (cat "/sbin/" name))
+      ((vecp (osfd/os-fstatat -100 (cat "/usr/local/bin/" name) 0)) (cat "/usr/local/bin/" name))
+      ((vecp (osfd/os-fstatat -100 (cat "/opt/homebrew/bin/" name) 0)) (cat "/opt/homebrew/bin/" name))
+      (t "")))
+
+  ;; Find first NUL byte in s[i..n), returning n if absent.
+  (def find-nul-byte ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((fx= (byte s i) 0) i)
+      (t (find-nul-byte s (fx+ i 1) n))))
+
+  ;; Split a relative path into segments.
+  (def split-rel-segs ((rel str) (pos i64) (n i64) (acc (list str))) -> (list str)
+    (wpatch/split-rel-segs rel pos n acc))
+
+  ;; Validate every segment of a worktree-relative path (no empty, '.', '..', '.git', or NUL).
+  (def valid-rel-segs-p ((segs (list str))) -> bool
+    (if (null segs)
+      t
+      (let ((s (car segs)))
+        (if (or (fx= (len s) 0) (equal s ".") (equal s "..")
+                (equal (string-downcase s) ".git")
+                (not (fx= (find-nul-byte s 0 (len s)) (len s))))
+          nil
+          (valid-rel-segs-p (cdr segs))))))
+
+  ;; Remove a staging directory only while its path still holds the identity we created.
+  ;; POSIX has no unlink by descriptor, so this stat is the last check before the unlink.
+  (def- remove-staging-dir ((pdfd i64) (name str) (dev i64) (ino i64)) -> bool (!fs !fs-ro)
+    (let ((st (osfd/os-fstatat pdfd name 1)))
+      (if (and (vecp st) (fx= (fxand (at st 3) 61440) 16384)
+               (equal (at st 0) dev) (equal (at st 1) ino))
+        (fx= (osfd/os-unlinkat pdfd name 512) 0)
+        nil)))
+
+  ;; Create a randomly named staging directory in pdfd and identify it through its descriptor.
+  ;; Returns #('ok name fd dev ino errno) or #('failed "" -1 0 0 errno), retrying only collisions.
+  (def- make-staging-dir ((pdfd i64) (perm i64) (tries i64))
+      -> (tuple sym str i64 i64 i64 i64) (!fs !fs-ro)
+    (if (fx<= tries 0)
+      (vec 'failed "" -1 0 0 17)
+      (let* ((name (cat ".ah-s-" (sh/rand-hex 6)))
+             (rc (osfd/os-mkdirat pdfd name perm)))
+        (cond
+          ((fx= rc -17) (make-staging-dir pdfd perm (fx- tries 1)))
+          ((fx< rc 0) (vec 'failed "" -1 0 0 (fx* rc -1)))
+          (t
+           (let ((st0 (osfd/os-fstatat pdfd name 1)))
+             (if (not (and (vecp st0) (fx= (fxand (at st0 3) 61440) 16384)))
+               (vec 'failed "" -1 0 0 5)
+               (let ((fd (osfd/os-openat pdfd name 576 0)))
+                 (if (fx< fd 0)
+                   (progn (remove-staging-dir pdfd name (at st0 0) (at st0 1))
+                          (vec 'failed "" -1 0 0 (fx* fd -1)))
+                   (let ((st (osfd/os-fstat fd)))
+                     (if (and (vecp st) (fx= (fxand (at st 3) 61440) 16384)
+                              (equal (at st 0) (at st0 0)) (equal (at st 1) (at st0 1)))
+                       (vec 'ok name fd (at st 0) (at st 1) 0)
+                       (progn (fd-close fd) (vec 'failed "" -1 0 0 5)))))))))))))
+
+  ;; Close a staging descriptor and remove its directory by verified identity.
+  (def- discard-staging-dir ((pdfd i64) (name str) (fd i64) (dev i64) (ino i64)) -> bool (!fs !fs-ro)
+    (let ((ok (remove-staging-dir pdfd name dev ino)))
+      (if (fx>= fd 0) (fd-close fd) 0)
+      ok))
+
+  ;; Stage a random directory, identify it by descriptor, rename it without replacement, and
+  ;; confirm the target identity. Without rename flags the helper creates it directly instead,
+  ;; which carries a small race but doesn't leave empty directories behind.
+  (def create-dir-at-verified ((pdfd i64) (leaf str) (perm i64))
+      -> (tuple sym i64 i64 i64 i64) (!fs !fs-ro)
+    (let ((st0 (osfd/os-fstatat pdfd leaf 1)))
+      (cond
+        ((vecp st0) (vec 'exists -1 0 0 0))
+        ((not (fx= st0 -2)) (vec 'failed -1 0 0 (fx* st0 -1)))
+        (t
+         (let ((sg (make-staging-dir pdfd perm 4)))
+           (if (not (eq (at sg 0) 'ok))
+             (vec 'failed -1 0 0 (at sg 5))
+             (let* ((name (at sg 1))
+                    (fd (at sg 2))
+                    (dev (at sg 3))
+                    (ino (at sg 4))
+                    (rrc (osfd/os-renameat2 pdfd name pdfd leaf 1)))
+               (cond
+                 ((fx= rrc 0)
+                  (let ((st (osfd/os-fstatat pdfd leaf 1)))
+                    (if (and (vecp st) (fx= (fxand (at st 3) 61440) 16384)
+                             (equal (at st 0) dev) (equal (at st 1) ino))
+                      (vec 'created fd dev ino 0)
+                      (progn (fd-close fd) (vec 'exists -1 0 0 0)))))
+                 ((fx= rrc -17)
+                  (if (discard-staging-dir pdfd name fd dev ino)
+                    (vec 'exists -1 0 0 0)
+                    (vec 'failed -1 0 0 5)))
+                 ((rename-noreplace-unsup-p rrc)
+                  (if (not (discard-staging-dir pdfd name fd dev ino))
+                    (vec 'failed -1 0 0 5)
+                    (let ((rc (osfd/os-mkdirat pdfd leaf perm)))
+                      (cond
+                        ((fx= rc 0)
+                         (let ((nfd (osfd/os-openat pdfd leaf 576 0)))
+                           (if (fx< nfd 0)
+                             (vec 'failed -1 0 0 (fx* nfd -1))
+                             (let ((nst (osfd/os-fstat nfd)))
+                               (if (and (vecp nst) (fx= (fxand (at nst 3) 61440) 16384))
+                                 (vec 'created nfd (at nst 0) (at nst 1) 0)
+                                 (progn (fd-close nfd) (vec 'failed -1 0 0 5)))))))
+                        ((fx= rc -17) (vec 'exists -1 0 0 0))
+                        (t (vec 'failed -1 0 0 (fx* rc -1)))))))
+                 (t
+                  (if (discard-staging-dir pdfd name fd dev ino)
+                    (vec 'failed -1 0 0 (fx* rrc -1))
+                    (vec 'failed -1 0 0 5)))))))))))
+
+  ;; Open one directory component, creating it when asked. A staging-verified creation enters
+  ;; cdirs, as does the direct fallback on filesystems without rename flags.
+  (def open-or-create-dir-at ((pdfd i64) (seg str) (rel-dir str) (create-p bool)
+                             (cdirs (list (tuple str i64 i64))))
+      -> (pair i64 (list (tuple str i64 i64))) (!fs !fs-ro)
+    (let ((nxt0 (osfd/os-openat pdfd seg 576 0)))
+      (if (not (and create-p (fx= nxt0 -2)))
+        (cons nxt0 cdirs)
+        (let ((cr (create-dir-at-verified pdfd seg 493)))
+          (cond
+            ((eq (at cr 0) 'created)
+             (cons (at cr 1) (cons (vec rel-dir (at cr 2) (at cr 3)) cdirs)))
+            ((eq (at cr 0) 'exists) (cons (osfd/os-openat pdfd seg 576 0) cdirs))
+            (t (cons (fx* (if (fx> (at cr 4) 0) (at cr 4) 5) -1) cdirs)))))))
+
+  ;; Walk from a pinned descriptor and record every ancestor identity traversed.
+  (def- walk-from-pinned-fd-ids ((dfd i64) (close-cur bool) (segs (list str)) (create-p bool)
+                                 (pfx str) (cdirs (list (tuple str i64 i64)))
+                                 (anc (list (tuple str i64 i64))))
+      -> (res/Result (tuple i64 bool str (list (tuple str i64 i64)) (list (tuple str i64 i64)))
+           (tuple str (list (tuple str i64 i64)) i64)) (!fs !fs-ro)
+    (cond
+      ((null segs)
+       (if close-cur (fd-close dfd) 0)
+       (res/Err (vec "empty relative path" cdirs 22)))
+      ((null (cdr segs))
+       (res/Ok (vec dfd close-cur (car segs) cdirs anc)))
+      (t
+       (let* ((seg (car segs))
+              (rel-dir (if (fx= (len pfx) 0) seg (cat pfx "/" seg)))
+              (op (open-or-create-dir-at dfd seg rel-dir create-p cdirs))
+              (nxt (car op))
+              (cdirs1 (cdr op))
+              (nst (if (fx>= nxt 0) (osfd/os-fstat nxt) -1))
+              (anc1 (if (and (vecp nst) (fx= (fxand (at nst 3) 61440) 16384))
+                      (cons (vec rel-dir (at nst 0) (at nst 1)) anc)
+                      anc))
+              (_c (if close-cur (fd-close dfd) 0)))
+         (if (fx< nxt 0)
+           (res/Err (vec (cat "refusing symlinked or inaccessible directory component: " seg
+                            " (errno=" (str (fx* nxt -1)) ")")
+                      cdirs1 (fx* nxt -1)))
+           (walk-from-pinned-fd-ids nxt t (cdr segs) create-p rel-dir cdirs1 anc1))))))
+
+  ;; Walk from pinned root-fd (never closing root-fd itself!) via O_DIRECTORY|O_NOFOLLOW (576).
+  ;; The result carries staging-verified created directories and every ancestor identity traversed.
+  (def walk-from-pinned-fd ((dfd i64) (close-cur bool) (segs (list str)) (create-p bool)
+                            (pfx str) (cdirs (list (tuple str i64 i64))))
+      -> (res/Result (tuple i64 bool str (list (tuple str i64 i64)) (list (tuple str i64 i64)))
+           (tuple str (list (tuple str i64 i64)) i64)) (!fs !fs-ro)
+    (walk-from-pinned-fd-ids dfd close-cur segs create-p pfx cdirs nil))
+
+  ;; Read a regular file with flags 448, so a FIFO leaf fails instead of blocking the merge.
+  (def read-reg-at-with-stat ((dfd i64) (leaf str) (max-bytes i64))
+      -> (res/Result (tuple str i64 (vec i64)) str) (!fs !fs-ro !try)
+    (let ((fd (osfd/os-openat dfd leaf 448 0)))
+      (if (fx< fd 0)
+        (res/Err (cat "failed opening regular file without following symlinks: " leaf))
+        (let ((st (osfd/os-fstat fd)))
+          (cond
+            ((or (not (vecp st)) (not (fx= (fxand (at st 3) 61440) 32768)))
+             (let ((_c (fd-close fd))) (res/Err (cat "refusing non-regular file: " leaf))))
+            ((fx> (at st 4) max-bytes)
+             (let ((_c (fd-close fd))) (res/Err (cat "file exceeds merge size limit: " leaf))))
+            (t
+             (let* ((mode (fxand (at st 3) 4095))
+                    (sz (at st 4))
+                    (rd (if (fx= sz 0) (vec 'ok "") (xa-try (lambda () -> str (fd-pread fd sz 0)))))
+                    (data (if (eq (at rd 0) 'ok) (at rd 1) ""))
+                    (_c (fd-close fd)))
+               (if (fx= (len data) sz)
+                 (res/Ok (vec data mode st))
+                 (res/Err (cat "short read on file: " leaf))))))))))
+
+  ;; Read a regular file relative to dirfd dfd with flags 448, returning (bytes . mode).
+  (def read-reg-at-with-mode ((dfd i64) (leaf str) (max-bytes i64)) -> (res/Result (pair str i64) str) (!fs !fs-ro !try)
+    (match (read-reg-at-with-stat dfd leaf max-bytes)
+      ((res/Err e) (res/Err e))
+      ((res/Ok tv) (res/Ok (cons (at tv 0) (at tv 1))))))
+
+  ;; True iff two stat vectors identify the exact same inode, size, mode, and mtime.
+  (def stat-same-identity-p ((s1 (vec i64)) (s2 (or i64 (vec i64)))) -> bool
+    (if (and (vecp s1) (vecp s2))
+      (and (equal (at s1 0) (at s2 0))
+           (equal (at s1 1) (at s2 1))
+           (equal (at s1 3) (at s2 3))
+           (equal (at s1 4) (at s2 4))
+           (equal (at s1 5) (at s2 5)))
+      nil))
+
+  ;; True iff two stat vectors share the same (dev, ino).
+  (def- stat-same-dev-ino-p ((s1 (or i64 (vec i64))) (s2 (or i64 (vec i64)))) -> bool
+    (if (and (vecp s1) (vecp s2))
+      (and (equal (at s1 0) (at s2 0)) (equal (at s1 1) (at s2 1)))
+      nil))
+
+  ;; Write all bytes of data to fd starting at offset off via fd-pwrite.
+  (def write-all-pwrite ((fd i64) (data str) (off i64) (n i64)) -> bool !fs
+    (if (fx>= off n)
+      t
+      (let* ((chunk (if (fx= off 0) data (sub data off n)))
+             (w (fd-pwrite fd chunk off)))
+        (if (fx<= w 0) nil (write-all-pwrite fd data (fx+ off w) n)))))
+
+  ;; Write file exclusively relative to dirfd dfd via O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW (77) + exact mode,
+  ;; capturing its post-write/post-fchmod stat vector from the open FD so rollback can verify exact inode ownership.
+  (def write-file-excl-at-stat ((dfd i64) (leaf str) (data str) (perm i64))
+      -> (res/Result (vec i64) (pair str bool)) (!fs !fs-ro)
+    (let ((fd (osfd/os-openat dfd leaf 77 perm)))
+      (if (fx< fd 0)
+        (res/Err (cons (cat "refusing existing, unwritable, or symlinked destination: " leaf) nil))
+        (let* ((ok-w (write-all-pwrite fd data 0 (len data)))
+               (_cm (if ok-w (osfd/os-fchmod fd perm) -1))
+               (st (if ok-w (osfd/os-fstat fd) -1))
+               (_c (fd-close fd)))
+          (if (and ok-w (vecp st))
+            (res/Ok st)
+            (let ((urc (osfd/os-unlinkat dfd leaf 0)))
+              (res/Err (cons (cat "write failed for: " leaf)
+                         (not (or (fx= urc 0) (fx= urc -2)))))))))))
+
+  ;; Convenience wrapper returning bool on success.
+  (def write-file-excl-at ((dfd i64) (leaf str) (data str) (perm i64)) -> (res/Result bool (pair str bool)) (!fs !fs-ro)
+    (match (write-file-excl-at-stat dfd leaf data perm)
+      ((res/Err e) (res/Err e))
+      ((res/Ok _) (res/Ok t))))
+
+  ;; Verify post-fchmod mode bits match want-mode (07777).
+  (def verify-fd-mode-p ((fd i64) (want-mode i64)) -> bool !fs-ro
+    (let ((st (osfd/os-fstat fd)))
+      (and (vecp st) (fx= (fxand (at st 3) 4095) want-mode))))
+
+  ;; Build a string set from xs.
+  (def list->str-set ((xs (list str)) (m (map str bool))) -> (map str bool)
+    (wpatch/list->str-set xs m))
+
+  ;; Sum raw byte sizes of all 'reg AND 'lnk preimage entries.
+  (def preimage-total-bytes ((pre (list (tuple str sym str i64))) (acc i64)) -> i64
+    (if (null pre)
+      acc
+      (let* ((it (car pre))
+             (k (at it 1)))
+        (preimage-total-bytes (cdr pre)
+          (if (or (eq k 'reg) (eq k 'lnk)) (fx+ acc (len (at it 2))) acc)))))
+
+  ;; Repeat a small string 64x (4096 bytes) for direct filesystem ENOSPC/EDQUOT probing independent of /tmp stderr.
+  (def- make-4k-probe () -> str
+    (let* ((s64 "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+           (s256 (cat s64 s64 s64 s64))
+           (s1k (cat s256 s256 s256 s256)))
+      (cat s1k s1k s1k s1k)))
+
+  ;; Probe directly on the workspace filesystem (inside rb-dfd) whether space/quota is exhausted,
+  ;; independent of git stderr (which can be lost when /tmp shares the same full disk) and locale.
+  (def probe-disk-full-p ((rb-dfd i64)) -> bool !fs
+    (if (fx< rb-dfd 0)
+      nil
+      (let* ((pname (cat ".p-" (sh/rand-hex 4)))
+             (fd (osfd/os-openat rb-dfd pname 77 384)))
+        (cond
+          ((or (fx= fd -28) (fx= fd -122)) t)
+          ((fx< fd 0) nil)
+          (t
+           (let* ((buf (make-4k-probe))
+                  (w (fd-pwrite fd buf 0))
+                  (_c (fd-close fd))
+                  (_u (osfd/os-unlinkat rb-dfd pname 0)))
+             (not (fx= w (len buf)))))))))
+
+  ;; Parent directory path of full (used only to verify pinned pdfd matches pathname before sys-readlink).
+  (def- parent-dir-of ((full str) (i i64)) -> str
+    (cond
+      ((fx<= i 0) "/")
+      ((fx= (byte full i) 47) (sub full 0 i))
+      (t (parent-dir-of full (fx- i 1)))))
+
+  ;; Read symlink target at pinned (pdfd, leaf) ONLY when both pdfd and leaf match the exact same
+  ;; (dev, ino) at full pathname BOTH before AND after sys-readlink (fails closed if checkout moved!).
+  (def- readlink-pinned-verified ((pdfd i64) (leaf str) (full str)) -> (? str) (!fs-ro !try)
+    (let* ((pdir (parent-dir-of full (fx- (len full) 1)))
+           (dp1 (osfd/os-fstat pdfd))
+           (pp1 (osfd/os-fstatat -100 pdir 1))
+           (lf1 (osfd/os-fstatat pdfd leaf 1))
+           (fp1 (osfd/os-fstatat -100 full 1)))
+      (if (not (and (stat-same-dev-ino-p dp1 pp1) (stat-same-dev-ino-p lf1 fp1)))
+        nil
+        (let* ((rl (xa-try (lambda () -> (? str) (sys-readlink full))))
+               (tgt (if (eq (at rl 0) 'ok) (at rl 1) nil))
+               (dp2 (osfd/os-fstat pdfd))
+               (pp2 (osfd/os-fstatat -100 pdir 1))
+               (lf2 (osfd/os-fstatat pdfd leaf 1))
+               (fp2 (osfd/os-fstatat -100 full 1)))
+          (if (and (not (null tgt)) (fx> (len tgt) 0)
+                   (stat-same-dev-ino-p dp2 pp2)
+                   (stat-same-dev-ino-p lf2 fp2)
+                   (stat-same-dev-ino-p lf1 lf2))
+            tgt
+            nil)))))
+
+  ;; True iff cand is a byte-for-byte prefix of full.
+  (def- str-prefix-of-p ((cand str) (full str)) -> bool
+    (let ((cn (len cand)))
+      (and (fx<= cn (len full)) (equal cand (sub full 0 cn)))))
+
+  ;; Strict content-ownership check for a file modified during git apply:
+  ;; - Non-ENOSPC: ONLY exact byte match (never deleting empty saves or concurrent truncations).
+  ;; - ENOSPC: exact match OR a proven non-empty partial Git write strictly outside pre-raw.
+  (def- merge-wrote-bytes-p ((cur str) (want str) (pre-raw str) (enospc-p bool)) -> bool
+    (cond
+      ((equal cur want) t)
+      ((and enospc-p (fx> (len cur) 0) (str-prefix-of-p cur want) (not (str-prefix-of-p cur pre-raw))) t)
+      (t nil)))
+
+  ;; Build (map rel -> staged-bytes) from staged untracked items in O(N).
+  (def staged->bytes-map ((xs (list (tuple str str i64))) (m (map str str))) -> (map str str)
+    (if (null xs)
+      m
+      (staged->bytes-map (cdr xs) (put m (at (car xs) 0) (at (car xs) 1)))))
+
+  ;; Unlink created untracked files from pinned ws-fd ONLY when the exact created inode stat recorded
+  ;; in cstats matches both the read FD stat and the pre-unlink fstatat AND bytes match want (so even
+  ;; an atomically replaced 0-byte file with a new inode is preserved!).
+  (def rollback-created-files ((ws-fd i64) (created (list str)) (smap (map str str))
+                               (cstats (map str (vec i64))) (errs (list str)))
+      -> (list str) (!fs !fs-ro !try)
+    (if (null created)
+      (reverse errs)
+      (let* ((rel (car created))
+             (segs (split-rel-segs rel 0 (len rel) nil))
+             (want (if (has smap rel) (get smap rel) ""))
+             (has-cst (has cstats rel)))
+        (match (walk-from-pinned-fd ws-fd nil segs nil "" nil)
+          ((res/Err ep)
+           (let ((errs1 (if (fx= (at ep 2) 2)
+                          errs
+                          (cons (cat "unlink-walk " rel ": " (at ep 0)) errs))))
+             (rollback-created-files ws-fd (cdr created) smap cstats errs1)))
+          ((res/Ok tv)
+           (let* ((pdfd (at tv 0))
+                  (cl-p (at tv 1))
+                  (leaf (at tv 2))
+                  (st0 (osfd/os-fstatat pdfd leaf 1))
+                  (errs1
+                    (cond
+                      ((and (not (vecp st0)) (fx= st0 -2)) errs)
+                      ((not (vecp st0))
+                       (cons (cat "stat failed on " rel " errno=" (str (fx* st0 -1))) errs))
+                      ((not (fx= (fxand (at st0 3) 61440) 32768))
+                       (cons (cat "not restored (possible concurrent edit preserved) on " rel) errs))
+                      ((not has-cst)
+                       (cons (cat "not restored (unverified file identity preserved) on " rel) errs))
+                      (t
+                       (let ((cst (get cstats rel)))
+                         (match (read-reg-at-with-stat pdfd leaf (fx+ (len want) 1))
+                           ((res/Ok rd)
+                            (let ((st2 (osfd/os-fstatat pdfd leaf 1)))
+                              (if (and (equal (at rd 0) want)
+                                       (stat-same-identity-p cst (at rd 2))
+                                       (stat-same-identity-p cst st2))
+                                (let ((rc (osfd/os-unlinkat pdfd leaf 0)))
+                                  (if (or (fx= rc 0) (fx= rc -2))
+                                    errs
+                                    (cons (cat "unlink " rel " errno=" (str (fx* rc -1))) errs)))
+                                (cons (cat "not restored (possible concurrent edit preserved) on " rel) errs))))
+                           ((res/Err _)
+                            (cons (cat "not restored (possible concurrent edit preserved) on " rel) errs)))))))
+                  (_c (if cl-p (fd-close pdfd) 0)))
+             (rollback-created-files ws-fd (cdr created) smap cstats errs1)))))))
+
+  ;; Collect unique ancestor directories across patch paths.
+  (def collect-all-parent-dirs ((rels (list str)) (seen (map str bool)) (acc (list str))) -> (list str)
+    (wpatch/collect-all-parent-dirs rels seen acc))
+
+  ;; True iff any ancestor of rel is itself a patch path, which is how a known
+  ;; file-to-directory transition legitimately puts a file where an ancestor goes.
+  (def- ancestor-in-set-p ((xs (list str)) (m (map str bool))) -> bool
+    (cond
+      ((null xs) nil)
+      ((has m (car xs)) t)
+      (t (ancestor-in-set-p (cdr xs) m))))
+
+  ;; True iff a structural walk errno really means absence. Permission and I/O errors don't.
+  ;; ENOTDIR and ELOOP (which Darwin returns for a symlinked component, 62 there and 40 on
+  ;; Linux) count only when the patch paths themselves explain the transition.
+  (def- absent-walk-p ((e i64) (rel str) (rel-set (map str bool))) -> bool
+    (or (fx= e 2)
+        (and (or (fx= e 20) (fx= e 40) (fx= e 62))
+             (ancestor-in-set-p (collect-all-parent-dirs (list rel) (map) nil) rel-set))))
+
+  ;; Snapshot each ancestor directory's mode and identity before apply. ENOENT and a known
+  ;; transition's ENOTDIR mean absent, while permission or I/O errors refuse the merge by path,
+  ;; because treating them as absence would leave tracked content without a backup.
+  (def snapshot-parent-dirs ((ws-fd i64) (dirs (list str)) (rel-set (map str bool))
+                             (acc (list (tuple str bool i64 i64 i64))))
+      -> (res/Result (list (tuple str bool i64 i64 i64)) str) (!fs !fs-ro)
+    (if (null dirs)
+      (res/Ok (reverse acc))
+      (let* ((d (car dirs))
+             (segs (split-rel-segs d 0 (len d) nil)))
+        (match (walk-from-pinned-fd ws-fd nil segs nil "" nil)
+          ((res/Err ep)
+           (if (absent-walk-p (at ep 2) d rel-set)
+             (snapshot-parent-dirs ws-fd (cdr dirs) rel-set (cons (vec d nil 0 0 0) acc))
+             (res/Err (cat "refusing worktree merge: can't snapshot parent directory '" d
+                        "' (" (at ep 0) ")"))))
+          ((res/Ok tv)
+           (let* ((pdfd (at tv 0))
+                  (cl-p (at tv 1))
+                  (leaf (at tv 2))
+                  (st (osfd/os-fstatat pdfd leaf 1))
+                  (_c (if cl-p (fd-close pdfd) 0)))
+             (cond
+               ((and (not (vecp st)) (fx= st -2))
+                (snapshot-parent-dirs ws-fd (cdr dirs) rel-set (cons (vec d nil 0 0 0) acc)))
+               ((not (vecp st))
+                (res/Err (cat "refusing worktree merge: can't snapshot parent directory '" d
+                           "' (errno=" (str (fx* st -1)) ")")))
+               (t
+                (let* ((is-d (fx= (fxand (at st 3) 61440) 16384))
+                       (dm (if is-d (fxand (at st 3) 4095) 0))
+                       (dv (if is-d (at st 0) 0))
+                       (in (if is-d (at st 1) 0)))
+                  (snapshot-parent-dirs ws-fd (cdr dirs) rel-set
+                    (cons (vec d is-d dm dv in) acc)))))))))))
+
+  ;; Snapshot pre-merge tracked files/symlinks/directories touched by a git diff patch strictly via
+  ;; pinned ws-fd (O_NOFOLLOW, up to max-b bytes total), returning #(rel kind raw mode).
+  (def (stage-tracked-preimages !e) ((ws-fd i64) (root str) (rels (list str)) (anc-set (map str bool))
+                                     (rel-set (map str bool))
+                                     (tot-b i64) (max-b i64) (dl-ms i64)
+                                     (check-abort (fn () bool !e))
+                                     (acc (list (tuple str sym str i64))))
+      -> (res/Result (list (tuple str sym str i64)) str) (!io !fs !fs-ro !try !e)
+    (cond
+      ((null rels) (res/Ok (reverse acc)))
+      ((or (check-abort) (and (fx> dl-ms 0) (fx>= (fx/ (sys-time-ns) 1000000) dl-ms)))
+       (res/Err "worktree merge aborted/timed out while snapshotting preimages"))
+      (t
+       (let* ((rel (car rels))
+              (segs (split-rel-segs rel 0 (len rel) nil)))
+         (if (or (null segs) (fx= (byte rel 0) 47) (not (valid-rel-segs-p segs)))
+           (res/Err (cat "unsafe patch target path: " rel))
+           (match (walk-from-pinned-fd ws-fd nil segs nil "" nil)
+             ((res/Err ep)
+              (if (absent-walk-p (at ep 2) rel rel-set)
+                (stage-tracked-preimages ws-fd root (cdr rels) anc-set rel-set tot-b max-b dl-ms check-abort
+                  (cons (vec rel 'absent "" 0) acc))
+                (res/Err (cat "refusing worktree merge: can't snapshot preimage '" rel
+                           "' (" (at ep 0) ")"))))
+             ((res/Ok tv)
+              (let* ((pdfd (at tv 0))
+                     (cl-p (at tv 1))
+                     (leaf (at tv 2))
+                     (st (osfd/os-fstatat pdfd leaf 1)))
+                (cond
+                  ((not (vecp st))
+                   (let ((_c (if cl-p (fd-close pdfd) 0)))
+                     (if (fx= st -2)
+                       (stage-tracked-preimages ws-fd root (cdr rels) anc-set rel-set tot-b max-b dl-ms check-abort
+                         (cons (vec rel 'absent "" 0) acc))
+                       (res/Err (cat "preimage stat failed for '" rel "' (errno=" (str (fx* st -1)) ")")))))
+                  ((fx= (fxand (at st 3) 61440) 40960)
+                   (let* ((tgt (readlink-pinned-verified pdfd leaf (cat root "/" rel)))
+                          (_c (if cl-p (fd-close pdfd) 0)))
+                     (cond
+                       ((null tgt)
+                        (res/Err (cat "pinned preimage readlink failed for symlink: " rel)))
+                       ((fx> (fx+ tot-b (len tgt)) max-b)
+                        (res/Err "preimage snapshot exceeded 32 MiB cap"))
+                       (t
+                        (stage-tracked-preimages ws-fd root (cdr rels) anc-set rel-set (fx+ tot-b (len tgt)) max-b dl-ms check-abort
+                          (cons (vec rel 'lnk tgt 0) acc))))))
+                  ((and (fx= (fxand (at st 3) 61440) 16384) (has anc-set rel))
+                   (let* ((dmode (fxand (at st 3) 4095))
+                          (_c (if cl-p (fd-close pdfd) 0)))
+                     (stage-tracked-preimages ws-fd root (cdr rels) anc-set rel-set tot-b max-b dl-ms check-abort
+                       (cons (vec rel 'dir "" dmode) acc))))
+                  ((not (fx= (fxand (at st 3) 61440) 32768))
+                   (let ((_c (if cl-p (fd-close pdfd) 0)))
+                     (res/Err (cat "refusing non-regular workspace file during preimage snapshot: " rel))))
+                  (t
+                   (let* ((rem (fx- max-b tot-b))
+                          (rd (if (fx< rem 0)
+                                (res/Err "preimage snapshot exceeded 32 MiB cap")
+                                (read-reg-at-with-mode pdfd leaf rem)))
+                          (_c (if cl-p (fd-close pdfd) 0)))
+                     (match rd
+                       ((res/Err e) (res/Err (cat "preimage snapshot failed for '" rel "': " e)))
+                       ((res/Ok pr)
+                        (let* ((raw (car pr))
+                               (mode (fxand (cdr pr) 4095))
+                               (ntot (fx+ tot-b (len raw))))
+                          (if (fx> ntot max-b)
+                            (res/Err "preimage snapshot exceeded 32 MiB cap")
+                            (stage-tracked-preimages ws-fd root (cdr rels) anc-set rel-set ntot max-b dl-ms check-abort
+                              (cons (vec rel 'reg raw mode) acc)))))))))))))))))
+
+  ;; Snapshot expected post-merge content AND mode `#(kind bytes mode)` of every patched path from
+  ;; pinned wt-fd under a strict remaining byte budget (so pre_bytes + lane_bytes <= 32 MiB BEFORE mutation).
+  (def stage-lane-expected ((wt-fd i64) (wtp str) (rels (list str)) (rel-set (map str bool))
+                            (tot-b i64) (max-b i64)
+                            (acc (map str (tuple sym str i64))))
+      -> (res/Result (map str (tuple sym str i64)) str) (!fs !fs-ro !try)
+    (if (null rels)
+      (res/Ok acc)
+      (let* ((rel (car rels))
+             (segs (split-rel-segs rel 0 (len rel) nil)))
+        (match (walk-from-pinned-fd wt-fd nil segs nil "" nil)
+          ((res/Err ep)
+           (if (absent-walk-p (at ep 2) rel rel-set)
+             (stage-lane-expected wt-fd wtp (cdr rels) rel-set tot-b max-b (put acc rel (vec 'absent "" 0)))
+             (res/Err (cat "refusing worktree merge: can't snapshot lane path '" rel
+                        "' (" (at ep 0) ")"))))
+          ((res/Ok tv)
+           (let* ((pdfd (at tv 0))
+                  (cl-p (at tv 1))
+                  (leaf (at tv 2))
+                  (st (osfd/os-fstatat pdfd leaf 1)))
+             (cond
+               ((not (vecp st))
+                (let ((_c (if cl-p (fd-close pdfd) 0)))
+                  (if (fx= st -2)
+                    (stage-lane-expected wt-fd wtp (cdr rels) rel-set tot-b max-b (put acc rel (vec 'absent "" 0)))
+                    (res/Err (cat "lane expected stat failed for '" rel "' (errno=" (str (fx* st -1)) ")")))))
+               ((fx= (fxand (at st 3) 61440) 40960)
+                (let* ((tgt (readlink-pinned-verified pdfd leaf (cat wtp "/" rel)))
+                       (_c (if cl-p (fd-close pdfd) 0)))
+                  (cond
+                    ((null tgt)
+                     (res/Err (cat "pinned lane readlink failed for symlink: " rel)))
+                    ((fx> (fx+ tot-b (len tgt)) max-b)
+                     (res/Err "worktree merge combined preimage + postimage footprint exceeded 32 MiB cap"))
+                    (t
+                     (stage-lane-expected wt-fd wtp (cdr rels) rel-set (fx+ tot-b (len tgt)) max-b
+                       (put acc rel (vec 'lnk tgt 0)))))))
+               ((fx= (fxand (at st 3) 61440) 16384)
+                (let* ((dm (fxand (at st 3) 4095))
+                       (_c (if cl-p (fd-close pdfd) 0)))
+                  (stage-lane-expected wt-fd wtp (cdr rels) rel-set tot-b max-b (put acc rel (vec 'dir "" dm)))))
+               ((fx= (fxand (at st 3) 61440) 32768)
+                (let* ((rem (fx- max-b tot-b))
+                       (rd (if (fx< rem 0)
+                             (res/Err "worktree merge combined preimage + postimage footprint exceeded 32 MiB cap")
+                             (read-reg-at-with-mode pdfd leaf rem)))
+                       (_c (if cl-p (fd-close pdfd) 0)))
+                  (match rd
+                    ((res/Err e)
+                     (res/Err (cat "worktree merge expected postimage snapshot failed for '" rel "': " e)))
+                    ((res/Ok pr)
+                     (let ((ntot (fx+ tot-b (len (car pr)))))
+                       (if (fx> ntot max-b)
+                         (res/Err "worktree merge combined preimage + postimage footprint exceeded 32 MiB cap")
+                         (stage-lane-expected wt-fd wtp (cdr rels) rel-set ntot max-b
+                           (put acc rel (vec 'reg (car pr) (fxand (cdr pr) 4095))))))))))
+               (t
+                (let ((_c (if cl-p (fd-close pdfd) 0)))
+                  (stage-lane-expected wt-fd wtp (cdr rels) rel-set tot-b max-b (put acc rel (vec 'unknown "" 0))))))))))))
+
+  ;; Refuse empty-file type transitions before mutation.
+  (def check-empty-type-transitions ((pre (list (tuple str sym str i64)))
+                                     (exp-map (map str (tuple sym str i64))))
+      -> (res/Result bool str)
+    (wpatch/check-empty-type-transitions pre exp-map))
+
+  ;; Check whether any line in `ls -lndq` output carries a POSIX extended ACL marker (`+` at column 10).
+  (def- ls-output-has-acl-p ((out str) (pos i64) (n i64)) -> bool
+    (if (fx>= pos n)
+      nil
+      (let* ((nl (string-find out "\n" pos))
+             (end (if (fx< nl 0) n nl))
+             (nxt (if (fx< nl 0) n (fx+ nl 1))))
+        (if (and (fx>= (fx- end pos) 11) (fx= (byte out (fx+ pos 10)) 43))
+          t
+          (ls-output-has-acl-p out nxt n)))))
+
+  ;; Run `getfacl --omit-header --numeric -- <full>` and return raw ACL text or error.
+  (def- read-file-acl ((getfacl-bin str) (full str)) -> (res/Result str str) (!io !fs-ro !exec !try)
+    (let ((ex (xa-try (lambda () -> (tuple i64 str str)
+                        (sh/exec-cmd (list getfacl-bin "--omit-header" "--numeric" "--" full) "")))))
+      (if (and (eq (at ex 0) 'ok) (fx= (at (at ex 1) 0) 0) (fx> (len (at (at ex 1) 1)) 0))
+        (res/Ok (at (at ex 1) 1))
+        (res/Err (cat "failed capturing extended POSIX ACL on " full)))))
+
+  ;; Skip ASCII spaces/tabs starting at i.
+  (def- skip-ws-pos ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (or (fx= (byte s i) 32) (fx= (byte s i) 9))) (skip-ws-pos s (fx+ i 1) n) i))
+
+  ;; Scan non-whitespace token end starting at i.
+  (def- scan-tok-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (not (fx= (byte s i) 32)) (not (fx= (byte s i) 9))
+             (not (fx= (byte s i) 10)) (not (fx= (byte s i) 13)))
+      (scan-tok-end s (fx+ i 1) n)
+      i))
+
+  ;; Parse numeric (uid . gid) from a single `ls -lndq` output line (`mode nlink uid gid ...`).
+  (def- parse-ls-uid-gid ((out str)) -> (pair str str)
+    (let* ((n (len out))
+           (s0 (skip-ws-pos out 0 n))
+           (e0 (scan-tok-end out s0 n))
+           (s1 (skip-ws-pos out e0 n))
+           (e1 (scan-tok-end out s1 n))
+           (s2 (skip-ws-pos out e1 n))
+           (e2 (scan-tok-end out s2 n))
+           (s3 (skip-ws-pos out e2 n))
+           (e3 (scan-tok-end out s3 n)))
+      (if (and (fx> e2 s2) (fx> e3 s3))
+        (cons (sub out s2 e2) (sub out s3 e3))
+        (cons "" ""))))
+
+  ;; Build a set of whitespace-separated numeric group IDs from `id -G` output.
+  (def- parse-gid-set ((s str) (i i64) (n i64) (acc (map str bool))) -> (map str bool)
+    (let ((s0 (skip-ws-pos s i n)))
+      (if (or (fx>= s0 n) (fx= (byte s s0) 10) (fx= (byte s s0) 13))
+        acc
+        (let ((e0 (scan-tok-end s s0 n)))
+          (parse-gid-set s e0 n (put acc (sub s s0 e0) t))))))
+
+  ;; Query current process effective UID and supplementary GID set via trusted `id` binary.
+  (def- query-proc-id-info () -> (res/Result (pair str (map str bool)) str) (!io !fs-ro !exec !try)
+    (let ((id-bin (find-sys-bin "id")))
+      (if (fx= (len id-bin) 0)
+        (res/Err "trusted system id binary not found for ACL ownership preflight")
+        (let ((ru (xa-try (lambda () -> (tuple i64 str str) (sh/exec-cmd (list id-bin "-u") ""))))
+              (rg (xa-try (lambda () -> (tuple i64 str str) (sh/exec-cmd (list id-bin "-G") "")))))
+          (if (and (eq (at ru 0) 'ok) (fx= (at (at ru 1) 0) 0)
+                   (eq (at rg 0) 'ok) (fx= (at (at rg 1) 0) 0))
+            (let* ((us (at (at ru 1) 1))
+                   (u0 (skip-ws-pos us 0 (len us)))
+                   (ue (scan-tok-end us u0 (len us)))
+                   (gs (at (at rg 1) 1)))
+              (if (fx> ue u0)
+                (res/Ok (cons (sub us u0 ue) (parse-gid-set gs 0 (len gs) (map))))
+                (res/Err "failed parsing current uid from id -u")))
+            (res/Err "failed querying process uid/gids for ACL ownership preflight"))))))
+
+  ;; Read numeric (uid . gid) of path via trusted `ls -lndq -- <full>`.
+  (def- read-file-uid-gid ((ls-bin str) (full str)) -> (res/Result (pair str str) str) (!io !fs-ro !exec !try)
+    (let ((ex (xa-try (lambda () -> (tuple i64 str str) (sh/exec-cmd (list ls-bin "-lndq" "--" full) "")))))
+      (if (and (eq (at ex 0) 'ok) (fx= (at (at ex 1) 0) 0))
+        (let ((ug (parse-ls-uid-gid (at (at ex 1) 1))))
+          (if (and (fx> (len (car ug)) 0) (fx> (len (cdr ug)) 0))
+            (res/Ok ug)
+            (res/Err (cat "failed parsing uid/gid on " full))))
+        (res/Err (cat "failed probing uid/gid on " full)))))
+
+  ;; Parse encoded ACL record `uid:gid\n<acl-text>` into (vec uid gid acl-text).
+  (def- split-saved-acl-entry ((raw str)) -> (tuple str str str)
+    (let ((nl (string-find raw "\n" 0)))
+      (if (fx<= nl 0)
+        (vec "" "" raw)
+        (let* ((hdr (sub raw 0 nl))
+               (col (string-find hdr ":" 0))
+               (body (sub raw (fx+ nl 1) (len raw))))
+          (if (and (fx> col 0) (fx< (fx+ col 1) (len hdr)))
+            (vec (sub hdr 0 col) (sub hdr (fx+ col 1) (len hdr)) body)
+            (vec "" "" raw))))))
+
+  ;; Paths whose ownership this process must be able to restore: every existing target, plus
+  ;; ancestors of a deletion or type change, because Git may empty and recreate those directories.
+  ;; Other parents get recorded and checked without refusing an edit to your own file below them.
+  (def- ownership-refuse-set ((pre (list (tuple str sym str i64)))
+                              (exp-map (map str (tuple sym str i64))) (patch-risky (map str bool))
+                              (acc (map str bool)))
+      -> (map str bool)
+    (if (null pre)
+      acc
+      (let* ((it (car pre))
+             (rel (at it 0))
+             (kind (at it 1))
+             (wopt (if (has exp-map rel) (get exp-map rel) nil))
+             (risky (and (not (eq kind 'absent))
+                         (or (has patch-risky rel)
+                             (and (not (null wopt))
+                                  (or (eq (at wopt 0) 'absent)
+                                      (not (eq (at wopt 0) kind)))))))
+             (acc1 (if (eq kind 'absent) acc (put acc rel t))))
+        (ownership-refuse-set (cdr pre) exp-map patch-risky
+          (if risky
+            (list->str-set (collect-all-parent-dirs (list rel) (map) nil) acc1)
+            acc1)))))
+
+  ;; Capture per-path extended ACLs AND verify ownership restorability for one chunk when batch `ls -lndq` found `+`.
+  (def- capture-acl-chunk-detail ((ls-bin str) (getfacl-bin str) (setfacl-bin str)
+                                  (my-uid str) (chgrp-bin str) (chown-bin str)
+                                  (root str) (rels (list str)) (refuse (map str bool)) (acc (map str str)))
+      -> (res/Result (map str str) str) (!io !fs-ro !exec !try)
+    (if (null rels)
+      (res/Ok acc)
+      (let* ((rel (car rels))
+             (full (cat root "/" rel))
+             (ex (xa-try (lambda () -> (tuple i64 str str)
+                           (sh/exec-cmd (list ls-bin "-lndq" "--" full) "")))))
+        (cond
+          ((or (not (eq (at ex 0) 'ok)) (not (fx= (at (at ex 1) 0) 0)))
+           (res/Err (cat "refusing merge: failed probing ACL on " rel)))
+          ((not (ls-output-has-acl-p (at (at ex 1) 1) 0 (len (at (at ex 1) 1))))
+           (capture-acl-chunk-detail ls-bin getfacl-bin setfacl-bin my-uid chgrp-bin chown-bin root (cdr rels) refuse acc))
+          ((or (fx= (len getfacl-bin) 0) (fx= (len setfacl-bin) 0))
+           (res/Err (cat "refusing merge: target " rel
+                      " has an extended POSIX ACL but getfacl/setfacl is unavailable to preserve it on rollback")))
+          (t
+           (let* ((ug (parse-ls-uid-gid (at (at ex 1) 1)))
+                  (fuid (car ug))
+                  (fgid (cdr ug))
+                  (is-root (equal my-uid "0"))
+                  (uid-ok (or is-root (equal fuid my-uid)))
+                  (tool-ok (if (equal fuid my-uid)
+                             (or (fx> (len chgrp-bin) 0) (fx> (len chown-bin) 0))
+                             (fx> (len chown-bin) 0))))
+             (cond
+               ((or (fx= (len fuid) 0) (fx= (len fgid) 0))
+                (res/Err (cat "refusing merge: failed reading uid/gid for ACL target " rel)))
+               ((and (has refuse rel) (not uid-ok))
+                (res/Err (cat "refusing merge: ACL target " rel " is owned by uid " fuid
+                           " (cannot restore ownership on rollback as uid " my-uid ")")))
+               ((not tool-ok)
+                (res/Err (cat "refusing merge: chgrp/chown unavailable to preserve ACL ownership on " rel)))
+               (t
+                (match (read-file-acl getfacl-bin full)
+                  ((res/Err e) (res/Err (cat "refusing merge: " e)))
+                  ((res/Ok acl-txt)
+                   (capture-acl-chunk-detail ls-bin getfacl-bin setfacl-bin my-uid chgrp-bin chown-bin
+                     root (cdr rels) refuse (put acc rel (cat fuid ":" fgid "\n" acl-txt)))))))))))))
+
+  ;; Probe up to 128 paths in one `ls -lndq` call (fast path: 1 fork when zero ACLs exist).
+  (def- capture-acl-chunks ((ls-bin str) (getfacl-bin str) (setfacl-bin str)
+                            (root str) (rels (list str)) (refuse (map str bool)) (acc (map str str)))
+      -> (res/Result (map str str) str) (!io !fs-ro !exec !try)
+    (if (null rels)
+      (res/Ok acc)
+      (let* ((sp (take-n-str rels 128 nil))
+             (chunk (car sp))
+             (rest (cdr sp))
+             (argv (append (list ls-bin "-lndq" "--") (prefix-root-paths root chunk nil)))
+             (ex (xa-try (lambda () -> (tuple i64 str str) (sh/exec-cmd argv "")))))
+        (cond
+          ((or (not (eq (at ex 0) 'ok)) (not (fx= (at (at ex 1) 0) 0)))
+           (res/Err "refusing merge: failed probing POSIX ACLs on workspace targets"))
+          ((not (ls-output-has-acl-p (at (at ex 1) 1) 0 (len (at (at ex 1) 1))))
+           (capture-acl-chunks ls-bin getfacl-bin setfacl-bin root rest refuse acc))
+          (t
+           (match (query-proc-id-info)
+             ((res/Err e) (res/Err (cat "refusing merge: " e)))
+             ((res/Ok idp)
+              (match (capture-acl-chunk-detail ls-bin getfacl-bin setfacl-bin
+                       (car idp) (find-sys-bin "chgrp") (find-sys-bin "chown")
+                       root chunk refuse acc)
+                ((res/Err e) (res/Err e))
+                ((res/Ok acc1)
+                 (capture-acl-chunks ls-bin getfacl-bin setfacl-bin root rest refuse acc1))))))))))
+
+  ;; Collect all existing 'reg/'dir targets from pre and existed parent dirs from pdirs (deduplicated).
+  (def- collect-acl-rels ((pre (list (tuple str sym str i64)))
+                          (pdirs (list (tuple str bool i64 i64 i64)))
+                          (seen (map str bool)) (acc (list str))) -> (list str)
+    (cond
+      ((not (null pre))
+       (let* ((it (car pre))
+              (rel (at it 0))
+              (k (at it 1)))
+         (if (and (or (eq k 'reg) (eq k 'dir)) (not (has seen rel)))
+           (collect-acl-rels (cdr pre) pdirs (put seen rel t) (cons rel acc))
+           (collect-acl-rels (cdr pre) pdirs seen acc))))
+      ((not (null pdirs))
+       (let* ((it (car pdirs))
+              (drel (at it 0))
+              (ex (at it 1)))
+         (if (and ex (not (has seen drel)))
+           (collect-acl-rels nil (cdr pdirs) (put seen drel t) (cons drel acc))
+           (collect-acl-rels nil (cdr pdirs) seen acc))))
+      (t (reverse acc))))
+
+  ;; Capture extended POSIX ACLs on all pre-existing target files and directories BEFORE workspace
+  ;; mutation, or fail closed if any ACL exists and getfacl/setfacl cannot preserve it on rollback.
+  (def capture-preimage-acls ((root str) (pre (list (tuple str sym str i64)))
+                              (pdirs (list (tuple str bool i64 i64 i64)))
+                              (exp-map (map str (tuple sym str i64))) (patch str))
+      -> (res/Result (map str str) str) (!io !fs-ro !exec !try)
+    (if (osfd/windows-p)
+      (res/Ok (map))
+      (let ((rels (collect-acl-rels pre pdirs (map) nil)))
+        (if (null rels)
+          (res/Ok (map))
+          (let ((ls-bin (find-sys-bin "ls")))
+            (if (fx= (len ls-bin) 0)
+              (res/Err "refusing merge: trusted system ls binary not found for ACL preflight")
+              (capture-acl-chunks ls-bin (find-sys-bin "getfacl") (find-sys-bin "setfacl") root rels (ownership-refuse-set pre exp-map (wpatch/parse-patch-risky-loop patch 0 (len patch) "" "" nil (map)) (map)) (map))))))))
+
+  ;; Collect every existing preimage and parent directory whose ownership rollback must preserve.
+  (def- collect-owner-rels ((pre (list (tuple str sym str i64)))
+                            (pdirs (list (tuple str bool i64 i64 i64)))
+                            (seen (map str bool)) (acc (list str))) -> (list str)
+    (cond
+      ((not (null pre))
+       (let* ((it (car pre))
+              (rel (at it 0)))
+         (if (and (not (eq (at it 1) 'absent)) (not (has seen rel)))
+           (collect-owner-rels (cdr pre) pdirs (put seen rel t) (cons rel acc))
+           (collect-owner-rels (cdr pre) pdirs seen acc))))
+      ((not (null pdirs))
+       (let* ((it (car pdirs))
+              (drel (at it 0)))
+         (if (and (at it 1) (not (has seen drel)))
+           (collect-owner-rels nil (cdr pdirs) (put seen drel t) (cons drel acc))
+           (collect-owner-rels nil (cdr pdirs) seen acc))))
+      (t (reverse acc))))
+
+  ;; Skip spaces, tabs, and newlines starting at i.
+  (def- skip-all-ws-pos ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (or (fx= (byte s i) 32) (fx= (byte s i) 9)
+                           (fx= (byte s i) 10) (fx= (byte s i) 13)))
+      (skip-all-ws-pos s (fx+ i 1) n) i))
+
+  ;; Parse one batched stat chunk, whose lines hold only "uid gid" in operand order. Printing no
+  ;; names keeps spaces and newlines in paths from mattering, and stat doesn't sort its operands.
+  (def- parse-owner-lines ((rels (list str)) (out str) (pos i64) (n i64)
+                           (my-uid str) (refuse (map str bool))
+                           (acc (map str (pair str str))))
+      -> (res/Result (map str (pair str str)) str)
+    (if (null rels)
+      (res/Ok acc)
+      (let* ((s0 (skip-all-ws-pos out pos n))
+             (e0 (scan-tok-end out s0 n))
+             (s1 (skip-all-ws-pos out e0 n))
+             (e1 (scan-tok-end out s1 n))
+             (rel (car rels)))
+        (if (or (fx<= e0 s0) (fx<= e1 s1))
+          (res/Err (cat "refusing merge: failed reading ownership for " rel))
+          (let ((uid (sub out s0 e0))
+                (gid (sub out s1 e1)))
+            (cond
+              ((and (has refuse rel) (not (equal my-uid "0")) (fx> (len my-uid) 0)
+                    (not (equal uid my-uid)))
+               (res/Err (cat "refusing merge: target " rel " is owned by uid " uid
+                          " (cannot restore ownership on rollback as uid " my-uid ")")))
+              (t (parse-owner-lines (cdr rels) out e1 n my-uid refuse
+                   (put acc rel (cons uid gid))))))))))
+
+  ;; Read ownership in chunks of 128 paths with one stat call per chunk.
+  (def- capture-owner-chunks ((stat-bin str) (is-linux bool) (root str) (rels (list str))
+                              (my-uid str) (refuse (map str bool))
+                              (strict bool) (acc (map str (pair str str))))
+      -> (res/Result (map str (pair str str)) str) (!io !fs-ro !exec !try)
+    (if (null rels)
+      (res/Ok acc)
+      (let* ((sp (take-n-str rels 128 nil))
+             (chunk (car sp))
+             (fulls (prefix-root-paths root chunk nil))
+             (argv (append (list stat-bin (if is-linux "-c" "-f") "%u %g" "--") fulls))
+             (ex (xa-try (lambda () -> (tuple i64 str str) (sh/exec-cmd argv "")))))
+        (if (or (not (eq (at ex 0) 'ok)) (not (fx= (at (at ex 1) 0) 0)))
+          (if strict
+            (res/Err "refusing merge: failed reading ownership on workspace targets")
+            (capture-owner-chunks stat-bin is-linux root (cdr sp) my-uid refuse strict acc))
+          (match (parse-owner-lines chunk (at (at ex 1) 1) 0 (len (at (at ex 1) 1))
+                   my-uid refuse acc)
+            ((res/Err e) (res/Err e))
+            ((res/Ok acc1)
+             (capture-owner-chunks stat-bin is-linux root (cdr sp) my-uid refuse strict acc1)))))))
+
+  ;; Read current ownership for paths that exist, without the restorability checks capture makes.
+  (def- read-current-ownership ((root str) (rels (list str)))
+      -> (map str (pair str str)) (!io !fs-ro !exec !try)
+    (let ((stat-bin (find-sys-bin "stat")))
+      (if (or (null rels) (fx= (len stat-bin) 0))
+        (map)
+        (match (capture-owner-chunks stat-bin (vecp (osfd/os-fstatat -100 "/proc/self/exe" 1)) root rels "" (map) nil (map))
+          ((res/Ok m) m)
+          ((res/Err _) (map))))))
+
+  ;; Capture uid and gid for every preimage file, link, directory entry, and parent directory
+  ;; before mutation, refusing ownership this process couldn't put back.
+  (def capture-preimage-ownership ((root str) (pre (list (tuple str sym str i64)))
+                                   (pdirs (list (tuple str bool i64 i64 i64)))
+                                   (exp-map (map str (tuple sym str i64))) (patch str))
+      -> (res/Result (map str (pair str str)) str) (!io !fs-ro !exec !try)
+    (if (osfd/windows-p)
+      (res/Ok (map))
+      (let ((rels (collect-owner-rels pre pdirs (map) nil)))
+        (if (null rels)
+          (res/Ok (map))
+          (let ((stat-bin (find-sys-bin "stat")))
+            (cond
+              ((fx= (len stat-bin) 0)
+               (res/Err "refusing merge: trusted system stat binary not found for ownership preflight"))
+              ((fx= (len (find-sys-bin "chown")) 0)
+               (res/Err "refusing merge: chown unavailable to preserve ownership on rollback"))
+              (t
+               (match (query-proc-id-info)
+                 ((res/Err e) (res/Err (cat "refusing merge: " e)))
+                 ((res/Ok idp)
+                  (capture-owner-chunks stat-bin (vecp (osfd/os-fstatat -100 "/proc/self/exe" 1)) root rels
+                    (car idp) (ownership-refuse-set pre exp-map (wpatch/parse-patch-risky-loop patch 0 (len patch) "" "" nil (map)) (map)) t (map)))))))))))
+
+  ;; Restore one absolute path's uid and gid, without a -- separator Darwin chown rejects, with a path-based chown, checking descriptor identity around
+  ;; the call. The caller restores mode afterward, since chown can clear setgid.
+  (def- restore-owner-at ((pdfd i64) (leaf str) (full str) (rel str) (exp-st (vec i64))
+                          (want (pair str str)) (cur (? (pair str str))))
+      -> (res/Result bool str) (!io !fs !fs-ro !exec !try)
+    (let ((cur (if (not (null cur)) cur
+                   (let ((lb (find-sys-bin "ls")))
+                     (if (fx= (len lb) 0) nil
+                         (match (read-file-uid-gid lb full)
+                           ((res/Ok pr) pr) ((res/Err _) nil)))))))
+    (cond
+      ((not (stat-same-inode-data-p exp-st (osfd/os-fstatat pdfd leaf 1)))
+       (res/Err (cat "failed restoring ownership on " rel " (inode changed before restore)")))
+      ((and (not (null cur)) (equal (car cur) (car want)) (equal (cdr cur) (cdr want)))
+       (res/Ok t))
+      (t
+       (let ((cb (find-sys-bin "chown")))
+         (if (fx= (len cb) 0)
+           (res/Err (cat "failed restoring ownership on " rel " (chown unavailable)"))
+           (let ((ex (xa-try (lambda () -> (tuple i64 str str)
+                               (sh/exec-cmd (list cb "-h" (cat (car want) ":" (cdr want))
+                                              full) "")))))
+             (cond
+               ((or (not (eq (at ex 0) 'ok)) (not (fx= (at (at ex 1) 0) 0)))
+                (res/Err (cat "failed restoring ownership on " rel " (chown failed)")))
+               ((not (stat-same-inode-data-p exp-st (osfd/os-fstatat pdfd leaf 1)))
+                (res/Err (cat "failed restoring ownership on " rel " (inode changed during restore)")))
+               (t (res/Ok t))))))))))
+
+  ;; Check whether two stat vectors identify the same file inode/data (dev, ino, size, mtime),
+  ;; ignoring mode slot 3 (used across setfacl which intentionally updates mode from 0600 to ACL mode).
+  (def- stat-same-inode-data-p ((a (or i64 (vec i64))) (b (or i64 (vec i64)))) -> bool
+    (and (vecp a) (vecp b) (fx>= (len a) 6) (fx>= (len b) 6)
+         (equal (at a 0) (at b 0)) (equal (at a 1) (at b 1))
+         (equal (at a 4) (at b 4)) (equal (at a 5) (at b 5))))
+
+  ;; Restore (uid, gid) on full while staged at restrictive mode (0600/0700) before setfacl/fchmod.
+  (def- restore-acl-owner ((ls-bin str) (full str) (rel str) (orig-uid str) (orig-gid str))
+      -> (res/Result bool str) (!io !fs !fs-ro !exec !try)
+    (if (or (fx= (len orig-uid) 0) (fx= (len orig-gid) 0))
+      (res/Ok t)
+      (match (read-file-uid-gid ls-bin full)
+        ((res/Err e) (res/Err (cat "failed probing ownership for ACL on " rel ": " e)))
+        ((res/Ok cur-ug)
+         (cond
+           ((and (equal (car cur-ug) orig-uid) (equal (cdr cur-ug) orig-gid)) (res/Ok t))
+           ((not (equal (car cur-ug) orig-uid))
+            (let ((cb (find-sys-bin "chown")))
+              (if (fx= (len cb) 0)
+                (res/Err (cat "failed restoring ACL uid/gid on " rel " (chown unavailable)"))
+                (let ((ex (xa-try (lambda () -> (tuple i64 str str)
+                                    (sh/exec-cmd (list cb "-h" (cat orig-uid ":" orig-gid) full) "")))))
+                  (if (and (eq (at ex 0) 'ok) (fx= (at (at ex 1) 0) 0))
+                    (res/Ok t)
+                    (res/Err (cat "failed restoring ACL uid/gid on " rel " (chown failed)")))))))
+           (t
+            (let* ((gb (find-sys-bin "chgrp"))
+                   (cb (find-sys-bin "chown"))
+                   (argv (cond
+                           ((fx> (len gb) 0) (list gb "-h" orig-gid full))
+                           ((fx> (len cb) 0) (list cb "-h" (cat ":" orig-gid) full))
+                           (t nil))))
+              (if (null argv)
+                (res/Err (cat "failed restoring ACL gid on " rel " (chgrp/chown unavailable)"))
+                (let ((ex (xa-try (lambda () -> (tuple i64 str str) (sh/exec-cmd argv "")))))
+                  (if (and (eq (at ex 0) 'ok) (fx= (at (at ex 1) 0) 0))
+                    (res/Ok t)
+                    (res/Err (cat "failed restoring ACL gid on " rel " (chgrp failed)"))))))))))))
+
+  ;; Reapply saved owning (uid, gid), extended POSIX ACL, AND any special mode bits (07000) onto
+  ;; a restored regular file or directory while verifying pinned (dev, ino, size, mtime) identity,
+  ;; exact (uid, gid), full 12-bit POSIX mode (07777), and byte-exact getfacl round-trip (zero widening!).
+  (def- restore-acl-verified ((pdfd i64) (leaf str) (full str) (rel str) (saved-entry str)
+                              (orig-mode i64) (is-dir bool) (exp-st (vec i64)))
+      -> (res/Result bool str) (!io !fs !fs-ro !exec !try)
+    (let* ((ls-bin (find-sys-bin "ls"))
+           (getfacl-bin (find-sys-bin "getfacl"))
+           (setfacl-bin (find-sys-bin "setfacl"))
+           (want-m (fxand orig-mode 4095))
+           (sp (split-saved-acl-entry saved-entry))
+           (orig-uid (at sp 0))
+           (orig-gid (at sp 1))
+           (saved-acl (at sp 2)))
+      (cond
+        ((or (fx= (len ls-bin) 0) (fx= (len getfacl-bin) 0) (fx= (len setfacl-bin) 0))
+         (res/Err (cat "failed restoring extended ACL on " rel " (ls/getfacl/setfacl unavailable)")))
+        ((not (stat-same-identity-p exp-st (osfd/os-fstatat pdfd leaf 1)))
+         (res/Err (cat "failed restoring extended ACL on " rel " (inode changed before restore)")))
+        (t
+         (match (restore-acl-owner ls-bin full rel orig-uid orig-gid)
+           ((res/Err oe) (res/Err oe))
+           ((res/Ok _)
+            (if (not (stat-same-inode-data-p exp-st (osfd/os-fstatat pdfd leaf 1)))
+              (res/Err (cat "failed restoring extended ACL on " rel " (inode changed during ownership restore)"))
+              (let* ((strip (strip-inherited-acl pdfd leaf full rel -1))
+                     (ex (match strip
+                           ((res/Err _) (vec 'err (vec 1 "" "")))
+                           ((res/Ok _) (xa-try (lambda () -> (tuple i64 str str)
+                                                 (sh/exec-cmd (list setfacl-bin "--set-file=-" "--" full) saved-acl)))))))
+                (cond
+                  ((or (not (eq (at ex 0) 'ok)) (not (fx= (at (at ex 1) 0) 0)))
+                   (res/Err (cat "failed restoring extended ACL on " rel " (setfacl failed)")))
+                  ((not (stat-same-inode-data-p exp-st (osfd/os-fstatat pdfd leaf 1)))
+                   (res/Err (cat "failed restoring extended ACL on " rel " (inode changed during setfacl)")))
+                  (t
+                   (let ((sp-ok
+                           (if (fx= (fxand want-m 3584) 0)
+                             t
+                             (let ((fd (osfd/os-openat pdfd leaf (if is-dir 576 448) 0)))
+                               (if (fx< fd 0)
+                                 nil
+                                 (let* ((same (stat-same-inode-data-p exp-st (osfd/os-fstat fd)))
+                                        (rc (if same (osfd/os-fchmod fd want-m) -1))
+                                        (_cl (fd-close fd)))
+                                   (and same (fx= rc 0))))))))
+                     (if (not sp-ok)
+                       (res/Err (cat "failed restoring special mode bits with ACL on " rel))
+                       (let ((st-fin (osfd/os-fstatat pdfd leaf 1)))
+                         (cond
+                           ((not (stat-same-inode-data-p exp-st st-fin))
+                            (res/Err (cat "failed restoring extended ACL on " rel " (inode changed after mode restore)")))
+                           ((not (and (vecp st-fin) (fx= (fxand (at st-fin 3) 4095) want-m)))
+                            (res/Err (cat "restored mode mismatch with ACL on " rel)))
+                           (t
+                            (match (read-file-uid-gid ls-bin full)
+                              ((res/Err _) (res/Err (cat "failed verifying restored ACL ownership on " rel)))
+                              ((res/Ok fin-ug)
+                               (if (and (fx> (len orig-uid) 0)
+                                        (or (not (equal (car fin-ug) orig-uid))
+                                            (not (equal (cdr fin-ug) orig-gid))))
+                                 (res/Err (cat "restored ownership mismatch with ACL on " rel))
+                                 (match (read-file-acl getfacl-bin full)
+                                   ((res/Err _) (res/Err (cat "failed verifying restored extended ACL on " rel)))
+                                   ((res/Ok cur-acl)
+                                    (if (equal cur-acl saved-acl)
+                                      (res/Ok t)
+                                      (res/Err (cat "restored extended ACL mismatch on " rel)))))))))))))))))))))))
+
+  ;; Verify every snapshotted preimage target still matches pre0 immediately before running git apply -.
+  (def- verify-preimages-entries ((ws-fd i64) (root str) (pre (list (tuple str sym str i64)))
+                                  (rel-set (map str bool)))
+      -> (res/Result bool str) (!fs !fs-ro !try)
+    (if (null pre)
+      (res/Ok t)
+      (let* ((it (car pre))
+             (rel (at it 0))
+             (kind (at it 1))
+             (raw (at it 2))
+             (mode (at it 3))
+             (segs (split-rel-segs rel 0 (len rel) nil)))
+        (match (walk-from-pinned-fd ws-fd nil segs nil "" nil)
+          ((res/Err ep)
+           (if (and (eq kind 'absent) (absent-walk-p (at ep 2) rel rel-set))
+             (verify-preimages-entries ws-fd root (cdr pre) rel-set)
+             (res/Err (cat "workspace changed concurrently before git apply on " rel))))
+          ((res/Ok tv)
+           (let* ((pdfd (at tv 0))
+                  (cl-p (at tv 1))
+                  (leaf (at tv 2))
+                  (st (osfd/os-fstatat pdfd leaf 1))
+                  (ok
+                    (cond
+                      ((eq kind 'absent) (and (not (vecp st)) (fx= st -2)))
+                      ((not (vecp st)) nil)
+                      ((eq kind 'dir)
+                       (and (fx= (fxand (at st 3) 61440) 16384) (fx= (fxand (at st 3) 4095) mode)))
+                      ((eq kind 'lnk)
+                       (and (fx= (fxand (at st 3) 61440) 40960)
+                            (let ((tgt (readlink-pinned-verified pdfd leaf (cat root "/" rel))))
+                              (and (not (null tgt)) (equal tgt raw)))))
+                      ((eq kind 'reg)
+                       (and (fx= (fxand (at st 3) 61440) 32768)
+                            (match (read-reg-at-with-mode pdfd leaf (fx+ (len raw) 1))
+                              ((res/Ok pr) (and (equal (car pr) raw) (fx= (fxand (cdr pr) 4095) mode)))
+                              ((res/Err _) nil))))
+                      (t nil)))
+                  (_c (if cl-p (fd-close pdfd) 0)))
+             (if ok
+               (verify-preimages-entries ws-fd root (cdr pre) rel-set)
+               (res/Err (cat "workspace changed concurrently before git apply on " rel)))))))))
+
+  ;; Collect preimage paths into a set.
+  (def- pre-rels-set ((pre (list (tuple str sym str i64))) (acc (map str bool))) -> (map str bool)
+    (if (null pre) acc (pre-rels-set (cdr pre) (put acc (at (car pre) 0) t))))
+
+  ;; Verify all preimage entries AND extended POSIX ACLs match snapshots right before git apply -.
+  (def verify-preimages-unchanged ((ws-fd i64) (root str) (pre (list (tuple str sym str i64)))
+                                   (pdirs (list (tuple str bool i64 i64 i64))) (acl-map (map str str))
+                                   (owners (map str (pair str str)))
+                                   (exp-map (map str (tuple sym str i64))) (patch str))
+      -> (res/Result bool str) (!io !fs !fs-ro !exec !try)
+    (match (verify-preimages-entries ws-fd root pre (pre-rels-set pre (map)))
+      ((res/Err e) (res/Err e))
+      ((res/Ok _)
+       (match (capture-preimage-acls root pre pdirs exp-map patch)
+         ((res/Err e) (res/Err e))
+         ((res/Ok cur-acls)
+          (if (not (equal cur-acls acl-map))
+            (res/Err "workspace extended ACL changed concurrently before git apply")
+            (match (capture-preimage-ownership root pre pdirs exp-map patch)
+              ((res/Err e) (res/Err e))
+              ((res/Ok cur-owners)
+               (if (equal cur-owners owners)
+                 (res/Ok t)
+                 (res/Err "workspace ownership changed concurrently before git apply"))))))))))
+
+  ;; Lowercase hex-encode raw POSIX path bytes (O(N)) so MANIFEST.txt is 100% injective and lossless
+  ;; even for non-UTF-8 filenames (distinguishing e.g. raw byte 0xFF from UTF-8 0xC3 0xBF).
+  (def- hex-encode-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let* ((b (byte s i))
+             (hi (fxshr (fxand b 240) 4))
+             (lo (fxand b 15))
+             (hc (if (fx< hi 10) (fx+ 48 hi) (fx+ 87 hi)))
+             (lc (if (fx< lo 10) (fx+ 48 lo) (fx+ 87 lo))))
+        (hex-encode-loop s (fx+ i 1) n (strbuf-push-byte! (strbuf-push-byte! sb hc) lc)))))
+
+  ;; Format one unambiguous, byte-lossless JSONL manifest record (`path` + reversible `path_hex`).
+  (def- format-manifest-line ((bname str) (kind str) (rel str)) -> str
+    (cat "{\"backup\":" (js/stringify bname)
+         ",\"kind\":" (js/stringify kind)
+         ",\"path\":" (js/stringify rel)
+         ",\"path_hex\":" (js/stringify (hex-encode-loop rel 0 (len rel) (strbuf-new (fx* (len rel) 2))))
+         "}"))
+
+  ;; Remove inherited access and default ACL entries from an absolute path, then verify they're
+  ;; gone. A known marker avoids a probe, while unknown ACL state fails closed.
+  (def- strip-inherited-acl ((pdfd i64) (leaf str) (full str) (rel str) (known i64)) -> (res/Result bool str) (!io !fs !fs-ro !exec !try)
+    (if (osfd/windows-p)
+      (res/Ok t)
+      (let* ((lb (find-sys-bin "ls"))
+             (marker
+               (cond
+                 ((fx>= known 0) known)
+                 ((fx= (len lb) 0) -1)
+                 (t
+                  (let ((ex (xa-try (lambda () -> (tuple i64 str str)
+                                      (sh/exec-cmd (list lb "-lndq" "--" full) "")))))
+                    (if (and (eq (at ex 0) 'ok) (fx= (at (at ex 1) 0) 0))
+                      (if (ls-output-has-acl-p (at (at ex 1) 1) 0 (len (at (at ex 1) 1))) 1 0)
+                      -1))))))
+        (cond
+          ((fx< marker 0) (res/Err (cat "failed probing inherited ACL on " rel)))
+          ((fx= marker 0) (res/Ok t))
+          (t
+           (let ((sb (find-sys-bin "setfacl")))
+             (if (fx= (len sb) 0)
+               (res/Err (cat "failed removing inherited ACL on " rel " (setfacl unavailable)"))
+               (let* ((st0 (osfd/os-fstatat pdfd leaf 1))
+                      (ex (if (vecp st0) (xa-try (lambda () -> (tuple i64 str str)
+                                   (sh/exec-cmd (list sb "-b" "--" full) ""))) (vec 'err (vec 1 "" "")))))
+                 (if (or (not (vecp st0)) (not (eq (at ex 0) 'ok)) (not (fx= (at (at ex 1) 0) 0)))
+                   (res/Err (cat "failed removing inherited ACL on " rel))
+                   (let ((ex2 (xa-try (lambda () -> (tuple i64 str str)
+                                        (sh/exec-cmd (list lb "-lndq" "--" full) "")))))
+                     (if (and (stat-same-inode-data-p st0 (osfd/os-fstatat pdfd leaf 1))
+                              (eq (at ex2 0) 'ok) (fx= (at (at ex2 1) 0) 0)
+                              (not (ls-output-has-acl-p (at (at ex2 1) 1) 0
+                                     (len (at (at ex2 1) 1)))))
+                       (res/Ok t)
+                       (res/Err (cat "inherited ACL remains on " rel)))))))))))))
+
+  ;; True iff every staged backup in xs still holds the identity recorded when it was written.
+  (def- backup-ids-ok ((rb-dfd i64) (xs (list (tuple str str i64 i64 i64)))) -> bool (!fs !fs-ro)
+    (if (null xs)
+      t
+      (let ((st (osfd/os-fstatat rb-dfd (at (car xs) 0) 1)))
+        (and (vecp st) (equal (at st 0) (at (car xs) 2)) (equal (at st 1) (at (car xs) 3))
+             (backup-ids-ok rb-dfd (cdr xs))))))
+
+  ;; Collect distinct "uid:gid" keys among staged backups that have recorded ownership.
+  (def- pending-owner-keys ((xs (list (tuple str str i64 i64 i64)))
+                            (owners (map str (pair str str))) (seen (map str bool))
+                            (acc (list str))) -> (list str)
+    (if (null xs)
+      (reverse acc)
+      (let ((rel (at (car xs) 1)))
+        (if (not (has owners rel))
+          (pending-owner-keys (cdr xs) owners seen acc)
+          (let* ((pr (get owners rel))
+                 (k (cat (car pr) ":" (cdr pr))))
+            (if (has seen k)
+              (pending-owner-keys (cdr xs) owners seen acc)
+              (pending-owner-keys (cdr xs) owners (put seen k t) (cons k acc))))))))
+
+  ;; Select staged backups whose recorded ownership is k.
+  (def- filter-pending-owner ((xs (list (tuple str str i64 i64 i64)))
+                              (owners (map str (pair str str))) (k str)
+                              (acc (list (tuple str str i64 i64 i64))))
+      -> (list (tuple str str i64 i64 i64))
+    (if (null xs)
+      (reverse acc)
+      (let* ((rel (at (car xs) 1))
+             (hit (and (has owners rel)
+                       (let ((pr (get owners rel))) (equal (cat (car pr) ":" (cdr pr)) k)))))
+        (filter-pending-owner (cdr xs) owners k (if hit (cons (car xs) acc) acc)))))
+
+  ;; Split up to n staged backups from xs.
+  (def- take-pending ((xs (list (tuple str str i64 i64 i64))) (n i64)
+                      (acc (list (tuple str str i64 i64 i64))))
+      -> (pair (list (tuple str str i64 i64 i64)) (list (tuple str str i64 i64 i64)))
+    (if (or (null xs) (fx<= n 0))
+      (cons (reverse acc) xs)
+      (take-pending (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Full backup paths for one chunk.
+  (def- pending-fulls ((rb-full str) (xs (list (tuple str str i64 i64 i64))) (acc (list str)))
+      -> (list str)
+    (if (null xs)
+      (reverse acc)
+      (pending-fulls rb-full (cdr xs) (cons (cat rb-full "/" (at (car xs) 0)) acc))))
+
+  ;; Chown one ownership group of backups in chunks of 128, checking every identity around each
+  ;; path-based call. The backups are still inside the private rollback directory here.
+  (def- chown-backup-chunks ((rb-dfd i64) (rb-full str) (k str)
+                             (xs (list (tuple str str i64 i64 i64))))
+      -> (res/Result bool str) (!io !fs !fs-ro !exec !try)
+    (if (null xs)
+      (res/Ok t)
+      (let* ((sp (take-pending xs 128 nil))
+             (chunk (car sp))
+             (cb (find-sys-bin "chown")))
+        (cond
+          ((fx= (len cb) 0) (res/Err "failed restoring backup ownership (chown unavailable)"))
+          ((not (backup-ids-ok rb-dfd chunk))
+           (res/Err "failed restoring backup ownership (backup inode changed before restore)"))
+          (t
+           (let ((ex (xa-try (lambda () -> (tuple i64 str str)
+                               (sh/exec-cmd (append (list cb "-h" k)
+                                              (pending-fulls rb-full chunk nil)) "")))))
+             (cond
+               ((or (not (eq (at ex 0) 'ok)) (not (fx= (at (at ex 1) 0) 0)))
+                (res/Err (cat "failed restoring backup ownership " k " (chown failed)")))
+               ((not (backup-ids-ok rb-dfd chunk))
+                (res/Err "failed restoring backup ownership (backup inode changed during restore)"))
+               (t (chown-backup-chunks rb-dfd rb-full k (cdr sp))))))))))
+
+  ;; Backups whose current ownership doesn't already match the recorded owner. A backup under
+  ;; the same tree often inherited the right group, and it shouldn't need wheel to keep it.
+  (def- pending-needing-owner ((xs (list (tuple str str i64 i64 i64)))
+                               (owners (map str (pair str str)))
+                               (current (map str (pair str str)))
+                               (acc (list (tuple str str i64 i64 i64))))
+      -> (list (tuple str str i64 i64 i64))
+    (if (null xs)
+      (reverse acc)
+      (let* ((it (car xs))
+             (same (and (has owners (at it 1)) (has current (at it 0))
+                        (equal (get current (at it 0)) (get owners (at it 1))))))
+        (pending-needing-owner (cdr xs) owners current (if same acc (cons it acc))))))
+
+  ;; Apply recorded ownership to every staged backup, one batched chown per owner and chunk.
+  ;; A failure refuses the merge before mutation, because publishing to the wrong group isn't safe.
+  (def- apply-backup-ownership ((rb-dfd i64) (rb-full str) (xs (list (tuple str str i64 i64 i64)))
+                                (owners (map str (pair str str))) (keys (list str)))
+      -> (res/Result bool str) (!io !fs !fs-ro !exec !try)
+    (if (null keys)
+      (res/Ok t)
+      (match (chown-backup-chunks rb-dfd rb-full (car keys)
+               (filter-pending-owner xs owners (car keys) nil))
+        ((res/Err e) (res/Err e))
+        ((res/Ok _) (apply-backup-ownership rb-dfd rb-full xs owners (cdr keys))))))
+
+  ;; Backup names in order.
+  (def- pending-names ((xs (list (tuple str str i64 i64 i64))) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (pending-names (cdr xs) (cons (at (car xs) 0) acc))))
+
+  ;; Strip inherited ACLs from backups that saved none, then set and verify each regular backup's
+  ;; full mode. This runs after chown, because chown strips setuid and setgid even when the owner
+  ;; doesn't change, and the backups are still inside the private rollback directory.
+  (def- finalize-backups ((rb-dfd i64) (rb-full str) (xs (list (tuple str str i64 i64 i64)))
+                          (acl-map (map str str)) (markers (map str bool)))
+      -> (res/Result bool str) (!io !fs !fs-ro !exec !try)
+    (if (null xs)
+      (res/Ok t)
+      (let* ((it (car xs))
+             (bname (at it 0))
+             (rel (at it 1))
+             (mode (at it 4))
+             (strip (if (has acl-map rel)
+                      (res/Ok t)
+                      (strip-inherited-acl rb-dfd bname (cat rb-full "/" bname) rel (acl-marker-code markers bname)))))
+        (match strip
+          ((res/Err e) (res/Err e))
+          ((res/Ok _)
+           (if (fx<= mode 0)
+             (finalize-backups rb-dfd rb-full (cdr xs) acl-map markers)
+             (let ((fd (osfd/os-openat rb-dfd bname 448 0)))
+               (if (fx< fd 0)
+                 (res/Err (cat "failed reopening rollback backup for " rel))
+                 (let* ((st (osfd/os-fstat fd))
+                        (same (and (vecp st) (equal (at st 0) (at it 2))
+                                   (equal (at st 1) (at it 3))))
+                        (rc (if same (osfd/os-fchmod fd mode) -1))
+                        (ok (and same (fx= rc 0) (verify-fd-mode-p fd mode)))
+                        (_c (fd-close fd)))
+                   (if ok
+                     (finalize-backups rb-dfd rb-full (cdr xs) acl-map markers)
+                     (res/Err (cat "failed setting full mode on rollback backup for " rel))))))))))))
+
+  ;; Helper loop to stage 'reg and 'lnk preimages on disk in rb-dfd and build JSONL MANIFEST.txt lines.
+  ;; Files with extended ACLs are staged at mode 0600 so moving them into place NEVER transiently widens
+  ;; access before setfacl reapplies the exact original ACL.
+  (def- materialize-backups-loop ((rb-dfd i64) (rb-full str) (pre (list (tuple str sym str i64)))
+                                  (acl-map (map str str)) (owners (map str (pair str str))) (idx i64)
+                                  (acc (map str str)) (mlines (list str))
+                                  (pending (list (tuple str str i64 i64 i64)))) -> (res/Result (map str str) (pair str (map str str))) (!io !fs !fs-ro !exec !try)
+    (if (null pre)
+      (match (match (let ((need (pending-needing-owner pending owners
+                                 (read-current-ownership rb-full (pending-names pending nil)) nil)))
+                     (apply-backup-ownership rb-dfd rb-full need owners
+                       (pending-owner-keys need owners (map) nil)))
+               ((res/Err e) (res/Err e))
+               ((res/Ok _)
+                (finalize-backups rb-dfd rb-full pending acl-map
+                  (read-acl-markers rb-full (pending-names pending nil)))))
+        ((res/Err e) (res/Err (cons e acc)))
+        ((res/Ok _)
+      (let* ((mbody (cat (string-join (reverse mlines) "\n") (if (null mlines) "" "\n")))
+             (mfd (osfd/os-openat rb-dfd "MANIFEST.txt" 77 384)))
+        (if (fx< mfd 0)
+          (res/Err (cons "failed creating rollback MANIFEST.txt" acc))
+          (let* ((ok-m (write-all-pwrite mfd mbody 0 (len mbody)))
+                 (_cl (fd-close mfd)))
+            (if ok-m
+              (res/Ok acc)
+              (let ((_u (osfd/os-unlinkat rb-dfd "MANIFEST.txt" 0)))
+                (res/Err (cons "failed writing rollback MANIFEST.txt (disk full?)" acc)))))))))
+      (let* ((it (car pre))
+             (rel (at it 0))
+             (kind (at it 1))
+             (raw (at it 2))
+             (mode (at it 3)))
+        (cond
+          ((eq kind 'reg)
+           (let* ((bname (cat "f-" (str idx)))
+                  (has-acl (has acl-map rel))
+                  (stage-perm
+                    (cond
+                      (has-acl 384)
+                      ((fx> mode 0) mode)
+                      (t 420)))
+                  (fd (osfd/os-openat rb-dfd bname 77 (fxand stage-perm 511))))
+             (if (fx< fd 0)
+               (res/Err (cons (cat "failed staging rollback backup for " rel " (errno=" (str (fx* fd -1)) ")") acc))
+               (let* ((ok-w (write-all-pwrite fd raw 0 (len raw)))
+                      (_fm (if ok-w (osfd/os-fchmod fd stage-perm) -1))
+                      (m-ok (and ok-w (verify-fd-mode-p fd stage-perm)))
+                      (st-b (osfd/os-fstat fd))
+                      (_cl (fd-close fd)))
+                 (cond
+                   ((not ok-w)
+                    (osfd/os-unlinkat rb-dfd bname 0)
+                    (res/Err (cons (cat "failed writing rollback backup for " rel " (disk full?)") acc)))
+                   ((not m-ok)
+                    (osfd/os-unlinkat rb-dfd bname 0)
+                    (res/Err (cons (cat "failed setting mode on rollback backup for " rel) acc)))
+                   (t
+                    (materialize-backups-loop rb-dfd rb-full (cdr pre) acl-map owners (fx+ idx 1)
+                      (put acc rel bname) (cons (format-manifest-line bname "reg" rel) mlines)
+                      (if (vecp st-b)
+                        (cons (vec bname rel (at st-b 0) (at st-b 1) stage-perm) pending)
+                        pending))))))))
+          ((eq kind 'lnk)
+           (let* ((bname (cat "l-" (str idx)))
+                  (ln-bin (find-sys-bin "ln"))
+                  (bfull (cat rb-full "/" bname))
+                  (ex (if (fx> (len ln-bin) 0)
+                        (xa-try (lambda () -> (tuple i64 str str) (sh/exec-cmd (list ln-bin "-s" "--" raw bfull) "")))
+                        (vec 'err (vec 1 "" ""))))
+                  (ok-ln (and (eq (at ex 0) 'ok) (fx= (at (at ex 1) 0) 0)))
+                  (vtgt (if ok-ln (readlink-pinned-verified rb-dfd bname bfull) nil))
+                  (st-b (osfd/os-fstatat rb-dfd bname 1)))
+             (if (and ok-ln (not (null vtgt)) (equal vtgt raw))
+               (materialize-backups-loop rb-dfd rb-full (cdr pre) acl-map owners (fx+ idx 1)
+                 (put acc rel bname) (cons (format-manifest-line bname "lnk" rel) mlines)
+                 (if (vecp st-b) (cons (vec bname rel (at st-b 0) (at st-b 1) 0) pending) pending))
+               (let ((_u (osfd/os-unlinkat rb-dfd bname 0)))
+                 (res/Err (cons (cat "failed staging symlink rollback backup for " rel) acc))))))
+          (t
+           (materialize-backups-loop rb-dfd rb-full (cdr pre) acl-map owners idx acc mlines pending))))))
+
+  ;; Materialize all 'reg and 'lnk preimage backups plus lossless JSONL MANIFEST.txt ON DISK inside
+  ;; rb-dfd BEFORE git apply -. Returns (Ok bkp-map) or (Err (msg . partial-bkp-map)).
+  (def materialize-preimage-backups ((rb-dfd i64) (rb-full str) (pre (list (tuple str sym str i64)))
+                                     (acl-map (map str str)) (owners (map str (pair str str))))
+      -> (res/Result (map str str) (pair str (map str str))) (!io !fs !fs-ro !exec !try)
+    (materialize-backups-loop rb-dfd rb-full pre acl-map owners 0 (map) nil nil))
+
+  ;; Unlink every staged backup file remaining in rb-dfd.
+  (def- unlink-bkp-names ((rb-dfd i64) (ks (list str)) (bkp-map (map str str))) -> i64 !fs
+    (if (null ks)
+      0
+      (let* ((bn (get bkp-map (car ks)))
+             (_u (if (stringp bn) (osfd/os-unlinkat rb-dfd bn 0) 0)))
+        (unlink-bkp-names rb-dfd (cdr ks) bkp-map))))
+
+  ;; Remove all staged backups + MANIFEST.txt in rb-dfd, close rb-dfd, and rmdir rb-name under base-fd.
+  (def cleanup-backup-dir ((base-fd i64) (rb-dfd i64) (rb-name str) (bkp-map (map str str))) -> bool !fs
+    (let* ((_u1 (unlink-bkp-names rb-dfd (map-keys bkp-map) bkp-map))
+           (_u2 (osfd/os-unlinkat rb-dfd "MANIFEST.txt" 0))
+           (_c (fd-close rb-dfd))
+           (rrc (osfd/os-unlinkat base-fd rb-name 512)))
+      (or (fx= rrc 0) (fx= rrc -2))))
+
+  ;; Escape git apply --include glob metacharacters (\ * ? [ ]) so filenames like [id].tsx match literally.
+  (def- escape-git-glob ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (string-join (reverse acc) "")
+      (let* ((c (byte s i))
+             (ch (sub s i (fx+ i 1)))
+             (tok (if (or (fx= c 92) (fx= c 42) (fx= c 63) (fx= c 91) (fx= c 93))
+                    (cat "\\" ch)
+                    ch)))
+        (escape-git-glob s (fx+ i 1) n (cons tok acc)))))
+
+  ;; Error-path-only exact post-apply simulator for a single dirty workspace file (glob-escaped).
+  (def- simulate-single-file-patch ((git str) (rel str) (pre-raw str) (patch str))
+      -> (? str) (!io !fs !fs-ro !exec !try)
+    (let* ((sdir (cat "/tmp/ah-rbsim-" (sh/rand-hex 6)))
+           (mk (xa-try (lambda () -> bool (sh/mkdir-p sdir)))))
+      (if (not (and (eq (at mk 0) 'ok) (at mk 1)))
+        nil
+        (let* ((sfd (osfd/os-openat -100 sdir 576 0))
+               (segs (split-rel-segs rel 0 (len rel) nil))
+               (inc-pat (escape-git-glob rel 0 (len rel) nil))
+               (res
+                 (if (fx< sfd 0)
+                   nil
+                   (let* ((wr-ok
+                            (match (walk-from-pinned-fd sfd nil segs t "" nil)
+                              ((res/Err _) nil)
+                              ((res/Ok tv)
+                               (let* ((pdfd (at tv 0))
+                                      (cl-p (at tv 1))
+                                      (leaf (at tv 2))
+                                      (w (write-file-excl-at pdfd leaf pre-raw 384))
+                                      (_c (if cl-p (fd-close pdfd) 0)))
+                                 (match w ((res/Ok _) t) ((res/Err _) nil))))))
+                          (ans
+                            (if (not wr-ok)
+                              nil
+                              (let ((ex (xa-try (lambda () -> (tuple i64 str str)
+                                                  (sh/exec-cmd (list git "-C" sdir "-c" "apply.whitespace=nowarn"
+                                                                 "apply" "--whitespace=nowarn" (cat "--include=" inc-pat) "-") patch)))))
+                                (if (and (eq (at ex 0) 'ok) (fx= (at (at ex 1) 0) 0))
+                                  (match (walk-from-pinned-fd sfd nil segs nil "" nil)
+                                    ((res/Err _) nil)
+                                    ((res/Ok tv2)
+                                     (let* ((pdfd2 (at tv2 0))
+                                            (cl2 (at tv2 1))
+                                            (leaf2 (at tv2 2))
+                                            (rd2 (read-reg-at-with-mode pdfd2 leaf2 33554432))
+                                            (_c2 (if cl2 (fd-close pdfd2) 0)))
+                                       (match rd2 ((res/Ok pr2) (car pr2)) ((res/Err _) nil)))))
+                                  nil))))
+                          (_cs (fd-close sfd)))
+                     ans)))
+               (_rm (xa-try (lambda () -> bool (sh/rm-rf sdir)))))
+          res))))
+
+  ;; Collect relative paths of all 'reg preimage entries.
+  (def- preimage-reg-rels ((pre (list (tuple str sym str i64))) (acc (list str))) -> (list str)
+    (if (null pre)
+      (reverse acc)
+      (preimage-reg-rels (cdr pre)
+        (if (eq (at (car pre) 1) 'reg) (cons (at (car pre) 0) acc) acc))))
+
+  ;; Split up to n elements from xs as (taken . rest).
+  (def- take-n-str ((xs (list str)) (n i64) (acc (list str))) -> (pair (list str) (list str))
+    (if (or (null xs) (fx<= n 0))
+      (cons (reverse acc) xs)
+      (take-n-str (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Prepend root + "/" onto each relative path.
+  (def- prefix-root-paths ((root str) (rels (list str)) (acc (list str))) -> (list str)
+    (if (null rels)
+      (reverse acc)
+      (prefix-root-paths root (cdr rels) (cons (cat root "/" (car rels)) acc))))
+
+  ;; Strictly parse an ASCII positive decimal integer (returns -1 on empty or non-digit input).
+  (def- parse-pos-int-strict ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (cond
+      ((fx= n 0) -1)
+      ((fx>= i n) acc)
+      (t
+       (let ((c (byte s i)))
+         (if (and (fx>= c 48) (fx<= c 57))
+           (parse-pos-int-strict s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
+           -1)))))
+
+  ;; Parse newline-separated nlink lines and fail closed on the first file with nlink > 1.
+  (def- scan-nlink-lines ((out str) (pos i64) (n i64) (rels (list str))) -> (res/Result bool str)
+    (cond
+      ((null rels) (res/Ok t))
+      ((fx>= pos n)
+       (res/Err (cat "hard-link check short stat output near: " (car rels))))
+      (t
+       (let* ((nl0 (string-find out "\n" pos))
+              (end (if (fx< nl0 0) n nl0))
+              (tok (trim-end-nl (sub out pos end)))
+              (nlink (parse-pos-int-strict tok 0 (len tok) 0))
+              (nxt (if (fx< nl0 0) n (fx+ nl0 1))))
+         (cond
+           ((fx<= nlink 0)
+            (res/Err (cat "hard-link check failed parsing link count for: " (car rels))))
+           ((fx> nlink 1)
+            (res/Err (cat "refusing worktree merge touching hard-linked file (nlink=" (str nlink) "): " (car rels))))
+           (t (scan-nlink-lines out nxt n (cdr rels))))))))
+
+  ;; Verify via batched trusted system stat that no existing regular file touched by the patch has nlink > 1.
+  (def- check-no-hardlinks-chunk ((stat-bin str) (is-linux bool) (root str) (rels (list str)))
+      -> (res/Result bool str) (!io !fs-ro !exec !try)
+    (if (null rels)
+      (res/Ok t)
+      (let* ((sp (take-n-str rels 128 nil))
+             (chunk (car sp))
+             (rest (cdr sp))
+             (fulls (prefix-root-paths root chunk nil))
+             (av (if is-linux
+                   (append (list stat-bin "-c" "%h" "--") fulls)
+                   (append (list stat-bin "-f" "%l" "--") fulls)))
+             (ex (xa-try (lambda () -> (tuple i64 str str) (sh/exec-cmd av "")))))
+        (if (or (not (eq (at ex 0) 'ok)) (not (fx= (at (at ex 1) 0) 0)))
+          (res/Err "hard-link preflight stat check failed")
+          (let ((sout (at (at ex 1) 1)))
+            (match (scan-nlink-lines sout 0 (len sout) chunk)
+              ((res/Err e) (res/Err e))
+              ((res/Ok _) (check-no-hardlinks-chunk stat-bin is-linux root rest))))))))
+
+  ;; Entry point for fail-closed hard-link preflight across all 'reg preimage targets.
+  (def check-no-hardlinks-at ((root str) (pre (list (tuple str sym str i64))))
+      -> (res/Result bool str) (!io !fs-ro !exec !try)
+    (if (osfd/windows-p)
+      (res/Ok t)
+      (let ((regs (preimage-reg-rels pre nil)))
+        (if (null regs)
+          (res/Ok t)
+          (let ((stat-bin (find-sys-bin "stat")))
+            (if (fx= (len stat-bin) 0)
+              (res/Err "trusted system stat binary not found for hard-link preflight")
+              (check-no-hardlinks-chunk stat-bin (vecp (osfd/os-fstatat -100 "/proc/self/exe" 1)) root regs)))))))
+
+  ;; Finish a freshly created regular file: group first, inherited ACL removed when none was
+  ;; saved, then the full mode set and verified through a descriptor.
+  (def- finish-fresh-file ((pdfd i64) (leaf str) (full str) (rel str) (mode i64)
+                           (want (? (pair str str))) (saved-acl str))
+      -> (res/Result bool str) (!io !fs !fs-ro !exec !try)
+    (let ((st (osfd/os-fstatat pdfd leaf 1)))
+      (if (not (vecp st))
+        (res/Err (cat "failed stat on restored file " rel))
+        (match (if (null want) (res/Ok t) (restore-owner-at pdfd leaf full rel st want nil))
+          ((res/Err e) (res/Err e))
+          ((res/Ok _)
+           (match (if (fx> (len saved-acl) 0) (res/Ok t) (strip-inherited-acl pdfd leaf full rel -1))
+             ((res/Err e) (res/Err e))
+             ((res/Ok _)
+              (let ((fd (osfd/os-openat pdfd leaf 448 0)))
+                (if (fx< fd 0)
+                  (res/Err (cat "failed reopening restored file " rel))
+                  (let* ((st2 (osfd/os-fstat fd))
+                         (same (and (vecp st2) (equal (at st2 0) (at st 0))
+                                    (equal (at st2 1) (at st 1))))
+                         (rc (if same (osfd/os-fchmod fd mode) -1))
+                         (ok (and same (fx= rc 0) (verify-fd-mode-p fd mode)))
+                         (_c (fd-close fd)))
+                    (if ok (res/Ok t)
+                        (res/Err (cat "rollback mode mismatch for " rel)))))))))))))
+
+  ;; Parent path of a relative directory, or empty at the root.
+  (def- probe-parent-rel ((rel str)) -> str
+    (let ((dirs (collect-all-parent-dirs (list rel) (map) nil)))
+      (if (null dirs) "" (car (reverse dirs)))))
+
+  ;; Prove one at-risk directory can be recreated beside its parent with its group, saved ACL or
+  ;; plain ACL state, and full mode. Cleanup failure is an error, not litter left silently.
+  (def- probe-one-dir ((ws-fd i64) (root str) (drel str) (dmode i64)
+                       (acl-map (map str str)) (owners (map str (pair str str))))
+      -> (res/Result bool str) (!io !fs !fs-ro !exec !try)
+    (match (walk-from-pinned-fd ws-fd nil (split-rel-segs drel 0 (len drel) nil) nil "" nil)
+      ((res/Err ep) (res/Err (cat "refusing merge: can't probe directory '" drel "' (" (at ep 0) ")")))
+      ((res/Ok tv)
+       (let* ((pdfd (at tv 0))
+              (cl-p (at tv 1))
+              (sg (make-staging-dir pdfd 448 4)))
+         (if (not (eq (at sg 0) 'ok))
+           (progn (if cl-p (fd-close pdfd) 0)
+                  ;; Git can't rmdir from an unwritable pinned parent either, so EACCES or EROFS
+                  ;; here proves the directory isn't at risk. A concurrent chmod before apply is
+                  ;; the accepted race, and rollback will report it if that happens.
+                  (if (or (fx= (at sg 5) 13) (fx= (at sg 5) 30))
+                    (res/Ok t)
+                    (res/Err (cat "refusing merge: can't create restorability probe beside '" drel "'"))))
+           (let* ((name (at sg 1))
+                  (dfd (at sg 2))
+                  (prel (probe-parent-rel drel))
+                  (full (cat root "/" (if (fx= (len prel) 0) name (cat prel "/" name))))
+                  (saved (if (has acl-map drel) (get acl-map drel) ""))
+                  (st (osfd/os-fstat dfd))
+                  (step
+                    (cond
+                      ((not (vecp st)) (res/Err (cat "refusing merge: probe stat failed for '" drel "'")))
+                      ((fx> (len saved) 0)
+                       (restore-acl-verified pdfd name full drel saved dmode t st))
+                      (t
+                       (match (if (has owners drel)
+                                (restore-owner-at pdfd name full drel st (get owners drel) nil)
+                                (res/Ok t))
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok _)
+                          (match (strip-inherited-acl pdfd name full drel -1)
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok _)
+                             (if (and (fx= (osfd/os-fchmod dfd dmode) 0)
+                                      (verify-fd-mode-p dfd dmode))
+                               (res/Ok t)
+                               (res/Err (cat "refusing merge: directory '" drel
+                                          "' mode cannot be restored by this process"))))))))))
+                  (clean (discard-staging-dir pdfd name dfd (at sg 3) (at sg 4)))
+                  (_c (if cl-p (fd-close pdfd) 0)))
+             (cond
+               ((not clean)
+                (res/Err (cat "refusing merge: restorability probe cleanup failed beside '" drel "'")))
+               (t (match step
+                    ((res/Ok _) (res/Ok t))
+                    ((res/Err e)
+                     (res/Err (cat "refusing merge: directory '" drel
+                                "' cannot be restored by this process (" e ")"))))))))))))
+
+  ;; Dedupe key for one probe question.
+  (def- probe-key ((rel str) (mode i64) (acl-map (map str str))
+                   (owners (map str (pair str str)))) -> str
+    (cat (probe-parent-rel rel) "\0" (current-owner-key owners rel) "\0" (str mode) "\0"
+         (if (has acl-map rel) (get acl-map rel) "")))
+
+  ;; True iff abort or deadline says stop.
+  (def- (probe-stop-p !e) ((dl-ms i64) (check-abort (fn () bool !e))) -> bool (!io !e)
+    (or (check-abort) (and (fx> dl-ms 0) (fx>= (fx/ (sys-time-ns) 1000000) dl-ms))))
+
+  ;; Probe distinct at-risk directory questions, checking abort and deadline per directory.
+  (def- (probe-at-risk-dirs-loop !e) ((ws-fd i64) (root str) (pdirs (list (tuple str bool i64 i64 i64)))
+                                 (refuse (map str bool)) (acl-map (map str str))
+                                 (owners (map str (pair str str))) (seen (map str bool))
+                                 (dl-ms i64) (check-abort (fn () bool !e)))
+      -> (res/Result bool str) (!io !fs !fs-ro !exec !try !e)
+    (cond
+      ((null pdirs) (res/Ok t))
+      ((probe-stop-p dl-ms check-abort)
+       (res/Err "worktree merge aborted/timed out during restorability probe"))
+      (t
+       (let* ((it (car pdirs))
+              (k (probe-key (at it 0) (at it 2) acl-map owners)))
+         (if (or (not (at it 1)) (not (has refuse (at it 0))) (has seen k))
+           (probe-at-risk-dirs-loop ws-fd root (cdr pdirs) refuse acl-map owners seen dl-ms check-abort)
+           (match (probe-one-dir ws-fd root (at it 0) (at it 2) acl-map owners)
+             ((res/Err e) (res/Err e))
+             ((res/Ok _)
+              (probe-at-risk-dirs-loop ws-fd root (cdr pdirs) refuse acl-map owners
+                (put seen k t) dl-ms check-abort))))))))
+
+  ;; Remove a probe file only while it still holds the identity we created.
+  (def- discard-probe-file ((pdfd i64) (name str) (st0 (vec i64))) -> bool (!fs !fs-ro)
+    (let ((st (osfd/os-fstatat pdfd name 1)))
+      (cond
+        ((and (not (vecp st)) (fx= st -2)) t)
+        ((and (vecp st) (equal (at st 0) (at st0 0)) (equal (at st 1) (at st0 1)))
+         (fx= (osfd/os-unlinkat pdfd name 0) 0))
+        (t nil))))
+
+  ;; Create one private probe file, retrying collisions.
+  (def- make-probe-file ((pdfd i64) (tries i64)) -> (tuple str i64) (!fs !fs-ro)
+    (if (fx<= tries 0)
+      (vec "" -17)
+      (let* ((name (cat ".ah-p-" (sh/rand-hex 6)))
+             (fd (osfd/os-openat pdfd name 77 384)))
+        (cond
+          ((fx= fd -17) (make-probe-file pdfd (fx- tries 1)))
+          ((fx< fd 0) (vec "" fd))
+          (t (vec name fd))))))
+
+  ;; True iff rename without replacement isn't supported, proven in the private base when it
+  ;; shares the workspace device. A different device answers conservatively, and only files we
+  ;; created, verified by identity, ever get unlinked.
+  (def- rename-noreplace-missing-p ((ws-fd i64) (base-fd i64)) -> (res/Result bool str) (!fs !fs-ro)
+    (let* ((wst (osfd/os-fstat ws-fd))
+           (bst (osfd/os-fstat base-fd)))
+      (if (or (not (vecp wst)) (not (vecp bst)) (not (equal (at wst 0) (at bst 0))))
+        (res/Ok t)
+        (let* ((made (make-probe-file base-fd 4))
+               (a (at made 0))
+               (fd (at made 1)))
+          (if (fx< fd 0)
+            (res/Err "refusing merge: can't create rename probe in the private base")
+            (let* ((st0 (osfd/os-fstat fd))
+                   (_c (fd-close fd))
+                   (b (cat ".ah-q-" (sh/rand-hex 6)))
+                   (rc (if (vecp st0) (osfd/os-renameat2 base-fd a base-fd b 1) -5))
+                   (clean (and (vecp st0)
+                               (if (fx= rc 0)
+                                 (discard-probe-file base-fd b st0)
+                                 (discard-probe-file base-fd a st0)))))
+              (if clean
+                (res/Ok (rename-noreplace-unsup-p rc))
+                (res/Err "refusing merge: rename probe cleanup failed"))))))))
+
+  ;; Prove one fresh file beside its target can take the recorded group, ACL state, and full mode.
+  (def- probe-one-fresh-file ((ws-fd i64) (root str) (rel str) (mode i64)
+                              (acl-map (map str str)) (owners (map str (pair str str))))
+      -> (res/Result bool str) (!io !fs !fs-ro !exec !try)
+    (match (walk-from-pinned-fd ws-fd nil (split-rel-segs rel 0 (len rel) nil) nil "" nil)
+      ((res/Err ep) (res/Err (cat "refusing merge: can't probe file '" rel "' (" (at ep 0) ")")))
+      ((res/Ok tv)
+       (let* ((pdfd (at tv 0))
+              (cl-p (at tv 1))
+              (name (cat ".ah-p-" (sh/rand-hex 6)))
+              (fd (osfd/os-openat pdfd name 77 384)))
+         (if (fx< fd 0)
+           (progn (if cl-p (fd-close pdfd) 0)
+                  (if (or (fx= fd -13) (fx= fd -30))
+                    (res/Ok t)
+                    (res/Err (cat "refusing merge: can't create fresh-file probe beside '" rel "'"))))
+           (let* ((st0 (osfd/os-fstat fd))
+                  (_x (fd-close fd))
+                  (prel (probe-parent-rel rel))
+                  (full (cat root "/" (if (fx= (len prel) 0) name (cat prel "/" name))))
+                  (saved (if (has acl-map rel) (get acl-map rel) ""))
+                  (want (if (has owners rel) (get owners rel) nil))
+                  (step (match (finish-fresh-file pdfd name full rel
+                                 (if (fx> (len saved) 0) 384 (if (fx> mode 0) mode 420)) want saved)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok _)
+                           (if (fx= (len saved) 0)
+                             (res/Ok t)
+                             (let ((st (osfd/os-fstatat pdfd name 1)))
+                               (if (vecp st)
+                                 (restore-acl-verified pdfd name full rel saved (if (fx> mode 0) mode 420) nil st)
+                                 (res/Err (cat "probe stat failed for '" rel "'"))))))))
+                  (u (if (and (vecp st0) (discard-probe-file pdfd name st0)) 0 -5))
+                  (_c (if cl-p (fd-close pdfd) 0)))
+             (cond
+               ((not (fx= u 0))
+                (res/Err (cat "refusing merge: fresh-file probe cleanup failed beside '" rel "'")))
+               (t (match step
+                    ((res/Ok _) (res/Ok t))
+                    ((res/Err e)
+                     (res/Err (cat "refusing merge: fresh file for '" rel
+                                "' cannot be restored here (" e ")"))))))))))))
+
+  ;; Probe distinct fresh-file questions, checking abort and deadline per file.
+  (def- (probe-fresh-files-loop !e) ((ws-fd i64) (root str) (pre (list (tuple str sym str i64)))
+                                (acl-map (map str str)) (owners (map str (pair str str)))
+                                (seen (map str bool)) (dl-ms i64) (check-abort (fn () bool !e)))
+      -> (res/Result bool str) (!io !fs !fs-ro !exec !try !e)
+    (cond
+      ((null pre) (res/Ok t))
+      ((probe-stop-p dl-ms check-abort)
+       (res/Err "worktree merge aborted/timed out during restorability probe"))
+      (t
+       (let* ((it (car pre))
+              (k (probe-key (at it 0) (at it 3) acl-map owners)))
+         (if (or (not (eq (at it 1) 'reg)) (has seen k))
+           (probe-fresh-files-loop ws-fd root (cdr pre) acl-map owners seen dl-ms check-abort)
+           (match (probe-one-fresh-file ws-fd root (at it 0) (at it 3) acl-map owners)
+             ((res/Err e) (res/Err e))
+             ((res/Ok _)
+              (probe-fresh-files-loop ws-fd root (cdr pre) acl-map owners
+                (put seen k t) dl-ms check-abort))))))))
+
+  ;; Before mutation, prove at-risk directories can be recreated exactly, and prove fresh files
+  ;; too when this filesystem lacks rename without replacement.
+  (def (probe-restorability !e) ((ws-fd i64) (base-fd i64) (root str) (pre (list (tuple str sym str i64)))
+                            (pdirs (list (tuple str bool i64 i64 i64)))
+                            (exp-map (map str (tuple sym str i64))) (patch str)
+                            (acl-map (map str str)) (owners (map str (pair str str)))
+                            (dl-ms i64) (check-abort (fn () bool !e)))
+      -> (res/Result bool str) (!io !fs !fs-ro !exec !try !e)
+    (if (osfd/windows-p)
+      (res/Ok t)
+      (match (probe-at-risk-dirs-loop ws-fd root pdirs
+               (ownership-refuse-set pre exp-map
+                 (wpatch/parse-patch-risky-loop patch 0 (len patch) "" "" nil (map)) (map))
+               acl-map owners (map) dl-ms check-abort)
+        ((res/Err e) (res/Err e))
+        ((res/Ok _)
+         (match (rename-noreplace-missing-p ws-fd base-fd)
+           ((res/Err e) (res/Err e))
+           ((res/Ok missing)
+            (if missing
+              (probe-fresh-files-loop ws-fd root pre acl-map owners (map) dl-ms check-abort)
+              (res/Ok t))))))))
+
+  ;; Fallback atomic restore of one preimage file relative to dirfd when no pre-staged backup
+  ;; exists. The temp file stays private until group, ACL state, and full mode are restored.
+  (def- restore-one-file-at ((pdfd i64) (leaf str) (full str) (rel str) (raw str) (mode i64)
+                             (want (? (pair str str))) (saved-acl str))
+      -> (res/Result bool str) (!io !fs !fs-ro !exec !try)
+    (let* ((tmp (cat ".ah-rb-" (sh/rand-hex 6)))
+           (perm (if (fx> mode 0) mode 420))
+           (fd (osfd/os-openat pdfd tmp 77 384)))
+      (if (fx< fd 0)
+        (res/Err (cat "cannot create rollback temp for " leaf))
+        (let* ((ok-w (write-all-pwrite fd raw 0 (len raw)))
+               (_cl (fd-close fd)))
+          (if (not ok-w)
+            (let ((_u (osfd/os-unlinkat pdfd tmp 0)))
+              (res/Err (cat "rollback write failed for " leaf)))
+            (let ((rrc (osfd/os-renameat2 pdfd tmp pdfd leaf 0)))
+              (if (not (fx= rrc 0))
+                (let ((_u (osfd/os-unlinkat pdfd tmp 0)))
+                  (res/Err (cat "rollback rename failed for " leaf " errno=" (str (fx* rrc -1)))))
+                (finish-fresh-file pdfd leaf full rel perm want saved-acl))))))))
+
+  ;; Move pre-staged backup bname from rb-dfd into pdfd/leaf via zero-extra-block renameat2
+  ;; (unlinking Git's partial output first so ENOSPC rollback succeeds even at 0 bytes free),
+  ;; then reapply and verify any saved extended POSIX ACL without transient permission widening.
+  (def- move-backup-into-place ((rb-dfd i64) (bname str) (pdfd i64) (leaf str) (full str) (rel str)
+                                (raw str) (mode i64) (saved-acl str) (want (? (pair str str))))
+      -> (res/Result bool str) (!io !fs !fs-ro !exec !try)
+    (let* ((_u (osfd/os-unlinkat pdfd leaf 0))
+           (stage-mode (if (fx> (len saved-acl) 0) 384 mode))
+           (mv (if (and (fx>= rb-dfd 0) (fx> (len bname) 0))
+                 (let ((rrc (osfd/os-renameat2 rb-dfd bname pdfd leaf 0)))
+                   (if (fx= rrc 0) (res/Ok t) (restore-one-file-at pdfd leaf full rel raw stage-mode want saved-acl)))
+                 (restore-one-file-at pdfd leaf full rel raw stage-mode want saved-acl))))
+      (match mv
+        ((res/Err e) (res/Err e))
+        ((res/Ok _)
+         (if (fx= (len saved-acl) 0)
+           (res/Ok t)
+           (let ((st2 (osfd/os-fstatat pdfd leaf 1)))
+             (if (vecp st2)
+               (restore-acl-verified pdfd leaf full rel saved-acl mode nil st2)
+               (res/Err (cat "failed stat after restore for ACL on " rel)))))))))
+
+  ;; Probe the effective regular-file creation mode inside dfd, falling back to rb-dfd when dfd
+  ;; isn't writable. This file probe says nothing about directories, which inherit setgid.
+  (def- probe-dir-m777 ((dfd i64) (fallback-dfd i64)) -> i64 (!fs !fs-ro)
+    (let* ((pname (cat ".ah-m-" (sh/rand-hex 4)))
+           (fd (if (fx>= dfd 0) (osfd/os-openat dfd pname 77 511) -1)))
+      (cond
+        ((fx>= fd 0)
+         (let* ((st (osfd/os-fstat fd))
+                (m (if (vecp st) (fxand (at st 3) 511) 493))
+                (_c (fd-close fd))
+                (_u (osfd/os-unlinkat dfd pname 0)))
+           m))
+        ((and (fx>= fallback-dfd 0) (not (fx= fallback-dfd dfd)))
+         (probe-dir-m777 fallback-dfd -1))
+        (t 493))))
+
+  ;; Probe Git's directory default beside a target by creating a real staging directory in pdfd,
+  ;; reading its full 07777 mode through the descriptor, and removing only that identity. A real
+  ;; directory is the only honest probe here, because it inherits setgid and any default ACL from
+  ;; the parent. The result is -1 when the parent can't be probed, and callers fail closed rather
+  ;; than guessing, since the backup directory can't reproduce the parent's inheritance.
+  (def- probe-dir-default-mode ((pdfd i64)) -> i64 (!fs !fs-ro)
+    (if (fx< pdfd 0)
+      -1
+      (let ((sg (make-staging-dir pdfd 511 4)))
+        (if (not (eq (at sg 0) 'ok))
+          -1
+          (let* ((st (osfd/os-fstat (at sg 2)))
+                 (m (if (vecp st) (fxand (at st 3) 4095) -1))
+                 (ok (discard-staging-dir pdfd (at sg 1) (at sg 2) (at sg 3) (at sg 4))))
+            (if ok m -1))))))
+
+  ;; Exact POSIX mode git apply writes for a regular file given target-dir effective m777, optional
+  ;; explicit patch `new mode`/`new file mode`, and destination preimage mode `dest-perm`.
+  (def- git-expected-mode ((has-pmode bool) (pmode i64) (dest-perm i64) (m777 i64)) -> i64
+    (let ((want-exec (if has-pmode
+                       (not (fx= (fxand pmode 64) 0))
+                       (not (fx= (fxand dest-perm 64) 0)))))
+      (if want-exec m777 (fxand m777 438))))
+
+  ;; True iff renameat2(RENAME_NOREPLACE) failed because the filesystem/kernel does not support rename flags
+  ;; (EINVAL=-22, ENOSYS=-38, EOPNOTSUPP=-95 on Linux, ENOTSUP=-45 on macOS).
+  (def- rename-noreplace-unsup-p ((rc i64)) -> bool
+    (or (fx= rc -22) (fx= rc -38) (fx= rc -95) (fx= rc -45)))
+
+  ;; No-overwrite fallback for regular files on NFS/9p/FUSE where RENAME_NOREPLACE is unsupported:
+  ;; creates pdfd/leaf directly with O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW (77) so an existing target is NEVER overwritten.
+  (def- restore-excl-file-at ((pdfd i64) (leaf str) (full str) (rel str) (raw str) (mode i64) (saved-acl str)
+                             (want (? (pair str str)))) -> (res/Result bool str) (!io !fs !fs-ro !exec !try)
+    (let* ((perm
+             (cond
+               ((fx> (len saved-acl) 0) 384)
+               ((fx> mode 0) mode)
+               (t 420)))
+           (fd (osfd/os-openat pdfd leaf 77 384)))
+    (cond
+      ((fx= fd -17)
+       (res/Err (cat "not restored (target reappeared before noreplace restore) on " rel)))
+      ((fx< fd 0)
+       (res/Err (cat "noreplace fallback open failed on " rel " (errno=" (str (fx* fd -1)) ")")))
+      (t
+       (let* ((ok-w (write-all-pwrite fd raw 0 (len raw)))
+              (m-ok ok-w)
+              (st-f (if ok-w (osfd/os-fstat fd) -1))
+              (_cl (fd-close fd)))
+         (cond
+           ((not ok-w)
+            (osfd/os-unlinkat pdfd leaf 0)
+            (res/Err (cat "noreplace fallback write failed for " rel)))
+           ((not m-ok)
+            (res/Err (cat "noreplace fallback mode mismatch for " rel)))
+           (t
+            (match (finish-fresh-file pdfd leaf full rel perm want saved-acl)
+              ((res/Err e) (res/Err e))
+              ((res/Ok _)
+               (if (fx= (len saved-acl) 0)
+                 (res/Ok t)
+                 (let ((st2 (osfd/os-fstatat pdfd leaf 1)))
+                   (if (vecp st2)
+                     (restore-acl-verified pdfd leaf full rel saved-acl
+                       (if (fx> mode 0) mode 420) nil st2)
+                     (res/Err (cat "noreplace fallback ACL stat failed for " rel))))))))))))))
+
+  ;; Move pre-staged backup into an ABSENT slot strictly with RENAME_NOREPLACE (flags=1), falling back on
+  ;; EINVAL/ENOSYS/ENOTSUP (NFS/9p/FUSE) to kernel-atomic O_EXCL creation for regular files, and failing
+  ;; closed with the staged backup preserved for symlinks (since POSIX has no descriptor-relative symlinkat here
+  ;; and path-based `ln -s` treats an existing destination directory as a container).
+  (def- move-backup-noreplace ((rb-dfd i64) (bname str) (pdfd i64) (leaf str) (full str) (rel str)
+                               (is-lnk bool) (raw str) (mode i64) (saved-acl str)
+                               (want (? (pair str str))))
+      -> (res/Result bool str) (!io !fs !fs-ro !exec !try)
+    (if (and (fx>= rb-dfd 0) (fx> (len bname) 0))
+      (let ((rrc (osfd/os-renameat2 rb-dfd bname pdfd leaf 1)))
+        (cond
+          ((fx= rrc 0)
+           (if (or is-lnk (fx= (len saved-acl) 0))
+             (res/Ok t)
+             (let ((st2 (osfd/os-fstatat pdfd leaf 1)))
+               (if (vecp st2)
+                 (restore-acl-verified pdfd leaf full rel saved-acl mode nil st2)
+                 (res/Err (cat "failed stat after noreplace restore for ACL on " rel))))))
+          ((fx= rrc -17)
+           (res/Err (cat "not restored (target reappeared before noreplace restore) on " rel)))
+          ((rename-noreplace-unsup-p rrc)
+           (if is-lnk
+             (res/Err (cat "not restored (symlink requires atomic RENAME_NOREPLACE; backup preserved) on " rel))
+             (restore-excl-file-at pdfd leaf full rel raw mode saved-acl want)))
+          (t
+           (res/Err (cat "noreplace restore failed on " rel " (errno=" (str (fx* rrc -1)) ")")))))
+      (res/Err (cat "missing preimage backup for absent path " rel))))
+
+  ;; Check whether current bytes cur at rel match expected lane postimage in RAM (pass 1).
+  (def- cur-owned-fast-p ((cur str) (pre-raw str) (want-opt (? (tuple sym str i64))) (enospc-p bool)) -> bool
+    (and (not (null want-opt))
+         (eq (at want-opt 0) 'reg)
+         (merge-wrote-bytes-p cur (at want-opt 1) pre-raw enospc-p)))
+
+  ;; Dry-pass evidence for one verified regular file: #(dev ino stat-mode size mtime bytes
+  ;; git-mode uid:gid acl-marker). Publishing reuses it only while the current file is still
+  ;; exactly that file. The stat vector carries no ctime, and the marker doesn't distinguish ACL
+  ;; entries that changed while staying extended, so those two stay outside the evidence.
+  (type FileEvidence (tuple i64 i64 i64 i64 i64 str i64 str i64))
+
+  ;; Current uid:gid text for rel, or empty when unknown.
+  (def- current-owner-key ((current (map str (pair str str))) (rel str)) -> str
+    (if (has current rel)
+      (let ((pr (get current rel))) (cat (car pr) ":" (cdr pr))) ""))
+
+  ;; ACL marker code: 1 extended, 0 plain, -1 unknown.
+  (def- acl-marker-code ((markers (map str bool)) (rel str)) -> i64
+    (cond ((osfd/windows-p) 0) ((not (has markers rel)) -1) ((get markers rel) 1) (t 0)))
+
+  ;; Restore a regular file only from verified content, mode, ownership, and ACL evidence. The
+  ;; second result marks a fully verified merge-written entry, and a dry run publishes nothing.
+  (def- restore-reg-entry-at ((git str) (root str) (rb-dfd i64) (bname str) (pdfd i64)
+                              (rel str) (leaf str) (raw str) (mode i64) (patch str)
+                              (want-opt (? (tuple sym str i64))) (patch-modes (map str i64))
+                              (acl-map (map str str)) (enospc-p bool) (allow-sim bool) (dry-p bool)
+                              (ev-opt (? FileEvidence)) (owners (map str (pair str str)))
+                              (current (map str (pair str str))) (markers (map str bool)))
+      -> (tuple (res/Result bool str) bool (? FileEvidence)) (!io !fs !fs-ro !exec !try)
+    (let* ((perm (if (fx> mode 0) mode 420))
+           (full (cat root "/" rel))
+           (saved-acl (if (has acl-map rel) (get acl-map rel) ""))
+           (want-owner (if (has owners rel) (get owners rel) nil))
+           (st (osfd/os-fstatat pdfd leaf 1)))
+      (cond
+        ((and (not (vecp st)) (fx= st -2))
+         (vec (if dry-p (res/Ok t) (move-backup-noreplace rb-dfd bname pdfd leaf full rel nil raw perm saved-acl want-owner)) nil nil))
+        ((not (vecp st))
+         (vec (res/Err (cat "stat failed on " rel " errno=" (str (fx* st -1)))) nil nil))
+        ((fx= (fxand (at st 3) 61440) 32768)
+         (match (read-reg-at-with-stat pdfd leaf 33554432)
+           ((res/Ok rd)
+             (let* ((cur (at rd 0))
+                    (cm (at rd 1))
+                    (st1 (at rd 2))
+                    (has-pm (has patch-modes rel))
+                    (pm (if has-pm (get patch-modes rel) 0))
+                    (ev-ok (if (or dry-p (null ev-opt))
+                             nil
+                             (and (equal cur (at ev-opt 5))
+                                  (equal (at st1 0) (at ev-opt 0)) (equal (at st1 1) (at ev-opt 1))
+                                  (equal (at st1 3) (at ev-opt 2)) (equal (at st1 4) (at ev-opt 3))
+                                  (equal (at st1 5) (at ev-opt 4))
+                                  (fx> (len (at ev-opt 7)) 0)
+                                  (equal (current-owner-key current rel) (at ev-opt 7))
+                                  (fx>= (at ev-opt 8) 0)
+                                  (fx= (acl-marker-code markers rel) (at ev-opt 8))
+                                  (stat-same-identity-p st1 (osfd/os-fstatat pdfd leaf 1)))))
+                    (m777 (if ev-ok 0 (probe-dir-m777 pdfd rb-dfd)))
+                    (gmode (if (and ev-ok (not (null ev-opt))) (at ev-opt 6) (git-expected-mode has-pm pm perm m777)))
+                    (ev1 (vec (at st1 0) (at st1 1) (at st1 3) (at st1 4) (at st1 5) cur gmode
+                             (current-owner-key current rel) (acl-marker-code markers rel)))
+                    (meta-ok (and (or (null want-owner)
+                                      (equal (current-owner-key current rel)
+                                        (cat (car want-owner) ":" (cdr want-owner))))
+                                  (or (fx> (len saved-acl) 0)
+                                      (fx= (acl-marker-code markers rel) 0)))))
+               (cond
+                 (ev-ok
+                  (vec (move-backup-into-place rb-dfd bname pdfd leaf full rel raw perm saved-acl want-owner) t ev-opt))
+                 ((and (equal cur raw) (fx= cm perm) meta-ok)
+                  (vec
+                    (if (fx= (len saved-acl) 0)
+                      (res/Ok t)
+                      (let* ((ls-bin (find-sys-bin "ls"))
+                             (getfacl-bin (find-sys-bin "getfacl"))
+                             (sp (split-saved-acl-entry saved-acl))
+                             (orig-uid (at sp 0))
+                             (orig-gid (at sp 1))
+                             (want-acl (at sp 2)))
+                        (if (or (fx= (len ls-bin) 0) (fx= (len getfacl-bin) 0))
+                          (res/Err (cat "not restored (failed verifying ACL/ownership) on " rel))
+                          (match (read-file-uid-gid ls-bin full)
+                            ((res/Err _) (res/Err (cat "not restored (failed verifying ACL ownership) on " rel)))
+                            ((res/Ok cur-ug)
+                             (match (read-file-acl getfacl-bin full)
+                               ((res/Err _) (res/Err (cat "not restored (failed verifying ACL) on " rel)))
+                               ((res/Ok cur-acl)
+                                (if (and (equal cur-acl want-acl)
+                                         (or (fx= (len orig-uid) 0)
+                                             (and (equal (car cur-ug) orig-uid) (equal (cdr cur-ug) orig-gid)))
+                                         (stat-same-identity-p st1 (osfd/os-fstatat pdfd leaf 1)))
+                                  (res/Ok t)
+                                  (res/Err (cat "not restored (possible concurrent ACL/ownership change preserved) on " rel))))))))))
+                    nil nil))
+                 ((equal cur raw)
+                  (if (and has-pm
+                           (fx= cm gmode)
+                           (stat-same-identity-p st1 (osfd/os-fstatat pdfd leaf 1)))
+                    (vec (if dry-p (res/Ok t) (move-backup-into-place rb-dfd bname pdfd leaf full rel raw perm saved-acl want-owner)) t ev1)
+                    (vec (res/Err (cat "not restored (possible concurrent mode change preserved) on " rel)) nil nil)))
+                 ((cur-owned-fast-p cur raw want-opt enospc-p)
+                  (cond
+                    ((not (fx= cm gmode))
+                     (vec (res/Err (cat "not restored (possible concurrent mode change preserved) on " rel)) nil nil))
+                    ((stat-same-identity-p st1 (osfd/os-fstatat pdfd leaf 1))
+                     (vec (if dry-p (res/Ok t) (move-backup-into-place rb-dfd bname pdfd leaf full rel raw perm saved-acl want-owner)) t ev1))
+                    (t
+                     (vec (res/Err (cat "not restored (possible concurrent edit preserved) on " rel)) nil nil))))
+                 ((not allow-sim) (vec (res/Ok nil) nil nil))
+                 (t
+                  (let ((sim (simulate-single-file-patch git rel raw patch)))
+                    (if (and (not (null sim)) (merge-wrote-bytes-p cur sim raw enospc-p))
+                      (cond
+                        ((not (fx= cm gmode))
+                         (vec (res/Err (cat "not restored (possible concurrent mode change preserved) on " rel)) nil nil))
+                        ((stat-same-identity-p st1 (osfd/os-fstatat pdfd leaf 1))
+                         (vec (if dry-p (res/Ok t) (move-backup-into-place rb-dfd bname pdfd leaf full rel raw perm saved-acl want-owner)) t ev1))
+                        (t
+                         (vec (res/Err (cat "not restored (possible concurrent edit preserved) on " rel)) nil nil)))
+                      (vec (res/Err (cat "not restored (possible concurrent edit preserved) on " rel)) nil nil)))))))
+           ((res/Err _)
+            (vec (res/Err (cat "not restored (possible concurrent edit preserved) on " rel)) nil nil))))
+        ((fx= (fxand (at st 3) 61440) 40960)
+         (let ((tgt (readlink-pinned-verified pdfd leaf full)))
+           (if (and (not (null tgt)) (not (null want-opt)) (eq (at want-opt 0) 'lnk)
+                    (equal tgt (at want-opt 1)) (stat-same-identity-p st (osfd/os-fstatat pdfd leaf 1)))
+             (vec (if dry-p (res/Ok t) (move-backup-into-place rb-dfd bname pdfd leaf full rel raw perm saved-acl want-owner)) t nil)
+             (vec (res/Err (cat "not restored (possible concurrent edit preserved) on " rel)) nil nil))))
+        (t
+         (vec (res/Err (cat "not restored (possible concurrent edit preserved) on " rel)) nil nil)))))
+
+  ;; Record ancestor paths into a set, used only to word the empty-file diagnostic honestly.
+  (def- anc-paths->set ((anc (list (tuple str i64 i64))) (acc (map str bool))) -> (map str bool)
+    (if (null anc) acc (anc-paths->set (cdr anc) (put acc (at (car anc) 0) t))))
+
+  ;; Phase 1 rollback: unlink patch-added ('absent) paths and any file/symlink occupying a pre-existing
+  ;; 'dir slot ONLY when content is non-empty, strictly merge-owned, and stat-unchanged. The result
+  ;; binds verified children to the ancestor identities the walk traversed, and it separately names
+  ;; directories that held an empty file rollback can't attribute.
+  (def- rollback-absent-preimages ((ws-fd i64) (root str) (rb-dfd i64) (pre (list (tuple str sym str i64)))
+                                   (exp-map (map str (tuple sym str i64))) (patch-modes (map str i64))
+                                   (enospc-p bool) (updirs (map str (pair i64 i64)))
+                                   (empty (map str bool)) (errs (list str)))
+      -> (tuple (map str (pair i64 i64)) (map str bool) (list str)) (!fs !fs-ro !try)
+    (if (null pre)
+      (vec updirs empty (reverse errs))
+      (let* ((it (car pre))
+             (rel (at it 0))
+             (kind (at it 1))
+             (wopt (if (has exp-map rel) (get exp-map rel) nil)))
+        (cond
+          ((or (eq kind 'absent) (eq kind 'dir))
+           (let ((segs (split-rel-segs rel 0 (len rel) nil)))
+             (match (walk-from-pinned-fd ws-fd nil segs nil "" nil)
+               ((res/Err ep)
+                (rollback-absent-preimages ws-fd root rb-dfd (cdr pre) exp-map patch-modes enospc-p
+                  updirs empty
+                  (if (or (fx= (at ep 2) 2)
+                          (and (or (fx= (at ep 2) 20) (fx= (at ep 2) 40) (fx= (at ep 2) 62))
+                               (ancestor-in-set-p (collect-all-parent-dirs (list rel) (map) nil)
+                                 (list->str-set (map-keys exp-map) (map)))))
+                    errs
+                    (cons (cat "restore-absent-walk " rel ": " (at ep 0)) errs))))
+               ((res/Ok tv)
+                (let* ((pdfd (at tv 0))
+                       (cl-p (at tv 1))
+                       (leaf (at tv 2))
+                       (anc (at tv 4))
+                       (st (osfd/os-fstatat pdfd leaf 1))
+                       (step-r
+                         (cond
+                           ((and (not (vecp st)) (fx= st -2)) (vec updirs empty errs))
+                           ((not (vecp st))
+                            (vec updirs empty (cons (cat "stat failed on " rel " errno=" (str (fx* st -1))) errs)))
+                           ((and (eq kind 'dir) (fx= (fxand (at st 3) 61440) 16384)) (vec updirs empty errs))
+                           ((fx= (fxand (at st 3) 61440) 32768)
+                            (let* ((wraw (if (and (not (null wopt)) (eq (at wopt 0) 'reg)) (at wopt 1) ""))
+                                   (wcap (fx+ (len wraw) 1))
+                                   (has-pm (has patch-modes rel))
+                                   (pm
+                                     (cond
+                                       (has-pm (get patch-modes rel))
+                                       ((and (not (null wopt)) (eq (at wopt 0) 'reg)) (at wopt 2))
+                                       (t 420)))
+                                   (m777 (probe-dir-m777 pdfd rb-dfd))
+                                   (gmode (git-expected-mode t pm 420 m777)))
+                              (if (or (null wopt) (not (eq (at wopt 0) 'reg)) (fx= (len wraw) 0))
+                                (if (and (not (null wopt)) (eq (at wopt 0) 'reg)
+                                         (fx= (len wraw) 0) (vecp st) (fx= (at st 4) 0))
+                                  (vec updirs (anc-paths->set anc empty)
+                                    (cons (cat "not restored (merge wrote an empty file rollback can't attribute) on " rel) errs))
+                                  (vec updirs empty (cons (cat "not restored (ambiguous empty or non-reg file preserved) on " rel) errs)))
+                                (match (read-reg-at-with-stat pdfd leaf wcap)
+                                  ((res/Ok rd)
+                                   (if (and (merge-wrote-bytes-p (at rd 0) wraw "" enospc-p)
+                                            (fx= (at rd 1) gmode)
+                                            (stat-same-identity-p (at rd 2) (osfd/os-fstatat pdfd leaf 1)))
+                                     (let ((urc (osfd/os-unlinkat pdfd leaf 0)))
+                                       (cond
+                                         ((fx= urc 0) (vec (dir-ids->map anc updirs) empty errs))
+                                         ((or (fx= urc -2) (fx= urc -20)) (vec updirs empty errs))
+                                         (t (vec updirs empty (cons (cat "restore-unlink " rel " errno=" (str (fx* urc -1))) errs)))))
+                                     (vec updirs empty (cons (cat "not restored (possible concurrent edit preserved) on " rel) errs))))
+                                  ((res/Err _)
+                                   (vec updirs empty (cons (cat "not restored (possible concurrent edit preserved) on " rel) errs)))))))
+                           ((fx= (fxand (at st 3) 61440) 40960)
+                            (let ((tgt (readlink-pinned-verified pdfd leaf (cat root "/" rel))))
+                              (if (and (not (null tgt)) (not (null wopt)) (eq (at wopt 0) 'lnk)
+                                       (equal tgt (at wopt 1)) (stat-same-identity-p st (osfd/os-fstatat pdfd leaf 1)))
+                                (let ((urc (osfd/os-unlinkat pdfd leaf 0)))
+                                  (cond
+                                    ((fx= urc 0) (vec (dir-ids->map anc updirs) empty errs))
+                                    ((fx= urc -2) (vec updirs empty errs))
+                                    (t (vec updirs empty (cons (cat "restore-unlink " rel " errno=" (str (fx* urc -1))) errs)))))
+                                (vec updirs empty (cons (cat "not restored (possible concurrent edit preserved) on " rel) errs)))))
+                           (t (vec updirs empty (cons (cat "not restored (possible concurrent edit preserved) on " rel) errs)))))
+                       (_c (if cl-p (fd-close pdfd) 0)))
+                  (rollback-absent-preimages ws-fd root rb-dfd (cdr pre) exp-map patch-modes enospc-p
+                    (at step-r 0) (at step-r 1) (at step-r 2)))))))
+          (t (rollback-absent-preimages ws-fd root rb-dfd (cdr pre) exp-map patch-modes enospc-p updirs empty errs))))))
+
+  ;; True iff identity map m records rel with exactly (dev, ino).
+  (def- id-map-matches-p ((m (map str (pair i64 i64))) (rel str) (dev i64) (ino i64)) -> bool
+    (and (has m rel)
+         (let ((pr (get m rel))) (and (equal (car pr) dev) (equal (cdr pr) ino)))))
+
+  ;; Fold (path, dev, ino) directory identities into an identity map, with a newer record for a
+  ;; path replacing an older one whose directory no longer exists under that name.
+  (def- dir-ids->map ((xs (list (tuple str i64 i64))) (m (map str (pair i64 i64))))
+      -> (map str (pair i64 i64))
+    (if (null xs)
+      m
+      (dir-ids->map (cdr xs) (put m (at (car xs) 0) (cons (at (car xs) 1) (at (car xs) 2))))))
+
+  ;; One directory removal candidate. An untracked candidate carries its staging-verified
+  ;; identity. A patch candidate carries the post-apply snapshot identity, if it has one, and it's
+  ;; marked proven only when phase 1 verified a child under exactly that identity.
+  (struct PruneCand (rel str) (dev i64) (ino i64) (has-id bool) (untracked bool)
+    (proven-child bool) (empty-child bool) (last-err str))
+
+  ;; True iff unlinking a directory said it still has entries, which a later round may change.
+  ;; Linux reports ENOTEMPTY as 39, macOS reports it as 66, and POSIX also allows EEXIST here.
+  (def- dir-not-empty-p ((rc i64)) -> bool
+    (or (fx= rc -39) (fx= rc -66) (fx= rc -17)))
+
+  ;; Try once to remove a candidate, returning #(status error), where status is 'removed, 'gone,
+  ;; 'retry for a still-non-empty attributed directory, or 'final. The directory-default probe runs
+  ;; before the final stat, and that stat's type, identity, and mode checks are the last step
+  ;; before unlinkat. POSIX has no unlink by descriptor, so a path swap in that last instant is
+  ;; still possible, and the code doesn't claim otherwise. A replaced, unattributed, or (for
+  ;; untracked paths) non-directory entry stays untouched. A patch path holding a non-directory
+  ;; isn't an error here, because that can be the original file in a change Git never made.
+  (def- prune-cand-step ((ws-fd i64) (rb-dfd i64) (c PruneCand)) -> (tuple sym str) (!fs !fs-ro)
+    (let* ((rel (prunecand-rel c))
+           (segs (split-rel-segs rel 0 (len rel) nil))
+           (kept (cat (if (prunecand-empty-child c)
+                        "not pruned (merge wrote an empty file rollback can't attribute) on "
+                        "not pruned (possible concurrent directory preserved) on ")
+                   rel)))
+      (match (walk-from-pinned-fd ws-fd nil segs nil "" nil)
+        ((res/Err ep)
+         (cond
+           ((or (fx= (at ep 2) 2) (fx= (at ep 2) 20) (fx= (at ep 2) 40) (fx= (at ep 2) 62))
+            (vec 'gone ""))
+           (t (vec 'final (cat "rmdir-walk " rel ": " (at ep 0))))))
+        ((res/Ok tv)
+         (let* ((pdfd (at tv 0))
+                (cl-p (at tv 1))
+                (leaf (at tv 2))
+                (st0 (osfd/os-fstatat pdfd leaf 1))
+                (dir0 (and (vecp st0) (fx= (fxand (at st0 3) 61440) 16384)))
+                (claimed0 (and (vecp st0) dir0 (prunecand-has-id c) (prunecand-proven-child c)
+                               (equal (at st0 0) (prunecand-dev c))
+                               (equal (at st0 1) (prunecand-ino c))))
+                (dm (if (and claimed0 (not (prunecand-untracked c)))
+                      (probe-dir-default-mode pdfd)
+                      -1))
+                (st (osfd/os-fstatat pdfd leaf 1))
+                (is-dir (and (vecp st) (fx= (fxand (at st 3) 61440) 16384)))
+                (claimed (and (vecp st) is-dir (prunecand-has-id c) (prunecand-proven-child c)
+                              (equal (at st 0) (prunecand-dev c))
+                              (equal (at st 1) (prunecand-ino c))))
+                (mode-ok (or (prunecand-untracked c)
+                             (and claimed (vecp st) (fx>= dm 0)
+                                  (fx= (fxand (at st 3) 4095) dm))))
+                (step
+                  (cond
+                    ((and (not (vecp st)) (fx= st -2)) (vec 'gone ""))
+                    ((not (vecp st))
+                     (vec 'final (cat "stat failed on " rel " errno=" (str (fx* st -1)))))
+                    ((not is-dir)
+                     (if (prunecand-untracked c) (vec 'final kept) (vec 'gone "")))
+                    ((not (and claimed mode-ok)) (vec 'final kept))
+                    (t
+                     (let* ((rc (osfd/os-unlinkat pdfd leaf 512))
+                            (err (cat (if (prunecand-untracked c) "rmdir " "prune-dir ")
+                                   rel " errno=" (str (fx* rc -1)))))
+                       (cond
+                         ((fx= rc 0) (vec 'removed ""))
+                         ((fx= rc -2) (vec 'gone ""))
+                         ((dir-not-empty-p rc) (vec 'retry err))
+                         (t (vec 'final err)))))))
+                (_c (if cl-p (fd-close pdfd) 0)))
+           step)))))
+
+  ;; Run one pruning round over every candidate, returning #(still-non-empty errors removed-any).
+  (def- prune-round ((ws-fd i64) (rb-dfd i64) (cands (list PruneCand))
+                     (retry (list PruneCand)) (errs (list str)) (removed bool))
+      -> (tuple (list PruneCand) (list str) bool) (!fs !fs-ro)
+    (if (null cands)
+      (vec (reverse retry) errs removed)
+      (let* ((c (car cands))
+             (step (prune-cand-step ws-fd rb-dfd c))
+             (status (at step 0))
+             (err (at step 1)))
+        (cond
+          ((eq status 'removed)
+           (prune-round ws-fd rb-dfd (cdr cands) retry errs t))
+          ((eq status 'retry)
+           (prune-round ws-fd rb-dfd (cdr cands)
+             (cons (make-prunecand (prunecand-rel c) (prunecand-dev c) (prunecand-ino c)
+                     (prunecand-has-id c) (prunecand-untracked c) (prunecand-proven-child c)
+                     (prunecand-empty-child c) err)
+               retry)
+             errs removed))
+          ((fx> (len err) 0)
+           (prune-round ws-fd rb-dfd (cdr cands) retry (cons err errs) removed))
+          (t (prune-round ws-fd rb-dfd (cdr cands) retry errs removed))))))
+
+  ;; Push the final error of every directory that couldn't be removed onto reversed errors.
+  (def- push-prune-errs ((cands (list PruneCand)) (errs (list str))) -> (list str)
+    (if (null cands)
+      errs
+      (push-prune-errs (cdr cands) (cons (prunecand-last-err (car cands)) errs))))
+
+  ;; Remove attributed candidates in rounds until one round removes nothing. A non-empty directory
+  ;; isn't an error while another candidate may still empty it, which matters when tracked and
+  ;; untracked directories nest in either order. The fuel bounds the loop even though every round
+  ;; that continues has already removed at least one candidate.
+  (def- prune-rounds ((ws-fd i64) (rb-dfd i64) (cands (list PruneCand)) (fuel i64)
+                      (errs (list str))) -> (list str) (!fs !fs-ro)
+    (if (or (null cands) (fx<= fuel 0))
+      (reverse (push-prune-errs cands errs))
+      (let* ((round (prune-round ws-fd rb-dfd cands nil errs nil))
+             (retry (at round 0)))
+        (if (or (null retry) (not (at round 2)))
+          (reverse (push-prune-errs retry (at round 1)))
+          (prune-rounds ws-fd rb-dfd retry (fx- fuel 1) (at round 1))))))
+
+  ;; Build untracked removal candidates from mkdir identities, keeping the newest record per path.
+  (def- untracked-prune-cands ((cdirs (list (tuple str i64 i64))) (seen (map str bool))
+                               (acc (list PruneCand)))
+      -> (pair (map str bool) (list PruneCand))
+    (if (null cdirs)
+      (cons seen (reverse acc))
+      (let ((rel (at (car cdirs) 0)))
+        (if (has seen rel)
+          (untracked-prune-cands (cdr cdirs) seen acc)
+          (untracked-prune-cands (cdr cdirs) (put seen rel t)
+            (cons (make-prunecand rel (at (car cdirs) 1) (at (car cdirs) 2) t t t nil "") acc))))))
+
+  ;; Build candidates for parent directories the patch may have created, deepest first. A path with
+  ;; a staging-verified untracked record doesn't appear here, because that record already covers it.
+  (def- patch-prune-cands ((pdirs-rev (list (tuple str bool i64 i64 i64)))
+                           (post (map str (pair i64 i64))) (updirs (map str (pair i64 i64)))
+                           (empty (map str bool)) (seen (map str bool)) (acc (list PruneCand)))
+      -> (list PruneCand)
+    (if (null pdirs-rev)
+      (reverse acc)
+      (let* ((it (car pdirs-rev))
+             (drel (at it 0)))
+        (if (or (at it 1) (has seen drel))
+          (patch-prune-cands (cdr pdirs-rev) post updirs empty seen acc)
+          (let* ((has-id (has post drel))
+                 (pr (if has-id (get post drel) (cons 0 0))))
+            (patch-prune-cands (cdr pdirs-rev) post updirs empty seen
+              (cons (make-prunecand drel (car pr) (cdr pr) has-id nil
+                      (and has-id (id-map-matches-p updirs drel (car pr) (cdr pr)))
+                      (has empty drel) "")
+                acc)))))))
+
+  ;; Prune untracked and patch-created directories together in bounded rounds, so neither kind can
+  ;; fail just because the other kind hadn't emptied it yet.
+  (def- prune-rollback-dirs ((ws-fd i64) (rb-dfd i64) (cdirs (list (tuple str i64 i64)))
+                             (pdirs (list (tuple str bool i64 i64 i64)))
+                             (post (map str (pair i64 i64))) (updirs (map str (pair i64 i64)))
+                             (empty (map str bool)))
+      -> (list str) (!fs !fs-ro)
+    (let* ((u (untracked-prune-cands cdirs (map) nil))
+           (cands (append (cdr u)
+                    (patch-prune-cands (reverse pdirs) post updirs empty (car u) nil))))
+      (prune-rounds ws-fd rb-dfd cands (fx+ (len cands) 1) nil)))
+
+  ;; Remove directories this process created for untracked files, but only while each path still
+  ;; holds a real directory with exactly its staging-verified (dev, ino). An absent path is fine,
+  ;; while a replaced or non-directory path stays untouched and gets reported.
+  (def rollback-created-dirs ((ws-fd i64) (cdirs (list (tuple str i64 i64))) (errs (list str)))
+      -> (list str) (!fs !fs-ro)
+    (append (reverse errs) (prune-rollback-dirs ws-fd -1 cdirs nil (map) (map) (map))))
+
+  ;; Restore one pre-existing symlink strictly via descriptor-relative renameat2 from rb-dfd -> pdfd.
+  ;; The second result is true only when the same checks fully verified a merge-written link or
+  ;; regular file, so a missing, unchanged, or preserved concurrent entry doesn't count.
+  (def- restore-lnk-entry-at ((root str) (rb-dfd i64) (bname str) (pdfd i64) (rel str) (leaf str)
+                              (raw str) (wopt (? (tuple sym str i64)))
+                              (patch-modes (map str i64)) (enospc-p bool) (dry-p bool)
+                              (ev-opt (? FileEvidence)) (owners (map str (pair str str)))
+                              (current (map str (pair str str))) (markers (map str bool)))
+      -> (tuple (res/Result bool str) bool (? FileEvidence)) (!io !fs !fs-ro !exec !try)
+    (let* ((full (cat root "/" rel))
+           (want-owner (if (has owners rel) (get owners rel) nil))
+           (owner-ok (or (null want-owner)
+                         (equal (current-owner-key current rel)
+                           (cat (car want-owner) ":" (cdr want-owner)))))
+           (st (osfd/os-fstatat pdfd leaf 1)))
+      (cond
+        ((and (not (vecp st)) (fx= st -2))
+         (vec
+           (if dry-p
+             (res/Ok t)
+           (match (move-backup-noreplace rb-dfd bname pdfd leaf full rel t raw 0 "" want-owner)
+             ((res/Err e) (res/Err e))
+             ((res/Ok _)
+              (let ((st2 (osfd/os-fstatat pdfd leaf 1)))
+                (if (and (vecp st2) (fx= (fxand (at st2 3) 61440) 40960))
+                  (res/Ok t)
+                  (res/Err (cat "restore-symlink verification failed for " rel)))))))
+           nil nil))
+        ((not (vecp st))
+         (vec (res/Err (cat "stat failed on " rel " errno=" (str (fx* st -1)))) nil nil))
+        ((fx= (fxand (at st 3) 61440) 40960)
+         (let ((tgt (readlink-pinned-verified pdfd leaf full)))
+           (cond
+             ((and (not (null tgt)) (equal tgt raw) owner-ok) (vec (res/Ok t) nil nil))
+             ((and (not (null tgt)) (not (null wopt)) (eq (at wopt 0) 'lnk)
+                   (equal tgt (at wopt 1)) (stat-same-identity-p st (osfd/os-fstatat pdfd leaf 1)))
+              (vec
+                (if (and (or dry-p (fx>= rb-dfd 0)) (or dry-p (fx> (len bname) 0))
+                         (fx= (if dry-p 0 (osfd/os-renameat2 rb-dfd bname pdfd leaf 0)) 0))
+                  (let ((st2 (osfd/os-fstatat pdfd leaf 1)))
+                    (if (and (vecp st2) (fx= (fxand (at st2 3) 61440) 40960))
+                      (res/Ok t)
+                      (res/Err (cat "restore-symlink verification failed for " rel))))
+                  (res/Err (cat "restore-symlink renameat2 failed for " rel)))
+                t nil))
+             (t (vec (res/Err (cat "not restored (possible concurrent edit preserved) on " rel)) nil nil)))))
+        ((fx= (fxand (at st 3) 61440) 32768)
+         (let* ((wraw (if (and (not (null wopt)) (eq (at wopt 0) 'reg)) (at wopt 1) ""))
+                (wcap (fx+ (len wraw) 1))
+                (pm
+                  (cond
+                    ((has patch-modes rel) (get patch-modes rel))
+                    ((and (not (null wopt)) (eq (at wopt 0) 'reg)) (at wopt 2))
+                    (t 420))))
+           (if (or (null wopt) (not (eq (at wopt 0) 'reg)))
+             (vec (res/Err (cat "not restored (possible concurrent edit preserved) on " rel)) nil nil)
+             (match (read-reg-at-with-stat pdfd leaf wcap)
+               ((res/Ok rd)
+                (let* ((cur (at rd 0))
+                       (st1 (at rd 2))
+                       (ev-ok (if (or dry-p (null ev-opt))
+                                nil
+                                (and (equal cur (at ev-opt 5))
+                                     (equal (at st1 0) (at ev-opt 0)) (equal (at st1 1) (at ev-opt 1))
+                                     (equal (at st1 3) (at ev-opt 2)) (equal (at st1 4) (at ev-opt 3))
+                                     (equal (at st1 5) (at ev-opt 4))
+                                     (fx> (len (at ev-opt 7)) 0)
+                                     (equal (current-owner-key current rel) (at ev-opt 7))
+                                     (fx>= (at ev-opt 8) 0)
+                                     (fx= (acl-marker-code markers rel) (at ev-opt 8))
+                                     (stat-same-identity-p st1 (osfd/os-fstatat pdfd leaf 1)))))
+                       (m777 (if ev-ok 0 (probe-dir-m777 pdfd rb-dfd)))
+                       (gmode (if (and ev-ok (not (null ev-opt))) (at ev-opt 6)
+                                  (git-expected-mode t pm 420 m777)))
+                       (ev1 (vec (at st1 0) (at st1 1) (at st1 3) (at st1 4) (at st1 5) cur gmode
+                              (current-owner-key current rel) (acl-marker-code markers rel))))
+                  (if (or ev-ok
+                          (and (merge-wrote-bytes-p cur wraw "" enospc-p)
+                               (fx= (at rd 1) gmode)
+                               (stat-same-identity-p st1 (osfd/os-fstatat pdfd leaf 1))))
+                    (vec
+                      (if (and (or dry-p (fx>= rb-dfd 0)) (or dry-p (fx> (len bname) 0))
+                               (fx= (if dry-p 0 (osfd/os-renameat2 rb-dfd bname pdfd leaf 0)) 0))
+                        (res/Ok t)
+                        (res/Err (cat "not restored (possible concurrent edit preserved) on " rel)))
+                      t ev1)
+                    (vec (res/Err (cat "not restored (possible concurrent edit preserved) on " rel)) nil nil))))
+               ((res/Err _)
+                (vec (res/Err (cat "not restored (possible concurrent edit preserved) on " rel)) nil nil))))))
+        (t (vec (res/Err (cat "not restored (possible concurrent edit preserved) on " rel)) nil nil)))))
+
+  ;; Return the first ancestor that isn't in the safe identity map, or "" when the whole chain is.
+  (def- first-unsafe-ancestor ((anc (list (tuple str i64 i64)))
+                                (safe (map str (pair i64 i64)))) -> str
+    (cond
+      ((null anc) "")
+      ((id-map-matches-p safe (at (car anc) 0) (at (car anc) 1) (at (car anc) 2))
+       (first-unsafe-ancestor (cdr anc) safe))
+      (t (at (car anc) 0))))
+
+  ;; Walk pre-existing entries while collecting created-directory identities and verified children
+  ;; bound to the ancestor identities that held them. With dry-p set, the pass creates missing
+  ;; directories and runs every entry check, including simulation, but it publishes no file, so
+  ;; rollback can restore enclosing permissions first. The real pass then repeats the checks before
+  ;; it publishes anything. Publishing doesn't create directories, and it withholds every file
+  ;; whose whole ancestor chain wasn't verified safe, keeping that backup private instead.
+  (def- restore-existing-pass ((git str) (ws-fd i64) (root str) (rb-dfd i64)
+                                (bkp-map (map str str)) (exp-map (map str (tuple sym str i64)))
+                                (patch-modes (map str i64)) (acl-map (map str str))
+                                (patch str) (pre (list (tuple str sym str i64)))
+                                (enospc-p bool) (allow-sim bool) (dry-p bool)
+                                (deferred (list (tuple str sym str i64))) (errs (list str))
+                                (created (map str (pair i64 i64))) (verified (map str (pair i64 i64)))
+                                (owners (map str (pair str str))) (evidence (map str FileEvidence))
+                                (safe (map str (pair i64 i64)))
+                                (current (map str (pair str str))) (markers (map str bool)))
+      -> (tuple (list (tuple str sym str i64)) (list str)
+           (map str (pair i64 i64)) (map str (pair i64 i64)) (map str FileEvidence)) (!io !fs !fs-ro !exec !try)
+    (if (null pre)
+      (vec (reverse deferred) (reverse errs) created verified evidence)
+      (let* ((it (car pre))
+             (rel (at it 0))
+             (kind (at it 1))
+             (raw (at it 2))
+             (mode (at it 3))
+             (segs (split-rel-segs rel 0 (len rel) nil))
+             (wopt (if (has exp-map rel) (get exp-map rel) nil))
+             (bname (if (has bkp-map rel) (get bkp-map rel) "")))
+        (cond
+          ((eq kind 'dir)
+           (match (walk-from-pinned-fd ws-fd nil segs dry-p "" nil)
+             ((res/Err ep)
+              (restore-existing-pass git ws-fd root rb-dfd bkp-map exp-map patch-modes acl-map patch
+                (cdr pre) enospc-p allow-sim dry-p deferred
+                (cons (cat "restore-dir-parent " rel ": " (at ep 0)) errs)
+                (dir-ids->map (at ep 1) created) verified owners evidence safe current markers))
+             ((res/Ok tv)
+              (let* ((pdfd (at tv 0))
+                     (cl-p (at tv 1))
+                     (leaf (at tv 2))
+                     (created1 (dir-ids->map (at tv 3) created))
+                     (perm (if (fx> mode 0) mode 493))
+                     (saved-acl (if (has acl-map rel) (get acl-map rel) ""))
+                     (mk-perm 448)
+                     (cr (if dry-p (create-dir-at-verified pdfd leaf mk-perm) (vec 'exists -1 0 0 0)))
+                     (created-p (eq (at cr 0) 'created))
+                     (mrc (if (eq (at cr 0) 'failed) (fx* (at cr 4) -1) 0))
+                     (dfd (if (eq (at cr 0) 'exists) (osfd/os-openat pdfd leaf 576 0) (at cr 1))))
+                (if (fx< dfd 0)
+                  (let ((_cp (if cl-p (fd-close pdfd) 0)))
+                    (restore-existing-pass git ws-fd root rb-dfd bkp-map exp-map patch-modes acl-map patch
+                      (cdr pre) enospc-p allow-sim dry-p deferred
+                      (cons (cat "restore-mkdir " rel " errno=" (str (if (fx= mrc 0) (fx* dfd -1) (fx* mrc -1)))) errs)
+                      created1 verified owners evidence safe current markers))
+                  (let* ((st (osfd/os-fstat dfd))
+                         (created2 (if created-p
+                                     (put created1 rel (cons (at cr 2) (at cr 3)))
+                                     created1))
+                         (group-err
+                           (if (and created-p (vecp st) (has owners rel))
+                             (match (restore-owner-at pdfd leaf (cat root "/" rel) rel st
+                                      (get owners rel) nil)
+                               ((res/Ok _) "") ((res/Err e) e))
+                             ""))
+                         (st (if (fx= (len group-err) 0) (osfd/os-fstat dfd) st))
+                         (strip-err
+                           (if (and created-p (fx= (len group-err) 0) (fx= (len saved-acl) 0))
+                             (match (strip-inherited-acl pdfd leaf (cat root "/" rel) rel -1)
+                               ((res/Ok _) "") ((res/Err e) e)) ""))
+                         (st (if (fx= (len strip-err) 0) (osfd/os-fstat dfd) st))
+                         (ok-already (and (vecp st) (fx= (fxand (at st 3) 4095) perm)))
+                         (acl-err
+                           (cond
+                             ((fx> (len group-err) 0) group-err)
+                             ((fx> (len strip-err) 0) strip-err)
+                             ((and created-p (fx> (len saved-acl) 0))
+                              (if (vecp st)
+                                (match (restore-acl-verified pdfd leaf (cat root "/" rel) rel saved-acl perm t st)
+                                  ((res/Ok _) "")
+                                  ((res/Err e) e))
+                                (cat "restore-dir-acl-stat " rel)))
+                             ((or ok-already (not created-p)) "")
+                             ((and (fx= (osfd/os-fchmod dfd perm) 0) (verify-fd-mode-p dfd perm)) "")
+                             (t (cat "restore-dir-mode " rel))))
+                         (_cd (fd-close dfd))
+                         (_cp (if cl-p (fd-close pdfd) 0)))
+                    (restore-existing-pass git ws-fd root rb-dfd bkp-map exp-map patch-modes acl-map patch
+                      (cdr pre) enospc-p allow-sim dry-p deferred
+                      (if (fx= (len acl-err) 0) errs (cons acl-err errs))
+                      created2 verified owners evidence safe current markers)))))))
+          ((eq kind 'reg)
+           (match (walk-from-pinned-fd ws-fd nil segs dry-p "" nil)
+             ((res/Err ep)
+              (restore-existing-pass git ws-fd root rb-dfd bkp-map exp-map patch-modes acl-map patch
+                (cdr pre) enospc-p allow-sim dry-p deferred
+                (cons (cat "restore-dir " rel ": " (at ep 0)) errs)
+                (dir-ids->map (at ep 1) created) verified owners evidence safe current markers))
+             ((res/Ok tv)
+              (let* ((pdfd (at tv 0))
+                     (cl-p (at tv 1))
+                     (leaf (at tv 2))
+                     (created1 (dir-ids->map (at tv 3) created))
+                     (unsafe (if dry-p "" (first-unsafe-ancestor (at tv 4) safe)))
+                     (rr (if (fx> (len unsafe) 0)
+                           (vec (res/Err (cat "not restored (backup kept private because parent dir '"
+                                           unsafe "' isn't safe to publish into) on " rel)) nil nil)
+                           (restore-reg-entry-at git root rb-dfd bname pdfd rel leaf raw mode patch
+                             wopt patch-modes acl-map enospc-p allow-sim dry-p
+                             (if (has evidence rel) (get evidence rel) nil)
+                             owners current markers)))
+                     (verified1 (if (at rr 1) (dir-ids->map (at tv 4) verified) verified))
+                     (ev-new (at rr 2))
+                     (evidence1 (if (null ev-new) evidence (put evidence rel ev-new)))
+                     (_c (if cl-p (fd-close pdfd) 0)))
+                (match (at rr 0)
+                  ((res/Ok done)
+                   (restore-existing-pass git ws-fd root rb-dfd bkp-map exp-map patch-modes acl-map patch
+                     (cdr pre) enospc-p allow-sim dry-p
+                     (if done deferred (cons it deferred)) errs created1 verified1 owners evidence1 safe current markers))
+                  ((res/Err e)
+                   (restore-existing-pass git ws-fd root rb-dfd bkp-map exp-map patch-modes acl-map patch
+                     (cdr pre) enospc-p allow-sim dry-p deferred (cons e errs) created1 verified1 owners evidence1 safe current markers)))))))
+          ((eq kind 'lnk)
+           (match (walk-from-pinned-fd ws-fd nil segs dry-p "" nil)
+             ((res/Err ep)
+              (restore-existing-pass git ws-fd root rb-dfd bkp-map exp-map patch-modes acl-map patch
+                (cdr pre) enospc-p allow-sim dry-p deferred
+                (cons (cat "restore-lnk-dir " rel ": " (at ep 0)) errs)
+                (dir-ids->map (at ep 1) created) verified owners evidence safe current markers))
+             ((res/Ok tv)
+              (let* ((pdfd (at tv 0))
+                     (cl-p (at tv 1))
+                     (leaf (at tv 2))
+                     (created1 (dir-ids->map (at tv 3) created))
+                     (unsafe (if dry-p "" (first-unsafe-ancestor (at tv 4) safe)))
+                     (rr (if (fx> (len unsafe) 0)
+                           (vec (res/Err (cat "not restored (backup kept private because parent dir '"
+                                            unsafe "' isn't safe to publish into) on " rel)) nil nil)
+                           (restore-lnk-entry-at root rb-dfd bname pdfd rel leaf raw wopt
+                             patch-modes enospc-p dry-p
+                             (if (has evidence rel) (get evidence rel) nil)
+                             owners current markers)))
+                     (verified1 (if (at rr 1) (dir-ids->map (at tv 4) verified) verified))
+                     (ev-new (at rr 2))
+                     (evidence1 (if (null ev-new) evidence (put evidence rel ev-new)))
+                     (_c (if cl-p (fd-close pdfd) 0)))
+                (restore-existing-pass git ws-fd root rb-dfd bkp-map exp-map patch-modes acl-map patch
+                  (cdr pre) enospc-p allow-sim dry-p deferred
+                  (match (at rr 0) ((res/Ok _) errs) ((res/Err e) (cons e errs)))
+                  created1 verified1 owners evidence1 safe current markers)))))
+          (t
+           (restore-existing-pass git ws-fd root rb-dfd bkp-map exp-map patch-modes acl-map patch
+             (cdr pre) enospc-p allow-sim dry-p deferred errs created verified owners evidence safe current markers))))))
+
+  ;; Snapshot the (dev, ino) of every parent directory that exists as a real directory when rollback
+  ;; starts, before rollback changes anything. A directory that appears later wasn't there when Git
+  ;; finished, so the post-apply evidence can't claim it, although a staging-verified rollback
+  ;; creation or the narrow same-inode widened case still can.
+  (def- snapshot-post-apply-dirs ((ws-fd i64) (pdirs (list (tuple str bool i64 i64 i64)))
+                                  (acc (map str (pair i64 i64))))
+      -> (map str (pair i64 i64)) (!fs !fs-ro)
+    (if (null pdirs)
+      acc
+      (let* ((drel (at (car pdirs) 0))
+             (segs (split-rel-segs drel 0 (len drel) nil)))
+        (match (walk-from-pinned-fd ws-fd nil segs nil "" nil)
+          ((res/Err _) (snapshot-post-apply-dirs ws-fd (cdr pdirs) acc))
+          ((res/Ok tv)
+           (let* ((pdfd (at tv 0))
+                  (cl-p (at tv 1))
+                  (st (osfd/os-fstatat pdfd (at tv 2) 1))
+                  (_c (if cl-p (fd-close pdfd) 0))
+                  (acc1 (if (and (vecp st) (fx= (fxand (at st 3) 61440) 16384))
+                          (put acc drel (cons (at st 0) (at st 1)))
+                          acc)))
+             (snapshot-post-apply-dirs ws-fd (cdr pdirs) acc1)))))))
+
+  ;; Probe Git's default creation mode beside every pre-existing parent directory before phase 3
+  ;; restores any mode or ACL, so a restored ancestor can't change the answer for its children.
+  (def- probe-pdir-modes ((ws-fd i64) (pdirs (list (tuple str bool i64 i64 i64)))
+                          (acc (map str i64)))
+      -> (map str i64) (!fs !fs-ro)
+    (if (null pdirs)
+      acc
+      (let* ((it (car pdirs))
+             (drel (at it 0)))
+        (if (or (not (at it 1)) (fx<= (at it 2) 0))
+          (probe-pdir-modes ws-fd (cdr pdirs) acc)
+          (let ((segs (split-rel-segs drel 0 (len drel) nil)))
+            (match (walk-from-pinned-fd ws-fd nil segs nil "" nil)
+              ((res/Err _) (probe-pdir-modes ws-fd (cdr pdirs) acc))
+              ((res/Ok tv)
+               (let* ((pdfd (at tv 0))
+                      (cl-p (at tv 1))
+                      (m777 (probe-dir-default-mode pdfd))
+                      (_c (if cl-p (fd-close pdfd) 0)))
+                 (probe-pdir-modes ws-fd (cdr pdirs) (if (fx>= m777 0) (put acc drel m777) acc))))))))))
+
+  ;; True iff a directory still carries exactly its saved extended ACL.
+  (def- saved-acl-matches-p ((full str) (saved str)) -> bool (!io !fs-ro !exec !try)
+    (let ((gb (find-sys-bin "getfacl")))
+      (and (fx> (len gb) 0)
+           (match (read-file-acl gb full)
+             ((res/Ok cur) (equal cur (at (split-saved-acl-entry saved) 2)))
+             ((res/Err _) nil)))))
+
+  ;; True iff a descriptor-pinned walk finds any entry at rel without following its leaf. Loops,
+  ;; dangling links, and inaccessible ancestors return a value here instead of raising.
+  (def- present-at-p ((ws-fd i64) (rel str)) -> bool (!fs !fs-ro)
+    (match (walk-from-pinned-fd ws-fd nil (split-rel-segs rel 0 (len rel) nil) nil "" nil)
+      ((res/Err _) nil)
+      ((res/Ok tv)
+       (let* ((st (osfd/os-fstatat (at tv 0) (at tv 2) 1))
+              (_c (if (at tv 1) (fd-close (at tv 0)) 0)))
+         (vecp st)))))
+
+  ;; Existing pre-existing parent paths, for one batched current-ownership read.
+  (def- present-pdir-rels ((ws-fd i64) (pdirs (list (tuple str bool i64 i64 i64)))
+                            (acc (list str))) -> (list str) (!fs !fs-ro)
+    (if (null pdirs)
+      (reverse acc)
+      (let ((it (car pdirs)))
+        (present-pdir-rels ws-fd (cdr pdirs)
+          (if (and (at it 1) (present-at-p ws-fd (at it 0))) (cons (at it 0) acc) acc)))))
+
+  ;; Parse ACL markers from unsorted ls lines in operand order.
+  (def- parse-acl-markers ((rels (list str)) (out str) (pos i64) (n i64)
+                           (acc (map str bool))) -> (map str bool)
+    (if (or (null rels) (fx>= pos n))
+      acc
+      (let* ((nl (string-find out "\n" pos))
+             (end (if (fx< nl 0) n nl)))
+        (parse-acl-markers (cdr rels) out (fx+ end 1) n
+          (put acc (car rels)
+            (and (fx>= (fx- end pos) 11) (fx= (byte out (fx+ pos 10)) 43)))))))
+
+  ;; Read extended-ACL markers in chunks. The -f flag keeps operand order and -q keeps each
+  ;; path on one line, so spaces and newlines in names can't shift the mapping.
+  (def- acl-marker-chunks ((ls-bin str) (root str) (rels (list str)) (acc (map str bool)))
+      -> (map str bool) (!io !fs-ro !exec !try)
+    (if (null rels)
+      acc
+      (let* ((sp (take-n-str rels 128 nil))
+             (ex (xa-try (lambda () -> (tuple i64 str str)
+                           (sh/exec-cmd (append (list ls-bin "-f" "-lndq" "--")
+                                          (prefix-root-paths root (car sp) nil)) "")))))
+        (if (or (not (eq (at ex 0) 'ok)) (not (fx= (at (at ex 1) 0) 0)))
+          (acl-marker-chunks ls-bin root (cdr sp) acc)
+          (acl-marker-chunks ls-bin root (cdr sp)
+            (parse-acl-markers (car sp) (at (at ex 1) 1) 0 (len (at (at ex 1) 1)) acc))))))
+
+  ;; Current ACL markers for present parent directories.
+  (def- read-acl-markers ((root str) (rels (list str))) -> (map str bool) (!io !fs-ro !exec !try)
+    (let ((lb (find-sys-bin "ls")))
+      (if (or (null rels) (fx= (len lb) 0)) (map) (acl-marker-chunks lb root rels (map)))))
+
+  ;; Claim a directory only from creation, earlier restoration, post-apply identity with a
+  ;; verified child, or the same-inode widened case. A verified child separates inode reuse
+  ;; from a directory the user merely tightened.
+  (def- restore-parent-dir-modes-loop ((ws-fd i64) (root str) (rb-dfd i64)
+                                       (pdirs (list (tuple str bool i64 i64 i64)))
+                                       (acl-map (map str str)) (post (map str (pair i64 i64)))
+                                       (created (map str (pair i64 i64)))
+                                       (verified (map str (pair i64 i64))) (empty (map str bool))
+                                       (restored (map str (pair i64 i64)))
+                                       (modes (map str i64)) (owners (map str (pair str str)))
+                                       (current (map str (pair str str))) (markers (map str bool))
+                                       (safe (map str (pair i64 i64))) (errs (list str)))
+      -> (tuple (list str) (map str (pair i64 i64)) (map str (pair i64 i64))) (!io !fs !fs-ro !exec !try)
+    (if (null pdirs)
+      (vec (reverse errs) restored safe)
+      (let* ((it (car pdirs))
+             (drel (at it 0))
+             (existed (at it 1))
+             (dmode (at it 2))
+             (odev (at it 3))
+             (oino (at it 4)))
+        (if (or (not existed) (fx<= dmode 0))
+          (restore-parent-dir-modes-loop ws-fd root rb-dfd (cdr pdirs) acl-map post created
+            verified empty restored modes owners current markers safe errs)
+          (let ((segs (split-rel-segs drel 0 (len drel) nil)))
+            (match (walk-from-pinned-fd ws-fd nil segs nil "" nil)
+              ((res/Err ep)
+               (restore-parent-dir-modes-loop ws-fd root rb-dfd (cdr pdirs) acl-map post created
+                 verified empty restored modes owners current markers safe
+                 (cons (cat "not restored (parent dir missing or inaccessible, preserved) on " drel
+                         ": " (at ep 0))
+                   errs)))
+              ((res/Ok tv)
+               (let* ((pdfd (at tv 0))
+                      (cl-p (at tv 1))
+                      (leaf (at tv 2))
+                      (dm (if (has modes drel) (get modes drel) -1))
+                      (dfd (osfd/os-openat pdfd leaf 576 0)))
+                 (if (fx< dfd 0)
+                   (let ((_cp (if cl-p (fd-close pdfd) 0)))
+                     (restore-parent-dir-modes-loop ws-fd root rb-dfd (cdr pdirs) acl-map post
+                       created verified empty restored modes owners current markers safe
+                       (cons (cat "restore-dir-open " drel) errs)))
+                   (let* ((st (osfd/os-fstat dfd))
+                          (cm (if (vecp st) (fxand (at st 3) 4095) -1))
+                          (cdev (if (vecp st) (at st 0) -1))
+                          (cino (if (vecp st) (at st 1) -1))
+                          (same-dir (and (vecp st) (equal cdev odev) (equal cino oino)))
+                          (saved-acl (if (has acl-map drel) (get acl-map drel) ""))
+                          (widened (and same-dir (fx>= dm 0) (fx= cm dm)
+                                        (fx= (fxand cm dmode) dmode) (fx> cm dmode)))
+                          (git-recreated (and (vecp st) (fx>= dm 0) (fx= cm dm)
+                                              (id-map-matches-p post drel cdev cino)
+                                              (id-map-matches-p verified drel cdev cino)))
+                          (claimed (and (vecp st)
+                                        (or widened git-recreated
+                                            (id-map-matches-p created drel cdev cino)
+                                            (id-map-matches-p restored drel cdev cino))))
+                          (owner-ok (or (not (has owners drel))
+                                        (and (has current drel)
+                                             (equal (get current drel) (get owners drel)))))
+                          (acl-ok (cond
+                                    ((or claimed (not same-dir)) t)
+                                    ((fx> (len saved-acl) 0)
+                                     (saved-acl-matches-p (cat root "/" drel) saved-acl))
+                                    (t (fx= (acl-marker-code markers drel) 0))))
+                          (perms-ok (and (fx= cm dmode) owner-ok acl-ok))
+                          (group-err
+                            (if (and claimed (vecp st) (has owners drel))
+                              (match (restore-owner-at pdfd leaf (cat root "/" drel) drel st
+                                       (get owners drel)
+                                       (if (has current drel) (get current drel) nil))
+                                ((res/Ok _) "") ((res/Err e) e))
+                              ""))
+                          (strip-err
+                            (if (and claimed (fx= (len group-err) 0) (fx= (len saved-acl) 0))
+                              (match (strip-inherited-acl pdfd leaf (cat root "/" drel) drel
+                                       (acl-marker-code markers drel))
+                                ((res/Ok _) "") ((res/Err e) e)) ""))
+                          (st (if (and claimed (fx= (len group-err) 0) (fx= (len strip-err) 0))
+                                (osfd/os-fstat dfd) st))
+                          (cm (if (vecp st) (fxand (at st 3) 4095) cm))
+                          (derr
+                            (cond
+                              ((fx> (len group-err) 0) group-err)
+                              ((fx> (len strip-err) 0) strip-err)
+                              ((not claimed)
+                               (cond
+                                 ((and (has empty drel)
+                                       (or (not same-dir) (not (fx= cm dmode))
+                                           (fx> (len saved-acl) 0)))
+                                  (cat "not restored (merge wrote an empty file rollback can't attribute) on " drel))
+                                 ((and same-dir perms-ok) "")
+                                 (same-dir
+                                  (cat "not restored (parent dir permissions don't match the snapshot "
+                                    "and rollback can't attribute the change, preserved) on " drel))
+                                 (t (cat "not restored (parent dir inode changed concurrently, preserved) on " drel))))
+                              ((and (fx> (len saved-acl) 0) (vecp st))
+                               (match (restore-acl-verified pdfd leaf (cat root "/" drel) drel saved-acl dmode t st)
+                                 ((res/Ok _) "")
+                                 ((res/Err e) e)))
+                              ((and (fx= (osfd/os-fchmod dfd dmode) 0) (verify-fd-mode-p dfd dmode)) "")
+                              (t (cat "restore-dir-mode " drel))))
+                          (restored1 (if (and claimed (fx= (len derr) 0))
+                                       (put restored drel (cons cdev cino))
+                                       restored))
+                          (safe1 (if (and (vecp st) (fx= (len derr) 0)
+                                          (or claimed (and same-dir perms-ok)))
+                                   (put safe drel (cons cdev cino))
+                                   safe))
+                          (_cd (fd-close dfd))
+                          (_cp (if cl-p (fd-close pdfd) 0)))
+                     (restore-parent-dir-modes-loop ws-fd root rb-dfd (cdr pdirs) acl-map post
+                       created verified empty restored1 modes owners current markers safe1
+                       (if (fx= (len derr) 0) errs (cons derr errs)))))))))))))
+
+  ;; Restore pre-existing directory modes and ACLs only from identity evidence. Probing happens for
+  ;; every directory first, so a restored ancestor can't change a child's default, and a parent
+  ;; that can't be probed beside its target simply isn't claimed on mode evidence.
+  (def- restore-parent-dir-modes ((ws-fd i64) (root str) (rb-dfd i64)
+                                  (pdirs (list (tuple str bool i64 i64 i64)))
+                                  (acl-map (map str str)) (post (map str (pair i64 i64)))
+                                  (created (map str (pair i64 i64)))
+                                  (verified (map str (pair i64 i64))) (empty (map str bool))
+                                  (restored (map str (pair i64 i64)))
+                                  (owners (map str (pair str str))))
+      -> (tuple (list str) (map str (pair i64 i64)) (map str (pair i64 i64)))
+        (!io !fs !fs-ro !exec !try)
+    (restore-parent-dir-modes-loop ws-fd root rb-dfd pdirs acl-map post created verified empty
+      restored (probe-pdir-modes ws-fd pdirs (map)) owners
+      (read-current-ownership root (present-pdir-rels ws-fd pdirs nil))
+      (read-acl-markers root (present-pdir-rels ws-fd pdirs nil)) (map) nil))
+
+  ;; Recreate pre-existing parent directories Git removed entirely, while they're still absent and
+  ;; at a private mode, removing inherited ACL entries when none were saved. Creation and cleanup
+  ;; failures reach the result. The early pass then restores group and mode before any publication.
+  (def- recreate-missing-pdirs ((ws-fd i64) (root str) (pdirs (list (tuple str bool i64 i64 i64)))
+                                (acl-map (map str str)) (created (map str (pair i64 i64)))
+                                (errs (list str)))
+      -> (pair (map str (pair i64 i64)) (list str)) (!io !fs !fs-ro !exec !try)
+    (if (null pdirs)
+      (cons created (reverse errs))
+      (let* ((it (car pdirs))
+             (drel (at it 0)))
+        (if (not (at it 1))
+          (recreate-missing-pdirs ws-fd root (cdr pdirs) acl-map created errs)
+          (match (walk-from-pinned-fd ws-fd nil (split-rel-segs drel 0 (len drel) nil) nil "" nil)
+            ((res/Err ep)
+             (recreate-missing-pdirs ws-fd root (cdr pdirs) acl-map created
+               (if (fx= (at ep 2) 2) errs
+                   (cons (cat "restore-dir-walk " drel ": " (at ep 0)) errs))))
+            ((res/Ok tv)
+             (let* ((pdfd (at tv 0))
+                    (cl-p (at tv 1))
+                    (leaf (at tv 2))
+                    (st (osfd/os-fstatat pdfd leaf 1))
+                    (step
+                      (cond
+                        ((and (not (vecp st)) (fx= st -2))
+                         (let ((cr (create-dir-at-verified pdfd leaf 448)))
+                           (cond
+                             ((eq (at cr 0) 'created)
+                              (fd-close (at cr 1))
+                              (let ((strip (if (has acl-map drel) (res/Ok t)
+                                               (strip-inherited-acl pdfd leaf (cat root "/" drel) drel -1))))
+                                (cons (put created drel (cons (at cr 2) (at cr 3)))
+                                  (match strip ((res/Ok _) errs) ((res/Err e) (cons e errs))))))
+                             ((eq (at cr 0) 'exists) (cons created errs))
+                             (t (cons created
+                                  (cons (cat "restore-mkdir " drel " errno=" (str (at cr 4))) errs))))))
+                        ((not (vecp st))
+                         (cons created
+                           (cons (cat "stat failed on " drel " errno=" (str (fx* st -1))) errs)))
+                        (t (cons created errs))))
+                    (_c (if cl-p (fd-close pdfd) 0)))
+               (recreate-missing-pdirs ws-fd root (cdr pdirs) acl-map (car step) (cdr step)))))))))
+
+  ;; Present existing preimage paths, for batched current metadata reads.
+  (def- present-pre-rels ((ws-fd i64) (pre (list (tuple str sym str i64))) (acc (list str)))
+      -> (list str) (!fs !fs-ro)
+    (if (null pre)
+      (reverse acc)
+      (let ((it (car pre)))
+        (present-pre-rels ws-fd (cdr pre)
+          (if (and (not (eq (at it 1) 'absent)) (present-at-p ws-fd (at it 0)))
+            (cons (at it 0) acc) acc)))))
+
+  ;; Run phase 1, private recreation, dry evidence, early directory restoration, gated
+  ;; publishing, and a final directory pass. Every pass contributes its errors.
+  (def restore-tracked-preimages ((git str) (ws-fd i64) (root str) (rb-dfd i64)
+                                  (bkp-map (map str str)) (exp-map (map str (tuple sym str i64)))
+                                  (acl-map (map str str))
+                                  (patch str) (pre (list (tuple str sym str i64)))
+                                  (pdirs (list (tuple str bool i64 i64 i64)))
+                                  (cdirs (list (tuple str i64 i64))) (enospc-p bool)
+                                  (owners (map str (pair str str))))
+      -> (list str) (!io !fs !fs-ro !exec !try)
+    (let* ((post (snapshot-post-apply-dirs ws-fd pdirs (map)))
+           (patch-modes (wpatch/parse-patch-new-modes-loop patch 0 (len patch) "" 0 nil (map)))
+           (r1 (rollback-absent-preimages ws-fd root rb-dfd pre exp-map patch-modes enospc-p
+                 (map) (map) nil))
+           (e2 (prune-rollback-dirs ws-fd rb-dfd cdirs pdirs post (at r1 0) (at r1 1)))
+           (made-r (recreate-missing-pdirs ws-fd root pdirs acl-map (map) nil))
+           (cur1 (read-current-ownership root (present-pre-rels ws-fd pre nil)))
+           (mark1 (read-acl-markers root (present-pre-rels ws-fd pre nil)))
+           (d1 (restore-existing-pass git ws-fd root rb-dfd bkp-map exp-map patch-modes acl-map patch pre
+                 enospc-p nil t nil nil (car made-r) (at r1 0) owners (map) (map) cur1 mark1))
+           (d2 (if (null (at d1 0))
+                 d1
+                 (restore-existing-pass git ws-fd root rb-dfd bkp-map exp-map patch-modes acl-map patch
+                   (at d1 0) enospc-p t t nil nil (at d1 2) (at d1 3) owners (at d1 4) (map)
+                   cur1 mark1)))
+           (early (restore-parent-dir-modes ws-fd root rb-dfd pdirs acl-map post
+                    (at d2 2) (at d2 3) (at r1 1) (map) owners))
+           (cur2 (read-current-ownership root (present-pre-rels ws-fd pre nil)))
+           (mark2 (read-acl-markers root (present-pre-rels ws-fd pre nil)))
+           (p1 (restore-existing-pass git ws-fd root rb-dfd bkp-map exp-map patch-modes acl-map patch pre
+                 enospc-p nil nil nil nil (at d2 2) (at d2 3) owners (at d2 4) (at early 2)
+                 cur2 mark2))
+           (p2 (if (null (at p1 0))
+                 p1
+                 (restore-existing-pass git ws-fd root rb-dfd bkp-map exp-map patch-modes acl-map patch
+                   (at p1 0) enospc-p t nil nil nil (at p1 2) (at p1 3) owners (at p1 4)
+                   (at early 2) cur2 mark2)))
+           (e4 (restore-parent-dir-modes ws-fd root rb-dfd pdirs acl-map post
+                 (at p2 2) (at p2 3) (at r1 1) (at early 1) owners))
+           (dry-errs (if (null (at d1 0)) (at d1 1) (append (at d1 1) (at d2 1))))
+           (pub-errs (if (null (at p1 0)) (at p1 1) (append (at p1 1) (at p2 1)))))
+      (wpatch/dedupe-errs
+        (append (at r1 2)
+          (append e2 (append (cdr made-r) (append dry-errs (append pub-errs (at e4 0))))))
+        (map) nil)))
+
+  ;; Format a merge rollback error.
+  (def format-rollback-err ((cause str) (ferrs (list str)) (derrs (list str)) (bkp-path str)) -> str
+    (wpatch/format-rollback-err cause ferrs derrs bkp-path)))

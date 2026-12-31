@@ -9,8 +9,23 @@
   (export
     load-session-jsonl-file
     read-session-file-bounded
+    read-session-file-bounded-with-stamp
     load-session-jsonl-raw
+    load-session-jsonl-raw-lim
+    load-session-jsonl-raw-replay
+    acp-build-bounded-body
+    bound-journal-entry-text
+    turn-entries-oversized-p
+    merge-rotated-live-history
+    acp-pwrite-all
+    journal-file-stamp
+    atomic-write-session-journal
+    atomic-write-session-journal-checked
+    journal-durability-unconfirmed-stamp journal-durability-err-msg
+    acp-extract-raw-cwd
+    acp-extract-raw-id
     compact-history-and-entries
+    prepend-compaction-marker
     estimate-history-tokens
     index-chunk-prefix index-meta-key meta-key->rel-path legacy-meta-key-p
     split-index-meta-notes scanned-path-set store-del-ok-p store-dense-has-prefix-p
@@ -28,6 +43,7 @@
   (import alien_harness.store :as store)
   (import alien_harness.tools :as tools)
   (import alien_harness.llm :as llm)
+  (import alien_harness.session_ux :as sux)
 
   ;; Maximum accepted Pi JSONL session file size (2 MiB, fail-closed above this).
   (def- MAX-SESSION-BYTES () -> i64 2097152)
@@ -147,13 +163,16 @@
         ((res/Err e) (res/Err e))
         ((res/Ok pr)
          (let ((txt (car pr))
-               (tcs (cdr pr)))
+               (tcs (cdr pr))
+               (untr (js/json-get-bool m "untrusted" nil)))
            (cond
              ((equal role "user")
-              (res/Ok (if (fx> (len txt) 0) (llm/make-chatmsg-ex "user" txt "" "" nil eid nil) nil)))
+              (res/Ok (if (fx> (len txt) 0)
+                        (llm/chatmsg-with-untrusted (llm/make-chatmsg-ex "user" txt "" "" nil eid nil) untr)
+                        nil)))
              ((equal role "assistant")
               (res/Ok (if (or (fx> (len txt) 0) (not (null tcs)))
-                        (llm/make-chatmsg-ex "assistant" txt "" "" tcs eid nil)
+                        (llm/chatmsg-with-untrusted (llm/make-chatmsg-ex "assistant" txt "" "" tcs eid nil) untr)
                         nil)))
              ((or (equal role "toolResult") (equal role "tool"))
               (let ((cid (js/json-get-str m "toolCallId" (js/json-get-str m "tool_call_id" "")))
@@ -573,38 +592,108 @@
   ;; groups (synthesizing aborted toolResults only for trailing interrupted turns), preserves the full
   ;; raw journal tree (zero dangling parentIds), and projects LLM context honoring compaction & context_edit.
   ;; Returns #(history entries-rev leaf-id msg-count max-e-id).
-  ;; Open spath (O_RDONLY|O_NOFOLLOW|O_CLOEXEC = 448 on POSIX; O_RDONLY = 0 on Win64 ACR where flags < 64),
-  ;; verify S_ISREG, and read up to 2 MiB + 2 bytes via a single descriptor.
-  (def read-session-file-bounded ((spath str)) -> (res/Result str str) (!fs !fs-ro !try)
-    (let* ((oflags (if (osfd/windows-p) 0 448))
+  ;; Format a verified regular-file stat vector into canonical optimistic stamp "dev:ino:size:mtime_ns".
+  (def- stat-vec->stamp ((st (or i64 (vec i64)))) -> str
+    (cond
+      ((and (vecp st) (fx= (fxand (at st 3) 61440) 32768))
+       (cat (str (at st 0)) ":" (str (at st 1)) ":" (str (at st 4)) ":" (str (at st 5))))
+      (t "ERR")))
+
+  ;; Open spath ONCE (O_RDONLY|O_NOFOLLOW|O_CLOEXEC = 448 on POSIX; O_RDONLY = 0 on Win64 ACR),
+  ;; verify S_ISREG, read up to 2 MiB + 2 bytes, and return (raw . stamp) verified stable across
+  ;; the read (eliminating read-vs-stat TOCTOU pairing of stale history with a newer stamp).
+  (def read-session-file-bounded-with-stamp ((spath str)) -> (res/Result (pair str str) str) (!fs !fs-ro !try)
+    (let* ((is-win (osfd/windows-p))
+           (win-pre (if is-win (journal-file-stamp spath) ""))
+           (oflags (if is-win 0 448))
            (dr (xa-try (lambda () -> i64 (fd-open spath oflags 0)))))
       (if (or (not (eq (at dr 0) 'ok)) (fx< (at dr 1) 0))
         (res/Err (cat "session file not found or unreadable: " spath))
         (let* ((fd (at dr 1))
-               (sr (xa-try (lambda () -> (or i64 (vec i64)) (osfd/os-fstat fd))))
-               (is-reg (if (eq (at sr 0) 'ok)
-                         (let ((st (at sr 1)))
-                           (and (vecp st) (fx= (fxand (at st 3) 61440) 32768)))
-                         nil)))
-          (if (not is-reg)
+               (sr1 (xa-try (lambda () -> (or i64 (vec i64)) (osfd/os-fstat fd))))
+               (st1 (if (eq (at sr1 0) 'ok) (stat-vec->stamp (at sr1 1)) "ERR")))
+          (if (equal st1 "ERR")
             (progn (xa-try (lambda () -> i64 (fd-close fd)))
                    (res/Err (cat "session path is not a regular file: " spath)))
             (let* ((rr (read-jsonl-loop fd 0 (fx+ (MAX-SESSION-BYTES) 2) (strbuf-new 4096)))
-                   (_cl (xa-try (lambda () -> i64 (fd-close fd)))))
-              rr))))))
+                   (sr2 (xa-try (lambda () -> (or i64 (vec i64)) (osfd/os-fstat fd))))
+                   (st2 (if (eq (at sr2 0) 'ok) (stat-vec->stamp (at sr2 1)) "ERR"))
+                   (_cl (xa-try (lambda () -> i64 (fd-close fd))))
+                   (stp (journal-file-stamp spath))
+                   (eff-st (if is-win win-pre st1))
+                   (stable (if is-win
+                             (and (fx> (len win-pre) 0) (not (equal win-pre "ERR")) (equal win-pre stp))
+                             (and (equal st1 st2) (equal st1 stp)))))
+              (match rr
+                ((res/Err e) (res/Err e))
+                ((res/Ok raw)
+                 (if stable
+                   (res/Ok (cons raw eff-st))
+                   (res/Err (cat "session file changed concurrently during read: " spath)))))))))))
 
-  ;; Parse and validate a bounded raw Pi JSONL session buffer into #(history entries-rev leaf-id msg-count max-e-id).
-  (def load-session-jsonl-raw ((raw str) (spath str))
+  ;; Open spath (O_RDONLY|O_NOFOLLOW(64)|O_NONBLOCK(128)|O_REGULAR(256) = 448 in Alien fd-openat
+  ;; on POSIX; O_RDONLY = 0 on Win64), verify S_ISREG, and read up to 2 MiB + 2 bytes via one FD.
+  (def read-session-file-bounded ((spath str)) -> (res/Result str str) (!fs !fs-ro !try)
+    (match (read-session-file-bounded-with-stamp spath)
+      ((res/Err e) (res/Err e))
+      ((res/Ok pr) (res/Ok (car pr)))))
+
+  ;; Skip non-message metadata nodes (e.g. compaction, context_edit, custom) to inspect the
+  ;; immediately following message-bearing SessionNode on the original active lineage.
+  (def- next-msg-node ((xs (list SessionNode))) -> (? SessionNode)
+    (cond
+      ((null xs) nil)
+      ((not (null (sessionnode-msg (car xs)))) (car xs))
+      (t (next-msg-node (cdr xs)))))
+
+  ;; Compatibility pass for legacy pre-v0.9 journals written without `"untrusted":true`:
+  ;; walks the ORIGINAL uncompacted active lineage (chain0, BEFORE apply-compaction-nodes and
+  ;; BEFORE context_edit projection) so even an already-compacted legacy journal whose compaction
+  ;; marker cuts right between a local slash prompt and its assistant reply still preserves
+  ;; untrusted provenance on the retained reply!
+  (def- collect-legacy-untrusted-ids ((xs (list SessionNode)) (acc (map str bool))) -> (map str bool)
+    (if (null xs)
+      acc
+      (let* ((nd (car xs))
+             (m (sessionnode-msg nd)))
+        (if (and (not (null m))
+                 (equal (llm/chatmsg-role m) "user")
+                 (llm/local-slash-text-p (llm/chatmsg-content m)))
+          (let* ((acc1 (put acc (sessionnode-id nd) t))
+                 (nxt (next-msg-node (cdr xs)))
+                 (nm (if (null nxt) nil (sessionnode-msg nxt)))
+                 (acc2 (if (and (not (null nxt))
+                                (not (null nm))
+                                (equal (llm/chatmsg-role nm) "assistant")
+                                (null (llm/chatmsg-tool-calls nm)))
+                         (put acc1 (sessionnode-id nxt) t)
+                         acc1)))
+            (collect-legacy-untrusted-ids (cdr xs) acc2))
+          (collect-legacy-untrusted-ids (cdr xs) acc)))))
+
+  ;; Apply collected legacy untrusted entry-ids onto validated messages before context_edit projection.
+  (def- apply-untrusted-ids ((ms (list llm/ChatMsg)) (uids (map str bool)) (acc (list llm/ChatMsg)))
+      -> (list llm/ChatMsg)
+    (if (null ms)
+      (reverse acc)
+      (let* ((m (car ms))
+             (eid (llm/chatmsg-entry-id m))
+             (m1 (if (and (fx> (len eid) 0) (not (null (get uids eid))))
+                   (llm/chatmsg-with-untrusted m t)
+                   m)))
+        (apply-untrusted-ids (cdr ms) uids (cons m1 acc)))))
+
+  ;; Shared Pi JSONL validator & lineage projector up to max-b bytes; max-msgs > 0 applies the
+  ;; model-context tail cap (512), while max-msgs <= 0 preserves the full active replay transcript
+  ;; (including durable /compact checkpoints) for ACP session/load.
+  (def- load-session-jsonl-raw-ex ((raw str) (spath str) (max-b i64) (max-msgs i64))
       -> (res/Result (tuple (list llm/ChatMsg) (list (pair str str)) str i64 i64) str)
     (let* ((rlen (len raw))
-           ;; Measure content bytes excluding a single optional trailing LF so a valid
-           ;; 2 MiB file without a final LF and its LF-terminated round-trip export
-           ;; have identical effective size.
            (eff-len (if (and (fx> rlen 0) (fx= (byte raw (fx- rlen 1)) 10))
                       (fx- rlen 1)
                       rlen)))
       (cond
-        ((fx> eff-len (MAX-SESSION-BYTES))
+        ((fx> eff-len max-b)
          (res/Err (cat "session file exceeds 2 MiB limit: " spath)))
         ((fx= rlen 0)
          (res/Err (cat "empty session file: " spath)))
@@ -625,23 +714,40 @@
                    (match (walk-ancestry leaf0 nodes (map) nil)
                      ((res/Err e) (res/Err e))
                      ((res/Ok chain0)
-                      (let* ((chain1 (apply-compaction-nodes chain0 nil))
+                      (let* ((legacy-untr (collect-legacy-untrusted-ids chain0 (map)))
+                             (chain1 (apply-compaction-nodes chain0 nil))
                              (edit-map (collect-context-edits chain0 (map)))
                              (raw-msgs (extract-raw-msgs chain1 nil)))
                         (match (validate-and-close-tools raw-msgs nil)
                           ((res/Err e) (res/Err e))
                           ((res/Ok val-msgs)
-                           (let* ((proj1 (project-edited-msgs val-msgs edit-map nil))
+                           ;; Apply legacy untrusted provenance collected from the original full
+                           ;; active lineage BEFORE both compaction slicing and context_edit projection!
+                           (let* ((tagged0 (apply-untrusted-ids val-msgs legacy-untr nil))
+                                  (proj1 (project-edited-msgs tagged0 edit-map nil))
                                   (plen (len proj1))
-                                  (hist (if (fx> plen (MAX-SESSION-MSGS))
+                                  (hist (if (and (fx> max-msgs 0) (fx> plen max-msgs))
                                           (align-chat-boundary
-                                            (drop-chat-msgs proj1 (fx- plen (MAX-SESSION-MSGS))))
+                                            (drop-chat-msgs proj1 (fx- plen max-msgs)))
                                           proj1))
-                                  ;; Build raw journal independently of compacted projection
-                                  ;; directly from validated ordered-nodes (zero dangling parentIds!).
                                   (ents-rev (nodes->entries-rev ordered-nodes nil))
                                   (leaf (if (null ents-rev) "" (car (car ents-rev)))))
                              (res/Ok (vec hist ents-rev leaf (len hist) max-e))))))))))))))))))
+
+  ;; Parse and validate a raw Pi JSONL session buffer up to max-b bytes with 512-msg model-context cap.
+  (def load-session-jsonl-raw-lim ((raw str) (spath str) (max-b i64))
+      -> (res/Result (tuple (list llm/ChatMsg) (list (pair str str)) str i64 i64) str)
+    (load-session-jsonl-raw-ex raw spath max-b (MAX-SESSION-MSGS)))
+
+  ;; Parse and validate a raw Pi JSONL session buffer for FULL uncapped ACP active-lineage replay.
+  (def load-session-jsonl-raw-replay ((raw str) (spath str) (max-b i64))
+      -> (res/Result (tuple (list llm/ChatMsg) (list (pair str str)) str i64 i64) str)
+    (load-session-jsonl-raw-ex raw spath max-b 0))
+
+  ;; Parse and validate a bounded (<= 2 MiB) raw Pi JSONL session buffer.
+  (def load-session-jsonl-raw ((raw str) (spath str))
+      -> (res/Result (tuple (list llm/ChatMsg) (list (pair str str)) str i64 i64) str)
+    (load-session-jsonl-raw-lim raw spath (MAX-SESSION-BYTES)))
 
   ;; Load a Pi JSONL session file via single bounded O_NOFOLLOW regular-file read.
   (def load-session-jsonl-file ((spath str))
@@ -1029,6 +1135,212 @@
   (def- journal-serialized-bytes ((es (list (pair str str))) (acc i64)) -> i64
     (if (null es) acc (journal-serialized-bytes (cdr es) (fx+ acc (fx+ (len (cdr (car es))) 1)))))
 
+  ;; Collect set of entry IDs referenced by kept-tail ChatMsgs so manual compaction keeps ONLY the
+  ;; exact message entries present in live kept-tail (preventing slash-turn divergence after reload).
+  (def- collect-kept-msg-ids ((ms (list llm/ChatMsg)) (acc (map str bool))) -> (map str bool)
+    (if (null ms)
+      acc
+      (let ((eid (llm/chatmsg-entry-id (car ms))))
+        (collect-kept-msg-ids (cdr ms) (if (fx> (len eid) 0) (put acc eid t) acc)))))
+
+  ;; Collect all entry IDs targeted by context_edit records in es so raw tool-group rows omitted by
+  ;; an active context_edit remain paired with their edit across manual compaction and reload.
+  (def- add-edit-targets ((ops (list (pair str ContextEditOp))) (acc (map str bool))) -> (map str bool)
+    (if (null ops) acc (add-edit-targets (cdr ops) (put acc (car (car ops)) t))))
+
+  ;; Walk entries es and collect every target entry ID referenced by any context_edit entry.
+  (def- collect-edited-target-ids ((es (list (pair str str))) (acc (map str bool))) -> (map str bool)
+    (if (null es)
+      acc
+      (let* ((pr (js/json-parse (cdr (car es))))
+             (acc2 (if (and (car pr) (mapp (cdr pr))
+                            (equal (js/json-get-str (cdr pr) "type" "") "context_edit"))
+                     (add-edit-targets (parse-context-edits (cdr pr)) acc)
+                     acc)))
+        (collect-edited-target-ids (cdr es) acc2))))
+
+  ;; Return the last non-empty entry-id carried by a ChatMsg list (or "").
+  (def- last-msg-entry-id ((ms (list llm/ChatMsg)) (cur str)) -> str
+    (if (null ms)
+      cur
+      (let ((eid (llm/chatmsg-entry-id (car ms))))
+        (last-msg-entry-id (cdr ms) (if (fx> (len eid) 0) eid cur)))))
+
+  ;; Filter active suffix entries:
+  ;; - ALWAYS drops older "compaction" rows so the newly prepended checkpoint is the sole active one,
+  ;; - Keeps "message" rows present in kept-ids,
+  ;; - Keeps newer non-toolResult journal messages appended after last-kept-id (saved offline/slash turns),
+  ;; - Keeps context_edit-targeted "toolResult" rows ONLY when their preceding assistant turn is ALSO
+  ;;   kept (preventing orphan toolResult when a tool-only assistant turn was dropped by projection!),
+  ;; - Keeps other metadata rows (e.g., context_edit) so prune-and-relink-linear prunes dead targets.
+  (def- filter-kept-tail-entries ((es (list (pair str str))) (kept-ids (map str bool))
+                                  (edited-ids (map str bool)) (last-kept-id str)
+                                  (past-last bool) (prev-asst-kept bool)
+                                  (acc (list (pair str str))) (dropped (map str bool)))
+      -> (pair (list (pair str str)) (map str bool))
+    (if (null es)
+      (cons (reverse acc) dropped)
+      (let* ((pr (car es))
+             (eid (car pr))
+             (raw (cdr pr))
+             (pr-j (js/json-parse raw))
+             (obj (if (and (car pr-j) (mapp (cdr pr-j))) (cdr pr-j) nil))
+             (typ (if (not (null obj)) (js/json-get-str obj "type" "") ""))
+             (m-role (if (and (equal typ "message") (not (null obj)))
+                       (let ((mo (get obj "message")))
+                         (if (mapp mo) (js/json-get-str mo "role" "") ""))
+                       ""))
+             (in-kept (not (null (get kept-ids eid))))
+             (in-ed (not (null (get edited-ids eid))))
+             (keep (cond
+                     ((equal typ "compaction") nil)
+                     ((equal typ "message")
+                      (if (equal m-role "toolResult")
+                        (or in-kept (and prev-asst-kept in-ed))
+                        (or in-kept past-last)))
+                     (t t)))
+             (next-past (or past-last (and (fx> (len last-kept-id) 0) (equal eid last-kept-id))))
+             (next-asst (cond
+                          ((not (equal typ "message")) prev-asst-kept)
+                          ((equal m-role "assistant") keep)
+                          ((equal m-role "toolResult") prev-asst-kept)
+                          (t nil))))
+        (filter-kept-tail-entries (cdr es) kept-ids edited-ids last-kept-id next-past next-asst
+          (if keep (cons pr acc) acc)
+          (if keep dropped (put dropped eid t))))))
+
+  ;; True iff every remaining reloaded message is a persisted non-tool row (e.g. saved slash turns
+  ;; appended after the last live LLM message).
+  (def- all-persisted-non-tool-p ((bs (list llm/ChatMsg))) -> bool
+    (if (null bs)
+      t
+      (let ((m (car bs)))
+        (and (fx> (len (llm/chatmsg-entry-id m)) 0)
+             (not (equal (llm/chatmsg-role m) "tool"))
+             (all-persisted-non-tool-p (cdr bs))))))
+
+  ;; True iff ChatMsg m is a loader-synthesized interrupted toolResult placeholder (entry-id == ""
+  ;; with role == "tool" and non-empty tool-call-id).
+  (def- synthetic-tool-placeholder-p ((m llm/ChatMsg)) -> bool
+    (and (fx= (len (llm/chatmsg-entry-id m)) 0)
+         (equal (llm/chatmsg-role m) "tool")
+         (fx> (len (llm/chatmsg-tool-call-id m)) 0)))
+
+  ;; True iff a and b are identical pre-existing synthetic toolResult placeholders (matching exact
+  ;; tool-call-id and content so valid journals with an interrupted tool call compact cleanly while
+  ;; any newly introduced placeholder on reload still fails validation!).
+  (def- same-synthetic-placeholder-p ((a llm/ChatMsg) (b llm/ChatMsg)) -> bool
+    (and (synthetic-tool-placeholder-p a)
+         (synthetic-tool-placeholder-p b)
+         (equal (llm/chatmsg-tool-call-id a) (llm/chatmsg-tool-call-id b))
+         (equal (llm/chatmsg-content a) (llm/chatmsg-content b))))
+
+  ;; Check exact 1:1 entry-ID sequence equivalence between persisted messages in live kept-tail `a`
+  ;; and reloaded journal tail `b`:
+  ;; - Matches pre-existing synthetic interrupted toolResult placeholders 1:1 by (tool-call-id, content),
+  ;; - Skips unpersisted in-memory live tool messages on `a` ONLY when `b` does not carry a synthetic placeholder,
+  ;; - Rejects any newly introduced placeholder or drop on `b`,
+  ;; - Permits trailing persisted non-tool messages on `b` (offline/slash turns after last-kept-id).
+  (def- chat-tail-equiv-p ((a (list llm/ChatMsg)) (b (list llm/ChatMsg))) -> bool
+    (cond
+      ((and (null a) (null b)) t)
+      ((and (not (null a)) (not (null b)) (same-synthetic-placeholder-p (car a) (car b)))
+       (chat-tail-equiv-p (cdr a) (cdr b)))
+      ((and (not (null a)) (fx= (len (llm/chatmsg-entry-id (car a))) 0))
+       (chat-tail-equiv-p (cdr a) b))
+      ((null a) (all-persisted-non-tool-p b))
+      ((null b) nil)
+      (t
+       (and (equal (llm/chatmsg-entry-id (car a)) (llm/chatmsg-entry-id (car b)))
+            (equal (llm/chatmsg-untrusted-p (car a)) (llm/chatmsg-untrusted-p (car b)))
+            (chat-tail-equiv-p (cdr a) (cdr b))))))
+
+  ;; Check 1:1 equivalence of compacted live vs reloaded history: exact summary content on msg 0
+  ;; (guaranteeing newest checkpoint wins on reload) + exact structural & trust match on kept tail!
+  (def- chat-msgs-equiv-p ((a (list llm/ChatMsg)) (b (list llm/ChatMsg))) -> bool
+    (cond
+      ((and (null a) (null b)) t)
+      ((or (null a) (null b)) nil)
+      (t
+       (and (equal (llm/chatmsg-role (car a)) (llm/chatmsg-role (car b)))
+            (equal (llm/chatmsg-content (car a)) (llm/chatmsg-content (car b)))
+            (equal (llm/chatmsg-untrusted-p (car a)) (llm/chatmsg-untrusted-p (car b)))
+            (chat-tail-equiv-p (cdr a) (cdr b))))))
+
+  ;; Collect entry-ids of all untrusted ChatMsgs so compaction rewrites persist inferred legacy
+  ;; `"untrusted":true` flags onto retained rows even when their paired prompt is dropped.
+  (def- collect-untrusted-msg-ids ((ms (list llm/ChatMsg)) (acc (map str bool))) -> (map str bool)
+    (if (null ms)
+      acc
+      (let* ((m (car ms))
+             (eid (llm/chatmsg-entry-id m)))
+        (collect-untrusted-msg-ids (cdr ms)
+          (if (and (fx> (len eid) 0) (llm/chatmsg-untrusted-p m)) (put acc eid t) acc)))))
+
+  ;; Ensure one serialized Pi message entry carries `"untrusted":true` inside its `"message"` object.
+  (def- stamp-entry-untrusted ((raw str)) -> str
+    (let ((pr (js/parse raw)))
+      (if (and (car pr) (mapp (cdr pr)))
+        (let* ((obj (cdr pr))
+               (mo (get obj "message")))
+          (if (and (mapp mo) (not (js/json-get-bool mo "untrusted" nil)))
+            (js/json-stringify (put obj "message" (put mo "untrusted" t)))
+            raw))
+        raw)))
+
+  ;; Stamp `"untrusted":true` onto retained entries whose IDs are in untr-ids.
+  (def- persist-untrusted-on-entries ((es (list (pair str str))) (untr-ids (map str bool))
+                                      (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null es)
+      (reverse acc)
+      (let* ((it (car es))
+             (eid (car it))
+             (raw (cdr it))
+             (raw1 (if (not (null (get untr-ids eid))) (stamp-entry-untrusted raw) raw)))
+        (persist-untrusted-on-entries (cdr es) untr-ids (cons (cons eid raw1) acc)))))
+
+  ;; Join chronological (id . raw-json) entries onto header line using !strbuf (O(N)).
+  (def- build-cand-jsonl-loop ((es (list (pair str str))) (sb !strbuf)) -> str
+    (if (null es)
+      (strbuf-to-str sb)
+      (build-cand-jsonl-loop (cdr es)
+        (strbuf-push-byte! (strbuf-push-str! sb (cdr (car es))) 10))))
+
+  ;; Self-validate candidate compacted entries + prepended compaction marker by round-tripping through
+  ;; load-session-jsonl-raw and verifying 1:1 live-vs-reload ChatMsg equivalence before committing!
+  (def- validate-compacted-journal-p ((kept-ents (list (pair str str))) (summ str)
+                                      (fk str) (live-hist (list llm/ChatMsg))) -> bool
+    (if (null kept-ents)
+      t
+      (let* ((marked-rev (prepend-compaction-marker (reverse kept-ents) summ fk))
+             (hdr "{\"type\":\"session\",\"version\":3,\"id\":\"cmp-chk\",\"cwd\":\"/\"}\n")
+             (cand-raw (build-cand-jsonl-loop (reverse marked-rev) (strbuf-push-str! (strbuf-new 1024) hdr))))
+        (match (load-session-jsonl-raw cand-raw "<compact-verify>")
+          ((res/Err _) nil)
+          ((res/Ok loaded) (chat-msgs-equiv-p live-hist (at loaded 0)))))))
+
+  ;; Count persisted ChatMsgs carrying a non-empty journal entry-id.
+  (def- count-persisted-msgs ((ms (list llm/ChatMsg)) (acc i64)) -> i64
+    (if (null ms)
+      acc
+      (count-persisted-msgs (cdr ms)
+        (if (fx> (len (llm/chatmsg-entry-id (car ms))) 0) (fx+ acc 1) acc))))
+
+  ;; Split live ChatMsgs right before the (drop-pers + 1)-th persisted message so live compaction
+  ;; chooses the exact same durable journal cut as post-reload compaction while preserving live
+  ;; unpersisted tool calls/results inside the retained persisted turns. Returns (chronological-prefix . tail),
+  ;; matching split-msgs-at's exact ordering contract!
+  (def- split-msgs-by-persisted ((ms (list llm/ChatMsg)) (drop-pers i64) (acc (list llm/ChatMsg)))
+      -> (pair (list llm/ChatMsg) (list llm/ChatMsg))
+    (if (null ms)
+      (cons (reverse acc) nil)
+      (let* ((m (car ms))
+             (is-p (fx> (len (llm/chatmsg-entry-id m)) 0)))
+        (cond
+          ((and (fx<= drop-pers 0) is-p) (cons (reverse acc) ms))
+          (is-p (split-msgs-by-persisted (cdr ms) (fx- drop-pers 1) (cons m acc)))
+          (t (split-msgs-by-persisted (cdr ms) drop-pers (cons m acc)))))))
+
   ;; Compact chat history AND journal entries using exact entry-id carried directly on each ChatMsg
   ;; (immune to automatic 40-message compaction or slash-command journal divergence!).
   ;; Slices strictly along the active root->leaf branch lineage, retains effective pre-cut context_edits,
@@ -1040,16 +1352,18 @@
                                     (ents-rev (list (pair str str))) (instr str))
       -> (tuple (list llm/ChatMsg) (list (pair str str)) str str i64)
     (let* ((ordered-ents (reverse ents-rev))
-           (n (len ms)))
-      (if (fx<= n 4)
+           (n (len ms))
+           (np (count-persisted-msgs ms 0))
+           (eff-n (if (fx> np 0) np n)))
+      (if (fx<= eff-n 4)
         (let ((fk (if (null ordered-ents) "" (car (car ordered-ents))))
               (sm (cat "Compacted 0 earlier messages"
                        (if (fx> (len instr) 0) (cat " (focus: " instr ")") "")
                        "; WAL checkpointed.")))
           (vec ms ents-rev sm fk 0))
-        (let* ((first-m (llm/chatmsg-with-entry-id (car ms) ""))
-               (raw-drop (fx- n 4))
-               (sp (split-msgs-at (cdr ms) raw-drop nil))
+        (let* ((sp (if (fx> np 0)
+                     (split-msgs-by-persisted ms (fx- np 4) nil)
+                     (split-msgs-at ms (fx- n 4) nil)))
                (al (align-kept-msgs (reverse (car sp)) (cdr sp)))
                (dropped (car al))
                (kept-tail (cdr al))
@@ -1060,14 +1374,11 @@
                            (if (fx> (len instr) 0) (cat " (focus: " instr ")") "")
                            "; WAL checkpointed.")))
               (vec ms ents-rev sm fk 0))
-            (let* ((bullets (summarize-dropped-loop dropped 1400 (strbuf-new 512)))
-                   (summ (cat "Compacted " (str drop-n) " earlier messages"
-                              (if (fx> (len instr) 0) (cat " (instructions: " instr ")") "")
-                              ":\n"
-                              (if (fx> (len bullets) 0) bullets "- (tool-only exchanges)\n")))
+            (let* ((summ (sux/build-structured-checkpoint dropped instr))
                    (snote (llm/make-chatmsg "user" (cat "[Compacted context summary]\n" summ) "" "" nil))
-                   (new-hist (cons first-m (cons snote kept-tail)))
+                   (new-hist (cons snote kept-tail))
                    (fk0 (first-msg-entry-id kept-tail))
+                   (kept-ids (collect-kept-msg-ids kept-tail (map)))
                    (leaf0 (if (null ents-rev) "" (car (car ents-rev))))
                    (maps (if (fx> (len leaf0) 0)
                            (build-entry-and-parent-maps ordered-ents "" (map) (map))
@@ -1078,15 +1389,28 @@
                    (sp-ac (if (fx> (len fk0) 0)
                             (split-entries-at-id active-chain fk0 nil)
                             (cons nil nil)))
-                   (pre-ids (if (null (cdr sp-ac))
-                              (map)
-                              (entries-id-set (car sp-ac) (map))))
+                   (pre-ids0 (if (null (cdr sp-ac))
+                               (map)
+                               (entries-id-set (car sp-ac) (map))))
                    (pre-eds (if (null (cdr sp-ac))
                               nil
                               (collect-prefix-context-edits (car sp-ac) nil)))
-                   (kept-ents0 (if (null (cdr sp-ac))
+                   (ed-ids (if (null (cdr sp-ac))
+                             (map)
+                             (collect-edited-target-ids (append-entries pre-eds (cdr sp-ac)) (map))))
+                   (lk0 (last-msg-entry-id kept-tail ""))
+                   (ft (if (null (cdr sp-ac))
+                         (cons nil pre-ids0)
+                         (filter-kept-tail-entries (cdr sp-ac) kept-ids ed-ids lk0 nil nil nil pre-ids0)))
+                   (tail-ents (car ft))
+                   (pre-ids (cdr ft))
+                   (kept-ents00 (if (null tail-ents)
+                                  nil
+                                  (append-entries pre-eds tail-ents)))
+                   (untr-ids (collect-untrusted-msg-ids kept-tail (map)))
+                   (kept-ents0 (if (null kept-ents00)
                                  nil
-                                 (append-entries pre-eds (cdr sp-ac))))
+                                 (persist-untrusted-on-entries kept-ents00 untr-ids nil)))
                    (in-b (journal-serialized-bytes ordered-ents 0))
                    ;; Enforce strict non-growth (out-b <= in-b) while streaming emission so neither
                    ;; a compacted result nor the no-op fallback can ever exceed the 2 MiB eff-len cap
@@ -1107,7 +1431,29 @@
                                      ((not (null ordered-ents)) ordered-ents)
                                      (t nil)))
                         (fk (if (null kept-ents) "" (car (car kept-ents)))))
-                   (vec new-hist (reverse kept-ents) summ fk drop-n))))))))))
+                   (if (and (not (null kept-ents1))
+                            (not (validate-compacted-journal-p kept-ents1 summ fk new-hist)))
+                     (let ((fk-no (if (null ordered-ents) "" (car (car ordered-ents))))
+                           (sm-no "Compaction skipped: compacted journal failed reload-equivalence validation."))
+                       (vec ms ents-rev sm-no fk-no -1))
+                     (vec new-hist (reverse kept-ents) summ fk drop-n)))))))))))
+
+  ;; Prepend a collision-free Pi "compaction" entry onto kept entries (rewriting first kept parentId)
+  ;; so manual compaction commits both the structured summary and kept ancestry durably to disk.
+  (def prepend-compaction-marker ((ents-rev (list (pair str str))) (summ str) (fk str))
+      -> (list (pair str str))
+    (if (null ents-rev)
+      nil
+      (let* ((ordered (reverse ents-rev))
+             (idx0 (acp-index-entries ents-rev (map)))
+             (cid (alloc-marker-id idx0 "e-cmp" 1))
+             (hd0 (car ordered))
+             (fk-eff (if (fx> (len fk) 0) fk (car hd0)))
+             (hd-fix (cons (car hd0) (acp-rewrite-parent-id (cdr hd0) cid)))
+             (cmp-raw (cat "{\"type\":\"compaction\",\"id\":" (js/json-quote-str cid)
+                        ",\"parentId\":null,\"summary\":" (js/json-quote-str summ)
+                        ",\"firstKeptEntryId\":" (js/json-quote-str fk-eff) "}")))
+        (reverse (cons (cons cid cmp-raw) (cons hd-fix (cdr ordered)))))))
 
   ;; ================================================================
   ;; Workspace Code Index Store & Legacy Migration Helpers
@@ -1334,4 +1680,581 @@
                       (provider-effective-key-vars cp nil))))
         (if (str-member-p embed-key-env kvars)
           (res/Err (cat "provider '" cp "' credential overlaps --embed-api-key-env '" embed-key-env "'"))
-          (res/Ok t))))))
+          (res/Ok t)))))
+
+  ;; Format Pi JSONL lines from reversed journal entries list onto strbuf.
+  (def- acp-join-jsonl-entries ((ents (list (pair str str))) (sb !strbuf)) -> str
+    (if (null ents)
+      (strbuf-to-str sb)
+      (acp-join-jsonl-entries (cdr ents)
+        (strbuf-push-str! (strbuf-push-str! sb (cdr (car ents))) "\n"))))
+
+  ;; Write all bytes of body to open fd starting at off via fd-pwrite.
+  (def acp-pwrite-all ((fd i64) (body str) (off i64) (n i64)) -> bool !fs
+    (if (fx>= off n)
+      t
+      (let* ((chunk (if (fx= off 0) body (sub body off n)))
+             (w (fd-pwrite fd chunk off)))
+        (if (fx<= w 0) nil (acp-pwrite-all fd body (fx+ off w) n)))))
+
+  ;; Compute an optimistic concurrency identity stamp ("dev:ino:size:mtime") for spath via lstat,
+  ;; returning "" if ENOENT or "ERR" if symlink/non-regular/error.
+  (def journal-file-stamp ((spath str)) -> str (!fs-ro !try)
+    (let ((st (osfd/os-fstatat -100 spath 1)))
+      (cond
+        ((numberp st) (if (fx= st -2) "" "ERR"))
+        ((and (vecp st) (fx= (fxand (at st 3) 61440) 32768))
+         (cat (str (at st 0)) ":" (str (at st 1)) ":" (str (at st 4)) ":" (str (at st 5))))
+        (t "ERR"))))
+
+  ;; Acquire crash-safe kernel exclusive lock (fd-flock LOCK_EX|LOCK_NB = 6) on open descriptor lfd
+  ;; with bounded retry on EAGAIN (-11) / EWOULDBLOCK (-35). Returns 0 on success or negative errno.
+  (def- flock-retry-ex ((lfd i64) (tries i64)) -> i64 (!fs !actors !try)
+    (let ((rc (osfd/os-flock lfd 6)))
+      (cond
+        ((fx= rc 0) 0)
+        ((and (or (fx= rc -11) (fx= rc -35)) (fx> tries 1))
+         (recv-match ((:after 20) t))
+         (flock-retry-ex lfd (fx- tries 1)))
+        (t rc))))
+
+  ;; Open sibling regular lock file (O_RDWR|O_CREAT|O_NOFOLLOW = 70, mode 0600), verify S_ISREG,
+  ;; and acquire crash-released OS exclusive flock held across the full atomic commit. Fails closed
+  ;; on Win64 where ACR COFF lacks OS-level locking and 64-bit file identity/sub-second mtime.
+  (def- acquire-journal-flock ((lock-p str)) -> (res/Result i64 str) (!io !fs !fs-ro !actors !try)
+    (if (osfd/windows-p)
+      (res/Err "writable session journals are disabled on Win64 until native OS file locking and file identity are supported; pass --no-session")
+      (let ((lfd (osfd/os-openat -100 lock-p 70 384)))
+        (if (fx< lfd 0)
+          (res/Err (cat "open journal lock failed (errno=" (str (fx* lfd -1)) "): " lock-p))
+          (let* ((st (osfd/os-fstat lfd))
+                 (is-reg (and (vecp st) (fx= (fxand (at st 3) 61440) 32768))))
+            (if (not is-reg)
+              (let ((_c (xa-try (lambda () -> i64 (fd-close lfd)))))
+                (res/Err (cat "refusing non-regular session journal lock: " lock-p)))
+              (let ((lk (flock-retry-ex lfd 25)))
+                (cond
+                  ((fx= lk 0) (res/Ok lfd))
+                  ((or (fx= lk -11) (fx= lk -35))
+                   (let ((_c (xa-try (lambda () -> i64 (fd-close lfd)))))
+                     (res/Err (cat "session journal locked by concurrent writer: " lock-p))))
+                  (t
+                   (let ((_c (xa-try (lambda () -> i64 (fd-close lfd)))))
+                     (res/Err (cat "journal flock failed (errno=" (str (fx* lk -1)) "): " lock-p))))))))))))
+
+  ;; Walk back up to 3 bytes so cut never splits a multi-byte UTF-8 sequence.
+  (def- utf8-safe-cut ((s str) (pos i64) (steps i64)) -> i64
+    (if (or (fx<= pos 0) (fx<= steps 0) (not (fx= (fxand (byte s pos) 192) 128)))
+      pos
+      (utf8-safe-cut s (fx- pos 1) (fx- steps 1))))
+
+  ;; Bound a single persisted journal entry text to 160 KiB UTF-8-safely (<= 960 KiB even under
+  ;; 6x JSON escaping, so user + assistant combined never exceeds the 2 MiB session journal cap)
+  ;; while leaving live display output untouched.
+  (def bound-journal-entry-text ((s str)) -> str
+    (let ((n (len s)))
+      (if (fx<= n 163840)
+        s
+        (let ((cut (utf8-safe-cut s 163840 3)))
+          (cat (sub s 0 cut) "\n... [truncated for 1920 KiB per-turn / 2 MiB session journal limit; original " (str n) " bytes]")))))
+
+  ;; True iff an encoded (user, assistant) journal entry pair exceeds the 1,920 KiB per-turn
+  ;; persistence budget (leaving 128 KiB headroom for the session header inside the 2 MiB file cap).
+  (def turn-entries-oversized-p ((u-ent str) (a-ent str)) -> bool
+    (fx> (fx+ (len u-ent) (len a-ent)) 1966080))
+
+  ;; Extract the published live stamp from a durability-unconfirmed journal error (or "" otherwise).
+  (def journal-durability-unconfirmed-stamp ((err str)) -> str
+    (let ((pfx "published_unconfirmed_durability|"))
+      (if (and (fx> (len err) (len pfx)) (equal (sub err 0 (len pfx)) pfx))
+        (let ((sep (string-find err "|" (len pfx))))
+          (if (fx> sep (len pfx)) (sub err (len pfx) sep) ""))
+        "")))
+
+  ;; Strip internal published_unconfirmed_durability|<stamp>| prefix for human/wire error reporting.
+  (def journal-durability-err-msg ((err str)) -> str
+    (let ((pfx "published_unconfirmed_durability|"))
+      (if (and (fx> (len err) (len pfx)) (equal (sub err 0 (len pfx)) pfx))
+        (let ((sep (string-find err "|" (len pfx))))
+          (if (and (fx> sep (len pfx)) (fx< (fx+ sep 1) (len err)))
+            (sub err (fx+ sep 1) (len err))
+            err))
+        err)))
+
+  ;; Atomically write body to spath under a crash-released OS exclusive flock, verifying expected-stamp
+  ;; (empty = unchecked; "__NEW__" = must not already exist; otherwise exact "dev:ino:size:mtime")
+  ;; so concurrent writers NEVER silently overwrite each other. Fails closed on Win64.
+  (def atomic-write-session-journal-checked ((spath str) (tmp-p str) (dir str) (body str)
+                                             (expected-stamp str))
+      -> (res/Result str str) (!io !fs !fs-ro !actors !try)
+    (if (osfd/windows-p)
+      (res/Err "writable session journals are disabled on Win64 until native OS file locking and file identity are supported; pass --no-session")
+      (let ((lock-p (cat spath ".lock")))
+        (match (acquire-journal-flock lock-p)
+          ((res/Err le) (res/Err le))
+          ((res/Ok lfd)
+           (let* ((res0
+                    (let ((cur-stamp (journal-file-stamp spath)))
+                      (cond
+                        ((equal cur-stamp "ERR")
+                         (res/Err "refusing to overwrite non-regular or symlink session journal"))
+                        ((and (equal expected-stamp "__NEW__") (fx> (len cur-stamp) 0))
+                         (res/Err "concurrent session writer conflict: session file already created on disk"))
+                        ((and (fx> (len expected-stamp) 0) (not (equal expected-stamp "__NEW__"))
+                              (not (equal cur-stamp expected-stamp)))
+                         (res/Err "concurrent session writer conflict: session file changed on disk; reload before saving"))
+                        (t
+                         (let ((wr (xa-try (lambda () -> (res/Result str str)
+                                             (let ((fd (osfd/os-openat -100 tmp-p 77 384)))
+                                               (if (fx< fd 0)
+                                                 (res/Err (cat "open temp journal failed (errno=" (str (fx* fd -1)) ")"))
+                                                 (let* ((ok-w (acp-pwrite-all fd body 0 (len body)))
+                                                        (ch-rc (if ok-w (osfd/os-fchmod fd 384) -1))
+                                                        (fs-rc (if (and ok-w (fx= ch-rc 0)) (fd-fsync fd) -1))
+                                                        (st-fd (if (and ok-w (fx= ch-rc 0) (fx= fs-rc 0))
+                                                                 (osfd/os-fstat fd)
+                                                                 -1))
+                                                        (staged-stamp
+                                                          (if (vecp st-fd)
+                                                            (cat (str (at st-fd 0)) ":" (str (at st-fd 1)) ":"
+                                                                 (str (at st-fd 4)) ":" (str (at st-fd 5)))
+                                                            ""))
+                                                        (_cl (fd-close fd)))
+                                                   (cond
+                                                     ((or (not (and ok-w (fx= ch-rc 0) (fx= fs-rc 0)))
+                                                          (fx= (len staged-stamp) 0))
+                                                      (osfd/os-unlinkat -100 tmp-p 0)
+                                                      (res/Err "write/chmod/fsync failed on session journal"))
+                                                     ((and (fx> (len expected-stamp) 0)
+                                                           (not (equal expected-stamp "__NEW__"))
+                                                           (not (equal (journal-file-stamp spath) expected-stamp)))
+                                                      (osfd/os-unlinkat -100 tmp-p 0)
+                                                      (res/Err "concurrent session writer conflict: session file changed before rename; reload before saving"))
+                                                     (t
+                                                      (let* ((is-new (equal expected-stamp "__NEW__"))
+                                                             (rrc0 (osfd/os-renameat2 -100 tmp-p -100 spath (if is-new 1 0)))
+                                                             (unsup (and is-new
+                                                                         (or (fx= rrc0 -22) (fx= rrc0 -38)
+                                                                             (fx= rrc0 -95) (fx= rrc0 -45))))
+                                                             (rrc (if unsup
+                                                                    (if (equal (journal-file-stamp spath) "")
+                                                                      (osfd/os-renameat2 -100 tmp-p -100 spath 0)
+                                                                      -17)
+                                                                    rrc0)))
+                                                        (if (not (fx= rrc 0))
+                                                          (progn
+                                                            (osfd/os-unlinkat -100 tmp-p 0)
+                                                            (res/Err (if (fx= rrc -17)
+                                                                       "concurrent session writer conflict: session file already created on disk"
+                                                                       (cat "atomic rename failed on session journal (errno=" (str (fx* rrc -1)) ")"))))
+                                                          (let* ((dir-rc (osfd/os-fsync-dir dir))
+                                                                 (live-stamp (journal-file-stamp spath)))
+                                                            (cond
+                                                              ((not (equal live-stamp staged-stamp))
+                                                               (res/Err "concurrent session writer replaced journal immediately after rename; reload before saving"))
+                                                              ((not (fx= dir-rc 0))
+                                                               (print-err (cat "warning: session journal replaced on disk but parent directory fsync failed (crash durability unconfirmed): " spath))
+                                                               (res/Err (cat "published_unconfirmed_durability|" staged-stamp
+                                                                          "|session journal published on disk but parent directory fsync failed (errno="
+                                                                          (str (fx* dir-rc -1)) "; crash durability unconfirmed): " spath)))
+                                                              (t (res/Ok staged-stamp)))))))))))))))
+                           (if (eq (at wr 0) 'ok) (at wr 1) (res/Err (cat "persist fault: " (str (at wr 1))))))))))
+                  (_unlk (xa-try (lambda () -> i64 (osfd/os-flock lfd 8))))
+                  (_lcl (xa-try (lambda () -> i64 (fd-close lfd)))))
+             res0))))))
+
+  ;; Atomically write body to spath via mode-0600 tmp-p (O_CREAT|O_EXCL|O_NOFOLLOW), checking
+  ;; write, fchmod(0600), fd-fsync, atomic rename, and parent-dir fsync (fail-closed on any error).
+  (def atomic-write-session-journal ((spath str) (tmp-p str) (dir str) (body str))
+      -> (res/Result bool str) (!io !fs !fs-ro !actors !try)
+    (match (atomic-write-session-journal-checked spath tmp-p dir body "")
+      ((res/Err e) (res/Err e))
+      ((res/Ok _) (res/Ok t))))
+
+  ;; Extract parentId string (or "") from one raw JSONL entry line.
+  (def- acp-entry-parent-id ((raw str)) -> str
+    (let ((pr (js/parse raw)))
+      (if (and (car pr) (mapp (cdr pr)) (has (cdr pr) "parentId") (stringp (get (cdr pr) "parentId")))
+        (get (cdr pr) "parentId")
+        "")))
+
+  ;; Build id -> (parentId . raw) lookup map over journal entries for active-ancestry rotation.
+  (def- acp-index-entries ((ents (list (pair str str))) (acc (map str (pair str str))))
+      -> (map str (pair str str))
+    (if (null ents)
+      acc
+      (let* ((it (car ents))
+             (id (car it))
+             (raw (cdr it))
+             (pid (acp-entry-parent-id raw)))
+        (acp-index-entries (cdr ents) (put acc id (cons pid raw))))))
+
+  ;; Walk active leaf -> root ancestry chain (returning newest-first list, bounded & cycle-safe)
+  ;; so branched journals rotate along the active lineage with zero dangling parentIds.
+  (def- acp-active-chain-rev ((cur-id str) (idx (map str (pair str str))) (seen (map str bool))
+                              (rem i64) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (or (fx= (len cur-id) 0) (fx<= rem 0) (has seen cur-id) (not (has idx cur-id)))
+      (reverse acc)
+      (let* ((pr (get idx cur-id))
+             (pid (car pr))
+             (raw (cdr pr)))
+        (acp-active-chain-rev pid idx (put seen cur-id t) (fx- rem 1) (cons (cons cur-id raw) acc)))))
+
+  ;; Rewrite the parentId field on one JSONL entry line so rotated journals have zero dangling parentIds.
+  (def- acp-rewrite-parent-id ((raw str) (new-parent str)) -> str
+    (let ((pr (js/parse raw)))
+      (if (and (car pr) (mapp (cdr pr)))
+        (js/json-stringify (put (cdr pr) "parentId" new-parent))
+        raw)))
+
+  ;; Keep the newest (id . raw-line) pairs from newest-first ents-rev fitting within max-bytes.
+  (def- acp-take-fitting-rev ((ents-rev (list (pair str str))) (max-bytes i64)
+                              (acc (list (pair str str))) (used i64)) -> (list (pair str str))
+    (if (null ents-rev)
+      acc
+      (let* ((it (car ents-rev))
+             (add (fx+ (len (cdr it)) 1)))
+        (if (fx> (fx+ used add) max-bytes)
+          acc
+          (acp-take-fitting-rev (cdr ents-rev) max-bytes (cons it acc) (fx+ used add))))))
+
+  ;; Return true iff a JSONL entry line is a safe turn-start boundary for journal rotation
+  ;; (i.e. a user message or a compaction root, never a toolResult or orphaned assistant message).
+  (def- acp-safe-turn-start-p ((raw str)) -> bool
+    (let ((pr (js/parse raw)))
+      (if (or (not (car pr)) (not (mapp (cdr pr))))
+        nil
+        (let* ((o (cdr pr))
+               (tp (js/json-get-str o "type" "")))
+          (cond
+            ((equal tp "compaction") t)
+            ((equal tp "message")
+             (let ((m (get o "message")))
+               (and (mapp m) (equal (js/json-get-str m "role" "") "user"))))
+            (t nil))))))
+
+  ;; Drop leading entries from oldest-first kept list until the head is a safe turn-start boundary.
+  (def- acp-align-safe-start ((kept (list (pair str str)))) -> (list (pair str str))
+    (cond
+      ((null kept) nil)
+      ((acp-safe-turn-start-p (cdr (car kept))) kept)
+      (t (acp-align-safe-start (cdr kept)))))
+
+  ;; Allocate a collision-free marker id (prefix, prefix-2, prefix-3, ...) not present in index idx.
+  (def- alloc-marker-id ((idx (map str (pair str str))) (pfx str) (n i64)) -> str
+    (let ((cand (if (fx<= n 1) pfx (cat pfx "-" (str n)))))
+      (if (not (has idx cand)) cand (alloc-marker-id idx pfx (fx+ n 1)))))
+
+  ;; Compute projection lookup key for a loaded ChatMsg: "id:<eid>" for persisted rows,
+  ;; "tc:<tool-call-id>" for loader-synthesized interrupted toolResult placeholders, or
+  ;; "cmp:summary" for a loader-synthesized compaction summary message.
+  (def- msg-proj-key ((m llm/ChatMsg)) -> str
+    (let ((eid (llm/chatmsg-entry-id m))
+          (tcid (llm/chatmsg-tool-call-id m)))
+      (cond
+        ((fx> (len eid) 0) (cat "id:" eid))
+        ((and (equal (llm/chatmsg-role m) "tool") (fx> (len tcid) 0)) (cat "tc:" tcid))
+        ((and (equal (llm/chatmsg-role m) "user") (fx= (len tcid) 0)) "cmp:summary")
+        (t ""))))
+
+  ;; Verify two loaded ChatMsg lists have identical projected (entry-id, role, content, tool-call-id)
+  ;; sequence 1:1 (including any pre-existing compaction summary and interrupted toolResult placeholders).
+  (def- full-proj-equiv-p ((a (list llm/ChatMsg)) (b (list llm/ChatMsg))) -> bool
+    (cond
+      ((and (null a) (null b)) t)
+      ((or (null a) (null b)) nil)
+      (t
+       (let ((ma (car a)) (mb (car b)))
+         (and (equal (llm/chatmsg-entry-id ma) (llm/chatmsg-entry-id mb))
+              (equal (llm/chatmsg-role ma) (llm/chatmsg-role mb))
+              (equal (llm/chatmsg-content ma) (llm/chatmsg-content mb))
+              (equal (llm/chatmsg-tool-call-id ma) (llm/chatmsg-tool-call-id mb))
+              (full-proj-equiv-p (cdr a) (cdr b)))))))
+
+  ;; Build projection-key -> (role . content) map from a loaded ChatMsg history (including
+  ;; pre-existing interrupted toolResult placeholders keyed by toolCallId so rotation accepts
+  ;; them when present in the original history while still rejecting newly synthesized ones!).
+  (def- build-msg-proj-map ((ms (list llm/ChatMsg)) (acc (map str (pair str str))))
+      -> (map str (pair str str))
+    (if (null ms)
+      acc
+      (let* ((m (car ms))
+             (k (msg-proj-key m)))
+        (build-msg-proj-map (cdr ms)
+          (if (fx> (len k) 0)
+            (put acc k (cons (llm/chatmsg-role m) (llm/chatmsg-content m)))
+            acc)))))
+
+  ;; Verify every message in rotated tail matches its exact pre-rotation projected (role . content)
+  ;; (preventing rotation from dropping effective context_edits or introducing new placeholders).
+  (def- rotated-tail-proj-equiv-p ((ms (list llm/ChatMsg)) (orig (map str (pair str str)))) -> bool
+    (if (null ms)
+      t
+      (let* ((m (car ms))
+             (k (msg-proj-key m))
+             (exp (if (fx> (len k) 0) (get orig k) nil)))
+        (and (not (null exp))
+             (equal (car exp) (llm/chatmsg-role m))
+             (equal (cdr exp) (llm/chatmsg-content m))
+             (rotated-tail-proj-equiv-p (cdr ms) orig)))))
+
+  ;; Collect all non-empty entry-ids present in a ChatMsg list into a lookup set.
+  (def- msg-eids-set ((ms (list llm/ChatMsg)) (acc (map str bool))) -> (map str bool)
+    (if (null ms)
+      acc
+      (let ((eid (llm/chatmsg-entry-id (car ms))))
+        (msg-eids-set (cdr ms) (if (fx> (len eid) 0) (put acc eid t) acc)))))
+
+  ;; Find the suffix of live-hist starting at the first ChatMsg whose entry-id is in rot-eids.
+  (def- slice-live-from-any-eid ((ms (list llm/ChatMsg)) (rot-eids (map str bool))) -> (? (list llm/ChatMsg))
+    (cond
+      ((null ms) nil)
+      ((let ((eid (llm/chatmsg-entry-id (car ms)))) (and (fx> (len eid) 0) (has rot-eids eid))) ms)
+      (t (slice-live-from-any-eid (cdr ms) rot-eids))))
+
+  ;; First non-empty entry-id appearing in ChatMsg list ms.
+  (def- first-persisted-eid ((ms (list llm/ChatMsg))) -> str
+    (cond
+      ((null ms) "")
+      ((fx> (len (llm/chatmsg-entry-id (car ms))) 0) (llm/chatmsg-entry-id (car ms)))
+      (t (first-persisted-eid (cdr ms)))))
+
+  ;; Reconcile a rotated journal projection `rot-hist` with `live-hist` at the earliest shared
+  ;; entry-id across ALL messages in `rot-hist` (including `(car rot-hist)` when the 512-message
+  ;; loader cap removed the synthetic compaction summary!), keeping structured tool calls/results
+  ;; intact without reintroducing messages already auto-compacted out of live context.
+  (def merge-rotated-live-history ((rot-hist (list llm/ChatMsg)) (live-hist (list llm/ChatMsg)))
+      -> (list llm/ChatMsg)
+    (if (or (null rot-hist) (null live-hist))
+      rot-hist
+      (let* ((rot-eids (msg-eids-set rot-hist (map)))
+             (live-suf (slice-live-from-any-eid live-hist rot-eids)))
+        (if (null live-suf)
+          rot-hist
+          (let ((first-live (first-persisted-eid live-hist))
+                (first-shared (llm/chatmsg-entry-id (car live-suf)))
+                (first-is-summary (fx= (len (llm/chatmsg-entry-id (car rot-hist))) 0)))
+            (cond
+              ((and (fx> (len first-live) 0) (equal first-live first-shared)) live-hist)
+              (first-is-summary (cons (car rot-hist) live-suf))
+              (t live-suf)))))))
+
+  ;; Collect all safe-start suffixes of kept1 into an O(1)-indexed map (0 = largest, k-1 = smallest).
+  (def- index-safe-suffixes ((xs (list (pair str str))) (idx i64)
+                              (acc (map i64 (list (pair str str)))))
+      -> (pair i64 (map i64 (list (pair str str))))
+    (if (null xs)
+      (cons idx acc)
+      (let ((nxt (acp-align-safe-start (cdr xs))))
+        (index-safe-suffixes nxt (fx+ idx 1) (put acc idx xs)))))
+
+  ;; Build one rotated candidate body for suffix kept1 WITHOUT running full reload validation yet.
+  (def- acp-build-rot-cand ((hdr str) (chain-ord (list (pair str str))) (kept1 (list (pair str str)))
+                            (rot-id str) (max-bytes i64))
+      -> (? (pair str (list (pair str str))))
+    (if (null kept1)
+      nil
+      (let* ((fk-id (car (car kept1)))
+             (sp-ac (split-entries-at-id chain-ord fk-id nil))
+             (pre (car sp-ac))
+             (pre-ids (entries-id-set pre (map)))
+             (pre-eds (collect-prefix-context-edits pre nil))
+             (cand0 (append-entries pre-eds kept1))
+             (comp-raw (cat "{\"type\":\"compaction\",\"id\":" (js/json-quote-str rot-id)
+                         ",\"parentId\":null,\"summary\":"
+                         (js/json-quote-str "Earlier session turns rotated to stay within 2 MiB journal budget.")
+                         ",\"firstKeptEntryId\":" (js/json-quote-str fk-id) "}"))
+             (comp-line (cat comp-raw "\n"))
+             (ent-budget (fx- max-bytes (fx+ (len hdr) (len comp-line)))))
+        (match (if (fx> ent-budget 0)
+                 (prune-and-relink-linear cand0 pre-ids fk-id ent-budget)
+                 (res/Err "budget"))
+          ((res/Err _) nil)
+          ((res/Ok pruned)
+           (if (null pruned)
+             nil
+             (let* ((hd (car pruned))
+                    (hd-fixed (cons (car hd) (acp-rewrite-parent-id (cdr hd) rot-id)))
+                    (kept (cons hd-fixed (cdr pruned)))
+                    ((sb0 !strbuf) (strbuf-push-str! (strbuf-new 512) hdr))
+                    ((sb1 !strbuf) (strbuf-push-str! sb0 comp-line))
+                    (out (acp-join-jsonl-entries kept sb1)))
+               (if (fx> (len out) max-bytes)
+                 nil
+                 (cons out (reverse (cons (cons rot-id comp-raw) kept)))))))))))
+
+  ;; Binary-search [lo..hi] (O(log N) byte probes, zero full JSONL reloads!) for the smallest safe-start
+  ;; suffix index whose pruned candidate + effective pre-cut context_edits fits within max-bytes.
+  (def- acp-bsearch-byte-fit ((hdr str) (chain-ord (list (pair str str)))
+                              (smap (map i64 (list (pair str str))))
+                              (rot-id str) (max-bytes i64) (lo i64) (hi i64) (best i64)) -> i64
+    (if (fx> lo hi)
+      best
+      (let* ((mid (fx+ lo (fx/ (fx- hi lo) 2)))
+             (suf (get smap mid)))
+        (if (or (null suf) (null (acp-build-rot-cand hdr chain-ord suf rot-id max-bytes)))
+          (acp-bsearch-byte-fit hdr chain-ord smap rot-id max-bytes (fx+ mid 1) hi best)
+          (acp-bsearch-byte-fit hdr chain-ord smap rot-id max-bytes lo (fx- mid 1) mid)))))
+
+  ;; Validate one byte-fitting rotated candidate through load-session-jsonl-raw + projected equivalence.
+  (def- acp-validate-rot-idx ((hdr str) (chain-ord (list (pair str str)))
+                              (smap (map i64 (list (pair str str)))) (idx i64)
+                              (rot-id str) (max-bytes i64) (spath str)
+                              (orig-proj (map str (pair str str))))
+      -> (? (tuple str (list (pair str str)) (? (list llm/ChatMsg)) str))
+    (let* ((suf (get smap idx))
+           (cand (if (null suf) nil (acp-build-rot-cand hdr chain-ord suf rot-id max-bytes))))
+      (if (null cand)
+        nil
+        (match (load-session-jsonl-raw (car cand) spath)
+          ((res/Err _) nil)
+          ((res/Ok tup)
+           (let ((rmsgs (at tup 0)))
+             (if (and (not (null rmsgs)) (rotated-tail-proj-equiv-p (cdr rmsgs) orig-proj))
+               (vec (car cand) (cdr cand) rmsgs (at tup 2))
+               nil)))))))
+
+  ;; Bounded-validation scan starting at byte-fit boundary idx (at most `rem` full reload validations,
+  ;; finishing with a final check on newest turn k-1 if needed so rotation is always O(log N) + O(1)!).
+  (def- acp-validate-rot-bounded ((hdr str) (chain-ord (list (pair str str)))
+                                  (smap (map i64 (list (pair str str)))) (idx i64) (k i64) (rem i64)
+                                  (rot-id str) (max-bytes i64) (spath str)
+                                  (orig-proj (map str (pair str str))))
+      -> (res/Result (tuple str (list (pair str str)) (? (list llm/ChatMsg)) str) str)
+    (cond
+      ((fx>= idx k)
+       (res/Err "session journal newest complete turn and its effective edits exceed 2 MiB persistence limit"))
+      ((fx<= rem 0)
+       (let ((last-v (if (fx< idx (fx- k 1))
+                       (acp-validate-rot-idx hdr chain-ord smap (fx- k 1) rot-id max-bytes spath orig-proj)
+                       nil)))
+         (if (not (null last-v))
+           (res/Ok last-v)
+           (res/Err "session journal newest complete turn and its effective edits exceed 2 MiB persistence limit"))))
+      (t
+       (let ((v (acp-validate-rot-idx hdr chain-ord smap idx rot-id max-bytes spath orig-proj)))
+         (if (not (null v))
+           (res/Ok v)
+           (acp-validate-rot-bounded hdr chain-ord smap (fx+ idx 1) k (fx- rem 1) rot-id max-bytes spath orig-proj))))))
+
+  ;; Fit rotated suffix in O(log N) byte probes + bounded (<= 8) full reload validations!
+  (def- acp-fit-rotated-loop ((hdr str) (chain-ord (list (pair str str))) (kept1 (list (pair str str)))
+                              (rot-id str) (max-bytes i64) (spath str)
+                              (orig-proj (map str (pair str str))))
+      -> (res/Result (tuple str (list (pair str str)) (? (list llm/ChatMsg)) str) str)
+    (if (null kept1)
+      (res/Err "session journal newest complete turn and its effective edits exceed 2 MiB persistence limit")
+      (let* ((sinfo (index-safe-suffixes kept1 0 (map)))
+             (k (car sinfo))
+             (smap (cdr sinfo))
+             (v0 (acp-validate-rot-idx hdr chain-ord smap 0 rot-id max-bytes spath orig-proj)))
+        (if (not (null v0))
+          (res/Ok v0)
+          (let ((fit-idx (acp-bsearch-byte-fit hdr chain-ord smap rot-id max-bytes 1 (fx- k 1) -1)))
+            (if (fx< fit-idx 0)
+              (res/Err "session journal newest complete turn and its effective edits exceed 2 MiB persistence limit")
+              (acp-validate-rot-bounded hdr chain-ord smap fit-idx k 7 rot-id max-bytes spath orig-proj)))))))
+
+  ;; Extract the newest single safe-start turn suffix from chronological chain-ord (fallback when
+  ;; raw pre-normalized JSON whitespace exceeds the scan cap so exact normalized serialization decides).
+  (def- last-safe-start-suffix ((es (list (pair str str))) (best (list (pair str str))))
+      -> (list (pair str str))
+    (if (null es)
+      best
+      (let ((cur (acp-align-safe-start es)))
+        (if (null cur)
+          best
+          (last-safe-start-suffix (cdr cur) cur)))))
+
+  ;; Normalize raw JSON entries on the active branch to compact minified JSON (stripping insignificant
+  ;; whitespace) so rotation budgets true serialized sizes instead of dropping history due to spaces!
+  (def- normalize-entries-json ((es (list (pair str str))) (acc (list (pair str str))))
+      -> (list (pair str str))
+    (if (null es)
+      (reverse acc)
+      (let* ((pr (car es))
+             (raw (cdr pr))
+             (jp (js/json-parse raw))
+             (norm (if (and (car jp) (mapp (cdr jp))) (js/json-stringify (cdr jp)) raw)))
+        (normalize-entries-json (cdr es) (cons (cons (car pr) norm) acc)))))
+
+  ;; Build and VALIDATE a bounded <= max-bytes Pi JSONL journal body from hdr + ents-rev:
+  ;; 1) If raw full journal fits <= max-bytes, return unchanged;
+  ;; 2) Else try minifying insignificant JSON whitespace across ALL entries in original order
+  ;;    (preserving inactive side branches & checkpoints 100% if the full minified tree fits!);
+  ;; 3) Else extract the exact loader active lineage from the minified entries, keeping it whole
+  ;;    if it fits, or rotating oldest entries via O(log N) byte-fit + bounded reload validation.
+  (def acp-build-bounded-body ((hdr str) (ents-rev (list (pair str str))) (max-bytes i64) (spath str))
+      -> (res/Result (tuple str (list (pair str str)) (? (list llm/ChatMsg)) str) str)
+    (let* ((ordered-ents (reverse ents-rev))
+           (full (acp-join-jsonl-entries ordered-ents (strbuf-push-str! (strbuf-new 512) hdr)))
+           (leaf0 (if (null ents-rev) "" (car (car ents-rev)))))
+      (if (fx<= (len full) max-bytes)
+        (res/Ok (vec full ents-rev nil leaf0))
+        (match (load-session-jsonl-raw-lim full spath (fx+ (len full) 1))
+          ((res/Err fe)
+           (res/Err (cat "pre-rotation journal failed validation: " fe)))
+          ((res/Ok full-tup)
+           (let* ((norm-all-ord (normalize-entries-json ordered-ents nil))
+                  (norm-all-full (acp-join-jsonl-entries norm-all-ord (strbuf-push-str! (strbuf-new 512) hdr)))
+                  (full-min-ok
+                    (if (fx<= (len norm-all-full) max-bytes)
+                      (match (load-session-jsonl-raw norm-all-full spath)
+                        ((res/Ok ntup)
+                         (if (full-proj-equiv-p (at ntup 0) (at full-tup 0))
+                           (res/Ok (vec norm-all-full (reverse norm-all-ord) nil (at ntup 2)))
+                           (res/Err "")))
+                        ((res/Err _) (res/Err "")))
+                      (res/Err ""))))
+             (match full-min-ok
+               ((res/Ok okv) (res/Ok okv))
+               ((res/Err _)
+                (let* ((orig-proj (build-msg-proj-map (at full-tup 0) (map)))
+                       (idx (acp-index-entries ents-rev (map)))
+                       (rot-id (alloc-marker-id idx "e-rot" 1))
+                       (maps (if (fx> (len leaf0) 0)
+                               (build-entry-and-parent-maps norm-all-ord "" (map) (map))
+                               (cons (map) (map))))
+                       (chain-ord (if (fx> (len leaf0) 0)
+                                    (walk-active-entries leaf0 (car maps) (cdr maps) (map) nil)
+                                    norm-all-ord))
+                       (norm-act (acp-join-jsonl-entries chain-ord (strbuf-push-str! (strbuf-new 512) hdr))))
+                  (if (fx<= (len norm-act) max-bytes)
+                    (match (load-session-jsonl-raw norm-act spath)
+                      ((res/Ok ntup)
+                       (if (full-proj-equiv-p (at ntup 0) (at full-tup 0))
+                         (res/Ok (vec norm-act (reverse chain-ord) (at ntup 0) (at ntup 2)))
+                         (let* ((chain-rev (reverse chain-ord))
+                                (kept0 (acp-take-fitting-rev chain-rev (fx- max-bytes (len hdr)) nil 0))
+                                (kept1a (acp-align-safe-start kept0))
+                                (kept1 (if (null kept1a) (last-safe-start-suffix chain-ord nil) kept1a)))
+                           (acp-fit-rotated-loop hdr chain-ord kept1 rot-id max-bytes spath orig-proj))))
+                      ((res/Err _)
+                       (let* ((chain-rev (reverse chain-ord))
+                              (kept0 (acp-take-fitting-rev chain-rev (fx- max-bytes (len hdr)) nil 0))
+                              (kept1a (acp-align-safe-start kept0))
+                              (kept1 (if (null kept1a) (last-safe-start-suffix chain-ord nil) kept1a)))
+                         (acp-fit-rotated-loop hdr chain-ord kept1 rot-id max-bytes spath orig-proj))))
+                    (let* ((chain-rev (reverse chain-ord))
+                           (kept0 (acp-take-fitting-rev chain-rev (fx- max-bytes (len hdr)) nil 0))
+                           (kept1a (acp-align-safe-start kept0))
+                           (kept1 (if (null kept1a) (last-safe-start-suffix chain-ord nil) kept1a)))
+                      (acp-fit-rotated-loop hdr chain-ord kept1 rot-id max-bytes spath orig-proj))))))))))))
+
+  ;; Extract cwd string from the first header line of a raw Pi JSONL journal buffer.
+  (def acp-extract-raw-cwd ((raw str)) -> str
+    (let* ((nl (string-find raw "\n" 0))
+           (line (if (fx< nl 0) raw (sub raw 0 nl)))
+           (pr (js/parse line)))
+      (if (and (car pr) (mapp (cdr pr)) (has (cdr pr) "cwd") (stringp (get (cdr pr) "cwd")))
+        (get (cdr pr) "cwd")
+        "")))
+
+  ;; Extract session id string from the first header line of a raw Pi JSONL journal buffer.
+  (def acp-extract-raw-id ((raw str)) -> str
+    (let* ((nl (string-find raw "\n" 0))
+           (line (if (fx< nl 0) raw (sub raw 0 nl)))
+           (pr (js/parse line)))
+      (if (and (car pr) (mapp (cdr pr)) (has (cdr pr) "id") (stringp (get (cdr pr) "id")))
+        (get (cdr pr) "id")
+        ""))))

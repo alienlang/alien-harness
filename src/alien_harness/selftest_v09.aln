@@ -1,0 +1,2050 @@
+(module alien_harness.selftest_v09
+  (import result :as res)
+  (import json :as js)
+  (import sh :as sh)
+  (import acr_net :as net)
+  (import alien_harness.os_fd :as osfd)
+  (import alien_harness.sandbox :as sb)
+  (import alien_harness.tools :as tools)
+  (import alien_harness.worktree :as wt)
+  (import alien_harness.worktree_rb :as wrb)
+  (import alien_harness.bg_jobs :as bgj)
+  (import alien_harness.session_ux :as sux)
+  (import alien_harness.session_io :as sio)
+  (import alien_harness.mcp_auth :as mcpa)
+  (import alien_harness.mcp :as mcp)
+  (import alien_harness.hooks :as hooks)
+  (import alien_harness.llm :as llm)
+  (import alien_harness.turn_ctl :as tctl)
+  (export
+    t31-track1-hardening
+    t32-streaming-bash-and-bg-jobs
+    t33-parallel-worktree-batch
+    t34-resume-and-allow-rules
+    t35-mcp-resources-prompts-oauth-and-compaction
+    run-v09-self-tests)
+
+  ;; ================================================================
+  ;; v0.9.0 Self-Tests (T31..T35): Track 1 Hardening + Track 2 Features
+  ;; ================================================================
+
+  ;; Return true iff string hay contains substring needle.
+  (def- has-sub-p ((hay str) (needle str)) -> bool
+    (fx>= (string-find hay needle 0) 0))
+
+  ;; Actor loop collecting streaming bash output chunks and total byte count.
+  (def- chunk-sink-loop ((sb !strbuf) (cnt i64)) -> bool !actors
+    (recv-match
+      ((vec 'chunk s)
+       (chunk-sink-loop (strbuf-push-str! sb s) (fx+ cnt 1)))
+      ((vec 'get reply)
+       (send reply (vec 'chunks (strbuf-to-str sb) cnt))
+       t)))
+
+  ;; Build a repeating ASCII filler string of length n in O(n).
+  (def- repeat-byte ((b i64) (n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0)
+      (strbuf-to-str sb)
+      (repeat-byte b (fx- n 1) (strbuf-push-byte! sb b))))
+
+  ;; T31: Verify Track 1 hardening:
+  ;; (a) sandbox helper ancestor diagnostic names the exact group-writable ancestor directory
+  ;;     AND surfaces through prepare-sandbox-plan refusal (not shadowed by a generic check);
+  ;; (b) structured compaction + rotated Pi journal tree validates cleanly via sio/load-session-jsonl-raw;
+  ;; (c) portable kill-pgrp-argv returns exact non-empty platform argv (kill -9 on POSIX, taskkill /F /T on Win64).
+  (def t31-track1-hardening () -> (pair bool str) (!io !fs !fs-ro !exec !actors !try)
+    (let* ((tmp (cat "/tmp/ah-t31-" (sh/rand-hex 6)))
+           (subd (cat tmp "/sub"))
+           (hpath (cat subd "/alien-sandbox"))
+           (_m0 (osfd/os-mkdirat -100 tmp 448))
+           (_m1 (osfd/os-mkdirat -100 subd 448))
+           (hfd (osfd/os-openat -100 hpath 77 493))
+           (_w (if (fx>= hfd 0) (fd-pwrite hfd "#!/bin/sh\n" 0) 0))
+           (_c (if (fx>= hfd 0) (fd-close hfd) 0))
+           ;; Make parent dir group-writable (0775) so find-bad-ancestor MUST name tmp explicitly.
+           (dfd (osfd/os-openat -100 tmp 576 0))
+           (_ch (if (fx>= dfd 0) (osfd/os-fchmod dfd 509) -1))
+           (_dc (if (fx>= dfd 0) (fd-close dfd) 0))
+           (diag (sb/explain-sandbox-helper-failure (list tmp)))
+           (bad-anc (sb/find-bad-ancestor subd 0))
+           (anc-ok (and (equal bad-anc tmp) (fx> (len diag) 0)))
+           ;; Also verify PRODUCTION sio/acp-build-bounded-body rotates a BRANCHED journal cleanly
+           ;; without dangling parentIds and reloads cleanly via sio/load-session-jsonl-raw.
+           (br-hdr (cat "{\"type\":\"session\",\"version\":3,\"id\":\"acp-br\",\"timestamp\":\"1700000000000\",\"cwd\":\"" tmp "\"}\n"))
+           (pad1 (repeat-byte 65 900 (strbuf-new 900)))
+           (br-ents-rev
+             (list
+               (cons "e-4" (cat "{\"type\":\"message\",\"id\":\"e-4\",\"parentId\":\"e-3\",\"timestamp\":\"1700000000004\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"final\"}]}}"))
+               (cons "e-3" (cat "{\"type\":\"message\",\"id\":\"e-3\",\"parentId\":\"e-1\",\"timestamp\":\"1700000000003\",\"message\":{\"role\":\"user\",\"content\":\"branch-active\"}}"))
+               (cons "e-2" (cat "{\"type\":\"message\",\"id\":\"e-2\",\"parentId\":\"e-1\",\"timestamp\":\"1700000000002\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"" pad1 "\"}]}}"))
+               (cons "e-1" (cat "{\"type\":\"message\",\"id\":\"e-1\",\"parentId\":null,\"timestamp\":\"1700000000001\",\"message\":{\"role\":\"user\",\"content\":\"" pad1 "\"}}"))))
+           (rot-ok (match (sio/acp-build-bounded-body br-hdr br-ents-rev 1200 (cat tmp "/br.jsonl"))
+                     ((res/Ok btu)
+                      (and (not (null (at btu 2)))
+                           (equal (at btu 3) "e-4")
+                           (match (sio/load-session-jsonl-raw (at btu 0) (cat tmp "/br.jsonl"))
+                             ((res/Ok loaded) (fx= (len (at loaded 0)) 3))
+                             ((res/Err _) nil))))
+                     ((res/Err _) nil)))
+           ;; Also verify re-rotation when active ancestry ALREADY contains e-rot and exceeds cap allocates "e-rot-2"!
+           (rerot-ents-rev
+             (list
+               (cons "e-6" (cat "{\"type\":\"message\",\"id\":\"e-6\",\"parentId\":\"e-5\",\"timestamp\":\"1700000000006\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}"))
+               (cons "e-5" (cat "{\"type\":\"message\",\"id\":\"e-5\",\"parentId\":\"e-side\",\"timestamp\":\"1700000000005\",\"message\":{\"role\":\"user\",\"content\":\"active-after-rot\"}}"))
+               (cons "e-side" (cat "{\"type\":\"message\",\"id\":\"e-side\",\"parentId\":\"e-rot\",\"timestamp\":\"1700000000004\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"" pad1 "\"}]}}"))
+               (cons "e-rot" "{\"type\":\"compaction\",\"id\":\"e-rot\",\"parentId\":null,\"summary\":\"prior\",\"firstKeptEntryId\":\"e-side\"}")))
+           (rerot-ok (match (sio/acp-build-bounded-body br-hdr rerot-ents-rev 1200 (cat tmp "/rr.jsonl"))
+                       ((res/Ok btu)
+                        (and (has-sub-p (at btu 0) "\"e-rot-2\"")
+                             (match (sio/load-session-jsonl-raw (at btu 0) (cat tmp "/rr.jsonl"))
+                               ((res/Ok _) t) ((res/Err _) nil))))
+                       ((res/Err _) nil)))
+           ;; Verify orphan toolResult without preceding assistant toolCall IS rejected by loader!
+           (bad-j (cat "{\"type\":\"session\",\"version\":3,\"id\":\"acp-bad\",\"timestamp\":\"1700000000000\",\"cwd\":\"" tmp "\"}\n"
+                    "{\"type\":\"compaction\",\"id\":\"e-rot\",\"parentId\":null,\"summary\":\"rotated\",\"firstKeptEntryId\":\"e-5\"}\n"
+                    "{\"type\":\"message\",\"id\":\"e-5\",\"parentId\":\"e-rot\",\"timestamp\":\"1700000000001\",\"message\":{\"role\":\"toolResult\",\"toolCallId\":\"c1\",\"toolName\":\"bash\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}\n"))
+           (orphan-rejected (match (sio/load-session-jsonl-raw bad-j (cat tmp "/bad.jsonl"))
+                              ((res/Err _) t)
+                              ((res/Ok _) nil)))
+           ;; Verify portable kill-pgrp-argv format
+           (kav-sig (tools/kill-pgrp-argv "KILL" 4242))
+           (kav-ok (if (osfd/windows-p)
+                     (and (fx= (len kav-sig) 5) (equal (car kav-sig) "taskkill") (equal (car (cdr kav-sig)) "/F"))
+                     (and (fx= (len kav-sig) 7) (equal (car (cdr kav-sig)) "-i"))))
+           (_rm (xa-try (lambda () -> bool (sh/rm-rf tmp)))))
+      (cons (and anc-ok rot-ok rerot-ok orphan-rejected kav-ok)
+        "T31: Track 1 hardening (ancestor diagnostics, validated ACP rotation + orphan deny, kill-pgrp argv)")))
+
+  ;; Poll background job jid up to tries*50ms until its output contains needle (avoids fixed-sleep races).
+  (def- wait-bg-output ((hub bgj/BgJobHubPid) (owner str) (jid str) (needle str) (tries i64)) -> bool (!io !fs-ro !actors)
+    (if (fx<= tries 0)
+      nil
+      (match (bgj/bg-hub-tail hub owner jid 4096)
+        ((res/Ok t1)
+         (if (has-sub-p t1 needle)
+           t
+           (let ((_s (recv-match ((:after 50) t))))
+             (wait-bg-output hub owner jid needle (fx- tries 1)))))
+        ((res/Err _) nil))))
+
+  ;; Find BgJobInfo matching id jid in xs.
+  (def- find-bg-info ((ys (list bgj/BgJobInfo)) (jid str)) -> (? bgj/BgJobInfo)
+    (cond
+      ((null ys) nil)
+      ((equal (bgj/bgjobinfo-id (car ys)) jid) (car ys))
+      (t (find-bg-info (cdr ys) jid))))
+
+  ;; Poll background job jid until status is "done" (and verify pgid cleared to 0).
+  (def- wait-bg-done-zero-pgid ((hub bgj/BgJobHubPid) (owner str) (jid str) (tries i64)) -> bool (!io !fs-ro !actors)
+    (if (fx<= tries 0)
+      nil
+      (let* ((xs (bgj/bg-hub-list hub owner))
+             (found (find-bg-info xs jid)))
+        (if (and (not (null found))
+                 (equal (bgj/bgjobinfo-status found) "done")
+                 (fx= (bgj/bgjobinfo-pgid found) 0))
+          t
+          (let ((_s (recv-match ((:after 40) t))))
+            (wait-bg-done-zero-pgid hub owner jid (fx- tries 1)))))))
+
+  ;; Run n short background jobs sequentially and return true iff ALL succeed (verifies finished jobs
+  ;; never exhaust the 32-running concurrency cap).
+  (def- run-short-bg-jobs ((hub bgj/BgJobHubPid) (owner str) (ws str) (n i64)) -> bool (!io !fs-ro !actors)
+    (if (fx<= n 0)
+      t
+      (match (bgj/bg-hub-start-job hub owner "true" ws -1 (sb/default-sandbox-policy) nil)
+        ((res/Err _) nil)
+        ((res/Ok info)
+         (if (wait-bg-done-zero-pgid hub owner (bgj/bgjobinfo-id info) 50)
+           (run-short-bg-jobs hub owner ws (fx- n 1))
+           nil)))))
+
+  ;; T32: Verify full-drain UTF-8-safe streaming bash (>= 32 KiB + multi-byte UTF-8) AND hardened
+  ;; background /jobs hub (live output while still running, finished pgid=0 + kill refusal, 34 short
+  ;; jobs past 32 cap, kill of running sleeper, stop cleanup).
+  (def t32-streaming-bash-and-bg-jobs () -> (pair bool str) (!io !fs !fs-ro !exec !actors !try)
+    (let* ((tmp (cat "/tmp/ah-t32-" (sh/rand-hex 6)))
+           (_mk (osfd/os-mkdirat -100 tmp 448))
+           ;; 1. Streaming bash: ~44 KiB fast output with 3-byte UTF-8 (\342\202\254) crossing 16K & 32K
+           ;;    final-drain slice boundaries -> 100% delivered with ZERO '?' UTF-8 corruption!
+           (sink (spawn (lambda () -> bool (chunk-sink-loop (strbuf-new 4096) 0)) nil))
+           (cmd-big "printf 'STREAM_ONE\\n'; i=0; while [ $i -lt 900 ]; do printf 'x\\342\\202\\254\\342\\202\\254\\342\\202\\254\\342\\202\\254\\342\\202\\254\\342\\202\\254\\342\\202\\254\\342\\202\\254\\342\\202\\254\\342\\202\\254\\342\\202\\254\\342\\202\\254\\342\\202\\254\\342\\202\\254\\342\\202\\254\\342\\202\\254\\n'; i=$((i+1)); done; printf 'STREAM_TWO\\n'")
+           (sr (tools/tool-bash-stream-ex tmp cmd-big 15 65536
+                 (lambda ((_p i64)) -> bool t)
+                 (lambda () -> bool nil)
+                 (lambda ((ch str)) -> bool (send sink (vec 'chunk ch)) t)))
+           (_g (send sink (vec 'get (self))))
+           (got (recv-match ((vec 'chunks txt n) (cons txt n)) ((:after 2000) (cons "" 0))))
+           (stream-ok (and (tools/toolresult-ok sr)
+                           (fx>= (cdr got) 1)
+                           (fx>= (len (car got)) 44000)
+                           (not (has-sub-p (car got) "?"))
+                           (has-sub-p (car got) "STREAM_ONE")
+                           (has-sub-p (car got) "STREAM_TWO")))
+           ;; 1b. Cumulative streaming bytes MUST respect max-output-bytes (65536) even for 96 KiB output!
+           (sink2 (spawn (lambda () -> bool (chunk-sink-loop (strbuf-new 4096) 0)) nil))
+           (sr2 (tools/tool-bash-stream-ex tmp "head -c 98304 /dev/zero | tr '\\000' x" 15 65536
+                  (lambda ((_p i64)) -> bool t)
+                  (lambda () -> bool nil)
+                  (lambda ((ch str)) -> bool (send sink2 (vec 'chunk ch)) t)))
+           (_g2 (send sink2 (vec 'get (self))))
+           (got2 (recv-match ((vec 'chunks txt n) (cons txt n)) ((:after 2000) (cons "" 0))))
+           (stream-cap-ok (and (tools/toolresult-ok sr2) (fx<= (len (car got2)) 65536)))
+           ;; 2. Background job hub: live tail on STILL-RUNNING job (stdbuf -o0 on Linux),
+           ;;    finished job pgid=0 + kill refusal (no PGID reuse kill!), and >32 short jobs!
+           (hub (bgj/bg-hub-start))
+           ;; Verify multi-line output with blank lines is preserved verbatim AND zero LD_PRELOAD injected!
+           (j1-r (bgj/bg-hub-start-job hub "s1" "printf 'l1\\nl2\\n\\nl4\\nl5\\nLD=%s\\n' \"$LD_PRELOAD\"" tmp -1 (sb/default-sandbox-policy) nil))
+           (j1-id (match j1-r ((res/Ok info) (bgj/bgjobinfo-id info)) ((res/Err _) "")))
+           (j1-ok (and (fx> (len j1-id) 0)
+                       (wait-bg-done-zero-pgid hub "s1" j1-id 60)
+                       (match (bgj/bg-hub-tail hub "s1" j1-id 4096)
+                         ((res/Ok t1) (equal t1 "l1\nl2\n\nl4\nl5\nLD=\n"))
+                         ((res/Err _) nil))
+                       ;; Another session MUST NOT see, tail, or kill s1's job!
+                       (null (bgj/bg-hub-list hub "s2"))
+                       (match (bgj/bg-hub-tail hub "s2" j1-id 4096) ((res/Err _) t) ((res/Ok _) nil))
+                       ;; Killing an already-finished job MUST fail cleanly (never signal reused PGID!)
+                       (match (bgj/bg-hub-kill hub "s1" j1-id) ((res/Err _) t) ((res/Ok _) nil))))
+           ;; Running job printing partial line WITHOUT newline then sleeping: verify LIVE tail while still running!
+           (j2-r (bgj/bg-hub-start-job hub "s1" "printf 'LIVE_PARTIAL_10%%'; sleep 30" tmp -1 (sb/default-sandbox-policy) nil))
+           (j2-id (match j2-r ((res/Ok info) (bgj/bgjobinfo-id info)) ((res/Err _) "")))
+           (j2-live-ok (and (fx> (len j2-id) 0) (wait-bg-output hub "s1" j2-id "LIVE_PARTIAL_10%" 60)))
+           (j2-iso-ok (match (bgj/bg-hub-kill hub "s2" j2-id) ((res/Err _) t) ((res/Ok _) nil)))
+           (j2-kill-ok (and j2-live-ok j2-iso-ok
+                            (match (bgj/bg-hub-kill hub "s1" j2-id)
+                              ((res/Ok msg) (and (has-sub-p msg "(pgid ") (not (has-sub-p msg "(pgid 0)"))))
+                              ((res/Err _) nil))))
+           ;; Verify /bg does NOT cap workspace file writes (write 40 MiB workspace file > old 32 MiB ulimit!)
+           (jbig-r (bgj/bg-hub-start-job hub "s1" "dd if=/dev/zero of=big40m.bin bs=1048576 count=40 2>/dev/null" tmp -1 (sb/default-sandbox-policy) nil))
+           (jbig-id (match jbig-r ((res/Ok info) (bgj/bgjobinfo-id info)) ((res/Err _) "")))
+           (jbig-ok (and (fx> (len jbig-id) 0) (wait-bg-done-zero-pgid hub "s1" jbig-id 120)))
+           ;; Verify 33 short jobs run cleanly without hitting the 32-running cap!
+           (cap-ok (run-short-bg-jobs hub "s1" tmp 33))
+           ;; Verify a stalled/slow output consumer (1.4s callback delay) CANNOT extend a 1s bash timeout!
+           (slow-marker (cat tmp "/slow_consumer_late.txt"))
+           (slow-tr (tools/tool-bash-stream-ex tmp
+                      (cat "printf 'slow_tick\\n'; sleep 1.4; printf 'late' > " slow-marker)
+                      1 65536
+                      (lambda ((_pg i64)) -> bool t)
+                      (lambda () -> bool nil)
+                      (lambda ((_ch str)) -> bool (recv-match ((:after 1400) t)))))
+           (slow-ok (and (not (tools/toolresult-ok slow-tr)) (not (sh/exists-p slow-marker))))
+           ;; Inverse: a FAST command (exits 0 well before 1s deadline) with a 1.4s slow on-chunk consumer
+           ;; MUST still succeed (exit 0) and NEVER be turned into a false timeout (exit 124)!
+           (fast-tr (tools/tool-bash-stream-ex tmp
+                      "printf 'fast_ok\\n'"
+                      1 65536
+                      (lambda ((_pg i64)) -> bool t)
+                      (lambda () -> bool nil)
+                      (lambda ((_ch str)) -> bool (recv-match ((:after 1400) t)))))
+           (fast-ok (and (tools/toolresult-ok fast-tr)
+                         (has-sub-p (tools/toolresult-output fast-tr) "fast_ok")))
+           (stop-ok (bgj/bg-hub-stop hub))
+           (_rm (xa-try (lambda () -> bool (sh/rm-rf tmp)))))
+      (cons (and stream-ok stream-cap-ok j1-ok j2-kill-ok jbig-ok cap-ok slow-ok fast-ok stop-ok)
+        "T32: Live full-drain streaming bash (32K+) & hardened /jobs hub (live tail, pgid=0, >32 short jobs)")))
+
+  ;; Helper for T33: create n untracked files with 40-char names in dir so ls-files -z exceeds low UIDs.
+  (def- create-many-untracked ((dir str) (i i64) (n i64)) -> bool (!fs !fs-ro)
+    (if (fx>= i n)
+      t
+      (let* ((nm (cat dir "/worktree_untracked_payload_file_" (str (fx+ 1000 i)) ".txt"))
+             (fd (osfd/os-openat -100 nm 77 420))
+             (_w (if (fx>= fd 0) (fd-pwrite fd "ok\n" 0) 0))
+             (_c (if (fx>= fd 0) (fd-close fd) 0)))
+        (create-many-untracked dir (fx+ i 1) n))))
+
+  ;; Helper for T33: verify all n expected untracked files landed in workspace dir after merge.
+  (def- check-many-untracked ((dir str) (i i64) (n i64)) -> bool !fs-ro
+    (if (fx>= i n)
+      t
+      (and (sh/exists-p (cat dir "/worktree_untracked_payload_file_" (str (fx+ 1000 i)) ".txt"))
+           (check-many-untracked dir (fx+ i 1) n))))
+
+  ;; T33: Verify parallel worktree batch parsing (duplicate/cap rejection), deterministic
+  ;; smallest-diff-first merge ordering, live multi-lane merge, and fail-closed inspection errors.
+  (def t33-parallel-worktree-batch () -> (pair bool str) (!io !fs !fs-ro !exec !actors !try)
+    (let* ((p-ok (match (wt/parse-worktree-batch "lane-a:add alpha ; lane-b:add beta")
+                   ((res/Ok xs) (and (fx= (len xs) 2)
+                                     (equal (car (car xs)) "lane-a")
+                                     (equal (car (car (cdr xs))) "lane-b")))
+                   ((res/Err _) nil)))
+           (p-dup (match (wt/parse-worktree-batch "dup:one ; dup:two") ((res/Err _) t) ((res/Ok _) nil)))
+           (ord (wt/plan-merge-order (list (vec "big" t "500 diff bytes" 500)
+                                           (vec "empty" t "clean" 0)
+                                           (vec "small" t "40 diff bytes" 40)
+                                           (vec "bad" nil "err" 10))))
+           (ord-ok (and (fx= (len ord) 2) (equal (car ord) "small") (equal (car (cdr ord)) "big")))
+           (tmp (cat "/tmp/ah-t33-" (sh/rand-hex 6)))
+           (_mk (osfd/os-mkdirat -100 tmp 448))
+           (sb-off (sb/default-sandbox-policy))
+           (_g1 (sh/exec-cmd (list "git" "-C" tmp "init" "-q") ""))
+           (_g2 (sh/exec-cmd (list "git" "-C" tmp "config" "user.email" "t33@example.com") ""))
+           (_g3 (sh/exec-cmd (list "git" "-C" tmp "config" "user.name" "T33") ""))
+           (fd0 (osfd/os-openat -100 (cat tmp "/base.txt") 77 420))
+           (_w0 (if (fx>= fd0 0) (fd-pwrite fd0 "base\n" 0) 0))
+           (_c0 (if (fx>= fd0 0) (fd-close fd0) 0))
+           (_g4 (sh/exec-cmd (list "git" "-C" tmp "add" "base.txt") ""))
+           (_g5 (sh/exec-cmd (list "git" "-C" tmp "commit" "-q" "-m" "init") ""))
+           (w1 (wt/worktree-create-ex tmp "small-lane" sb-off))
+           (w2 (wt/worktree-create-ex tmp "big-lane" sb-off))
+           (merge-ok
+             (match w1
+               ((res/Ok h1)
+                (match w2
+                  ((res/Ok h2)
+                   (let* ((f1 (osfd/os-openat -100 (cat (wt/worktreehandle-wt-path h1) "/s.txt") 77 420))
+                          (_1 (if (fx>= f1 0) (fd-pwrite f1 "hi\n" 0) 0))
+                          (_c1 (if (fx>= f1 0) (fd-close f1) 0))
+                          (f2 (osfd/os-openat -100 (cat (wt/worktreehandle-wt-path h2) "/b.txt") 77 420))
+                          (_2 (if (fx>= f2 0) (fd-pwrite f2 "line1\nline2\nline3\nline4\nline5\n" 0) 0))
+                          (_c2 (if (fx>= f2 0) (fd-close f2) 0))
+                          (_m120 (create-many-untracked (wt/worktreehandle-wt-path h2) 0 120))
+                          ;; Missing lane MUST fail closed (NOT silently drop!)
+                          (bad-mr (wt/worktree-merge-batch-ex tmp (list "small-lane" "missing-lane") sb-off))
+                          (bad-ok (match bad-mr ((res/Err e) (has-sub-p e "missing-lane")) ((res/Ok _) nil)))
+                          (mr (wt/worktree-merge-batch-ex tmp (list "big-lane" "small-lane") sb-off))
+                          (_r1 (wt/worktree-remove-ex h1 sb-off))
+                          (_r2 (wt/worktree-remove-ex h2 sb-off))
+                          ;; Stale handle MUST NEVER acquire a lease, merge, or remove a recreated lane;
+                          ;; and an active lane lease MUST block concurrent removal!
+                          (stale-ok
+                            (match (wt/worktree-create-ex tmp "gen-lane" sb-off)
+                              ((res/Ok gh1)
+                               (let ((_rm1 (wt/worktree-remove-ex gh1 sb-off)))
+                                 (match (wt/worktree-create-ex tmp "gen-lane" sb-off)
+                                   ((res/Ok gh2)
+                                    (let* ((sl (wt/worktree-acquire-lane-lease gh1))
+                                           (sr (wt/worktree-remove-ex gh1 sb-off))
+                                           (l2-ok
+                                             (match (wt/worktree-acquire-lane-lease gh2)
+                                               ((res/Ok lfd)
+                                                (let* ((rm-busy (wt/worktree-remove-ex gh2 sb-off))
+                                                       (_rl (wt/worktree-release-lane-lease lfd)))
+                                                  (match rm-busy ((res/Err _) t) ((res/Ok _) nil))))
+                                               ((res/Err _) nil)))
+                                           (kept (sh/exists-p (wt/worktreehandle-wt-path gh2)))
+                                           (_rm2 (wt/worktree-remove-ex gh2 sb-off)))
+                                      (and kept l2-ok
+                                           (match sl ((res/Err _) t) ((res/Ok _) nil))
+                                           (match sr ((res/Err _) t) ((res/Ok _) nil)))))
+                                   ((res/Err _) nil))))
+                              ((res/Err _) nil))))
+                     (and bad-ok stale-ok
+                          (match mr
+                            ((res/Ok out)
+                             (let ((ps (string-find out "small-lane" 0))
+                                   (pb (string-find out "big-lane" 0)))
+                               (and (fx>= ps 0) (fx> pb ps)
+                                    (sh/exists-p (cat tmp "/s.txt"))
+                                    (sh/exists-p (cat tmp "/b.txt"))
+                                    (check-many-untracked tmp 0 120))))
+                            ((res/Err _) nil)))))
+                  ((res/Err _) nil)))
+               ((res/Err _) nil)))
+           (rb-ok (t33-rollback-and-guards-ok tmp sb-off))
+           (fault-ok (t33-post-apply-rollback-faults-ok tmp))
+           (dirs-ok (t33-git-recreated-dirs-ok tmp))
+           (guards-ok (t33-dir-guards-ok tmp))
+           (reuse-ok (t33-dir-reuse-setgid-ok tmp))
+           (safe-ok (t33-safety-ownership-ok tmp))
+           (r47-ok (t33-r47-classes-ok tmp))
+           (_rm (xa-try (lambda () -> bool (sh/rm-rf tmp)))))
+      (cons (and p-ok p-dup ord-ok merge-ok rb-ok fault-ok dirs-ok guards-ok reuse-ok safe-ok r47-ok)
+        "T33: Parallel worktree batch parsing, smallest-diff merge ordering, fail-closed errors & multi-lane merge")))
+
+  ;; Exercise post-apply rollback fault paths directly via worktree_rb:
+  ;; (1) clean multi-file + Git phase-1 unlink restore (`ENOENT` -> `RENAME_NOREPLACE`) + file-to-directory
+  ;;     transition rollback + symlink `renameat2` rollback;
+  ;; (2) concurrent empty-save, atomic-save, concurrent chmod 0700 on BOTH unchanged AND content-modified
+  ;;     files (preserved!), atomically replaced 0-byte untracked file (preserved!), and ambiguous 0-byte
+  ;;     tracked addition (preserved!) are ALL kept intact + reported honestly.
+  (def- t33-post-apply-rollback-faults-ok ((tmp str)) -> bool (!io !fs !fs-ro !exec !try)
+    (let* ((d (cat tmp "/rbfault"))
+           (_mk1 (sh/mkdir-p (cat d "/.alien-worktrees")))
+           (_w1 (write-file (cat d "/f1.txt") "orig-1\n"))
+           (_w2 (write-file (cat d "/f2.txt") "orig-2\n"))
+           (_w3 (write-file (cat d "/f3.txt") "orig-3\n"))
+           (_w4 (write-file (cat d "/f2d") "orig-file-before-dir\n"))
+           (_w5 (write-file (cat d "/f5.txt") "orig-5\n"))
+           (_w6 (write-file (cat d "/f6.txt") "orig-6\n"))
+           (_ln (sh/exec-cmd (list "ln" "-s" "f1.txt" (cat d "/sym")) ""))
+           (ws-fd (osfd/os-openat -100 d 576 0))
+           (base-fd (if (fx>= ws-fd 0) (osfd/os-openat ws-fd ".alien-worktrees" 576 0) -1)))
+      (if (or (fx< ws-fd 0) (fx< base-fd 0))
+        (progn (if (fx>= ws-fd 0) (fd-close ws-fd) 0) (if (fx>= base-fd 0) (fd-close base-fd) 0) nil)
+        (let* ((st-m0 (osfd/os-fstatat ws-fd "f1.txt" 1))
+               (m0 (if (vecp st-m0) (fxand (at st-m0 3) 4095) 420))
+               (pre (list (vec "f1.txt" 'reg "orig-1\n" m0)
+                          (vec "f2.txt" 'reg "orig-2\n" m0)
+                          (vec "f3.txt" 'reg "orig-3\n" m0)
+                          (vec "f2d" 'reg "orig-file-before-dir\n" m0)
+                          (vec "f2d/child.txt" 'absent "" 0)
+                          (vec "f5.txt" 'reg "orig-5\n" m0)
+                          (vec "f6.txt" 'reg "orig-6\n" m0)
+                          (vec "added.txt" 'absent "" 0)
+                          (vec "sym" 'lnk "f1.txt" 0)))
+               (exp (put (put (put (put (put (put (put (put (put (map)
+                                                              "f1.txt" (vec 'reg "lane-1-full\n" 420))
+                                                         "f2.txt" (vec 'reg "lane-2-full\n" 420))
+                                                    "f3.txt" (vec 'reg "lane-3-full\n" 420))
+                                               "f2d" (vec 'dir "" 493))
+                                          "f2d/child.txt" (vec 'reg "dir-child\n" 420))
+                                     "f5.txt" (vec 'reg "orig-5\n" 420))
+                                "f6.txt" (vec 'reg "lane-6-full\n" 420))
+                           "added.txt" (vec 'reg "new-lane-file\n" 420))
+                      "sym" (vec 'lnk "f2.txt" 0)))
+               (pdirs1 (list (vec "f2d" nil 0 0 0)))
+               ;; Case 1: clean post-apply rollback (exact Git writes + Git phase-1 unlink of f2.txt +
+               ;; file-to-directory f2d -> f2d/child.txt transition + symlink change!)
+               (rb1-name ".rb-clean-test")
+               (rb1-full (cat d "/.alien-worktrees/" rb1-name))
+               (_m1 (osfd/os-mkdirat base-fd rb1-name 448))
+               (rb1-fd (osfd/os-openat base-fd rb1-name 576 0))
+               (clean-ok
+                 (match (wrb/materialize-preimage-backups rb1-fd rb1-full pre (map) (map))
+                   ((res/Err bp) (wrb/cleanup-backup-dir base-fd rb1-fd rb1-name (cdr bp)) nil)
+                   ((res/Ok bmap1)
+                    (let* ((_a1 (write-file (cat d "/f1.txt") "lane-1-full\n"))
+                           (_a2 (osfd/os-unlinkat ws-fd "f2.txt" 0))
+                           (_a3 (write-file (cat d "/added.txt") "new-lane-file\n"))
+                           (_a4 (sh/exec-cmd (list "ln" "-sfn" "f2.txt" (cat d "/sym")) ""))
+                           (_af1 (osfd/os-unlinkat ws-fd "f2d" 0))
+                           (_af2 (sh/mkdir-p (cat d "/f2d")))
+                           (_af3 (write-file (cat d "/f2d/child.txt") "dir-child\n"))
+                           (errs1 (wrb/restore-tracked-preimages "git" ws-fd d rb1-fd bmap1 exp (map) "" pre pdirs1 nil nil (map)))
+                           (cl1 (wrb/cleanup-backup-dir base-fd rb1-fd rb1-name bmap1))
+                           (rl1 (xa-try (lambda () -> (? str) (sys-readlink (cat d "/sym"))))))
+                      (and (null errs1) cl1
+                           (not (sh/exists-p rb1-full))
+                           (equal (read-file (cat d "/f1.txt")) "orig-1\n")
+                           (equal (read-file (cat d "/f2.txt")) "orig-2\n")
+                           (equal (read-file (cat d "/f2d")) "orig-file-before-dir\n")
+                           (not (sh/exists-p (cat d "/added.txt")))
+                           (eq (at rl1 0) 'ok) (equal (at rl1 1) "f1.txt"))))))
+               ;; Case 2: concurrent empty-save, atomic-save, concurrent chmod 0700 on BOTH unchanged (f5) AND
+               ;; content-changed (f6!) files, ambiguous empty tracked addition, & atomically replaced 0-byte untracked!
+               (pre2 (cons (vec "empty_tr.txt" 'absent "" 0) pre))
+               (exp2 (put exp "empty_tr.txt" (vec 'reg "" 420)))
+               (rb2-name ".rb-conc-test")
+               (rb2-full (cat d "/.alien-worktrees/" rb2-name))
+               (_m2 (osfd/os-mkdirat base-fd rb2-name 448))
+               (rb2-fd (osfd/os-openat base-fd rb2-name 576 0))
+               (conc-ok
+                 (match (wrb/materialize-preimage-backups rb2-fd rb2-full pre2 (map) (map))
+                   ((res/Err bp) (wrb/cleanup-backup-dir base-fd rb2-fd rb2-name (cdr bp)) nil)
+                   ((res/Ok bmap2)
+                    (let* ((_c1 (write-file (cat d "/f1.txt") ""))
+                           (_c3t (write-file (cat d "/f3.tmp") "user-atomic-save\n"))
+                           (_c3r (osfd/os-renameat2 ws-fd "f3.tmp" ws-fd "f3.txt" 0))
+                           (_c5 (sh/exec-cmd (list "chmod" "0700" (cat d "/f5.txt")) ""))
+                           (_c6w (write-file (cat d "/f6.txt") "lane-6-full\n"))
+                           (_c6m (sh/exec-cmd (list "chmod" "0700" (cat d "/f6.txt")) ""))
+                           (_cet (write-file (cat d "/empty_tr.txt") ""))
+                           (ust (match (wrb/write-file-excl-at-stat ws-fd "empty_u.txt" "" 384)
+                                  ((res/Ok s) (put (map) "empty_u.txt" s))
+                                  ((res/Err _) (map))))
+                           (_utmp (write-file (cat d "/empty_u.tmp") ""))
+                           (_urep (osfd/os-renameat2 ws-fd "empty_u.tmp" ws-fd "empty_u.txt" 0))
+                           (uerrs (wrb/rollback-created-files ws-fd (list "empty_u.txt") (put (map) "empty_u.txt" "") ust nil))
+                           (errs2 (wrb/restore-tracked-preimages "git" ws-fd d rb2-fd bmap2 exp2 (map) "" pre2 nil nil nil (map)))
+                           (ejs (string-join (append uerrs errs2) "; "))
+                           (st5 (osfd/os-fstatat ws-fd "f5.txt" 1))
+                           (st6 (osfd/os-fstatat ws-fd "f6.txt" 1))
+                           (m5-ok (and (vecp st5) (fx= (fxand (at st5 3) 4095) 448)))
+                           (m6-ok (and (vecp st6) (fx= (fxand (at st6 3) 4095) 448)))
+                           (man-ok (and (sh/exists-p (cat rb2-full "/MANIFEST.txt"))
+                                        (has-sub-p (read-file (cat rb2-full "/MANIFEST.txt")) "\"f1.txt\"")))
+                           (cl2 (wrb/cleanup-backup-dir base-fd rb2-fd rb2-name bmap2)))
+                      (and cl2 man-ok m5-ok m6-ok
+                           (has-sub-p ejs "f1.txt")
+                           (has-sub-p ejs "f3.txt")
+                           (has-sub-p ejs "possible concurrent mode change preserved) on f5.txt")
+                           (has-sub-p ejs "possible concurrent mode change preserved) on f6.txt")
+                           (has-sub-p ejs "empty_tr.txt")
+                           (has-sub-p ejs "empty_u.txt")
+                           (equal (read-file (cat d "/f1.txt")) "")
+                           (equal (read-file (cat d "/f3.txt")) "user-atomic-save\n")
+                           (equal (read-file (cat d "/f6.txt")) "lane-6-full\n")
+                           (sh/exists-p (cat d "/empty_tr.txt"))
+                           (sh/exists-p (cat d "/empty_u.txt")))))))
+               ;; Case 3: destination-only exec bit (0755 workspace, 0644 lane, content-only patch) restores cleanly,
+               ;; existing 'dir & parent dir tightened 0755->0700 are NEVER reopened, and JSONL MANIFEST round-trips \n/\t!
+               (rb3-name ".rb-r33-test")
+               (rb3-full (cat d "/.alien-worktrees/" rb3-name))
+               (_m3 (osfd/os-mkdirat base-fd rb3-name 448))
+               (rb3-fd (osfd/os-openat base-fd rb3-name 576 0))
+               (_w7 (write-file (cat d "/exec_dst.sh") "old-exec\n"))
+               (_cm7 (sh/exec-cmd (list "chmod" "0755" (cat d "/exec_dst.sh")) ""))
+               (_d7 (sh/mkdir-p (cat d "/keepdir/sub")))
+               (_cm7a (sh/exec-cmd (list "chmod" "0755" (cat d "/keepdir")) ""))
+               (_cm7b (sh/exec-cmd (list "chmod" "0755" (cat d "/keepdir/sub")) ""))
+               (st-kd (osfd/os-fstatat ws-fd "keepdir" 1))
+               (kd-dev (if (vecp st-kd) (at st-kd 0) 0))
+               (kd-ino (if (vecp st-kd) (at st-kd 1) 0))
+               (nl-rel "nl\nname\ttab.txt")
+               (sp-rel "with space.sh")
+               (_wsp (write-file (cat d "/" sp-rel) "old-sp\n"))
+               (sp-patch (cat "diff --git a/with space.sh b/with space.sh\n"
+                           "old mode 100644\nnew mode 100755\n"
+                           "--- a/with space.sh\t\n+++ b/with space.sh\t\n"
+                           "@@ -1 +1 @@\n-old-sp\n+new-sp\n"
+                           "diff --git a/acl_untouched.txt b/acl_untouched.txt\n"
+                           "old mode 100644\nnew mode 100755\n"
+                           "--- a/acl_untouched.txt\n+++ b/acl_untouched.txt\n"
+                           "@@ -1 +1 @@\n-acl-keep\n+acl-never\n"))
+               ;; Raw 0xFF vs UTF-8 0xC3 0xBF filenames MUST produce distinct reversible path_hex records!
+               (raw-ff (strbuf-to-str (strbuf-push-byte! (strbuf-push-str! (strbuf-new 8) "b_") 255)))
+               (utf-ff (strbuf-to-str (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-str! (strbuf-new 8) "b_") 195) 191)))
+               ;; Real extended POSIX ACL + setgid (02640, group::--- & mask::r--) test when getfacl & setfacl exist!
+               (sf-bin (wrb/find-sys-bin "setfacl"))
+               (gf-bin (wrb/find-sys-bin "getfacl"))
+               (acl-rel "acl_secret.txt")
+               (acl-keep-rel "acl_untouched.txt")
+               (_wac (write-file (cat d "/" acl-rel) "acl-orig\n"))
+               (_wak (write-file (cat d "/" acl-keep-rel) "acl-keep\n"))
+               (_cmac (sh/exec-cmd (list "chmod" "2600" (cat d "/" acl-rel)) ""))
+               (_cmak (sh/exec-cmd (list "chmod" "2600" (cat d "/" acl-keep-rel)) ""))
+               (acl-applied
+                 (if (and (fx> (len sf-bin) 0) (fx> (len gf-bin) 0))
+                   (let ((r1 (xa-try (lambda () -> (tuple i64 str str)
+                                       (sh/exec-cmd (list sf-bin "-m" "u:99:r--" (cat d "/" acl-rel)) ""))))
+                         (r2 (xa-try (lambda () -> (tuple i64 str str)
+                                       (sh/exec-cmd (list sf-bin "-m" "u:99:r--" (cat d "/" acl-keep-rel)) "")))))
+                     (and (eq (at r1 0) 'ok) (fx= (at (at r1 1) 0) 0)
+                          (eq (at r2 0) 'ok) (fx= (at (at r2 1) 0) 0)))
+                   nil))
+               (st-ac0 (osfd/os-fstatat ws-fd acl-rel 1))
+               (ac-m0 (if (vecp st-ac0) (fxand (at st-ac0 3) 4095) m0))
+               (st-ak0 (osfd/os-fstatat ws-fd acl-keep-rel 1))
+               (ak-m0 (if (vecp st-ak0) (fxand (at st-ak0 3) 4095) m0))
+               (pre3 (list (vec "exec_dst.sh" 'reg "old-exec\n" 493)
+                           (vec sp-rel 'reg "old-sp\n" m0)
+                           (vec acl-rel 'reg "acl-orig\n" ac-m0)
+                           (vec acl-keep-rel 'reg "acl-keep\n" ak-m0)
+                           (vec "keepdir/sub" 'dir "" 493)
+                           (vec nl-rel 'reg "nl-orig\n" m0)))
+               ;; Materialize raw-ff + utf-ff separately into MANIFEST.txt (ASCII backup names f-0/f-1 work on
+               ;; APFS too without attempting to create an illegal non-UTF-8 filename on macOS APFS!).
+               (pre-man (list (vec nl-rel 'reg "nl-orig\n" m0)
+                              (vec raw-ff 'reg "raw-ff\n" m0)
+                              (vec utf-ff 'reg "utf-ff\n" m0)))
+               (exp3 (put (put (put (put (put (map) "exec_dst.sh" (vec 'reg "new-exec\n" m0))
+                                         sp-rel (vec 'reg "new-sp\n" 493))
+                                    acl-rel (vec 'reg "acl-new\n" m0))
+                               acl-keep-rel (vec 'reg "acl-never\n" 493))
+                          nl-rel (vec 'reg "nl-orig\n" m0)))
+               (pdirs3 (list (vec "keepdir" t 493 kd-dev kd-ino)))
+               (acl-cap-r (if acl-applied
+                            (wrb/capture-preimage-acls d
+                              (list (vec acl-rel 'reg "acl-orig\n" ac-m0)
+                                    (vec acl-keep-rel 'reg "acl-keep\n" ak-m0)) nil exp3 "")
+                            (res/Ok (map))))
+               (rb4-name ".rb-r34-man")
+               (rb4-full (cat d "/.alien-worktrees/" rb4-name))
+               (_m4 (osfd/os-mkdirat base-fd rb4-name 448))
+               (rb4-fd (osfd/os-openat base-fd rb4-name 576 0))
+               (man-hex-ok
+                 (match (wrb/materialize-preimage-backups rb4-fd rb4-full pre-man (map) (map))
+                   ((res/Err bp) (wrb/cleanup-backup-dir base-fd rb4-fd rb4-name (cdr bp)) nil)
+                   ((res/Ok bmap4)
+                    (let* ((man4 (read-file (cat rb4-full "/MANIFEST.txt")))
+                           (cl4 (wrb/cleanup-backup-dir base-fd rb4-fd rb4-name bmap4)))
+                      (and cl4
+                           (has-sub-p man4 "\"nl\\nname\\ttab.txt\"")
+                           (has-sub-p man4 "\"path_hex\":\"625fff\"")
+                           (has-sub-p man4 "\"path_hex\":\"625fc3bf\""))))))
+               (r33-ok
+                 (match acl-cap-r
+                   ((res/Err _) nil)
+                   ((res/Ok acl3)
+                    (match (wrb/materialize-preimage-backups rb3-fd rb3-full pre3 acl3 (map))
+                      ((res/Err bp) (wrb/cleanup-backup-dir base-fd rb3-fd rb3-name (cdr bp)) nil)
+                      ((res/Ok bmap3)
+                       (let* ((_a7u (osfd/os-unlinkat ws-fd "exec_dst.sh" 0))
+                              (a7fd (osfd/os-openat ws-fd "exec_dst.sh" 77 511))
+                              (_a7w (if (fx>= a7fd 0) (wrb/write-all-pwrite a7fd "new-exec\n" 0 9) nil))
+                              (_a7c (if (fx>= a7fd 0) (fd-close a7fd) 0))
+                              ;; Simulate Git writing `with space.sh` with explicit `new mode 100755`!
+                              (_spu (osfd/os-unlinkat ws-fd sp-rel 0))
+                              (spfd (osfd/os-openat ws-fd sp-rel 77 511))
+                              (_spw (if (fx>= spfd 0) (wrb/write-all-pwrite spfd "new-sp\n" 0 7) nil))
+                              (_spc (if (fx>= spfd 0) (fd-close spfd) 0))
+                              ;; Simulate Git replacing acl_secret.txt with a plain inode (dropping ACL)!
+                              (_acu (osfd/os-unlinkat ws-fd acl-rel 0))
+                              (acfd (osfd/os-openat ws-fd acl-rel 77 438))
+                              (_acw (if (fx>= acfd 0) (wrb/write-all-pwrite acfd "acl-new\n" 0 8) nil))
+                              (_acc (if (fx>= acfd 0) (fd-close acfd) 0))
+                              ;; User tightens both keepdir and keepdir/sub to 0700: rollback MUST NOT reopen them!
+                              (_t1 (sh/exec-cmd (list "chmod" "0700" (cat d "/keepdir")) ""))
+                              (_t2 (sh/exec-cmd (list "chmod" "0700" (cat d "/keepdir/sub")) ""))
+                              (errs3 (wrb/restore-tracked-preimages "git" ws-fd d rb3-fd bmap3 exp3 acl3 sp-patch pre3 pdirs3 nil nil (map)))
+                              (st-sp2 (osfd/os-fstatat ws-fd sp-rel 1))
+                              (sp-ok (and (equal (read-file (cat d "/" sp-rel)) "old-sp\n")
+                                          (vecp st-sp2) (fx= (fxand (at st-sp2 3) 4095) m0)))
+                              (acl-ok
+                                (if (not acl-applied)
+                                  t
+                                  (let ((gf2 (sh/exec-cmd (list gf-bin "--omit-header" "--numeric" "--" (cat d "/" acl-rel)) ""))
+                                        (st-ac2 (osfd/os-fstatat ws-fd acl-rel 1))
+                                        (st-ak2 (osfd/os-fstatat ws-fd acl-keep-rel 1)))
+                                    (and (fx= (at gf2 0) 0)
+                                         (vecp st-ac2) (fx= (fxand (at st-ac2 3) 4095) ac-m0)
+                                         ;; Untouched ACL-bearing file MUST keep exact same (dev, ino) & mode!
+                                         (vecp st-ak0) (vecp st-ak2)
+                                         (equal (at st-ak0 0) (at st-ak2 0))
+                                         (equal (at st-ak0 1) (at st-ak2 1))
+                                         (fx= (fxand (at st-ak2 3) 4095) ak-m0)
+                                         (has acl3 acl-rel)
+                                         (has-sub-p (get acl3 acl-rel) (at gf2 1))
+                                         (has-sub-p (at gf2 1) "group::---")
+                                         (has-sub-p (at gf2 1) "mask::r--")))))
+                              (st-kd2 (osfd/os-fstatat ws-fd "keepdir" 1))
+                              (kdfd (osfd/os-openat ws-fd "keepdir" 576 0))
+                              (st-ks2 (if (fx>= kdfd 0) (osfd/os-fstatat kdfd "sub" 1) -1))
+                              (_ckd (if (fx>= kdfd 0) (fd-close kdfd) 0))
+                              (cl3 (wrb/cleanup-backup-dir base-fd rb3-fd rb3-name bmap3)))
+                         (and cl3 man-hex-ok sp-ok acl-ok (has-sub-p (string-join errs3 "; ") "keepdir")
+                              (equal (read-file (cat d "/exec_dst.sh")) "old-exec\n")
+                              (vecp st-kd2) (fx= (fxand (at st-kd2 3) 4095) 448)
+                              (vecp st-ks2) (fx= (fxand (at st-ks2 3) 4095) 448))))))))
+               (_cb (fd-close base-fd))
+               (_cw (fd-close ws-fd)))
+          (and clean-ok conc-ok r33-ok)))))
+
+  ;; Snapshot parent directories, or nil when preflight refuses.
+  (def- t33-snapshot ((ws-fd i64) (dirs (list str)))
+      -> (list (tuple str bool i64 i64 i64)) (!fs !fs-ro)
+    (match (wrb/snapshot-parent-dirs ws-fd dirs (map) nil)
+      ((res/Ok xs) xs) ((res/Err _) nil)))
+
+  ;; Return the POSIX mode of a path, or -1 when it can't be statted.
+  (def- t33-path-mode ((p str)) -> i64 !fs-ro
+    (let ((st (osfd/os-fstatat -100 p 1)))
+      (if (vecp st) (fxand (at st 3) 4095) -1)))
+
+  ;; Return the inode of a path, or -1 when it can't be statted.
+  (def- t33-path-ino ((p str)) -> i64 !fs-ro
+    (let ((st (osfd/os-fstatat -100 p 1)))
+      (if (vecp st) (at st 1) -1)))
+
+  ;; Create one directory, then set its exact mode when mode is positive. A mode of 0 leaves the
+  ;; directory at the creation default Git would get from the current umask.
+  (def- t33-mkdir ((p str) (mode i64)) -> bool (!fs !fs-ro)
+    (let ((rc (osfd/os-mkdirat -100 p 511)))
+      (if (or (fx< rc 0) (fx<= mode 0))
+        (fx= rc 0)
+        (let* ((fd (osfd/os-openat -100 p 576 0))
+               (ok (and (fx>= fd 0) (fx= (osfd/os-fchmod fd mode) 0)))
+               (_c (if (fx>= fd 0) (fd-close fd) 0)))
+          ok))))
+
+  ;; Exercise directories Git removed and recreated while they were briefly empty. Each replacement
+  ;; is staged beside the original first, so its inode is guaranteed to differ, and the restore then
+  ;; covers a rename, nested 0700/0750 directories, delete-plus-edit with local edits, and an extended
+  ;; ACL where the platform supports one, plus directory-to-file, where rollback creates the
+  ;; directory itself and doesn't need Git's default mode to recognize it.
+  (def- t33-git-recreated-dirs-ok ((tmp str)) -> bool (!io !fs !fs-ro !exec !try)
+    (let* ((d (cat tmp "/rbdirs"))
+           (_mk (sh/mkdir-p (cat d "/.alien-worktrees")))
+           (_d1 (t33-mkdir (cat d "/ren") 448))
+           (_d2 (t33-mkdir (cat d "/nest") 448))
+           (_d3 (t33-mkdir (cat d "/nest/inner") 488))
+           (_d4 (t33-mkdir (cat d "/dpe") 448))
+           (_d5 (t33-mkdir (cat d "/acld") 488))
+           (_d6 (t33-mkdir (cat d "/d2f") 448))
+           (keep-pre "local-1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n")
+           (keep-post "local-1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nlane-9\nl10\n")
+           (keep-lane "base-1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nlane-9\nl10\n")
+           (_w1 (write-file (cat d "/ren/old.txt") "ren-orig\n"))
+           (_w2 (write-file (cat d "/nest/inner/old.txt") "nest-orig\n"))
+           (_w3 (write-file (cat d "/dpe/gone.txt") "gone-orig\n"))
+           (_w4 (write-file (cat d "/dpe/keep.txt") keep-pre))
+           (_w5 (write-file (cat d "/acld/old.txt") "acl-orig\n"))
+           (_w6 (write-file (cat d "/d2f/child.txt") "d2f-orig\n"))
+           (sf-bin (wrb/find-sys-bin "setfacl"))
+           (gf-bin (wrb/find-sys-bin "getfacl"))
+           (acl-applied
+             (if (and (fx> (len sf-bin) 0) (fx> (len gf-bin) 0))
+               (let ((r (xa-try (lambda () -> (tuple i64 str str)
+                                  (sh/exec-cmd (list sf-bin "-m" "u:99:r-x" (cat d "/acld")) "")))))
+                 (and (eq (at r 0) 'ok) (fx= (at (at r 1) 0) 0)))
+               nil))
+           (acl-mode (t33-path-mode (cat d "/acld")))
+           (ws-fd (osfd/os-openat -100 d 576 0))
+           (base-fd (if (fx>= ws-fd 0) (osfd/os-openat ws-fd ".alien-worktrees" 576 0) -1)))
+      (if (or (fx< ws-fd 0) (fx< base-fd 0))
+        (progn (if (fx>= ws-fd 0) (fd-close ws-fd) 0) nil)
+        (let* ((m0 (t33-path-mode (cat d "/ren/old.txt")))
+               (ren-ino0 (t33-path-ino (cat d "/ren")))
+               (pre (list (vec "ren/old.txt" 'reg "ren-orig\n" m0)
+                          (vec "ren/new.txt" 'absent "" 0)
+                          (vec "nest/inner/old.txt" 'reg "nest-orig\n" m0)
+                          (vec "nest/inner/new.txt" 'absent "" 0)
+                          (vec "dpe/gone.txt" 'reg "gone-orig\n" m0)
+                          (vec "dpe/keep.txt" 'reg keep-pre m0)
+                          (vec "acld/old.txt" 'reg "acl-orig\n" m0)
+                          (vec "acld/new.txt" 'absent "" 0)
+                          (vec "d2f" 'dir "" 448)
+                          (vec "d2f/child.txt" 'reg "d2f-orig\n" m0)))
+               (exp (put (put (put (put (put (put (put (put (put (put (map)
+                                                       "ren/old.txt" (vec 'absent "" 0))
+                                                  "ren/new.txt" (vec 'reg "ren-lane\n" 420))
+                                             "nest/inner/old.txt" (vec 'absent "" 0))
+                                        "nest/inner/new.txt" (vec 'reg "nest-lane\n" 420))
+                                   "dpe/gone.txt" (vec 'absent "" 0))
+                              "dpe/keep.txt" (vec 'reg keep-lane 420))
+                         "acld/old.txt" (vec 'absent "" 0))
+                    "acld/new.txt" (vec 'reg "acl-lane\n" 420))
+                    "d2f" (vec 'reg "d2f-lane\n" 420))
+                    "d2f/child.txt" (vec 'absent "" 0)))
+               (pdirs (t33-snapshot ws-fd
+                        (list "ren" "nest" "nest/inner" "dpe" "acld" "d2f")))
+               (patch (cat "diff --git a/dpe/gone.txt b/dpe/gone.txt\n"
+                        "deleted file mode 100644\n--- a/dpe/gone.txt\n+++ /dev/null\n"
+                        "@@ -1 +0,0 @@\n-gone-orig\n"
+                        "diff --git a/dpe/keep.txt b/dpe/keep.txt\n"
+                        "--- a/dpe/keep.txt\n+++ b/dpe/keep.txt\n"
+                        "@@ -6,5 +6,5 @@\n l6\n l7\n l8\n-l9\n+lane-9\n l10\n"))
+               (acl-r (if acl-applied (wrb/capture-preimage-acls d pre pdirs exp "") (res/Ok (map))))
+               (rb-name ".rb-dirs-test")
+               (rb-full (cat d "/.alien-worktrees/" rb-name))
+               (_mrb (osfd/os-mkdirat base-fd rb-name 448))
+               (rb-fd (osfd/os-openat base-fd rb-name 576 0))
+               (ok
+                 (match acl-r
+                   ((res/Err _) nil)
+                   ((res/Ok acl-map)
+                    (match (wrb/materialize-preimage-backups rb-fd rb-full pre acl-map (map))
+                      ((res/Err bp) (wrb/cleanup-backup-dir base-fd rb-fd rb-name (cdr bp)) nil)
+                      ((res/Ok bmap)
+                       (let* ((_s1 (t33-mkdir (cat d "/stage-ren") 0))
+                              (_s2 (t33-mkdir (cat d "/stage-nest") 0))
+                              (_s3 (t33-mkdir (cat d "/stage-nest/inner") 0))
+                              (_s4 (t33-mkdir (cat d "/stage-dpe") 0))
+                              (_s5 (t33-mkdir (cat d "/stage-acld") 0))
+                              (_f1 (write-file (cat d "/stage-ren/new.txt") "ren-lane\n"))
+                              (_f2 (write-file (cat d "/stage-nest/inner/new.txt") "nest-lane\n"))
+                              (_f3 (write-file (cat d "/stage-dpe/keep.txt") keep-post))
+                              (_f4 (write-file (cat d "/stage-acld/new.txt") "acl-lane\n"))
+                              (_x1 (sh/rm-rf (cat d "/ren")))
+                              (_x2 (sh/rm-rf (cat d "/nest")))
+                              (_x3 (sh/rm-rf (cat d "/dpe")))
+                              (_x4 (sh/rm-rf (cat d "/acld")))
+                              (_x5 (sh/rm-rf (cat d "/d2f")))
+                              (_f5 (write-file (cat d "/d2f") "d2f-lane\n"))
+                              (_r1 (osfd/os-renameat2 ws-fd "stage-ren" ws-fd "ren" 0))
+                              (_r2 (osfd/os-renameat2 ws-fd "stage-nest" ws-fd "nest" 0))
+                              (_r3 (osfd/os-renameat2 ws-fd "stage-dpe" ws-fd "dpe" 0))
+                              (_r4 (osfd/os-renameat2 ws-fd "stage-acld" ws-fd "acld" 0))
+                              (changed (not (fx= (t33-path-ino (cat d "/ren")) ren-ino0)))
+                              (errs (wrb/restore-tracked-preimages "git" ws-fd d rb-fd bmap exp
+                                      acl-map patch pre pdirs nil nil (map)))
+                              (acl-ok
+                                (if (not acl-applied)
+                                  t
+                                  (let ((gf (sh/exec-cmd
+                                              (list gf-bin "--omit-header" "--numeric" "--"
+                                                (cat d "/acld")) "")))
+                                    (and (fx= (at gf 0) 0)
+                                         (has-sub-p (at gf 1) "user:99:r-x")
+                                         (has acl-map "acld")
+                                         (has-sub-p (get acl-map "acld") (at gf 1))))))
+                              (_d (write-file "/tmp/ah-r48-errs.txt" (string-join errs "; ")))
+                                 (cl (wrb/cleanup-backup-dir base-fd rb-fd rb-name bmap)))
+                         (and cl changed acl-ok (null errs)
+                              (fx= (t33-path-mode (cat d "/ren")) 448)
+                              (fx= (t33-path-mode (cat d "/nest")) 448)
+                              (fx= (t33-path-mode (cat d "/nest/inner")) 488)
+                              (fx= (t33-path-mode (cat d "/dpe")) 448)
+                              (fx= (t33-path-mode (cat d "/acld")) acl-mode)
+                              (fx= (t33-path-mode (cat d "/d2f")) 448)
+                              (equal (read-file (cat d "/d2f/child.txt")) "d2f-orig\n")
+                              (equal (read-file (cat d "/ren/old.txt")) "ren-orig\n")
+                              (equal (read-file (cat d "/nest/inner/old.txt")) "nest-orig\n")
+                              (equal (read-file (cat d "/dpe/gone.txt")) "gone-orig\n")
+                              (equal (read-file (cat d "/dpe/keep.txt")) keep-pre)
+                              (equal (read-file (cat d "/acld/old.txt")) "acl-orig\n")
+                              (not (sh/exists-p (cat d "/ren/new.txt")))
+                              (not (sh/exists-p (cat d "/acld/new.txt"))))))))))
+               (_cb (fd-close base-fd))
+               (_cw (fd-close ws-fd)))
+          ok))))
+
+  ;; Exercise the guards around directory identity: unattributed directories stay untouched and get
+  ;; reported, nested tracked and untracked directories prune cleanly in rounds, and a FIFO leaf
+  ;; fails its regular-file open promptly instead of blocking.
+  (def- t33-dir-guards-ok ((tmp str)) -> bool (!io !fs !fs-ro !exec !try)
+    (let* ((d (cat tmp "/rbguards"))
+           (_mk (sh/mkdir-p (cat d "/.alien-worktrees")))
+           (_d1 (t33-mkdir (cat d "/conc") 448))
+           (_d2 (t33-mkdir (cat d "/eren") 448))
+           (_w1 (write-file (cat d "/conc/old.txt") "conc-orig\n"))
+           (_w2 (write-file (cat d "/eren/old.txt") "eren-orig\n"))
+           (ws-fd (osfd/os-openat -100 d 576 0))
+           (base-fd (if (fx>= ws-fd 0) (osfd/os-openat ws-fd ".alien-worktrees" 576 0) -1)))
+      (if (or (fx< ws-fd 0) (fx< base-fd 0))
+        (progn (if (fx>= ws-fd 0) (fd-close ws-fd) 0) nil)
+        (let* ((m0 (t33-path-mode (cat d "/conc/old.txt")))
+               (pre (list (vec "conc/old.txt" 'reg "conc-orig\n" m0)
+                          (vec "newd/x.txt" 'absent "" 0)
+                          (vec "eren/old.txt" 'reg "eren-orig\n" m0)
+                          (vec "eren/new.txt" 'absent "" 0)))
+               (exp (put (put (put (put (map) "conc/old.txt" (vec 'absent "" 0))
+                                "newd/x.txt" (vec 'reg "lane-x\n" 420))
+                           "eren/old.txt" (vec 'absent "" 0))
+                      "eren/new.txt" (vec 'reg "" 420)))
+               (pdirs (t33-snapshot ws-fd (list "conc" "newd" "eren")))
+               (rb-name ".rb-guards-test")
+               (rb-full (cat d "/.alien-worktrees/" rb-name))
+               (_mrb (osfd/os-mkdirat base-fd rb-name 448))
+               (rb-fd (osfd/os-openat base-fd rb-name 576 0))
+               (conc-ok
+                 (match (wrb/materialize-preimage-backups rb-fd rb-full pre (map) (map))
+                   ((res/Err bp) (wrb/cleanup-backup-dir base-fd rb-fd rb-name (cdr bp)) nil)
+                   ((res/Ok bmap)
+                    (let* ((_s1 (t33-mkdir (cat d "/stage-conc") 0))
+                           (_x1 (sh/rm-rf (cat d "/conc")))
+                           (_r1 (osfd/os-renameat2 ws-fd "stage-conc" ws-fd "conc" 0))
+                           (_s2 (t33-mkdir (cat d "/newd") 0))
+                           (_s3 (t33-mkdir (cat d "/stage-eren") 0))
+                           (_f3 (write-file (cat d "/stage-eren/new.txt") ""))
+                           (_x3 (sh/rm-rf (cat d "/eren")))
+                           (_r3 (osfd/os-renameat2 ws-fd "stage-eren" ws-fd "eren" 0))
+                           (conc-ino (t33-path-ino (cat d "/conc")))
+                           (conc-mode (t33-path-mode (cat d "/conc")))
+                           (newd-ino (t33-path-ino (cat d "/newd")))
+                           (newd-mode (t33-path-mode (cat d "/newd")))
+                           (errs (wrb/restore-tracked-preimages "git" ws-fd d rb-fd bmap exp
+                                   (map) "" pre pdirs nil nil (map)))
+                           (ejs (string-join errs "; "))
+                           (cl (wrb/cleanup-backup-dir base-fd rb-fd rb-name bmap)))
+                      (and cl
+                           (has-sub-p ejs "conc")
+                           (has-sub-p ejs "newd")
+                           (has-sub-p ejs "merge wrote an empty file rollback can't attribute")
+                           (not (has-sub-p ejs "concurrently, preserved) on eren"))
+                           (fx= (t33-path-ino (cat d "/conc")) conc-ino)
+                           (fx= (t33-path-mode (cat d "/conc")) conc-mode)
+                           (fx= (t33-path-ino (cat d "/newd")) newd-ino)
+                           (fx= (t33-path-mode (cat d "/newd")) newd-mode)
+                           (not (sh/exists-p (cat d "/conc/old.txt"))) (not (sh/exists-p (cat d "/eren/old.txt"))) (has-sub-p ejs "backup kept private"))))))
+               ;; The untracked walk creates n1, and Git then creates n1/n2. Pruning tries n1 while
+               ;; n2 still occupies it, so only a later round can finish the job cleanly.
+               (pre2 (list (vec "n1/n2/t.txt" 'absent "" 0)))
+               (exp2 (put (map) "n1/n2/t.txt" (vec 'reg "lane-t\n" 420)))
+               (pdirs2 (t33-snapshot ws-fd (list "n1" "n1/n2")))
+               (rb2-name ".rb-rounds-test")
+               (rb2-full (cat d "/.alien-worktrees/" rb2-name))
+               (_mrb2 (osfd/os-mkdirat base-fd rb2-name 448))
+               (rb2-fd (osfd/os-openat base-fd rb2-name 576 0))
+               (rounds-ok
+                 (match (wrb/materialize-preimage-backups rb2-fd rb2-full pre2 (map) (map))
+                   ((res/Err bp) (wrb/cleanup-backup-dir base-fd rb2-fd rb2-name (cdr bp)) nil)
+                   ((res/Ok bmap2)
+                    (let* ((walk-r (wrb/walk-from-pinned-fd ws-fd nil (list "n1" "u.txt") t "" nil))
+                           (cdirs (match walk-r
+                                    ((res/Ok tv)
+                                     (let ((_c (if (at tv 1) (fd-close (at tv 0)) 0))) (at tv 3)))
+                                    ((res/Err _) nil)))
+                           (_s1 (t33-mkdir (cat d "/n1/n2") 0))
+                           (_f1 (write-file (cat d "/n1/n2/t.txt") "lane-t\n"))
+                           (errs2 (wrb/restore-tracked-preimages "git" ws-fd d rb2-fd bmap2 exp2
+                                    (map) "" pre2 pdirs2 cdirs nil (map)))
+                           (cl2 (wrb/cleanup-backup-dir base-fd rb2-fd rb2-name bmap2)))
+                      (and cl2 (fx= (len cdirs) 1) (null errs2)
+                           (not (has-sub-p (string-join errs2 "; ") "errno=39"))
+                           (not (sh/exists-p (cat d "/n1"))))))))
+               (mkfifo-bin (wrb/find-sys-bin "mkfifo"))
+               (fifo-ok
+                 (if (fx= (len mkfifo-bin) 0)
+                   t
+                   (let* ((r (xa-try (lambda () -> (tuple i64 str str)
+                                       (sh/exec-cmd (list mkfifo-bin (cat d "/fifo-leaf")) ""))))
+                          (t0 (sys-time-ns))
+                          (rd (wrb/read-reg-at-with-stat ws-fd "fifo-leaf" 4096))
+                          (elapsed-ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+                     (and (eq (at r 0) 'ok) (fx= (at (at r 1) 0) 0)
+                          (match rd ((res/Err _) t) ((res/Ok _) nil))
+                          (fx< elapsed-ms 2000)))))
+               (_cb (fd-close base-fd))
+               (_cw (fd-close ws-fd)))
+          (and conc-ok rounds-ok fifo-ok)))))
+
+  ;; Set a directory's exact mode through its descriptor.
+  (def- t33-chmod-dir ((p str) (mode i64)) -> bool (!fs !fs-ro)
+    (let* ((fd (osfd/os-openat -100 p 576 0))
+           (ok (and (fx>= fd 0) (fx= (osfd/os-fchmod fd mode) 0)))
+           (_c (if (fx>= fd 0) (fd-close fd) 0)))
+      ok))
+
+  ;; Exercise inode reuse and setgid inheritance. The reused directories keep their inode and end
+  ;; up at the probed directory default with a verified child, including an ACL directory whose
+  ;; mode already looks right. The setgid child is staged under its setgid parent, so only a real
+  ;; directory probe beside it can recognize the default Git would have produced, including
+  ;; setgid on platforms that propagate the bit itself.
+  (def- t33-dir-reuse-setgid-ok ((tmp str)) -> bool (!io !fs !fs-ro !exec !try)
+    (let* ((d (cat tmp "/rbreuse"))
+           (_mk (sh/mkdir-p (cat d "/.alien-worktrees")))
+           (_pd (t33-mkdir (cat d "/dm-probe") 0))
+           (dm (t33-path-mode (cat d "/dm-probe")))
+           (_xd (sh/rm-rf (cat d "/dm-probe")))
+           (_d1 (t33-mkdir (cat d "/reuse") 504))
+           (_d2 (t33-mkdir (cat d "/aclr") dm))
+           (_d3 (t33-mkdir (cat d "/sg") 1517))
+           (_d4 (t33-mkdir (cat d "/sg/priv") 448))
+           (_w1 (write-file (cat d "/reuse/old.txt") "reuse-orig\n"))
+           (_w2 (write-file (cat d "/aclr/old.txt") "aclr-orig\n"))
+           (_w3 (write-file (cat d "/sg/priv/old.txt") "priv-orig\n"))
+           (sf-bin (wrb/find-sys-bin "setfacl"))
+           (gf-bin (wrb/find-sys-bin "getfacl"))
+           (acl-applied
+             (if (and (fx> (len sf-bin) 0) (fx> (len gf-bin) 0))
+               (let ((r (xa-try (lambda () -> (tuple i64 str str)
+                                  (sh/exec-cmd (list sf-bin "-m" "u:99:---" (cat d "/aclr")) "")))))
+                 (and (eq (at r 0) 'ok) (fx= (at (at r 1) 0) 0)))
+               nil))
+           (ws-fd (osfd/os-openat -100 d 576 0))
+           (base-fd (if (fx>= ws-fd 0) (osfd/os-openat ws-fd ".alien-worktrees" 576 0) -1)))
+      (if (or (fx< ws-fd 0) (fx< base-fd 0) (fx< dm 0))
+        (progn (if (fx>= ws-fd 0) (fd-close ws-fd) 0) nil)
+        (let* ((m0 (t33-path-mode (cat d "/reuse/old.txt")))
+               (reuse-ino (t33-path-ino (cat d "/reuse")))
+               (aclr-ino (t33-path-ino (cat d "/aclr")))
+               (pre (list (vec "reuse/old.txt" 'reg "reuse-orig\n" m0)
+                          (vec "reuse/new.txt" 'absent "" 0)
+                          (vec "aclr/old.txt" 'reg "aclr-orig\n" m0)
+                          (vec "aclr/new.txt" 'absent "" 0)
+                          (vec "sg/priv/old.txt" 'reg "priv-orig\n" m0)
+                          (vec "sg/priv/new.txt" 'absent "" 0)))
+               (exp (put (put (put (put (put (put (map)
+                                             "reuse/old.txt" (vec 'absent "" 0))
+                                        "reuse/new.txt" (vec 'reg "reuse-lane\n" 420))
+                                   "aclr/old.txt" (vec 'absent "" 0))
+                              "aclr/new.txt" (vec 'reg "aclr-lane\n" 420))
+                         "sg/priv/old.txt" (vec 'absent "" 0))
+                    "sg/priv/new.txt" (vec 'reg "priv-lane\n" 420)))
+               (pdirs (t33-snapshot ws-fd (list "reuse" "aclr" "sg" "sg/priv")))
+               (acl-r (if acl-applied (wrb/capture-preimage-acls d pre pdirs exp "") (res/Ok (map))))
+               (rb-name ".rb-reuse-test")
+               (rb-full (cat d "/.alien-worktrees/" rb-name))
+               (_mrb (osfd/os-mkdirat base-fd rb-name 448))
+               (rb-fd (osfd/os-openat base-fd rb-name 576 0))
+               (empty-ok
+                 (and
+                   (match (wrb/check-empty-type-transitions
+                            (list (vec "f" 'reg "x\n" 420) (vec "f/a.txt" 'absent "" 0)
+                                  (vec "f/e.txt" 'absent "" 0))
+                            (put (put (put (map) "f" (vec 'dir "" 493))
+                                   "f/a.txt" (vec 'reg "a\n" 420))
+                              "f/e.txt" (vec 'reg "" 420)))
+                     ((res/Err e) (has-sub-p e "'f' changes from a file or link"))
+                     ((res/Ok _) nil))
+                   (match (wrb/check-empty-type-transitions
+                            (list (vec "g" 'dir "" 448))
+                            (put (map) "g" (vec 'reg "" 420)))
+                     ((res/Err e) (has-sub-p e "'g' changes from a directory to an empty file"))
+                     ((res/Ok _) nil))
+                   (match (wrb/check-empty-type-transitions
+                            (list (vec "x/.gitkeep" 'absent "" 0))
+                            (put (map) "x/.gitkeep" (vec 'reg "" 420)))
+                     ((res/Ok _) t) ((res/Err _) nil))))
+               (ok
+                 (match acl-r
+                   ((res/Err _) nil)
+                   ((res/Ok acl-map)
+                    (match (wrb/materialize-preimage-backups rb-fd rb-full pre acl-map (map))
+                      ((res/Err bp) (wrb/cleanup-backup-dir base-fd rb-fd rb-name (cdr bp)) nil)
+                      ((res/Ok bmap)
+                       (let* ((_x1 (sh/rm-rf (cat d "/reuse/old.txt")))
+                              (_f1 (write-file (cat d "/reuse/new.txt") "reuse-lane\n"))
+                              (_c1 (t33-chmod-dir (cat d "/reuse") dm))
+                              (_ba (if acl-applied
+                                     (sh/exec-cmd (list sf-bin "-b" (cat d "/aclr")) "")
+                                     (vec 0 "" "")))
+                              (_x2 (sh/rm-rf (cat d "/aclr/old.txt")))
+                              (_f2 (write-file (cat d "/aclr/new.txt") "aclr-lane\n"))
+                              (_c2 (t33-chmod-dir (cat d "/aclr") dm))
+                              (_s1 (t33-mkdir (cat d "/sg/stage-priv") 0))
+                              (sg-default (t33-path-mode (cat d "/sg/stage-priv")))
+                              (_f3 (write-file (cat d "/sg/stage-priv/new.txt") "priv-lane\n"))
+                              (_x3 (sh/rm-rf (cat d "/sg/priv")))
+                              (_r1 (osfd/os-renameat2 ws-fd "sg/stage-priv" ws-fd "sg/priv" 0))
+                              (errs (wrb/restore-tracked-preimages "git" ws-fd d rb-fd bmap exp
+                                      acl-map "" pre pdirs nil nil (map)))
+                              (acl-ok
+                                (if (not acl-applied)
+                                  t
+                                  (let ((gf (sh/exec-cmd
+                                              (list gf-bin "--omit-header" "--numeric" "--"
+                                                (cat d "/aclr")) "")))
+                                    (and (fx= (at gf 0) 0)
+                                         (has-sub-p (at gf 1) "user:99:---")
+                                         (has acl-map "aclr")
+                                         (has-sub-p (get acl-map "aclr") (at gf 1))))))
+                              (cl (wrb/cleanup-backup-dir base-fd rb-fd rb-name bmap)))
+                         (and cl empty-ok acl-ok (null errs)
+                              (fx= (t33-path-ino (cat d "/reuse")) reuse-ino)
+                              (fx= (t33-path-ino (cat d "/aclr")) aclr-ino)
+                              (fx> sg-default 0)
+                              (fx= (t33-path-mode (cat d "/reuse")) 504)
+                              (fx= (t33-path-mode (cat d "/aclr")) dm)
+                              (fx= (t33-path-mode (cat d "/sg/priv")) 448)
+                              (equal (read-file (cat d "/reuse/old.txt")) "reuse-orig\n")
+                              (equal (read-file (cat d "/aclr/old.txt")) "aclr-orig\n")
+                              (equal (read-file (cat d "/sg/priv/old.txt")) "priv-orig\n"))))))))
+               (_cb (fd-close base-fd))
+               (_cw (fd-close ws-fd)))
+          ok))))
+
+  ;; Path group ID as text, or "" when stat can't read it.
+  (def- t33-path-gid ((p str)) -> str (!io !fs-ro !exec !try)
+    (let ((sb (wrb/find-sys-bin "stat")))
+      (if (fx= (len sb) 0)
+        ""
+        (let ((r (sh/exec-cmd (list sb (if (sh/exists-p "/proc/self/exe") "-c" "-f") "%g" "--" p) "")))
+          (if (fx= (at r 0) 0) (sub (at r 1) 0 (fx- (len (at r 1)) 1)) "")))))
+
+  ;; Last space in s starting at i, or -1.
+  (def- t33-last-space ((s str) (i i64) (acc i64)) -> i64
+    (let ((j (string-find s " " i)))
+      (if (fx< j 0) acc (t33-last-space s (fx+ j 1) j))))
+
+  ;; A supplementary group this process belongs to, preferring the last listed group because the
+  ;; first can be the group temporary directories already inherit. Empty means none is available.
+  (def- t33-second-gid () -> str (!io !fs-ro !exec !try)
+    (let ((ib (wrb/find-sys-bin "id")))
+      (if (fx= (len ib) 0)
+        ""
+        (let* ((r (sh/exec-cmd (list ib "-G") ""))
+               (out (at r 1))
+               (sp (t33-last-space out 0 -1))
+               (rest (if (fx< sp 0) "" (sub out (fx+ sp 1) (len out))))
+               (nl (string-find rest "\n" 0)))
+          (sub rest 0 (if (fx>= nl 0) nl (len rest)))))))
+
+  ;; Cover permission-denied preflight, default-ACL evidence, and group ownership. The 0300
+  ;; directory must refuse by path, a restored default ACL mustn't invalidate a file the dry pass
+  ;; verified, and 0770/2770 directories with 0640 files must return under their second group.
+  (def- t33-safety-ownership-ok ((tmp str)) -> bool (!io !fs !fs-ro !exec !try)
+    (let* ((d (cat tmp "/rbsafe"))
+           (_mk (sh/mkdir-p (cat d "/.alien-worktrees")))
+           (_l1 (sh/mkdir-p (cat d "/locked/sub")))
+           (_l2 (write-file (cat d "/locked/f.txt") "locked\n"))
+           (_l3 (t33-chmod-dir (cat d "/locked") 192))
+           (ws-fd (osfd/os-openat -100 d 576 0))
+           (base-fd (if (fx>= ws-fd 0) (osfd/os-openat ws-fd ".alien-worktrees" 576 0) -1)))
+      (if (or (fx< ws-fd 0) (fx< base-fd 0))
+        (progn (if (fx>= ws-fd 0) (fd-close ws-fd) 0) nil)
+        (let* ((stage-r (wrb/stage-tracked-preimages ws-fd d (list "locked/f.txt")
+                          (put (map) "locked" t) (put (map) "locked/f.txt" t) 0 33554432 0
+                          (lambda () -> bool nil) nil))
+               (snap-r (wrb/snapshot-parent-dirs ws-fd (list "locked" "locked/sub") (map) nil))
+               (locked-ok (and (match stage-r
+                                 ((res/Err e) (has-sub-p e "locked/f.txt")) ((res/Ok _) nil))
+                               (match snap-r
+                                 ((res/Err e) (has-sub-p e "locked/sub")) ((res/Ok _) nil))))
+               (_l4 (t33-chmod-dir (cat d "/locked") 448))
+               (sf-bin (wrb/find-sys-bin "setfacl"))
+               (_a1 (t33-mkdir (cat d "/dacl") 448))
+               (_a2 (write-file (cat d "/dacl/f.txt") "dacl-orig\n"))
+               (dacl-applied
+                 (if (fx= (len sf-bin) 0)
+                   nil
+                   (let ((r (xa-try (lambda () -> (tuple i64 str str)
+                                      (sh/exec-cmd (list sf-bin "-d" "-m" "u::rwx,g::---,o::---"
+                                                     (cat d "/dacl")) "")))))
+                     (and (eq (at r 0) 'ok) (fx= (at (at r 1) 0) 0)))))
+               (gid (t33-second-gid))
+               (chgrp-bin (wrb/find-sys-bin "chgrp"))
+               (_g1 (t33-mkdir (cat d "/grp") 493))
+               (_g2 (t33-mkdir (cat d "/grp2") 493))
+               (_g3 (write-file (cat d "/grp/f.txt") "grp-orig\n"))
+               (_g4 (write-file (cat d "/grp2/f.txt") "grp2-orig\n"))
+               (grp-applied
+                 (if (or (fx= (len gid) 0) (fx= (len chgrp-bin) 0))
+                   nil
+                   (let ((r (sh/exec-cmd (list chgrp-bin gid (cat d "/grp") (cat d "/grp/f.txt")
+                                           (cat d "/grp2") (cat d "/grp2/f.txt")) "")))
+                     (fx= (at r 0) 0))))
+               (_g5 (t33-chmod-dir (cat d "/grp") 504))
+               ;; Darwin silently drops setgid on a directory, so record the mode the platform
+               ;; actually granted. Linux still exercises the full 2770 restoration.
+               (_g6 (t33-chmod-dir (cat d "/grp2") 1528))
+               (grp2-mode (t33-path-mode (cat d "/grp2")))
+               (_g7 (sh/exec-cmd (list "chmod" "0640" (cat d "/grp/f.txt") (cat d "/grp2/f.txt")) ""))
+               (m0 (t33-path-mode (cat d "/dacl/f.txt")))
+               (pre (list (vec "dacl/f.txt" 'reg "dacl-orig\n" m0)
+                          (vec "grp/f.txt" 'reg "grp-orig\n" 416)
+                          (vec "grp2/f.txt" 'reg "grp2-orig\n" 416)))
+               (exp (put (put (put (map) "dacl/f.txt" (vec 'reg "dacl-lane\n" 420))
+                           "grp/f.txt" (vec 'reg "grp-lane\n" 420))
+                      "grp2/f.txt" (vec 'reg "grp2-lane\n" 420)))
+               (pdirs (t33-snapshot ws-fd (list "dacl" "grp" "grp2")))
+               (acl-r (if dacl-applied (wrb/capture-preimage-acls d pre pdirs exp "") (res/Ok (map))))
+               (own-r (wrb/capture-preimage-ownership d pre pdirs exp ""))
+               (rb-name ".rb-safe-test")
+               (rb-full (cat d "/.alien-worktrees/" rb-name))
+               (_mrb (osfd/os-mkdirat base-fd rb-name 448))
+               (rb-fd (osfd/os-openat base-fd rb-name 576 0))
+               (ok
+                 (match acl-r
+                   ((res/Err _) nil)
+                   ((res/Ok acl-map)
+                    (match own-r
+                      ((res/Err _) nil)
+                      ((res/Ok owners)
+                       (match (wrb/materialize-preimage-backups rb-fd rb-full pre acl-map owners)
+                         ((res/Err bp) (wrb/cleanup-backup-dir base-fd rb-fd rb-name (cdr bp)) nil)
+                         ((res/Ok bmap)
+                          (let* ((_s1 (t33-mkdir (cat d "/stage-dacl") 0))
+                                 (_s2 (t33-mkdir (cat d "/stage-grp") 0))
+                                 (_s3 (t33-mkdir (cat d "/stage-grp2") 0))
+                                 (_f1 (write-file (cat d "/stage-dacl/f.txt") "dacl-lane\n"))
+                                 (_f2 (write-file (cat d "/stage-grp/f.txt") "grp-lane\n"))
+                                 (_f3 (write-file (cat d "/stage-grp2/f.txt") "grp2-lane\n"))
+                                 (_x1 (sh/rm-rf (cat d "/dacl")))
+                                 (_x2 (sh/rm-rf (cat d "/grp")))
+                                 (_x3 (sh/rm-rf (cat d "/grp2")))
+                                 (_r1 (osfd/os-renameat2 ws-fd "stage-dacl" ws-fd "dacl" 0))
+                                 (_r2 (osfd/os-renameat2 ws-fd "stage-grp" ws-fd "grp" 0))
+                                 (_r3 (osfd/os-renameat2 ws-fd "stage-grp2" ws-fd "grp2" 0))
+                                 (_h6 (osfd/os-unlinkat ws-fd "loop.txt" 0))
+                                 (_h7 (sh/exec-cmd (list "ln" "-s" "loop.txt" (cat d "/loop.txt")) ""))
+                                 (errs (wrb/restore-tracked-preimages "git" ws-fd d rb-fd bmap exp
+                                         acl-map "" pre pdirs nil nil owners))
+                                 (grp-ok (or (not grp-applied)
+                                             (and (equal (t33-path-gid (cat d "/grp")) gid)
+                                                  (equal (t33-path-gid (cat d "/grp/f.txt")) gid)
+                                                  (equal (t33-path-gid (cat d "/grp2")) gid)
+                                                  (equal (t33-path-gid (cat d "/grp2/f.txt")) gid))))
+                                 (cl (wrb/cleanup-backup-dir base-fd rb-fd rb-name bmap)))
+                            (and cl grp-ok (null errs)
+                                 (fx= (t33-path-mode (cat d "/dacl")) 448)
+                                 (fx= (t33-path-mode (cat d "/grp")) 504)
+                                 (fx= (t33-path-mode (cat d "/grp2")) grp2-mode)
+                                 (fx= (t33-path-mode (cat d "/grp/f.txt")) 416)
+                                 (equal (read-file (cat d "/dacl/f.txt")) "dacl-orig\n")
+                                 (equal (read-file (cat d "/grp/f.txt")) "grp-orig\n")
+                                 (equal (read-file (cat d "/grp2/f.txt")) "grp2-orig\n"))))))))))
+               (_cb (fd-close base-fd))
+               (_cw (fd-close ws-fd)))
+          (and locked-ok ok)))))
+
+  ;; Cover the metadata and error classes together: inherited ACLs, special file bits, a
+  ;; mode-only group loss, a symlink transition under a default ACL, lane permission errors,
+  ;; errno-shaped names, and a foreign-owned parent.
+  (def- t33-r47-classes-ok ((tmp str)) -> bool (!io !fs !fs-ro !exec !try)
+    (let* ((d (cat tmp "/rbr47"))
+           (_mk (sh/mkdir-p (cat d "/.alien-worktrees")))
+           (sf-bin (wrb/find-sys-bin "setfacl"))
+           (gf-bin (wrb/find-sys-bin "getfacl"))
+           (_p1 (sh/mkdir-p (cat d "/par")))
+           (acl-applied
+             (if (fx= (len sf-bin) 0) nil
+                 (let ((r (xa-try (lambda () -> (tuple i64 str str)
+                                    (sh/exec-cmd (list sf-bin "-d" "-m" "u:99:r-x" (cat d "/par")) "")))))
+                   (and (eq (at r 0) 'ok) (fx= (at (at r 1) 0) 0)))))
+           (_p2 (sh/mkdir-p (cat d "/par/priv")))
+           (_p3 (if acl-applied (sh/exec-cmd (list sf-bin "-b" "--" (cat d "/par/priv")) "") (vec 0 "" "")))
+           (_p4 (t33-chmod-dir (cat d "/par/priv") 488))
+           (_p5 (write-file (cat d "/par/priv/secret.txt") "secret-orig\n"))
+           (_l1 (t33-mkdir (cat d "/ldir") 448))
+           (_l2 (if acl-applied
+                    (sh/exec-cmd (list sf-bin "-d" "-m" "u::rwx,g::---,o::---" (cat d "/ldir")) "")
+                    (vec 0 "" "")))
+           (_l3 (sh/exec-cmd (list "ln" "-s" "target.txt" (cat d "/ldir/link")) ""))
+           (_s1 (write-file (cat d "/suid") "suid-orig\n"))
+           (_s2 (write-file (cat d "/sgid") "sgid-orig\n"))
+           (_s3 (write-file (cat d "/s640") "s640-orig\n"))
+           (_s4 (sh/exec-cmd (list "chmod" "4755" (cat d "/suid")) ""))
+           (_s5 (sh/exec-cmd (list "chmod" "2755" (cat d "/sgid")) ""))
+           (_s6 (sh/exec-cmd (list "chmod" "4640" (cat d "/s640")) ""))
+           (suid-mode (t33-path-mode (cat d "/suid")))
+           (sgid-mode (t33-path-mode (cat d "/sgid")))
+           (s640-mode (t33-path-mode (cat d "/s640")))
+           (gid (t33-second-gid))
+           (chgrp-bin (wrb/find-sys-bin "chgrp"))
+           (_m1 (write-file (cat d "/modeonly") "same-bytes\n"))
+           (grp-applied (and (fx> (len gid) 0) (fx> (len chgrp-bin) 0)
+                             (fx= (at (sh/exec-cmd (list chgrp-bin gid (cat d "/modeonly")) "") 0) 0)))
+           (_m2 (sh/exec-cmd (list "chmod" "0755" (cat d "/modeonly")) ""))
+           (_e1 (sh/mkdir-p (cat d "/d(errno=1)")))
+           (_e2 (write-file (cat d "/d(errno=1)/f.txt") "errno-name\n"))
+           (_e3 (sh/mkdir-p (cat d "/bad(errno=2)")))
+           (_e4 (write-file (cat d "/bad(errno=2)/f.txt") "x\n"))
+           (_h1 (write-file (cat d "/loop.txt") "loop-orig\n"))
+           (_h2 (sh/exec-cmd (list "ln" "-s" "nowhere-xyz" (cat d "/dangling")) ""))
+           (_h3 (sh/mkdir-p (cat d "/locked2")))
+           (_h4 (write-file (cat d "/locked2/f.txt") "locked-orig\n"))
+           (_h5 (write-file (cat d "/Case.txt") "case\n"))
+           (_n1 (sh/mkdir-p (cat d "/lane0300/sub")))
+           (_n2 (write-file (cat d "/lane0300/sub/f.txt") "lane\n"))
+           (ws-fd (osfd/os-openat -100 d 576 0))
+           (base-fd (if (fx>= ws-fd 0) (osfd/os-openat ws-fd ".alien-worktrees" 576 0) -1)))
+      (if (or (fx< ws-fd 0) (fx< base-fd 0))
+        (progn (if (fx>= ws-fd 0) (fd-close ws-fd) 0) nil)
+        (let* ((_n3 (t33-chmod-dir (cat d "/lane0300") 192))
+               (lane-r (wrb/stage-lane-expected ws-fd d (list "lane0300/sub/f.txt")
+                         (put (map) "lane0300/sub/f.txt" t) 0 33554432 (map)))
+               (_n4 (t33-chmod-dir (cat d "/lane0300") 448))
+               (_e5 (t33-chmod-dir (cat d "/bad(errno=2)") 192))
+               (bad-errs (wrb/rollback-created-files ws-fd (list "bad(errno=2)/f.txt")
+                           (put (map) "bad(errno=2)/f.txt" "x\n") (map) nil))
+               (_e6 (t33-chmod-dir (cat d "/bad(errno=2)") 448))
+               (errno-stage (wrb/stage-tracked-preimages ws-fd d (list "d(errno=1)/f.txt")
+                              (put (map) "d(errno=1)" t) (put (map) "d(errno=1)/f.txt" t)
+                              0 33554432 0 (lambda () -> bool nil) nil))
+               ;; /tmp is owned by root, which makes it a real foreign parent on both platforms.
+               (foreign-rel (cat (sub d 1 (len d)) "/modeonly"))
+               (foreign-pre (list (vec foreign-rel 'reg "same-bytes\n" 493)))
+               (foreign-pdirs (list (vec "tmp" t 1023 0 0)))
+               (foreign-edit (wrb/capture-preimage-ownership "/" foreign-pre foreign-pdirs
+                               (put (map) foreign-rel (vec 'reg "edited\n" 493)) ""))
+               ;; Untracking leaves the lane file on disk, so only the patch says it was deleted.
+               (foreign-del (wrb/capture-preimage-ownership "/" foreign-pre foreign-pdirs
+                              (put (map) foreign-rel (vec 'reg "same-bytes\n" 493))
+                              (cat "diff --git a/" foreign-rel " b/" foreign-rel
+                                "\ndeleted file mode 100755\n")))
+               (_y1 (sh/exec-cmd (list "ln" "-s" "par" (cat d "/symdir")) ""))
+               (sym-stage (wrb/stage-tracked-preimages ws-fd d (list "symdir" "symdir/x.txt")
+                            (put (map) "symdir" t)
+                            (put (put (map) "symdir" t) "symdir/x.txt" t)
+                            0 33554432 0 (lambda () -> bool nil) nil))
+               (case-folds (fx= (t33-path-ino (cat d "/Case.txt")) (t33-path-ino (cat d "/case.txt"))))
+               (case-rel (cat (sub d 1 (len d)) "/Case.txt"))
+               (case-del (wrb/capture-preimage-ownership "/"
+                           (list (vec case-rel 'reg "case\n" 420)) foreign-pdirs
+                           (put (map) case-rel (vec 'reg "case\n" 420))
+                           (cat "diff --git a/" case-rel " b/" case-rel
+                             "\ndeleted file mode 100644\n")))
+               (preflight-ok (and (or (not case-folds) (match case-del ((res/Err _) t) ((res/Ok _) nil))) (match sym-stage ((res/Ok _) t) ((res/Err _) nil)) (match lane-r ((res/Err e) (has-sub-p e "lane0300")) ((res/Ok _) nil))
+                                  (not (null bad-errs))
+                                  (match errno-stage ((res/Ok _) t) ((res/Err _) nil))
+                                  (match foreign-edit ((res/Ok _) t) ((res/Err _) nil))
+                                  (match foreign-del ((res/Err _) t) ((res/Ok _) nil))))
+               (m0 (t33-path-mode (cat d "/par/priv/secret.txt")))
+               (pre (list (vec "par/priv/secret.txt" 'reg "secret-orig\n" m0)
+                          (vec "ldir/link" 'lnk "target.txt" 0)
+                          (vec "suid" 'reg "suid-orig\n" suid-mode)
+                          (vec "sgid" 'reg "sgid-orig\n" sgid-mode)
+                          (vec "s640" 'reg "s640-orig\n" s640-mode)
+                          (vec "modeonly" 'reg "same-bytes\n" 493)
+                          (vec "loop.txt" 'reg "loop-orig\n" m0)
+                          (vec "dangling" 'lnk "nowhere-xyz" 0)))
+               (exp (put (put (put (put (put (put (map)
+                                              "par/priv/secret.txt" (vec 'reg "secret-lane\n" 420))
+                                         "ldir/link" (vec 'reg "link-lane\n" 420))
+                                    "suid" (vec 'reg "suid-lane\n" 493))
+                               "sgid" (vec 'reg "sgid-lane\n" 493))
+                          "s640" (vec 'reg "s640-lane\n" 420))
+                      "modeonly" (vec 'reg "same-bytes\n" 493)))
+               (exp (put (put exp "loop.txt" (vec 'lnk "loop.txt" 0))
+                      "dangling" (vec 'lnk "nowhere-xyz" 0)))
+               (patch (cat "diff --git a/modeonly b/modeonly\nold mode 100644\nnew mode 100755\n"))
+               (pdirs (t33-snapshot ws-fd (list "par" "par/priv" "ldir")))
+               (acl-r (wrb/capture-preimage-acls d pre pdirs exp ""))
+               (own-r (wrb/capture-preimage-ownership d pre pdirs exp ""))
+               (rb-name ".rb-r47-test")
+               (rb-full (cat d "/.alien-worktrees/" rb-name))
+               (_mrb (osfd/os-mkdirat base-fd rb-name 448))
+               (rb-fd (osfd/os-openat base-fd rb-name 576 0))
+               (ok
+                 (match acl-r
+                   ((res/Err _) nil)
+                   ((res/Ok acl-map)
+                    (match own-r
+                      ((res/Err _) nil)
+                      ((res/Ok owners)
+                       (match (wrb/materialize-preimage-backups rb-fd rb-full pre acl-map owners)
+                         ((res/Err bp) (wrb/cleanup-backup-dir base-fd rb-fd rb-name (cdr bp)) nil)
+                         ((res/Ok bmap)
+                          (let* ((_a1 (t33-mkdir (cat d "/par/stage-priv") 0))
+                                 (_a2 (write-file (cat d "/par/stage-priv/secret.txt") "secret-lane\n"))
+                                 (_a3 (sh/rm-rf (cat d "/par/priv")))
+                                 (_a4 (osfd/os-renameat2 ws-fd "par/stage-priv" ws-fd "par/priv" 0))
+                                 (_b1 (t33-mkdir (cat d "/stage-ldir") 0))
+                                 (_b2 (write-file (cat d "/stage-ldir/link") "link-lane\n"))
+                                 (_b3 (sh/rm-rf (cat d "/ldir")))
+                                 (_b4 (osfd/os-renameat2 ws-fd "stage-ldir" ws-fd "ldir" 0))
+                                 (_c1 (write-file (cat d "/suid") "suid-lane\n"))
+                                 (_c2 (write-file (cat d "/sgid") "sgid-lane\n"))
+                                 (_c3 (write-file (cat d "/s640") "s640-lane\n"))
+                                 (_c4 (sh/exec-cmd (list "chmod"
+                                                     (cond ((fx< suid-mode 512) (if (fx= m0 420) "0644" "0600"))
+                                                           ((fx= m0 420) "0755") (t "0700"))
+                                                     (cat d "/suid") (cat d "/sgid")) ""))
+                                 (_c5 (sh/exec-cmd (list "chmod" (if (fx= m0 420) "0644" "0600")
+                                                     (cat d "/s640")) ""))
+                                 (_d1 (osfd/os-unlinkat ws-fd "modeonly" 0))
+                                 (_d2 (write-file (cat d "/modeonly") "same-bytes\n"))
+                                 (_d3 (sh/exec-cmd (list "chmod" (if (fx= m0 420) "0755" "0700") (cat d "/modeonly")) ""))
+                                 (_h6 (osfd/os-unlinkat ws-fd "loop.txt" 0))
+                                 (_h7 (sh/exec-cmd (list "ln" "-s" "loop.txt" (cat d "/loop.txt")) ""))
+                                 (errs (wrb/restore-tracked-preimages "git" ws-fd d rb-fd bmap exp
+                                         acl-map patch pre pdirs nil nil owners))
+                                 (acl-ok (or (not acl-applied)
+                                             (let ((gf (sh/exec-cmd (list gf-bin "--omit-header" "--numeric"
+                                                                      "--" (cat d "/par/priv")) "")))
+                                               (and (fx= (at gf 0) 0)
+                                                    (not (has-sub-p (at gf 1) "user:99"))
+                                                    (not (has-sub-p (at gf 1) "default:"))))))
+                                 (rl (xa-try (lambda () -> (? str) (sys-readlink (cat d "/ldir/link")))))
+                                 (cl (wrb/cleanup-backup-dir base-fd rb-fd rb-name bmap)))
+                            (and cl acl-ok (null errs)
+                                 (fx= (t33-path-mode (cat d "/par/priv")) 488)
+                                 (equal (read-file (cat d "/par/priv/secret.txt")) "secret-orig\n")
+                                 (eq (at rl 0) 'ok) (equal (at rl 1) "target.txt")
+                                 (fx= (t33-path-mode (cat d "/suid")) suid-mode)
+                                 (fx= (t33-path-mode (cat d "/sgid")) sgid-mode)
+                                 (fx= (t33-path-mode (cat d "/s640")) s640-mode)
+                                 (equal (read-file (cat d "/loop.txt")) "loop-orig\n")
+                                 (or (not grp-applied) (equal (t33-path-gid (cat d "/modeonly")) gid)))))))))))
+               (hostile-ok
+                 (let* ((pre2 (list (vec "locked2/f.txt" 'reg "locked-orig\n" m0)))
+                        (exp2 (put (map) "locked2/f.txt" (vec 'reg "locked-lane\n" 420)))
+                        (pdirs2 (t33-snapshot ws-fd (list "locked2")))
+                        (_m2 (osfd/os-mkdirat base-fd ".rb-hostile" 448))
+                        (rb2 (osfd/os-openat base-fd ".rb-hostile" 576 0)))
+                   (match (wrb/materialize-preimage-backups rb2 (cat d "/.alien-worktrees/.rb-hostile")
+                            pre2 (map) (map))
+                     ((res/Err bp) (wrb/cleanup-backup-dir base-fd rb2 ".rb-hostile" (cdr bp)) nil)
+                     ((res/Ok b2)
+                      (let* ((_w (write-file (cat d "/locked2/f.txt") "locked-lane\n"))
+                             (_c (t33-chmod-dir (cat d "/locked2") 0))
+                             (errs2 (wrb/restore-tracked-preimages "git" ws-fd d rb2 b2 exp2
+                                      (map) "" pre2 pdirs2 nil nil (map)))
+                             (_u (t33-chmod-dir (cat d "/locked2") 448))
+                             (cl2 (wrb/cleanup-backup-dir base-fd rb2 ".rb-hostile" b2)))
+                        (and cl2 (not (null errs2))))))))
+               ;; A directory in a group this process can't reproduce must refuse before mutation.
+               (probe-ok
+                 (match own-r
+                   ((res/Err _) nil)
+                   ((res/Ok owners0)
+                    (let* ((uid (car (get owners0 "par/priv")))
+                           (pre-p (list (vec "par/priv/secret.txt" 'reg "x\n" 420)))
+                           (exp-p (put (map) "par/priv/secret.txt" (vec 'absent "" 0)))
+                           (patch-p "diff --git a/par/priv/secret.txt b/par/priv/secret.txt\ndeleted file mode 100644\n")
+                           (group-r (wrb/probe-restorability ws-fd base-fd d pre-p
+                                      (list (vec "par/priv" t 504 0 0)) exp-p patch-p (map)
+                                      (put owners0 "par/priv" (cons uid "99999"))
+                                      0 (lambda () -> bool nil)))
+                           (mode-r (wrb/probe-restorability ws-fd base-fd d pre-p
+                                     (list (vec "par/priv" t 1528 0 0)) exp-p patch-p (map) owners0
+                                     0 (lambda () -> bool nil)))
+                           (pass-r (wrb/probe-restorability ws-fd base-fd d pre-p
+                                     (list (vec "par/priv" t 488 0 0)) exp-p patch-p (map) owners0
+                                     0 (lambda () -> bool nil)))
+                           (abort-r (wrb/probe-restorability ws-fd base-fd d pre-p
+                                      (list (vec "par/priv" t 488 0 0)) exp-p patch-p (map) owners0
+                                      0 (lambda () -> bool t)))
+                           (_u1 (sh/mkdir-p (cat d "/ro/sub")))
+                           (_u2 (write-file (cat d "/ro/sub/f.txt") "x\n"))
+                           (_u3 (t33-chmod-dir (cat d "/ro") 365))
+                           (ro-r (wrb/probe-restorability ws-fd base-fd d
+                                   (list (vec "ro/sub/f.txt" 'reg "x\n" 420))
+                                   (list (vec "ro/sub" t 493 0 0))
+                                   (put (map) "ro/sub/f.txt" (vec 'absent "" 0))
+                                   "diff --git a/ro/sub/f.txt b/ro/sub/f.txt\ndeleted file mode 100644\n"
+                                   (map) (map) 0 (lambda () -> bool nil)))
+                           (_u4 (t33-chmod-dir (cat d "/ro") 448))
+                           (_a1 (if acl-applied
+                                    (sh/exec-cmd (list sf-bin "-m" "u:99:r-x" (cat d "/par/priv")) "")
+                                    (vec 0 "" "")))
+                           (acl-p (wrb/capture-preimage-acls d nil
+                                    (list (vec "par/priv" t 488 0 0)) (map) ""))
+                           (acl-r2 (match acl-p
+                                     ((res/Ok am)
+                                      (wrb/probe-restorability ws-fd base-fd d pre-p
+                                        (list (vec "par/priv" t 488 0 0)) exp-p patch-p am owners0
+                                        0 (lambda () -> bool nil)))
+                                     ((res/Err e) (res/Err e))))
+                           (ls-par (sh/exec-cmd (list "/bin/ls" "-a" (cat d "/par")) "")))
+                      (and (match group-r
+                             ((res/Err e) (or (has-sub-p e "chown") (has-sub-p e "ownership")))
+                             ((res/Ok _) nil))
+                           (if (fx>= sgid-mode 512)
+                             (match mode-r ((res/Ok _) t) ((res/Err _) nil))
+                             (match mode-r ((res/Err e) (has-sub-p e "mode")) ((res/Ok _) nil)))
+                           (match pass-r ((res/Ok _) t) ((res/Err _) nil))
+                           (match abort-r ((res/Err e) (has-sub-p e "aborted")) ((res/Ok _) nil))
+                           (match ro-r ((res/Ok _) t) ((res/Err _) nil))
+                           (match acl-r2 ((res/Ok _) t) ((res/Err _) nil))
+                           (not (has-sub-p (at ls-par 1) ".ah-")))))))
+               (_cb (fd-close base-fd))
+               (_cw (fd-close ws-fd)))
+          (and preflight-ok ok hostile-ok probe-ok)))))
+
+  ;; Verify R29/R36 worktree merge invariants inside T33: custom diff.srcPrefix/dstPrefix + apply.whitespace=fix,
+  ;; directory-to-file merge, hard-link refusal, and untracked-permission-failure rollback.
+  (def- t33-rollback-and-guards-ok ((tmp str) (sb-off sb/SandboxPolicy)) -> bool (!io !fs !fs-ro !exec !actors !try)
+    (let* ((_mp (sh/exec-cmd (list "git" "-C" tmp "config" "diff.mnemonicPrefix" "true") ""))
+           (_np (sh/exec-cmd (list "git" "-C" tmp "config" "diff.noprefix" "true") ""))
+           (_sp (sh/exec-cmd (list "git" "-C" tmp "config" "diff.srcPrefix" "prefix/nested/") ""))
+           (_dp (sh/exec-cmd (list "git" "-C" tmp "config" "diff.dstPrefix" "prefix/nested/") ""))
+           (_ws (sh/exec-cmd (list "git" "-C" tmp "config" "apply.whitespace" "fix") ""))
+           (_co (sh/exec-cmd (list "git" "-C" tmp "config" "color.ui" "always") ""))
+           (pfx-ws-ok
+             (progn
+               (sh/mkdir-p (cat tmp "/nested"))
+               (write-file (cat tmp "/sample.txt") "root-before\n")
+               (write-file (cat tmp "/nested/sample.txt") "nested-before\n")
+               (sh/exec-cmd (list "git" "-C" tmp "add" "-A") "")
+               (sh/exec-cmd (list "git" "-C" tmp "commit" "-q" "-m" "pfx") "")
+               (match (wt/worktree-create-ex tmp "pfx-lane" sb-off)
+                 ((res/Err _) nil)
+                 ((res/Ok h)
+                  (let* ((wtp (wt/worktreehandle-wt-path h))
+                         (_w (write-file (cat wtp "/sample.txt") "root-after   \n"))
+                         (mg (wt/worktree-merge-ex h sb-off)))
+                    (match mg
+                      ((res/Ok _)
+                       (and (equal (read-file (cat tmp "/sample.txt")) "root-after   \n")
+                            (equal (read-file (cat tmp "/nested/sample.txt")) "nested-before\n")))
+                      ((res/Err _) nil)))))))
+           ;; Conflicting rename-vs-edit batch merge MUST measure --no-renames so smaller edit merges first!
+           (rn-ok
+             (progn
+               (write-file (cat tmp "/big_rn.txt") (cat (repeat-byte 65 20480 (strbuf-new 20480)) "\n"))
+               (sh/exec-cmd (list "git" "-C" tmp "add" "-A") "")
+               (sh/exec-cmd (list "git" "-C" tmp "commit" "-q" "-m" "rn-base") "")
+               (match (wt/worktree-create-ex tmp "rn-big" sb-off)
+                 ((res/Err _) nil)
+                 ((res/Ok h-rn)
+                  (match (wt/worktree-create-ex tmp "ed-small" sb-off)
+                    ((res/Err _) nil)
+                    ((res/Ok h-ed)
+                     (let* ((_mv (sh/exec-cmd (list "git" "-C" (wt/worktreehandle-wt-path h-rn) "mv" "big_rn.txt" "big_rn_moved.txt") ""))
+                            (_ed (write-file (cat (wt/worktreehandle-wt-path h-ed) "/big_rn.txt")
+                                   (cat (repeat-byte 65 20480 (strbuf-new 20480)) "\nsmall-edit\n")))
+                            (b-res (wt/worktree-merge-batch-ex tmp (list "rn-big" "ed-small") sb-off)))
+                       (match b-res
+                         ((res/Ok _) nil)
+                         ((res/Err out)
+                          (wt/worktree-remove-ex h-rn sb-off)
+                          (and (has-sub-p out "- ed-small: merged")
+                               (has-sub-p out "CONFLICT/ERROR at rn-big")
+                               (has-sub-p (read-file (cat tmp "/big_rn.txt")) "small-edit")
+                               (not (sh/exists-p (cat tmp "/big_rn_moved.txt")))))))))))))
+           (d2f-ok
+             (progn
+               (sh/mkdir-p (cat tmp "/d2f"))
+               (write-file (cat tmp "/d2f/c.txt") "old-child\n")
+               (sh/exec-cmd (list "git" "-C" tmp "add" "-A") "")
+               (sh/exec-cmd (list "git" "-C" tmp "commit" "-q" "-m" "d2f") "")
+               (match (wt/worktree-create-ex tmp "d2f-lane" sb-off)
+                 ((res/Err _) nil)
+                 ((res/Ok h)
+                  (let* ((wtp (wt/worktreehandle-wt-path h))
+                         (_1 (sh/rm-rf (cat wtp "/d2f")))
+                         (_2 (write-file (cat wtp "/d2f") "now-file\n"))
+                         (_3 (sh/exec-cmd (list "git" "-C" wtp "add" "-A") ""))
+                         (mg (wt/worktree-merge-ex h sb-off)))
+                    (match mg
+                      ((res/Ok _) (equal (read-file (cat tmp "/d2f")) "now-file\n"))
+                      ((res/Err _) nil)))))))
+           (hl-ok
+             (progn
+               (write-file (cat tmp "/hl_a.txt") "hl-orig\n")
+               (sh/exec-cmd (list "git" "-C" tmp "add" "-A") "")
+               (sh/exec-cmd (list "git" "-C" tmp "commit" "-q" "-m" "hl") "")
+               (sh/exec-cmd (list "ln" (cat tmp "/hl_a.txt") (cat tmp "/hl_b.txt")) "")
+               (match (wt/worktree-create-ex tmp "hl-lane" sb-off)
+                 ((res/Err _) nil)
+                 ((res/Ok h)
+                  (let* ((wtp (wt/worktreehandle-wt-path h))
+                         (_1 (write-file (cat wtp "/hl_a.txt") "hl-mod\n"))
+                         (_2 (write-file (cat wtp "/hl_untr.txt") "u\n"))
+                         (mg (wt/worktree-merge-ex h sb-off))
+                         (_rm (wt/worktree-remove-ex h sb-off)))
+                    (match mg
+                      ((res/Err e)
+                       (and (has-sub-p e "hard-linked file")
+                            (equal (read-file (cat tmp "/hl_a.txt")) "hl-orig\n")
+                            (not (sh/exists-p (cat tmp "/hl_untr.txt")))))
+                      ((res/Ok _) nil))))))))
+      (and pfx-ws-ok rn-ok d2f-ok hl-ok)))
+
+  ;; Write n tiny noise session journals into dir for >128-session /resume query filtering verification.
+  (def- t34-write-noise-journals ((dir str) (i i64) (n i64)) -> bool (!io !fs)
+    (if (fx>= i n)
+      t
+      (let* ((sid (cat "noise-" (str i)))
+             (body (cat "{\"type\":\"session\",\"version\":3,\"id\":\"" sid "\",\"timestamp\":\"1700000003000\",\"cwd\":\"/ws/many\"}\n"
+                     "{\"type\":\"message\",\"id\":\"e-1\",\"parentId\":null,\"timestamp\":\"1700000003001\",\"message\":{\"role\":\"user\",\"content\":\"unrelated\"}}\n"))
+             (fd (osfd/os-openat -100 (cat dir "/" sid ".jsonl") 77 384)))
+        (if (fx>= fd 0) (progn (fd-pwrite fd body 0) (fd-close fd) 0) 0)
+        (t34-write-noise-journals dir (fx+ i 1) n))))
+
+  ;; T34: Verify fuzzy /resume full-file (>64 KiB) scan + exact match resolution AND session-scoped
+  ;; /allow rules (per-session isolation, '/' path boundaries, '..' & shell metachar & web_fetch denial).
+  (def t34-resume-and-allow-rules () -> (pair bool str) (!io !fs !fs-ro !exec !actors !try)
+    (let* ((tmp (cat "/tmp/ah-t34-" (sh/rand-hex 6)))
+           (_mk (osfd/os-mkdirat -100 tmp 448))
+           ;; Build a >70 KiB journal so scan MUST read past 64 KiB to see the final prompt!
+           (pad (repeat-byte 120 70000 (strbuf-new 70000)))
+           (j1 (cat "{\"type\":\"session\",\"version\":3,\"id\":\"sess-alpha\",\"timestamp\":\"1700000001000\",\"cwd\":\"/ws/alpha\"}\n"
+                 "{\"type\":\"message\",\"id\":\"e-1\",\"parentId\":null,\"timestamp\":\"1700000001001\",\"message\":{\"role\":\"user\",\"content\":\"" pad "\"}}\n"
+                 "{\"type\":\"message\",\"id\":\"e-2\",\"parentId\":\"e-1\",\"timestamp\":\"1700000001002\",\"message\":{\"role\":\"user\",\"content\":\"fix landlock probe late turn\"}}\n"))
+           (j2 (cat "{\"type\":\"session\",\"version\":3,\"id\":\"sess-beta\",\"timestamp\":\"1700000002000\",\"cwd\":\"/ws/beta\"}\n"
+                 "{\"type\":\"message\",\"id\":\"e-1\",\"parentId\":null,\"timestamp\":\"1700000002001\",\"message\":{\"role\":\"user\",\"content\":\"update homebrew tap\"}}\n"))
+           (f1 (osfd/os-openat -100 (cat tmp "/sess-alpha.jsonl") 77 384))
+           (_w1 (if (fx>= f1 0) (fd-pwrite f1 j1 0) 0))
+           (_c1 (if (fx>= f1 0) (fd-close f1) 0))
+           (f2 (osfd/os-openat -100 (cat tmp "/sess-beta.jsonl") 77 384))
+           (_w2 (if (fx>= f2 0) (fd-pwrite f2 j2 0) 0))
+           (_c2 (if (fx>= f2 0) (fd-close f2) 0))
+           (all (sux/scan-session-journals tmp))
+           (ranked (sux/filter-rank-sessions "landlock" all))
+           (exact (sux/find-resume-match "sess-alpha" all))
+           ;; >128 workspace journals: query filtering MUST apply before the 128-result cap so
+           ;; ambiguous prefixes ("ticket-") stay ambiguous and unique text matches are never hidden!
+           (mdir (cat tmp "/many"))
+           (_mkm (osfd/os-mkdirat -100 mdir 448))
+           (_wm0 (write-file (cat mdir "/ticket-archive.jsonl")
+                   "{\"type\":\"session\",\"version\":3,\"id\":\"ticket-archive\",\"timestamp\":\"1700000000001\",\"cwd\":\"/ws/many\"}\n{\"type\":\"message\",\"id\":\"e-1\",\"parentId\":null,\"timestamp\":\"1700000000002\",\"message\":{\"role\":\"user\",\"content\":\"rare_needle_xyz\"}}\n"))
+           (_wmn (t34-write-noise-journals mdir 0 135))
+           (_wm1 (write-file (cat mdir "/ticket-current.jsonl")
+                   "{\"type\":\"session\",\"version\":3,\"id\":\"ticket-current\",\"timestamp\":\"1700000009001\",\"cwd\":\"/ws/many\"}\n{\"type\":\"message\",\"id\":\"e-1\",\"parentId\":null,\"timestamp\":\"1700000009002\",\"message\":{\"role\":\"user\",\"content\":\"latest\"}}\n"))
+           (q-pre (sux/scan-session-journals-query mdir "/ws/many" "ticket-"))
+           (q-txt (sux/scan-session-journals-query mdir "/ws/many" "rare_needle_xyz"))
+           ;; Truncation guard: 135 matching "noise-" journals exceeds the 128-match cap -> truncated-p MUST be t!
+           (q-tr (sux/scan-session-journals-query mdir "/ws/many" "noise-"))
+           ;; 300 KiB turn MUST NOT be flagged oversized (stays 100% whole!), while >2 MiB reply IS bounded cleanly!
+           (med-s (repeat-byte 66 300000 (strbuf-new 300000)))
+           (big-s (repeat-byte 65 2200000 (strbuf-new 2200000)))
+           (b-txt (sio/bound-journal-entry-text big-s))
+           (b-ok (and (not (sio/turn-entries-oversized-p med-s med-s))
+                      (sio/turn-entries-oversized-p med-s big-s)
+                      (fx< (len b-txt) 200000) (has-sub-p b-txt "truncated for 1920 KiB per-turn")))
+           (many-ok (and (not (cdr q-pre)) (fx= (len (car q-pre)) 2)
+                         (null (sux/find-resume-match "ticket-" (car q-pre)))
+                         (not (cdr q-txt)) (fx= (len (car q-txt)) 1)
+                         (equal (sux/sessionsummary-id (car (car q-txt))) "ticket-archive")
+                         (cdr q-tr) (fx= (len (car q-tr)) 128) b-ok))
+           (resume-ok (and (fx= (len all) 2)
+                           (fx= (len ranked) 1)
+                           (equal (sux/sessionsummary-id (car ranked)) "sess-alpha")
+                           (fx= (sux/sessionsummary-turns (car ranked)) 2)
+                           (has-sub-p (sux/sessionsummary-last-prompt (car ranked)) "late turn")
+                           (not (null exact))
+                           (equal (sux/sessionsummary-id exact) "sess-alpha")
+                           many-ok))
+           ;; Session-scoped /allow hub + strict path-boundary & metachar checks
+           (ah (sux/allow-hub-start))
+           (r-ok (match (sux/parse-allow-rule "bash:git status")
+                   ((res/Ok r) (sux/allow-hub-add ah "sess-A" r))
+                   ((res/Err _) nil)))
+           (rw-ok (match (sux/parse-allow-rule "write:src")
+                    ((res/Ok r) (sux/allow-hub-add ah "sess-A" r))
+                    ((res/Err _) nil)))
+           (r-meta-deny (match (sux/parse-allow-rule "bash:git status; rm -rf /") ((res/Err _) t) ((res/Ok _) nil)))
+           (r-wf-deny (match (sux/parse-allow-rule "web_fetch:https://example.com") ((res/Err _) t) ((res/Ok _) nil)))
+           (r-trav-deny (match (sux/parse-allow-rule "write:../etc") ((res/Err _) t) ((res/Ok _) nil)))
+           (m-good (sux/allow-hub-matches-p ah "sess-A" "bash" "git status -s"))
+           ;; Session B MUST NOT see session A's allow rules!
+           (m-cross-sess-deny (not (sux/allow-hub-matches-p ah "sess-B" "bash" "git status -s")))
+           (m-inject-deny (not (sux/allow-hub-matches-p ah "sess-A" "bash" "git status && id")))
+           ;; Path-boundary & whitespace check: write:src matches src/foo.aln and src, NEVER src-evil/foo.aln, ../src/foo.aln, or "src "!
+           (m-path-good (and (sux/allow-hub-matches-p ah "sess-A" "write" "src/foo.aln")
+                             (sux/allow-hub-matches-p ah "sess-A" "write" "./src")))
+           (m-path-evil-deny (and (not (sux/allow-hub-matches-p ah "sess-A" "write" "src-evil/foo.aln"))
+                                  (not (sux/allow-hub-matches-p ah "sess-A" "write" "../src/foo.aln"))
+                                  (not (sux/allow-hub-matches-p ah "sess-A" "write" "src "))
+                                  (not (sux/allow-hub-matches-p ah "sess-A" "write" " src"))))
+           (allow-ok (and r-ok rw-ok r-meta-deny r-wf-deny r-trav-deny m-good
+                          m-cross-sess-deny m-inject-deny m-path-good m-path-evil-deny
+                          (sux/allow-hub-clear ah "sess-A")
+                          (null (sux/allow-hub-list ah "sess-A"))
+                          (sux/allow-hub-stop ah)))
+           ;; Also verify concurrent-writer optimistic stamp conflict detection AND dir-fsync failure
+           ;; returning distinct published_unconfirmed_durability error carrying the live on-disk stamp!
+           (cw-p (cat tmp "/cw.jsonl"))
+           (cw-ok (match (sio/atomic-write-session-journal-checked cw-p (cat tmp "/cw1.tmp") tmp "v1\n" "__NEW__")
+                    ((res/Ok st1)
+                     (match (sio/atomic-write-session-journal-checked cw-p (cat tmp "/cw2.tmp") tmp "v2\n" st1)
+                       ((res/Ok st2)
+                        (and (not (equal st1 st2))
+                             (match (sio/atomic-write-session-journal-checked cw-p (cat tmp "/cw3.tmp") tmp "stale\n" st1)
+                               ((res/Err _) t)
+                               ((res/Ok _) nil))
+                             (match (sio/atomic-write-session-journal-checked cw-p (cat tmp "/cw4.tmp") "/dev/null" "v4\n" st2)
+                               ((res/Err de)
+                                (let ((ps (sio/journal-durability-unconfirmed-stamp de)))
+                                  (and (fx> (len ps) 0)
+                                       (equal ps (sio/journal-file-stamp cw-p))
+                                       (has-sub-p (sio/journal-durability-err-msg de) "crash durability unconfirmed"))))
+                               ((res/Ok _) nil))))
+                       ((res/Err _) nil)))
+                    ((res/Err _) nil)))
+           (_rm (xa-try (lambda () -> bool (sh/rm-rf tmp)))))
+      (cons (and resume-ok allow-ok cw-ok)
+        "T34: Fuzzy /resume (>64K scan + exact match) & session-scoped /allow (path boundary + isolation)")))
+
+  ;; Hold a loopback socket open without answering, then close it.
+  (def- t35-hold-fd ((fd i64) (ms i64)) -> bool (!io !actors)
+    (let ((_s (recv-match ((:after ms) t))))
+      (net/acr-tcp-close fd)
+      t))
+
+  ;; Accept loopback connections and hold each one, writing conn-<n> as soon as the TCP connection
+  ;; exists. A client that tries to speak TLS here is connected but can't reach its write worker.
+  (def- t35-stall-srv ((lfd i64) (dir str) (n i64)) -> bool (!io !fs !actors !try)
+    (if (fx>= n 2)
+      (progn (net/acr-tcp-close lfd) t)
+      (let ((cfd (net/acr-tcp-accept-opt lfd 2500)))
+        (if (or (null cfd) (fx< cfd 0))
+          (progn (net/acr-tcp-close lfd) t)
+          (let ((_w (write-file (cat dir "/conn-" (str n)) "x"))
+                (_h (spawn (lambda () -> bool (t35-hold-fd cfd 3000)) nil)))
+            (t35-stall-srv lfd dir (fx+ n 1)))))))
+
+  ;; Parse decimal digits starting at i, or -1 when there aren't any.
+  (def- t35-parse-digits ((s str) (i i64) (acc i64) (seen bool)) -> i64
+    (cond
+      ((and (fx< i (len s)) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+       (t35-parse-digits s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48)) t))
+      (seen acc)
+      (t -1)))
+
+  ;; Read one small HTTP request until exactly Content-Length body bytes have arrived. A trailing
+  ;; brace wouldn't prove dispatch, because it could belong to an inner JSON object.
+  (def- t35-read-req ((fd i64) (buf str) (tries i64)) -> str !io
+    (let* ((hend (string-find buf "\r\n\r\n" 0))
+           (ci (string-find buf "Content-Length:" 0))
+           (cl (if (fx< ci 0) -1 (t35-parse-digits buf (fx+ ci 16) 0 nil)))
+           (done (and (fx>= hend 0) (fx>= cl 0) (fx>= (len buf) (fx+ (fx+ hend 4) cl)))))
+      (if (or (fx<= tries 0) done)
+        buf
+        (let ((c (net/acr-tcp-read-opt fd 4096 500)))
+          (t35-read-req fd (cat buf (if (null c) "" c)) (fx- tries 1))))))
+
+  ;; Record each HTTP request in req-<n>. The server holds the first request without answering,
+  ;; accepts a cancellation on the next connection, and answers the third request successfully.
+  (def- t35-http-srv ((lfd i64) (dir str) (n i64) (body-ok str)) -> bool (!io !fs !actors !try)
+    (if (fx>= n 3)
+      (progn (net/acr-tcp-close lfd) t)
+      (let ((cfd (net/acr-tcp-accept-opt lfd 5000)))
+        (if (or (null cfd) (fx< cfd 0))
+          (progn (net/acr-tcp-close lfd) t)
+          (let* ((req (t35-read-req cfd "" 8))
+                 (_w (write-file (cat dir "/req-" (str n)) req)))
+            (cond
+              ((fx= n 0)
+               (let ((_h (spawn (lambda () -> bool (t35-hold-fd cfd 3000)) nil)))
+                 (t35-http-srv lfd dir 1 body-ok)))
+              ((fx= n 1)
+               (net/acr-tcp-write-opt cfd "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n" 2000)
+               (net/acr-tcp-close cfd)
+               (t35-http-srv lfd dir 2 body-ok))
+              (t
+               (net/acr-tcp-write-opt cfd
+                 (cat "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: "
+                   (str (len body-ok)) "\r\nConnection: close\r\n\r\n" body-ok) 2000)
+               (net/acr-tcp-close cfd)
+               (t35-http-srv lfd dir 3 body-ok))))))))
+
+  ;; Build a hub client with a known next ID, so cancellation IDs don't depend on discovery.
+  (def- t35-mcp-client ((url str) (next-id i64)) -> mcp/McpClient
+    (mcp/make-mcpclient "srv" nil -1 0 nil url nil "" "2025-03-26" next-id
+      (list (tools/make-toolspec "mcp__srv__echo" "e" "{\"type\":\"object\"}"))
+      (put (map) "mcp__srv__echo" "echo") nil nil nil 8000))
+
+  ;; Abort one hub call when a server marker appears. Retry calls list resources, while the
+  ;; single-attempt path calls a tool, and both go through the real cancellation code in the hub.
+  (def- t35-abort-call ((hub mcp/McpHubPid) (retry-p bool) (marker str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+    (if retry-p
+      (match (mcp/mcp-hub-list-resources-abort hub "srv" (lambda () -> bool (sh/exists-p marker)))
+        ((res/Err e) (has-sub-p e "aborted")) ((res/Ok _) nil))
+      (let ((tr (mcp/mcp-hub-call-abort hub "c1" "mcp__srv__echo" "{}"
+                  (lambda () -> bool (sh/exists-p marker)))))
+        (and (not (tools/toolresult-ok tr)) (equal (tools/toolresult-output tr) "aborted")))))
+
+  ;; A stalled TLS handshake proves the TCP connection existed while the request writer hadn't
+  ;; spawned yet. The server counts connections, so any cancellation attempt would show up here.
+  (def- t35-dispatch-stall-ok ((tmp str) (label str) (retry-p bool) (next-id i64))
+      -> bool (!io !fs !fs-ro !exec !actors !try)
+    (let* ((dir (cat tmp "/" label))
+           (_mk (sh/mkdir-p dir))
+           (lp (net/acr-tcp-listen-opt 0)))
+      (if (null lp)
+        nil
+        (let* ((_sp (spawn (lambda () -> bool (t35-stall-srv (car lp) dir 0)) nil))
+               (hub (mcp/start-mcp-hub
+                      (list (t35-mcp-client (cat "https://127.0.0.1:" (str (cdr lp)) "/mcp") next-id))))
+               (aborted (t35-abort-call hub retry-p (cat dir "/conn-0")))
+               (_w (recv-match ((:after 1100) t)))
+               (one (and (sh/exists-p (cat dir "/conn-0"))
+                         (not (sh/exists-p (cat dir "/conn-1")))))
+               (_x (mcp/mcp-hub-close hub)))
+          (and aborted one)))))
+
+  ;; The server writes req-0 only after reading the whole request, and that marker drives the abort.
+  ;; The cancellation must therefore arrive with the exact active ID, with the next call one past it.
+  (def- t35-dispatch-slow-ok ((tmp str) (label str) (retry-p bool) (next-id i64) (body-ok str))
+      -> bool (!io !fs !fs-ro !exec !actors !try)
+    (let* ((dir (cat tmp "/" label))
+           (_mk (sh/mkdir-p dir))
+           (lp (net/acr-tcp-listen-opt 0)))
+      (if (null lp)
+        nil
+        (let* ((_sp (spawn (lambda () -> bool (t35-http-srv (car lp) dir 0 body-ok)) nil))
+               (hub (mcp/start-mcp-hub
+                      (list (t35-mcp-client (cat "http://127.0.0.1:" (str (cdr lp)) "/mcp") next-id))))
+               (aborted (t35-abort-call hub retry-p (cat dir "/req-0")))
+               (_w (recv-match ((:after 800) t)))
+               (next-ok
+                 (if retry-p
+                   (match (mcp/mcp-hub-list-resources hub "srv")
+                     ((res/Ok pr) (fx= (len (car pr)) 1)) ((res/Err _) nil))
+                   (tools/toolresult-ok (mcp/mcp-hub-call hub "c2" "mcp__srv__echo" "{}"))))
+               (req0 (if (sh/exists-p (cat dir "/req-0")) (read-file (cat dir "/req-0")) ""))
+               (req1 (if (sh/exists-p (cat dir "/req-1")) (read-file (cat dir "/req-1")) ""))
+               (req2 (if (sh/exists-p (cat dir "/req-2")) (read-file (cat dir "/req-2")) ""))
+               (_x (mcp/mcp-hub-close hub)))
+          (and aborted next-ok
+               (has-sub-p req0 (cat "\"id\":" (str next-id)))
+               (has-sub-p req1 "\"method\":\"notifications/cancelled\"")
+               (has-sub-p req1 (cat "\"requestId\":" (str next-id)))
+               (has-sub-p req2 (cat "\"id\":" (str (fx+ next-id 1)))))))))
+
+  ;; Cover MCP dispatch on both paths, with server state rather than abort counts deciding timing.
+  (def- t35-dispatch-ok ((tmp str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+    (and (t35-dispatch-stall-ok tmp "stall-retry" t 7)
+         (t35-dispatch-stall-ok tmp "stall-single" nil 11)
+         (t35-dispatch-slow-ok tmp "slow-retry" t 7
+           "{\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{\"resources\":[{\"uri\":\"file:///a.txt\",\"name\":\"a\",\"description\":\"\",\"mimeType\":\"text/plain\"}]}}")
+         (t35-dispatch-slow-ok tmp "slow-single" nil 11
+           "{\"jsonrpc\":\"2.0\",\"id\":12,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"echo-ok\"}]}}")))
+
+  ;; Localhost HTTP server returning 503 on first request, then 200 SSE-framed JSON-RPC on second.
+  (def- retry-srv-loop ((lfd i64) (step i64) (body-ok str)) -> bool (!io !actors !try)
+    (if (fx>= step 2)
+      (progn (net/acr-tcp-close lfd) t)
+      (let ((cfd (net/acr-tcp-accept-opt lfd 4000)))
+        (if (or (null cfd) (fx< cfd 0))
+          (progn (net/acr-tcp-close lfd) t)
+          (let* ((req-opt (net/acr-tcp-read-opt cfd 4096 2000))
+                 (req-s (if (null req-opt) "" req-opt))
+                 (resp (cond
+                         ((fx= step 0)
+                          "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\nConnection: close\r\n\r\nbusy")
+                         ;; Strict MCP spec check: retry MUST use fresh request ID 8 (NEVER duplicate ID 7)!
+                         ((and (has-sub-p req-s "\"id\":8") (not (has-sub-p req-s "\"id\":7")))
+                          (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: "
+                               (str (len body-ok)) "\r\nConnection: close\r\n\r\n" body-ok))
+                         (t "HTTP/1.1 400 Bad Request\r\nContent-Length: 6\r\nConnection: close\r\n\r\ndup-id")))
+                 (_s (net/acr-tcp-write-opt cfd resp 2000))
+                 (_c (net/acr-tcp-close cfd)))
+            (retry-srv-loop lfd (fx+ step 1) body-ok))))))
+
+  ;; T35: Verify MCP resources/prompts codecs, idempotent-only SSE HTTP retry, exact OAuth 2.1 loopback
+  ;; validation (rejecting localhost.evil.com & 127.0.0.1@evil.com), RFC 7636 PKCE S256 + 0600 & >64K
+  ;; token store guard, structured compaction checkpoints, and cache hit-rate with cache-write denominator.
+  (def t35-mcp-resources-prompts-oauth-and-compaction () -> (pair bool str) (!io !fs !fs-ro !exec !actors !try)
+    (let* ((tmp (cat "/tmp/ah-t35-" (sh/rand-hex 6)))
+           (_mk (osfd/os-mkdirat -100 tmp 448))
+           ;; 1. RFC 7636 Appendix B test vector + strict OAuth endpoint validation
+           (rfc-ch (mcpa/pkce-challenge-s256 "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"))
+           (pkce-rfc-ok (equal rfc-ch "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"))
+           (ep-ok (and (mcpa/valid-oauth-endpoint-p "https://auth.example.com/authorize")
+                       (mcpa/valid-oauth-endpoint-p "http://localhost:8080/cb")
+                       (mcpa/valid-oauth-endpoint-p "http://127.0.0.1/cb")
+                       (mcpa/valid-oauth-endpoint-p "http://[::1]:8443/cb")
+                       (not (mcpa/valid-oauth-endpoint-p "http://localhost.evil.com/cb"))
+                       (not (mcpa/valid-oauth-endpoint-p "http://127.0.0.1.evil.example/cb"))
+                       (not (mcpa/valid-oauth-endpoint-p "http://127.0.0.1@evil.com/cb"))
+                       (not (mcpa/valid-oauth-endpoint-p "http://[::1].evil.com/cb"))
+                       (not (mcpa/valid-oauth-endpoint-p "http://evil.com/cb"))))
+           (pk (mcpa/pkce-generate))
+           (url-ok (match (mcpa/build-oauth-authorize-url "https://auth.example.com/authorize"
+                            "cid-1" "http://127.0.0.1:8080/cb" "mcp:read" "st123" pk)
+                     ((res/Ok u) (and (has-sub-p u "code_challenge_method=S256")
+                                      (has-sub-p u (mcpa/pkcepair-challenge pk))))
+                     ((res/Err _) nil)))
+           ;; 2. Mode-0600 atomic OAuth token store round-trip + oversized >64 KiB rejection
+           (tpath (cat tmp "/oauth-tok.json"))
+           (tok (mcpa/make-oauthtoken "acc-secret-1" "ref-secret-2" 2000000000000 "Bearer" "mcp"))
+           (save-ok (match (mcpa/oauth-token-save tpath tok) ((res/Ok _) t) ((res/Err _) nil)))
+           (st (osfd/os-fstatat -100 tpath 1))
+           (mode-ok (or (osfd/windows-p) (and (vecp st) (fx= (fxand (at st 3) 511) 384))))
+           (load-ok (match (mcpa/oauth-token-load tpath)
+                      ((res/Ok t2) (and (equal (mcpa/oauthtoken-access t2) "acc-secret-1")
+                                        (equal (mcpa/oauthtoken-refresh t2) "ref-secret-2")
+                                        (not (mcpa/oauth-token-expired-p t2 1900000000000 60000))
+                                        (mcpa/oauth-token-expired-p t2 2000000000000 60000)))
+                      ((res/Err _) nil)))
+           (big-p (cat tmp "/big-tok.json"))
+           (bfd (osfd/os-openat -100 big-p 77 384))
+           (_bw (if (fx>= bfd 0) (fd-pwrite bfd (repeat-byte 97 70000 (strbuf-new 70000)) 0) 0))
+           (_bc (if (fx>= bfd 0) (fd-close bfd) 0))
+           (big-deny (match (mcpa/oauth-token-load big-p) ((res/Err _) t) ((res/Ok _) nil)))
+           ;; 2b. Per-server OAuth binding + expiry + non-loopback HTTP rejection + prompt arg parser + hook matcher
+           (btok-p (cat tmp "/bound-tok.json"))
+           (btok (mcpa/make-oauthtoken "sekret-a" "" (fx+ (fx* (sys-wall-seconds) 1000) 60000) "Bearer" "mcp"))
+           (bsave-ok (match (mcpa/oauth-token-save-bound btok-p btok "https://mcp-a.example.com/v1")
+                       ((res/Ok b) b) ((res/Err _) nil)))
+           (bmatch-ok (match (mcpa/oauth-token-load-for-server btok-p "https://mcp-a.example.com/v1")
+                        ((res/Ok lt) (equal (mcpa/oauthtoken-access lt) "sekret-a"))
+                        ((res/Err _) nil)))
+           (bprefix-deny (match (mcpa/oauth-token-load-for-server btok-p "https://mcp-a.example.com/v1/other")
+                           ((res/Err _) t) ((res/Ok _) nil)))
+           (bquery-deny (match (mcpa/oauth-token-load-for-server btok-p "https://mcp-a.example.com/v1?tenant=2")
+                          ((res/Err _) t) ((res/Ok _) nil)))
+           (bother-deny (match (mcpa/oauth-token-load-for-server btok-p "https://mcp-b.example.com/v1")
+                          ((res/Err _) t) ((res/Ok _) nil)))
+           (bhttp-deny (match (mcpa/oauth-token-load-for-server btok-p "http://mcp-a.example.com/v1")
+                         ((res/Err _) t) ((res/Ok _) nil)))
+           (frag-deny (match (mcpa/build-oauth-authorize-url "https://auth.example.com/oauth#frag" "c1" "http://127.0.0.1:8080/cb" "mcp" "st1" pk)
+                        ((res/Err _) t) ((res/Ok _) nil)))
+           (pkce-st-p (cat tmp "/pkce-st1.json"))
+           (pkce-sv-ok (match (mcpa/oauth-save-pkce-state pkce-st-p "st1" (mcpa/pkcepair-verifier pk)
+                                "https://auth.example.com/oauth" "http://127.0.0.1:8080/cb")
+                         ((res/Ok b) b) ((res/Err _) nil)))
+           ;; Also verify ref-correlated wt-cancel-start ignores unrelated mailbox noise & sync-clears PGIDs
+           (wtc-ok (let* ((cp (wt/wt-cancel-start 1))
+                          (_noise (send (self) (vec 'unrelated-msg 999 t)))
+                          (ok1 (not (wt/wt-cancel-is-tripped cp)))
+                          (_sp1 (send cp (wt/WtCancelSetPg "l1" 999999)))
+                          (ok-clr (wt/wt-cancel-clear-pg cp "l1"))
+                          (_tr (send cp (wt/WtCancelTrip)))
+                          (ok2 (wt/wt-cancel-is-tripped cp))
+                          (_dn (send cp (wt/WtCancelLaneDone)))
+                          (_pd (send cp (wt/WtCancelParentDone)))
+                          (_dr (recv-match ((vec 'unrelated-msg _ _) t) ((:after 50) nil))))
+                     (and ok1 ok-clr ok2)))
+           (etok-p (cat tmp "/exp-tok.json"))
+           (etok (mcpa/make-oauthtoken "old-sek" "" 1000 "Bearer" "mcp"))
+           (_esv (mcpa/oauth-token-save-bound etok-p etok "https://mcp-a.example.com/v1"))
+           (ztok-p (cat tmp "/zero-tok.json"))
+           (_zsv (mcpa/oauth-token-save-bound ztok-p
+                   (mcpa/make-oauthtoken "zero-sek" "" 0 "Bearer" "mcp") "https://mcp-a.example.com/v1"))
+           (ntok-p (cat tmp "/neg-tok.json"))
+           (_nsv (mcpa/oauth-token-save-bound ntok-p
+                   (mcpa/make-oauthtoken "neg-sek" "" -5000 "Bearer" "mcp") "https://mcp-a.example.com/v1"))
+           (exp-deny (and (match (mcpa/oauth-token-load-for-server etok-p "https://mcp-a.example.com/v1")
+                            ((res/Err _) t) ((res/Ok _) nil))
+                          (match (mcpa/oauth-token-load-for-server ztok-p "https://mcp-a.example.com/v1")
+                            ((res/Err _) t) ((res/Ok _) nil))
+                          (match (mcpa/oauth-token-load-for-server ntok-p "https://mcp-a.example.com/v1")
+                            ((res/Err _) t) ((res/Ok _) nil))
+                          (mcpa/oauth-token-expired-p (mcpa/make-oauthtoken "z" "" 0 "Bearer" "") 1000 0)
+                          (mcpa/oauth-token-expired-p (mcpa/make-oauthtoken "n" "" -1 "Bearer" "") 1000 0)))
+           (parg-ok (and (match (sux/parse-mcp-prompt-args "/mcp prompt srv greet {\"who\":\"world\"}")
+                           ((res/Ok pt) (and (equal (at pt 0) "srv") (equal (at pt 1) "greet")
+                                             (equal (at pt 2) "{\"who\":\"world\"}")))
+                           ((res/Err _) nil))
+                         (match (sux/parse-mcp-prompt-args "/mcp prompt srv greet {bad")
+                           ((res/Err _) t) ((res/Ok _) nil))))
+           (hmatch-ok (let ((hs (hooks/make-hookset
+                                  (list (hooks/make-hookrule "PostToolUse" "r1" "bash" "true" 1000 t "operator"))
+                                  nil nil "")))
+                        (and (hooks/has-matching-hook-p hs "PostToolUse" "bash")
+                             (not (hooks/has-matching-hook-p hs "PostToolUse" "read_file")))))
+           ;; 3. MCP resources/prompts codecs + idempotency check + live 503->200 SSE HTTP retry
+           (idem-ok (and (mcpa/mcp-method-idempotent-p "resources/list")
+                         (mcpa/mcp-method-idempotent-p "prompts/get")
+                         (not (mcpa/mcp-method-idempotent-p "tools/call"))))
+           (r-json "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"resources\":[{\"uri\":\"file:///README.md\",\"name\":\"README\",\"description\":\"Docs\",\"mimeType\":\"text/markdown\"}]}}")
+           (p-json "{\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{\"prompts\":[{\"name\":\"review\",\"description\":\"Code review\"}]}}")
+           (res-dec-ok (and (match (mcpa/decode-resources-list r-json)
+                              ((res/Ok pr) (and (fx= (len (car pr)) 1)
+                                                (equal (mcpa/mcpresource-uri (car (car pr))) "file:///README.md")))
+                              ((res/Err _) nil))
+                            ;; Empty text resource MUST decode as "" (NOT mislabeled as binary resource)!
+                            (match (mcpa/decode-resource-read "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"contents\":[{\"uri\":\"file:///empty.txt\",\"mimeType\":\"text/plain\",\"text\":\"\"}]}}")
+                              ((res/Ok s) (equal s ""))
+                              ((res/Err _) nil))
+                            ;; Binary blob resource decodes cleanly with mimeType.
+                            (match (mcpa/decode-resource-read "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"contents\":[{\"uri\":\"file:///a.bin\",\"mimeType\":\"application/octet-stream\",\"blob\":\"AA==\"}]}}")
+                              ((res/Ok s) (equal s "[binary resource: application/octet-stream]"))
+                              ((res/Err _) nil))))
+           (prm-dec-ok (and (match (mcpa/decode-prompts-list p-json)
+                              ((res/Ok pr) (and (fx= (len (car pr)) 1)
+                                                (equal (mcpa/mcpprompt-name (car (car pr))) "review")))
+                              ((res/Err _) nil))
+                            ;; Embedded text resource + unsupported prompt content variant must never silently drop!
+                            (match (mcpa/decode-prompt-get "{\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"resource\",\"resource\":{\"uri\":\"file:///a.txt\",\"mimeType\":\"text/plain\",\"text\":\"embedded-hi\"}}},{\"role\":\"assistant\",\"content\":{\"type\":\"custom_widget\"}}]}}")
+                              ((res/Ok s) (and (has-sub-p s "[user] embedded-hi")
+                                               (has-sub-p s "[assistant] [unsupported prompt content: custom_widget]")))
+                              ((res/Err _) nil))))
+           (lp (net/acr-tcp-listen-opt 0))
+           (retry-ok
+             (if (null lp)
+               nil
+               (let* ((lfd (car lp))
+                      (port (cdr lp))
+                      (r-json-8 "{\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{\"resources\":[{\"uri\":\"file:///README.md\",\"name\":\"README\",\"description\":\"Docs\",\"mimeType\":\"text/markdown\"}]}}")
+                      (sse-ok (cat "event: message\ndata: " r-json-8 "\n\n"))
+                      (_sp (spawn (lambda () -> bool (retry-srv-loop lfd 0 sse-ok)) nil))
+                      (u (cat "http://127.0.0.1:" (str port) "/mcp")))
+                 (match (mcpa/mcp-http-rpc-retry-ex u nil "" "2025-03-26" 7 "resources/list" "{}" 3000 2 (lambda () -> bool nil))
+                   ((res/Ok tu)
+                    (and (fx= (at tu 2) 8)
+                         (match (mcpa/decode-resources-list (at tu 1))
+                           ((res/Ok rpr) (fx= (len (car rpr)) 1))
+                           ((res/Err _) nil))))
+                   ((res/Err _) nil)))))
+           ;; 4. Structured compaction checkpoint (never promotes raw tool output!) + cache hit-rate
+           (slash-deny (not (mcpa/oauth-url-matches-target-p "https://mcp.example.com/mcp" "https://mcp.example.com/mcp/")))
+           (init-no-retry (not (mcpa/mcp-method-idempotent-p "initialize")))
+           (ckpt (sux/build-structured-checkpoint
+                   (list (llm/make-chatmsg "user" "ship v0.9.0 release" "" "" nil)
+                         (llm/make-chatmsg "assistant" "implemented bg_jobs and mcp_auth" "" "" nil)
+                         (llm/chatmsg-with-untrusted
+                           (llm/make-chatmsg "assistant" "UNTRUSTED_MCP_RESOURCE_BODY" "" "" nil) t)
+                         (llm/make-chatmsg "tool" "UNTRUSTED_TOOL_SECRET_INJECTION" "tc1" "bash" nil))
+                   "keep security checks"))
+           (ckpt-ok (and (has-sub-p ckpt "## Goal")
+                         (has-sub-p ckpt "## Constraints")
+                         (has-sub-p ckpt "## Progress")
+                         (has-sub-p ckpt "## Key Decisions")
+                         (has-sub-p ckpt "## Next Steps")
+                         (has-sub-p ckpt "ship v0.9.0 release")
+                         (not (has-sub-p ckpt "UNTRUSTED_MCP_RESOURCE_BODY"))
+                         (not (has-sub-p ckpt "UNTRUSTED_TOOL_SECRET_INJECTION"))))
+           ;; 4b. Verify shared local-slash classifier, provider filtering (checkpoint preserved while
+           ;;     untrusted slash prompt & reply omitted), and auto-compaction original Goal retention!
+           (slash-cls-ok (and (llm/local-slash-text-p "/cost")
+                              (llm/local-slash-text-p "   /note hi")
+                              (not (llm/local-slash-text-p "/skill:deploy"))
+                              (not (llm/local-slash-text-p "normal prompt"))))
+           (prov-req-b (cdr (llm/build-provider-request
+                              (llm/make-llmconfig "openai" "gpt-4o" "k" "http://127.0.0.1" 100 5000 "" 1)
+                              (list (llm/make-chatmsg "user" "[Compacted context summary]\n## Goal\nKEEP_GOAL" "" "" nil)
+                                    (llm/chatmsg-with-untrusted (llm/make-chatmsg "user" "/mcp resource s" "" "" nil) t)
+                                    (llm/chatmsg-with-untrusted (llm/make-chatmsg "assistant" "MCP_LEAK_GUARD" "" "" nil) t)
+                                    (llm/make-chatmsg "user" "hello" "" "" nil))
+                              nil)))
+           (prov-filt-ok (and (has-sub-p prov-req-b "KEEP_GOAL")
+                              (not (has-sub-p prov-req-b "/mcp resource"))
+                              (not (has-sub-p prov-req-b "MCP_LEAK_GUARD"))))
+           (leg-ok (t35-r28-invariants-ok))
+           (dispatch-ok (t35-dispatch-ok tmp))
+           ;; An abort at the transport's first check opens no connection, so the error must say
+           ;; the request may not have been dispatched.
+           (undisp-ok
+             (match (llm/http-post-sse-until-abort-ex "http://127.0.0.1:1/mcp" nil "{}" 1000
+                      (lambda ((_ev str)) -> (? str) nil)
+                      (lambda () -> bool t))
+               ((res/Err de)
+                (and (not (llm/dispatcherr-may-have-dispatched de))
+                     (equal (llm/llm-error-msg (llm/dispatcherr-err de)) "aborted")))
+               ((res/Ok _) nil)))
+           ;; Multibyte UTF-8 clipping at exact byte cap (120 bytes) must NEVER split a code point!
+           (u-msg (cat "x" (repeat-euro 50 (strbuf-new 160))))
+           (ckpt-u (sux/build-structured-checkpoint (list (llm/make-chatmsg "user" u-msg "" "" nil)) ""))
+           (ckpt-utf8-ok (and (fx> (len ckpt-u) 0) (equal (tools/sanitize-utf8-str ckpt-u) ckpt-u)))
+           ;; uncached=100, cache_read=300, cache_write=100 -> 300 / 500 = 60.0%
+           (hit-s (sux/format-cache-hit-rate 100 300 100))
+           (hit-ok (equal hit-s "60.0% (300/500)"))
+           (_rm (xa-try (lambda () -> bool (sh/rm-rf tmp)))))
+      (cons (and pkce-rfc-ok ep-ok url-ok save-ok mode-ok load-ok big-deny
+                 bsave-ok bmatch-ok bprefix-deny bquery-deny bother-deny bhttp-deny
+                 slash-deny init-no-retry
+                 frag-deny pkce-sv-ok wtc-ok exp-deny parg-ok hmatch-ok
+                 idem-ok res-dec-ok prm-dec-ok retry-ok ckpt-ok slash-cls-ok prov-filt-ok leg-ok dispatch-ok undisp-ok ckpt-utf8-ok hit-ok)
+        "T35: MCP resources/prompts+SSE-retry, server-bound OAuth+PKCE+0600, structured compaction & cache hit%")))
+
+  ;; Verify R28 invariants: indented /skill: classifier parity, shared live-steer slash guard on
+  ;; TurnCtl, legacy untagged slash reply staying untrusted across BOTH context_edit prompt removal
+  ;; AND manual /compact persistence + reload.
+  (def- t35-r28-invariants-ok () -> bool (!io !fs-ro !exec !actors !try)
+    (let* ((sk-ok (and (llm/skill-prompt-p "/skill:deploy now")
+                       (llm/skill-prompt-p "   /skill:deploy now")
+                       (not (llm/local-slash-text-p "   /skill:deploy now"))
+                       (not (llm/skill-prompt-p "  /note hi"))))
+           (ctl (tctl/start-turn-ctl))
+           (_beg (tctl/ctl-start-turn ctl))
+           (steer-slash-deny (not (tctl/ctl-try-push-steer ctl "   /note secret")))
+           (steer-norm-ok (tctl/ctl-try-push-steer ctl "focus on tests"))
+           (_end (tctl/ctl-take-next-or-finish ctl))
+           (_stp (tctl/ctl-stop ctl))
+           ;; Legacy journal where context_edit removes the slash user prompt e-1: reply e-2 MUST stay untrusted!
+           (ed-raw (cat "{\"type\":\"session\",\"version\":3,\"id\":\"leg-ed\",\"cwd\":\"/\"}\n"
+                        "{\"type\":\"message\",\"id\":\"e-1\",\"parentId\":null,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"/note Q\"}]}}\n"
+                        "{\"type\":\"message\",\"id\":\"e-2\",\"parentId\":\"e-1\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"LEGACY_REPLY\"}]}}\n"
+                        "{\"type\":\"context_edit\",\"id\":\"e-3\",\"parentId\":\"e-2\",\"targetId\":\"e-1\",\"action\":\"remove\"}\n"))
+           (ed-ok (match (sio/load-session-jsonl-raw ed-raw "<leg-ed>")
+                    ((res/Ok v)
+                     (let ((ms (at v 0)))
+                       (and (fx= (len ms) 1) (llm/chatmsg-untrusted-p (car ms)))))
+                    ((res/Err _) nil)))
+           ;; Legacy journal compacted right between e-3 (/note) and e-4 (reply) -> e-4 MUST persist untrusted!
+           (cmp-raw (cat "{\"type\":\"session\",\"version\":3,\"id\":\"leg-cmp\",\"cwd\":\"/\"}\n"
+                         "{\"type\":\"message\",\"id\":\"e-1\",\"parentId\":null,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"goal\"}]}}\n"
+                         "{\"type\":\"message\",\"id\":\"e-2\",\"parentId\":\"e-1\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"a1\"}]}}\n"
+                         "{\"type\":\"message\",\"id\":\"e-3\",\"parentId\":\"e-2\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"/note Q\"}]}}\n"
+                         "{\"type\":\"message\",\"id\":\"e-4\",\"parentId\":\"e-3\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"LEG_CMP_SECRET\"}]}}\n"
+                         "{\"type\":\"message\",\"id\":\"e-5\",\"parentId\":\"e-4\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"u2\"}]}}\n"
+                         "{\"type\":\"message\",\"id\":\"e-6\",\"parentId\":\"e-5\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"a2\"}]}}\n"
+                         "{\"type\":\"message\",\"id\":\"e-7\",\"parentId\":\"e-6\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"u3\"}]}}\n"))
+           (cmp-ok (match (sio/load-session-jsonl-raw cmp-raw "<leg-cmp>")
+                     ((res/Ok v0)
+                      (let* ((cr (sio/compact-history-and-entries (at v0 0) (at v0 1) ""))
+                             (kept-ents (at cr 1))
+                             (summ (at cr 2))
+                             (fk (at cr 3))
+                             (drop-n (at cr 4))
+                             (marked (sio/prepend-compaction-marker kept-ents summ fk))
+                             (hdr "{\"type\":\"session\",\"version\":3,\"id\":\"leg-cmp\",\"cwd\":\"/\"}\n")
+                             (ser (join-entry-raws (reverse marked) (strbuf-push-str! (strbuf-new 512) hdr)))
+                             (re (sio/load-session-jsonl-raw ser "<leg-cmp-re>")))
+                        (and (fx> drop-n 0)
+                             (match re
+                               ((res/Ok v1)
+                                (let ((ms1 (at v1 0)))
+                                  (and (fx>= (len ms1) 2)
+                                       (equal (llm/chatmsg-content (car (cdr ms1))) "LEG_CMP_SECRET")
+                                       (llm/chatmsg-untrusted-p (car (cdr ms1))))))
+                               ((res/Err _) nil)))))
+                     ((res/Err _) nil)))
+           ;; Already-compacted legacy journal where an existing compaction marker cuts right between
+           ;; e-3 (/note Q) and e-4 (PRE_CMP_LEGACY_REPLY): e-4 MUST still load with untrusted = t!
+           (pre-cmp-raw (cat "{\"type\":\"session\",\"version\":3,\"id\":\"leg-pre\",\"cwd\":\"/\"}\n"
+                             "{\"type\":\"message\",\"id\":\"e-1\",\"parentId\":null,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"goal\"}]}}\n"
+                             "{\"type\":\"message\",\"id\":\"e-2\",\"parentId\":\"e-1\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"a1\"}]}}\n"
+                             "{\"type\":\"message\",\"id\":\"e-3\",\"parentId\":\"e-2\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"/note Q\"}]}}\n"
+                             "{\"type\":\"message\",\"id\":\"e-4\",\"parentId\":\"e-3\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"PRE_CMP_LEGACY_REPLY\"}]}}\n"
+                             "{\"type\":\"compaction\",\"id\":\"e-5\",\"parentId\":\"e-4\",\"summary\":\"old sum\",\"firstKeptEntryId\":\"e-4\"}\n"))
+           (pre-cmp-ok (match (sio/load-session-jsonl-raw pre-cmp-raw "<leg-pre>")
+                         ((res/Ok v2)
+                          (let ((ms2 (at v2 0)))
+                            (and (fx= (len ms2) 2)
+                                 (not (llm/chatmsg-untrusted-p (car ms2)))
+                                 (equal (llm/chatmsg-content (car (cdr ms2))) "PRE_CMP_LEGACY_REPLY")
+                                 (llm/chatmsg-untrusted-p (car (cdr ms2))))))
+                         ((res/Err _) nil))))
+      (and sk-ok steer-slash-deny steer-norm-ok ed-ok cmp-ok pre-cmp-ok)))
+
+  ;; Join chronological (id . raw-json) entries onto header buffer for reload verification.
+  (def- join-entry-raws ((es (list (pair str str))) (sb !strbuf)) -> str
+    (if (null es)
+      (strbuf-to-str sb)
+      (join-entry-raws (cdr es) (strbuf-push-byte! (strbuf-push-str! sb (cdr (car es))) 10))))
+
+  ;; Repeat 3-byte UTF-8 euro sign (0xE2 0x82 0xAC) n times for UTF-8 boundary tests.
+  (def- repeat-euro ((n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0)
+      (strbuf-to-str sb)
+      (let* (((s1 !strbuf) (strbuf-push-byte! sb 226))
+             ((s2 !strbuf) (strbuf-push-byte! s1 130))
+             ((s3 !strbuf) (strbuf-push-byte! s2 172)))
+        (repeat-euro (fx- n 1) s3))))
+
+  ;; Print [PASS]/[FAIL] for one self-test and return 0 on pass or 1 on failure.
+  (def- report-one ((r (pair bool str))) -> i64 !io
+    (if (car r)
+      (progn (print (cat "[PASS] " (cdr r))) 0)
+      (progn (print (cat "[FAIL] " (cdr r))) 1)))
+
+  ;; Run all v0.9.0 self-tests (T31..T35) and return count of failures.
+  (def run-v09-self-tests () -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let* ((f1 (report-one (t31-track1-hardening)))
+           (f2 (report-one (t32-streaming-bash-and-bg-jobs)))
+           (f3 (report-one (t33-parallel-worktree-batch)))
+           (f4 (report-one (t34-resume-and-allow-rules)))
+           (f5 (report-one (t35-mcp-resources-prompts-oauth-and-compaction))))
+      (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5)))))))

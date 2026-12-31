@@ -10,6 +10,10 @@
     mcpclient-next-id mcpclient-tools mcpclient-tool-map
     mcpclient-cmd-argv mcpclient-extra-env mcpclient-exclude-env mcpclient-timeout-ms
     McpHubPid start-mcp-hub mcp-hub-specs mcp-hub-has-tool mcp-hub-call mcp-hub-call-abort
+    mcp-hub-list-resources mcp-hub-list-resources-abort
+    mcp-hub-read-resource mcp-hub-read-resource-abort
+    mcp-hub-list-prompts mcp-hub-list-prompts-abort
+    mcp-hub-get-prompt mcp-hub-get-prompt-abort
     mcp-hub-close mcp-hub-count
     mcp-connect-stdio mcp-connect-stdio-timeout mcp-connect-stdio-ex mcp-connect-stdio-cfg
     mcp-connect-http mcp-connect-http-timeout mcp-call-tool mcp-call-tool-raw mcp-close
@@ -22,6 +26,7 @@
   (import alien_harness.tools :as tools)
   (import alien_harness.llm :as llm)
   (import alien_harness.llm_http :as lh)
+  (import alien_harness.mcp_auth :as mcpa)
 
   ;; Connected MCP server client state (stdio pipe+PGID or HTTP session + reconnect spec + tool map).
   (struct McpClient
@@ -48,7 +53,7 @@
   (data CancelMsg
     (CancelSet)
     (CancelGet (ref i64) (reply (pid (tuple sym i64 bool))))
-    (CancelSpawnProv (argv (list str)) (ref i64) (reply (pid (tuple sym i64 (tuple sym i64 i64)))))
+    (CancelSpawnProv (argv (list str)) (dl-ns i64) (ref i64) (reply (pid (tuple sym i64 (tuple sym i64 i64)))))
     (CancelClearProv (expected-h i64))
     (CancelReapProv (ref i64) (reply (pid (tuple sym i64 bool))))
     (CancelStop))
@@ -57,6 +62,8 @@
   (data McpHubReq
     (HubCallTool (ref i64) (call-id str) (name str) (args-json str) (dl-ns i64)
       (cancel (? (pid CancelMsg))) (reply (pid (tuple sym i64 tools/ToolResult))))
+    (HubRawRpc (ref i64) (server str) (method str) (params-json str) (dl-ns i64)
+      (cancel (? (pid CancelMsg))) (reply (pid (tuple sym i64 (res/Result str str)))))
     (HubClose (ref i64) (reply (pid (tuple sym i64 bool)))))
 
   ;; Immutable client-facing hub handle caching read-only specs, per-tool budgets, and server count
@@ -82,24 +89,31 @@
           (t 0)))))
 
   ;; Spawn a grouped stdio MCP subprocess via native proc-spawn-pgrp on Linux, falling back on
-  ;; macOS/Darwin to a clean-env `env -i /usr/bin/perl` POSIX::setsid() wrapper writing PGID on line 1.
-  (def- spawn-pgrp-portable ((argv (list str))) -> (tuple sym i64 i64) (!io !fs-ro !exec !actors !try)
-    (let ((sp (xa-try (lambda () -> i64 (proc-spawn-pgrp argv)))))
-      (cond
-        ((eq (at sp 0) 'ok) (vec 'ok (at sp 1) 0))
-        ((not (sh/exists-p "/usr/bin/perl")) (vec 'err -1 0))
-        (t
-         (let ((sp2 (xa-try (lambda () -> i64 (proc-spawn (tools/wrap-setsid-argv argv t))))))
-           (if (not (eq (at sp2 0) 'ok))
-             (vec 'err -1 0)
-             (let* ((h (at sp2 1))
-                    (lr (stdio-read-line-within h 2000))
-                    (pg (if (eq (at lr 0) 'line)
-                          (parse-pos-pgid-loop (at lr 1) 0 (len (at lr 1)) 0 nil)
-                          0)))
-               (if (fx> pg 1)
-                 (vec 'ok h pg)
-                 (progn (stdio-close-reap h 0 0) (vec 'err -1 0))))))))))
+  ;; macOS/Darwin to a clean-env `env -i /usr/bin/perl` POSIX::setsid() wrapper writing PGID on line 1,
+  ;; strictly bounded by absolute deadline dl-ns (when dl-ns > 0).
+  (def- spawn-pgrp-portable ((argv (list str)) (dl-ns i64)) -> (tuple sym i64 i64) (!io !fs-ro !exec !actors !try)
+    (if (and (fx> dl-ns 0) (fx>= (sys-time-ns) dl-ns))
+      (vec 'err -1 0)
+      (let ((sp (xa-try (lambda () -> i64 (proc-spawn-pgrp argv)))))
+        (cond
+          ((eq (at sp 0) 'ok) (vec 'ok (at sp 1) 0))
+          ((not (sh/exists-p "/usr/bin/perl")) (vec 'err -1 0))
+          (t
+           (let ((sp2 (xa-try (lambda () -> i64 (proc-spawn (tools/wrap-setsid-argv argv t))))))
+             (if (not (eq (at sp2 0) 'ok))
+               (vec 'err -1 0)
+               (let* ((h (at sp2 1))
+                      (hdr-ms (if (fx> dl-ns 0)
+                                (let ((rem (fx/ (fx- dl-ns (sys-time-ns)) 1000000)))
+                                  (cond ((fx<= rem 0) 0) ((fx< rem 2000) rem) (t 2000)))
+                                2000))
+                      (lr (if (fx<= hdr-ms 0) (vec 'timeout "") (stdio-read-line-within h hdr-ms)))
+                      (pg (if (eq (at lr 0) 'line)
+                            (parse-pos-pgid-loop (at lr 1) 0 (len (at lr 1)) 0 nil)
+                            0)))
+                 (if (fx> pg 1)
+                   (vec 'ok h pg)
+                   (progn (stdio-close-reap h 0 0) (vec 'err -1 0)))))))))))
 
   ;; Cancellation + provisional-process linearizing owner actor: owns prov-h from spawn through
   ;; teardown until either cf completes stdio-close-reap OR McpHub accepts handoff via CancelClearProv.
@@ -107,12 +121,12 @@
     (recv-match
       ((CancelSet) (cancel-flag-loop t prov-h prov-pgid))
       ((CancelGet ref r) (send r (vec 'mcp-cancel ref flag)) (cancel-flag-loop flag prov-h prov-pgid))
-      ((CancelSpawnProv argv ref r)
-       (if flag
+      ((CancelSpawnProv argv dl-ns ref r)
+       (if (or flag (and (fx> dl-ns 0) (fx>= (sys-time-ns) dl-ns)))
          (progn
            (send r (vec 'mcp-spawned ref (vec 'cancelled -1 0)))
            (cancel-flag-loop flag prov-h prov-pgid))
-         (let ((sp (spawn-pgrp-portable argv)))
+         (let ((sp (spawn-pgrp-portable argv dl-ns)))
            (if (not (eq (at sp 0) 'ok))
              (progn
                (send r (vec 'mcp-spawned ref (vec 'err -1 0)))
@@ -159,16 +173,22 @@
           ((:after 200) nil)))))
 
   ;; Spawn a grouped stdio MCP subprocess inside the unkillable cf actor itself (or directly when
-  ;; cf is nil) so prov-h is owned by cf from the exact instant spawn-pgrp-portable returns.
-  (def- cancel-spawn-prov ((cf (? (pid CancelMsg))) (argv (list str)))
+  ;; cf is nil) bounded strictly by absolute deadline dl-ns so spawn never outlives the caller's budget.
+  (def- cancel-spawn-prov ((cf (? (pid CancelMsg))) (argv (list str)) (dl-ns i64))
       -> (tuple sym i64 i64) (!io !fs-ro !exec !actors !try)
     (if (null cf)
-      (spawn-pgrp-portable argv)
-      (let ((ref (sys-time-ns)))
-        (send cf (CancelSpawnProv argv ref (self)))
-        (recv-match
-          ((vec 'mcp-spawned r ans) :when (fx= r ref) ans)
-          ((:after 5000) (vec 'cancelled -1 0))))))
+      (spawn-pgrp-portable argv dl-ns)
+      (let* ((rem-ms (if (fx> dl-ns 0)
+                       (let ((r (fx/ (fx- dl-ns (sys-time-ns)) 1000000)))
+                         (cond ((fx<= r 0) 0) ((fx< r 5000) r) (t 5000)))
+                       5000)))
+        (if (fx<= rem-ms 0)
+          (vec 'cancelled -1 0)
+          (let ((ref (sys-time-ns)))
+            (send cf (CancelSpawnProv argv dl-ns ref (self)))
+            (recv-match
+              ((vec 'mcp-spawned r ans) :when (fx= r ref) ans)
+              ((:after rem-ms) (vec 'cancelled -1 0))))))))
 
   ;; Clear provisional reconnect handle on cf ONLY when McpHub adopts that exact live replacement handle.
   (def- cancel-clear-prov ((cf (? (pid CancelMsg))) (expected-h i64)) -> bool !actors
@@ -532,53 +552,105 @@
            (h2 (if (fx> (len sid) 0) (cons (cons "mcp-session-id" sid) h1) h1)))
       (if (fx> (len pver) 0) (cons (cons "mcp-protocol-version" pver) h2) h2)))
 
-  ;; Send one abortable JSON-RPC 2.0 request over Streamable HTTP POST with incremental SSE matching.
-  ;; Sends bounded notifications/cancelled POST if cancelled after dispatch.
+  ;; Return true iff headers list already defines an Authorization header (case-insensitive).
+  (def- has-auth-header-p ((hs (list (pair str str)))) -> bool
+    (cond
+      ((null hs) nil)
+      ((equal (string-downcase (car (car hs))) "authorization") t)
+      (t (has-auth-header-p (cdr hs)))))
+
+  ;; Attach Bearer token from ALIEN_MCP_OAUTH_TOKEN_FILE (mode-0600, server-bound, non-expired,
+  ;; HTTPS-or-loopback-only) when configured & not overridden; warns to stderr on token issues.
+  (def- maybe-attach-oauth-header ((url str) (hs (list (pair str str))))
+      -> (list (pair str str)) (!io !fs !fs-ro !exec !try)
+    (if (has-auth-header-p hs)
+      hs
+      (let ((tf (sh/getenv "ALIEN_MCP_OAUTH_TOKEN_FILE")))
+        (if (or (null tf) (fx= (len tf) 0))
+          hs
+          (match (mcpa/oauth-token-load-for-server tf url)
+            ((res/Ok tok)
+             (cons (cons "authorization" (cat (mcpa/oauthtoken-token-type tok) " " (mcpa/oauthtoken-access tok))) hs))
+            ((res/Err e)
+             (print-err (cat "warning: ALIEN_MCP_OAUTH_TOKEN_FILE skipped for " url ": " e))
+             hs))))))
+
+  ;; Send one abortable JSON-RPC 2.0 request over Streamable HTTP POST, returning the last attempted
+  ;; request ID on BOTH Ok and Err so callers advance next-id past all retry attempts (no ID reuse!).
+  (def- http-rpc-abort-ex ((url str) (headers (list (pair str str))) (sid str) (pver str)
+                           (id i64) (method str) (params-json str) (timeout-ms i64)
+                           (cf (? (pid CancelMsg))))
+      -> (res/Result (tuple str str i64) (pair str i64)) (!io !fs !fs-ro !exec !actors !try)
+    (if (cancel-flag-p cf)
+      (res/Err (cons "aborted" id))
+      (let ((tmo (if (fx<= timeout-ms 0) 15000 timeout-ms))
+            (eff-hdrs (maybe-attach-oauth-header url headers)))
+        (if (mcpa/mcp-method-idempotent-p method)
+          (match (mcpa/mcp-http-rpc-retry-ex url eff-hdrs sid pver id method params-json tmo 2
+                   (lambda () -> bool (cancel-flag-p cf)))
+            ((res/Ok tu) (res/Ok tu))
+            ((res/Err et)
+             (let* ((e (at et 0))
+                    (sent-id (at et 1))
+                    (in-flight (at et 2))
+                    (adv-id (if (fx> sent-id 0) sent-id (fx- id 1))))
+               (if (and in-flight (fx> sent-id 0) (or (cancel-flag-p cf) (equal e "aborted")))
+                 (let ((_cn (http-notify-timeout url headers sid pver "notifications/cancelled"
+                              (cat "{\"requestId\":" (str sent-id) ",\"reason\":\"aborted\"}") 500)))
+                   (res/Err (cons "aborted" adv-id)))
+                 (res/Err (cons e adv-id))))))
+          (let* ((req (cat "{\"jsonrpc\":\"2.0\",\"id\":" (str id) ",\"method\":" (js/json-quote-str method)
+                        ",\"params\":" params-json "}"))
+                 (all-hdrs (build-mcp-http-headers eff-hdrs sid pver)))
+            (match (llm/http-post-sse-until-abort-ex url all-hdrs req tmo
+                     (lambda ((ev str)) -> (? str) (match-jsonrpc-id ev id))
+                     (lambda () -> bool (cancel-flag-p cf)))
+              ((res/Err de)
+               (let ((e (llm/dispatcherr-err de)))
+               (match e
+                 ((lh/LlmAborted _ _)
+                  ;; Cancel only an ID that may have reached the server.
+                  (let ((_cn (if (llm/dispatcherr-may-have-dispatched de)
+                               (http-notify-timeout url headers sid pver "notifications/cancelled"
+                                 (cat "{\"requestId\":" (str id) ",\"reason\":\"aborted\"}") 500)
+                               (res/Ok t))))
+                    (res/Err (cons "aborted" id))))
+                 (_ (res/Err (cons (llm/llm-error-msg e) id))))))
+              ((res/Ok t3)
+               (let ((st (at t3 0))
+                     (resp-hdrs (at t3 1))
+                     (body (at t3 2)))
+                 (if (or (fx< st 200) (fx>= st 300))
+                   (res/Err (cons (cat "MCP HTTP status " (str st) ": " body) id))
+                   (let ((next-sid (get-or resp-hdrs "mcp-session-id" sid))
+                         (matched (match-jsonrpc-id body id)))
+                     (if (null matched)
+                       (res/Err (cons (cat "MCP HTTP response missing matching JSON-RPC id " (str id)) id))
+                       (res/Ok (vec next-sid matched id)))))))))))))
+
+  ;; Compatibility wrapper for single-ID callers (`tools/call`, `initialize`).
   (def- http-rpc-abort ((url str) (headers (list (pair str str))) (sid str) (pver str)
                         (id i64) (method str) (params-json str) (timeout-ms i64)
                         (cf (? (pid CancelMsg))))
-      -> (res/Result (pair str str) str) (!io !fs-ro !actors !try)
-    (if (cancel-flag-p cf)
-      (res/Err "aborted")
-      (let* ((tmo (if (fx<= timeout-ms 0) 15000 timeout-ms))
-             (req (cat "{\"jsonrpc\":\"2.0\",\"id\":" (str id) ",\"method\":" (js/json-quote-str method)
-                    ",\"params\":" params-json "}"))
-             (all-hdrs (build-mcp-http-headers headers sid pver)))
-        (match (llm/http-post-sse-until-abort url all-hdrs req tmo
-                 (lambda ((ev str)) -> (? str) (match-jsonrpc-id ev id))
-                 (lambda () -> bool (cancel-flag-p cf)))
-          ((res/Err e)
-           (match e
-             ((lh/LlmAborted _ _)
-              (let ((_cn (http-notify-timeout url headers sid pver "notifications/cancelled"
-                           (cat "{\"requestId\":" (str id) ",\"reason\":\"aborted\"}") 500)))
-                (res/Err "aborted")))
-             (_ (res/Err (llm/llm-error-msg e)))))
-          ((res/Ok t3)
-           (let ((st (at t3 0))
-                 (resp-hdrs (at t3 1))
-                 (body (at t3 2)))
-             (if (or (fx< st 200) (fx>= st 300))
-               (res/Err (cat "MCP HTTP status " (str st) ": " body))
-               (let ((next-sid (get-or resp-hdrs "mcp-session-id" sid))
-                     (matched (match-jsonrpc-id body id)))
-                 (if (null matched)
-                   (res/Err (cat "MCP HTTP response missing matching JSON-RPC id " (str id)))
-                   (res/Ok (cons next-sid matched)))))))))))
+      -> (res/Result (pair str str) str) (!io !fs !fs-ro !exec !actors !try)
+    (match (http-rpc-abort-ex url headers sid pver id method params-json timeout-ms cf)
+      ((res/Ok tu) (res/Ok (cons (at tu 0) (at tu 1))))
+      ((res/Err ep) (res/Err (car ep)))))
 
   ;; Send one JSON-RPC 2.0 request over Streamable HTTP POST (non-cancelable wrapper for connect/list).
   (def- http-rpc ((url str) (headers (list (pair str str))) (sid str) (pver str)
                   (id i64) (method str) (params-json str) (timeout-ms i64))
-      -> (res/Result (pair str str) str) (!io !fs-ro !actors !try)
+      -> (res/Result (pair str str) str) (!io !fs !fs-ro !exec !actors !try)
     (http-rpc-abort url headers sid pver id method params-json timeout-ms nil))
 
   ;; Send a JSON-RPC 2.0 notification over Streamable HTTP POST with explicit timeout ms.
   (def- http-notify-timeout ((url str) (headers (list (pair str str))) (sid str) (pver str)
                              (method str) (params-json str) (tmo-ms i64))
-      -> (res/Result bool str) (!io !fs-ro !try)
+      -> (res/Result bool str) (!io !fs !fs-ro !exec !try)
     (let* ((req (cat "{\"jsonrpc\":\"2.0\",\"method\":" (js/json-quote-str method)
                   ",\"params\":" params-json "}"))
-           (all-hdrs (build-mcp-http-headers headers sid pver)))
+           (eff-hdrs (maybe-attach-oauth-header url headers))
+           (all-hdrs (build-mcp-http-headers eff-hdrs sid pver)))
       (match (llm/http-post-json-ex url all-hdrs req tmo-ms)
         ((res/Err e) (res/Err (llm/llm-error-msg e)))
         ((res/Ok t3)
@@ -589,7 +661,7 @@
 
   ;; Send a JSON-RPC 2.0 notification over Streamable HTTP POST (accepts any 2xx status).
   (def- http-notify ((url str) (headers (list (pair str str))) (sid str) (pver str)
-                     (method str) (params-json str)) -> (res/Result bool str) (!io !fs-ro !try)
+                     (method str) (params-json str)) -> (res/Result bool str) (!io !fs !fs-ro !exec !try)
     (http-notify-timeout url headers sid pver method params-json 10000))
 
   ;; ================================================================
@@ -597,7 +669,10 @@
   ;; ================================================================
 
   ;; Validate initialize JSON-RPC response and return negotiated protocolVersion.
-  (def- validate-init-resp ((resp-json str)) -> (res/Result str str)
+  ;; Validate MCP initialize response, returning (protocolVersion . should-list-tools).
+  ;; Servers advertising resources or prompts WITHOUT tools skip tools/list cleanly so resources-only
+  ;; and prompts-only MCP servers connect and serve /mcp resources & /mcp prompts.
+  (def- validate-init-resp ((resp-json str)) -> (res/Result (pair str bool) str)
     (let ((pr (js/json-parse resp-json)))
       (if (or (not (car pr)) (not (mapp (cdr pr))))
         (res/Err "invalid MCP initialize JSON")
@@ -609,7 +684,11 @@
             ((not (mapp res-obj))
              (res/Err "MCP initialize response missing result object"))
             (t
-             (res/Ok (js/json-get-str res-obj "protocolVersion" "2025-03-26"))))))))
+             (let* ((pver (js/json-get-str res-obj "protocolVersion" "2025-03-26"))
+                    (caps (jget res-obj "capabilities"))
+                    (skip-tools (and (mapp caps) (not (has caps "tools"))
+                                     (or (has caps "resources") (has caps "prompts")))))
+               (res/Ok (cons pver (not skip-tools))))))))))
 
   ;; Parse MCP tools/list response array into (specs . qualified->raw-map), disambiguating collisions.
   (def- (parse-mcp-tools-arr v) ((server-name str) (arr (vec v)) (i i64) (n i64)
@@ -680,20 +759,20 @@
   (def- http-list-tools-loop ((name str) (url str) (headers (list (pair str str))) (sid str)
                               (pver str) (tmo i64) (id i64) (cursor str) (pages-left i64)
                               (specs (list tools/ToolSpec)) (tmap (map str str)))
-      -> (res/Result (tuple (list tools/ToolSpec) (map str str) str i64) str) (!io !fs-ro !actors !try)
+      -> (res/Result (tuple (list tools/ToolSpec) (map str str) str i64) str) (!io !fs !fs-ro !exec !actors !try)
     (let ((params (if (fx> (len cursor) 0) (cat "{\"cursor\":" (js/json-quote-str cursor) "}") "{}")))
-      (match (http-rpc url headers sid pver id "tools/list" params tmo)
-        ((res/Err e) (res/Err e))
-        ((res/Ok pr)
-         (let ((sid2 (car pr)) (list-json (cdr pr)))
+      (match (http-rpc-abort-ex url headers sid pver id "tools/list" params tmo nil)
+        ((res/Err ep) (res/Err (car ep)))
+        ((res/Ok tu)
+         (let ((sid2 (at tu 0)) (list-json (at tu 1)) (nxt-id (fx+ (at tu 2) 1)))
            (match (decode-tools-page name list-json specs tmap)
              ((res/Err e) (res/Err e))
              ((res/Ok pg)
               (let ((sp2 (at pg 0)) (tm2 (at pg 1)) (nc (at pg 2)))
                 (cond
-                  ((fx= (len nc) 0) (res/Ok (vec (reverse sp2) tm2 sid2 (fx+ id 1))))
+                  ((fx= (len nc) 0) (res/Ok (vec (reverse sp2) tm2 sid2 nxt-id)))
                   ((fx> pages-left 1)
-                   (http-list-tools-loop name url headers sid2 pver tmo (fx+ id 1) nc (fx- pages-left 1) sp2 tm2))
+                   (http-list-tools-loop name url headers sid2 pver tmo nxt-id nc (fx- pages-left 1) sp2 tm2))
                   (t (res/Err (cat "MCP HTTP tools/list pagination exceeded 16-page cap for " name))))))))))))
 
   ;; True when env variable name k appears in the excluded credential list.
@@ -713,54 +792,69 @@
           (if (env-excluded-p (car pr) excl) acc (cons pr acc))))))
 
   ;; Connect to a persistent stdio MCP server directly via native proc-spawn-pgrp under ONE shared
-  ;; timeout-ms budget across initialize and paginated tools/list, registering provisional handle on cf.
+  ;; absolute deadline conn-dl (bounded by both timeout-ms and optional caller dl-ns) across spawn,
+  ;; initialize, notifications/initialized, and paginated tools/list.
   (def- mcp-connect-stdio-cfg-abort ((name str) (argv (list str)) (extra-env (list (pair str str)))
-                                     (exclude-env (list str)) (timeout-ms i64) (cf (? (pid CancelMsg))))
+                                     (exclude-env (list str)) (timeout-ms i64) (dl-ns i64)
+                                     (cf (? (pid CancelMsg))))
       -> (res/Result McpClient str) (!io !fs !fs-ro !exec !actors !try)
-    (cond
-      ((cancel-flag-p cf) (res/Err "MCP stdio connect aborted"))
-      ((or (fx= (len name) 0) (null argv)) (res/Err "MCP stdio requires non-empty name and argv"))
-      (t
-       (let* ((clean-extra (filter-env-pairs extra-env exclude-env nil))
-              (wrapped (tools/build-clean-env-argv-ex "" clean-extra exclude-env argv))
-              (sp (cancel-spawn-prov cf wrapped)))
-         (cond
-           ((eq (at sp 0) 'cancelled)
-            (res/Err "MCP stdio connect aborted"))
-           ((not (eq (at sp 0) 'ok))
-            (res/Err (cat "failed to spawn MCP stdio server: " name)))
-           (t
-            (let* ((h (at sp 1))
-                   (pg (at sp 2))
-                   (tmo (if (fx<= timeout-ms 0) 15000 timeout-ms))
-                   (conn-dl (fx+ (sys-time-ns) (fx* tmo 1000000)))
-                   (init-params "{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"alien-harness\",\"version\":\"0.6.0\"}}"))
-              (if (cancel-flag-p cf)
-                (progn (reap-stdio-via-cf cf h pg) (res/Err "MCP stdio connect aborted"))
-                (let* ((init-rem (let ((m (fx/ (fx- conn-dl (sys-time-ns)) 1000000))) (if (fx> m 0) m 1)))
-                       (ist (stdio-rpc-abort-status h 1 "initialize" init-params init-rem cf)))
-                  (if (not (eq (at ist 0) 'ok))
-                    (progn (reap-stdio-via-cf cf h pg) (res/Err (at ist 1)))
-                    (match (validate-init-resp (at ist 1))
-                      ((res/Err e) (reap-stdio-via-cf cf h pg) (res/Err e))
-                      ((res/Ok pver)
-                       (if (cancel-flag-p cf)
-                         (progn (reap-stdio-via-cf cf h pg) (res/Err "MCP stdio connect aborted"))
-                         (progn
-                           (stdio-notify h "notifications/initialized" "{}" 2000)
-                           (match (stdio-list-tools-loop name h conn-dl 2 "" 16 nil (map) cf)
-                             ((res/Err e) (reap-stdio-via-cf cf h pg) (res/Err e))
-                             ((res/Ok tr)
-                              ;; Keep provisional handle owned by cf until McpHub accepts handoff!
-                              (res/Ok (make-mcpclient name t h pg nil "" nil "" pver
-                                        (at tr 2) (at tr 0) (at tr 1) argv clean-extra exclude-env tmo))))))))))))))))))
+    (let* ((tmo (if (fx<= timeout-ms 0) 15000 timeout-ms))
+           (now0 (sys-time-ns))
+           (own-dl (fx+ now0 (fx* tmo 1000000)))
+           (conn-dl (if (and (fx> dl-ns 0) (fx< dl-ns own-dl)) dl-ns own-dl)))
+      (cond
+        ((cancel-flag-p cf) (res/Err "MCP stdio connect aborted"))
+        ((fx>= now0 conn-dl) (res/Err "MCP stdio connect deadline exceeded"))
+        ((or (fx= (len name) 0) (null argv)) (res/Err "MCP stdio requires non-empty name and argv"))
+        (t
+         (let* ((clean-extra (filter-env-pairs extra-env exclude-env nil))
+                (wrapped (tools/build-clean-env-argv-ex "" clean-extra exclude-env argv))
+                (sp (cancel-spawn-prov cf wrapped conn-dl)))
+           (cond
+             ((eq (at sp 0) 'cancelled)
+              (res/Err "MCP stdio connect aborted"))
+             ((not (eq (at sp 0) 'ok))
+              (res/Err (cat "failed to spawn MCP stdio server: " name)))
+             (t
+              (let* ((h (at sp 1))
+                     (pg (at sp 2))
+                     (init-params "{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"alien-harness\",\"version\":\"0.9.0\"}}"))
+                (if (or (cancel-flag-p cf) (fx>= (sys-time-ns) conn-dl))
+                  (progn (reap-stdio-via-cf cf h pg)
+                         (res/Err (if (cancel-flag-p cf) "MCP stdio connect aborted" "MCP stdio connect deadline exceeded")))
+                  (let* ((init-rem (fx/ (fx- conn-dl (sys-time-ns)) 1000000))
+                         (ist (if (fx<= init-rem 0)
+                                (vec 'err "MCP stdio connect deadline exceeded")
+                                (stdio-rpc-abort-status h 1 "initialize" init-params init-rem cf))))
+                    (if (not (eq (at ist 0) 'ok))
+                      (progn (reap-stdio-via-cf cf h pg) (res/Err (at ist 1)))
+                      (match (validate-init-resp (at ist 1))
+                        ((res/Err e) (reap-stdio-via-cf cf h pg) (res/Err e))
+                        ((res/Ok iv)
+                         (let ((pver (car iv))
+                               (want-tools (cdr iv))
+                               (not-rem (fx/ (fx- conn-dl (sys-time-ns)) 1000000)))
+                           (if (or (cancel-flag-p cf) (fx<= not-rem 0))
+                             (progn (reap-stdio-via-cf cf h pg)
+                                    (res/Err (if (cancel-flag-p cf) "MCP stdio connect aborted" "MCP stdio connect deadline exceeded")))
+                             (progn
+                               (stdio-notify h "notifications/initialized" "{}" (if (fx< not-rem 2000) not-rem 2000))
+                               (if (not want-tools)
+                                 (res/Ok (make-mcpclient name t h pg nil "" nil "" pver
+                                           2 nil (map) argv clean-extra exclude-env tmo))
+                                 (match (stdio-list-tools-loop name h conn-dl 2 "" 16 nil (map) cf)
+                                   ((res/Err e) (reap-stdio-via-cf cf h pg) (res/Err e))
+                                   ((res/Ok tr)
+                                    ;; Keep provisional handle owned by cf until McpHub accepts handoff!
+                                    (res/Ok (make-mcpclient name t h pg nil "" nil "" pver
+                                              (at tr 2) (at tr 0) (at tr 1) argv clean-extra exclude-env tmo)))))))))))))))))))))
 
   ;; Connect to a persistent stdio MCP server under clean allowlist env (respecting exclude-env
   ;; on both allowlist and extra-env) with parent-acknowledged setsid PGID gating before exec.
   (def mcp-connect-stdio-cfg ((name str) (argv (list str)) (extra-env (list (pair str str)))
                               (exclude-env (list str)) (timeout-ms i64))
       -> (res/Result McpClient str) (!io !fs !fs-ro !exec !actors !try)
-    (mcp-connect-stdio-cfg-abort name argv extra-env exclude-env timeout-ms nil))
+    (mcp-connect-stdio-cfg-abort name argv extra-env exclude-env timeout-ms 0 nil))
 
   ;; Connect to a persistent stdio MCP server with opt-in extra-env and custom timeout.
   (def mcp-connect-stdio-ex ((name str) (argv (list str)) (extra-env (list (pair str str)))
@@ -776,13 +870,14 @@
   (def mcp-connect-stdio ((name str) (argv (list str))) -> (res/Result McpClient str) (!io !fs !fs-ro !exec !actors !try)
     (mcp-connect-stdio-ex name argv nil 15000))
 
-  ;; Connect to a Streamable HTTP/SSE MCP server (2025-03-26) with configurable timeout.
+  ;; Connect to a Streamable HTTP/SSE MCP server (2025-03-26) with configurable timeout,
+  ;; automatically attaching mode-0600 OAuth Bearer token when ALIEN_MCP_OAUTH_TOKEN_FILE is set.
   (def mcp-connect-http-timeout ((name str) (url str) (headers (list (pair str str))) (timeout-ms i64))
-      -> (res/Result McpClient str) (!io !fs-ro !actors !try)
+      -> (res/Result McpClient str) (!io !fs !fs-ro !exec !actors !try)
     (if (or (fx= (len name) 0) (fx= (len url) 0))
       (res/Err "MCP HTTP requires non-empty name and URL")
       (let ((tmo (if (fx<= timeout-ms 0) 15000 timeout-ms))
-            (init-params "{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"alien-harness\",\"version\":\"0.6.0\"}}"))
+            (init-params "{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"alien-harness\",\"version\":\"0.9.0\"}}"))
         (match (http-rpc url headers "" "" 1 "initialize" init-params tmo)
           ((res/Err e) (res/Err e))
           ((res/Ok init-pr)
@@ -790,19 +885,24 @@
                  (init-json (cdr init-pr)))
              (match (validate-init-resp init-json)
                ((res/Err e) (res/Err e))
-               ((res/Ok pver)
-                (match (http-notify url headers sid0 pver "notifications/initialized" "{}")
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok _)
-                   (match (http-list-tools-loop name url headers sid0 pver tmo 2 "" 16 nil (map))
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok tr)
-                      (res/Ok (make-mcpclient name nil -1 0 nil url headers (at tr 2) pver
-                                (at tr 3) (at tr 0) (at tr 1) nil nil nil tmo))))))))))))))
+               ((res/Ok iv)
+                (let ((pver (car iv))
+                      (want-tools (cdr iv)))
+                  (match (http-notify url headers sid0 pver "notifications/initialized" "{}")
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok _)
+                     (if (not want-tools)
+                       (res/Ok (make-mcpclient name nil -1 0 nil url headers sid0 pver
+                                 2 nil (map) nil nil nil tmo))
+                       (match (http-list-tools-loop name url headers sid0 pver tmo 2 "" 16 nil (map))
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok tr)
+                          (res/Ok (make-mcpclient name nil -1 0 nil url headers (at tr 2) pver
+                                    (at tr 3) (at tr 0) (at tr 1) nil nil nil tmo))))))))))))))))
 
   ;; Connect to a Streamable HTTP/SSE MCP server using default 15 s deadline.
   (def mcp-connect-http ((name str) (url str) (headers (list (pair str str))))
-      -> (res/Result McpClient str) (!io !fs-ro !actors !try)
+      -> (res/Result McpClient str) (!io !fs !fs-ro !exec !actors !try)
     (mcp-connect-http-timeout name url headers 15000))
 
   ;; ================================================================
@@ -840,84 +940,92 @@
                            (js/json-stringify res-obj))))
                (tools/make-toolresult call-id (not is-err) txt nil))))))))
 
-  ;; Attempt to reconnect a dead stdio McpClient respecting cancel-flag throughout startup and discovery.
-  (def- maybe-reconnect-stdio ((cl McpClient) (cf (? (pid CancelMsg))))
+  ;; Attempt to reconnect a dead stdio McpClient respecting cancel-flag and absolute deadline dl-ns.
+  (def- maybe-reconnect-stdio ((cl McpClient) (dl-ns i64) (cf (? (pid CancelMsg))))
       -> (res/Result McpClient str) (!io !fs !fs-ro !exec !actors !try)
     (cond
       ((cancel-flag-p cf) (res/Err "aborted"))
+      ((and (fx> dl-ns 0) (fx>= (sys-time-ns) dl-ns)) (res/Err "MCP stdio reconnect deadline exceeded"))
       ((or (not (mcpclient-is-stdio cl)) (not (mcpclient-dead cl)) (null (mcpclient-cmd-argv cl)))
        (res/Ok cl))
       (t
        (mcp-connect-stdio-cfg-abort (mcpclient-name cl) (mcpclient-cmd-argv cl)
-         (mcpclient-extra-env cl) (mcpclient-exclude-env cl) (mcpclient-timeout-ms cl) cf))))
+         (mcpclient-extra-env cl) (mcpclient-exclude-env cl) (mcpclient-timeout-ms cl) dl-ns cf))))
 
   ;; Execute an MCP tool by explicit raw-name with cancellation, clean stdio cancel preservation,
-  ;; and automatic reconnect preserving exclude-env.
+  ;; and automatic reconnect preserving exclude-env under ONE shared absolute deadline eff-dl.
   (def- mcp-call-raw-ex ((cl0 McpClient) (call-id str) (raw-name str) (args-json str)
-                         (cf (? (pid CancelMsg))))
-      -> (pair McpClient tools/ToolResult) (!io !fs !fs-ro !exec !actors !try)
+                         (eff-dl i64) (cf (? (pid CancelMsg)))) -> (pair McpClient tools/ToolResult) (!io !fs !fs-ro !exec !actors !try)
     (if (cancel-flag-p cf)
       (cons cl0 (tools/make-toolresult call-id nil "aborted" nil))
-      (match (maybe-reconnect-stdio cl0 cf)
+      (match (maybe-reconnect-stdio cl0 eff-dl cf)
         ((res/Err e)
          (cons cl0 (tools/make-toolresult call-id nil (cat "MCP server reconnect failed: " e) nil)))
         ((res/Ok cl)
-         (if (mcpclient-dead cl)
-           (cons cl (tools/make-toolresult call-id nil
-                      (cat "MCP server '" (mcpclient-name cl) "' is closed after prior transport failure") nil))
-           (match (tools/validate-json-object-str args-json)
-             ((res/Err msg)
-              (cons cl (tools/make-toolresult call-id nil msg nil)))
-             ((res/Ok clean-args)
-              (let* ((id (mcpclient-next-id cl))
-                     (tmo (mcpclient-timeout-ms cl))
-                     (params (cat "{\"name\":" (js/json-quote-str raw-name) ",\"arguments\":" clean-args "}")))
-                (if (mcpclient-is-stdio cl)
-                  (let ((st (stdio-rpc-abort-status (mcpclient-proc-h cl) id "tools/call" params tmo cf)))
-                    (cond
-                      ((eq (at st 0) 'ok)
-                       (let ((cl2 (make-mcpclient (mcpclient-name cl) t (mcpclient-proc-h cl)
-                                    (mcpclient-pgid cl) nil "" nil (mcpclient-session-id cl)
-                                    (mcpclient-proto-ver cl) (fx+ id 1) (mcpclient-tools cl)
-                                    (mcpclient-tool-map cl) (mcpclient-cmd-argv cl)
-                                    (mcpclient-extra-env cl) (mcpclient-exclude-env cl) tmo)))
-                         (cons cl2 (decode-tool-call-resp call-id (at st 1)))))
-                      ((eq (at st 0) 'aborted-clean)
-                       ;; Server respected notifications/cancelled: preserve live stateful stdio client!
-                       (let ((cl2 (make-mcpclient (mcpclient-name cl) t (mcpclient-proc-h cl)
-                                    (mcpclient-pgid cl) nil "" nil (mcpclient-session-id cl)
-                                    (mcpclient-proto-ver cl) (fx+ id 1) (mcpclient-tools cl)
-                                    (mcpclient-tool-map cl) (mcpclient-cmd-argv cl)
-                                    (mcpclient-extra-env cl) (mcpclient-exclude-env cl) tmo)))
-                         (cons cl2 (tools/make-toolresult call-id nil (at st 1) nil))))
-                      (t
-                       (let* ((_kill (if (and (mcpclient-dead cl0) (not (null cf)))
-                                       (reap-stdio-via-cf cf (mcpclient-proc-h cl) (mcpclient-pgid cl))
-                                       (stdio-close-reap (mcpclient-proc-h cl) (mcpclient-pgid cl) 0)))
-                              (cl2 (make-mcpclient (mcpclient-name cl) t -1 0 t "" nil
-                                     (mcpclient-session-id cl) (mcpclient-proto-ver cl) (fx+ id 1)
-                                     (mcpclient-tools cl) (mcpclient-tool-map cl) (mcpclient-cmd-argv cl)
-                                     (mcpclient-extra-env cl) (mcpclient-exclude-env cl) tmo)))
-                         (cons cl2 (tools/make-toolresult call-id nil (at st 1) nil))))))
-                  (match (http-rpc-abort (mcpclient-url cl) (mcpclient-headers cl)
-                           (mcpclient-session-id cl) (mcpclient-proto-ver cl) id "tools/call" params tmo cf)
-                    ((res/Err e)
-                     (let ((cl2 (make-mcpclient (mcpclient-name cl) nil -1 0 nil
-                                  (mcpclient-url cl) (mcpclient-headers cl) (mcpclient-session-id cl)
-                                  (mcpclient-proto-ver cl) (fx+ id 1) (mcpclient-tools cl)
-                                  (mcpclient-tool-map cl) nil nil nil tmo)))
-                       (cons cl2 (tools/make-toolresult call-id nil e nil))))
-                    ((res/Ok pr)
-                     (let ((cl2 (make-mcpclient (mcpclient-name cl) nil -1 0 nil
-                                  (mcpclient-url cl) (mcpclient-headers cl) (car pr)
-                                  (mcpclient-proto-ver cl) (fx+ id 1) (mcpclient-tools cl)
-                                  (mcpclient-tool-map cl) nil nil nil tmo)))
-                       (cons cl2 (decode-tool-call-resp call-id (cdr pr)))))))))))))))
+          (if (mcpclient-dead cl)
+            (cons cl (tools/make-toolresult call-id nil
+                       (cat "MCP server '" (mcpclient-name cl) "' is closed after prior transport failure") nil))
+            (match (tools/validate-json-object-str args-json)
+              ((res/Err msg)
+               (cons cl (tools/make-toolresult call-id nil msg nil)))
+              ((res/Ok clean-args)
+                (let* ((id (mcpclient-next-id cl))
+                       (tmo0 (mcpclient-timeout-ms cl))
+                       (tmo (if (fx> eff-dl 0)
+                              (let ((rem (fx/ (fx- eff-dl (sys-time-ns)) 1000000)))
+                                (cond ((fx<= rem 0) 0) ((fx< rem tmo0) rem) (t tmo0)))
+                              tmo0))
+                       (params (cat "{\"name\":" (js/json-quote-str raw-name) ",\"arguments\":" clean-args "}")))
+                  (cond
+                    ((fx<= tmo 0)
+                     (cons cl (tools/make-toolresult call-id nil "MCP tool call deadline exceeded" nil)))
+                    ((mcpclient-is-stdio cl)
+                     (let ((st (stdio-rpc-abort-status (mcpclient-proc-h cl) id "tools/call" params tmo cf)))
+                       (cond
+                         ((eq (at st 0) 'ok)
+                          (let ((cl2 (make-mcpclient (mcpclient-name cl) t (mcpclient-proc-h cl)
+                                       (mcpclient-pgid cl) nil "" nil (mcpclient-session-id cl)
+                                       (mcpclient-proto-ver cl) (fx+ id 1) (mcpclient-tools cl)
+                                       (mcpclient-tool-map cl) (mcpclient-cmd-argv cl)
+                                       (mcpclient-extra-env cl) (mcpclient-exclude-env cl) tmo0)))
+                            (cons cl2 (decode-tool-call-resp call-id (at st 1)))))
+                         ((eq (at st 0) 'aborted-clean)
+                          ;; Server respected notifications/cancelled: preserve live stateful stdio client!
+                          (let ((cl2 (make-mcpclient (mcpclient-name cl) t (mcpclient-proc-h cl)
+                                       (mcpclient-pgid cl) nil "" nil (mcpclient-session-id cl)
+                                       (mcpclient-proto-ver cl) (fx+ id 1) (mcpclient-tools cl)
+                                       (mcpclient-tool-map cl) (mcpclient-cmd-argv cl)
+                                       (mcpclient-extra-env cl) (mcpclient-exclude-env cl) tmo0)))
+                            (cons cl2 (tools/make-toolresult call-id nil (at st 1) nil))))
+                         (t
+                          (let* ((_kill (if (and (mcpclient-dead cl0) (not (null cf)))
+                                          (reap-stdio-via-cf cf (mcpclient-proc-h cl) (mcpclient-pgid cl))
+                                          (stdio-close-reap (mcpclient-proc-h cl) (mcpclient-pgid cl) 0)))
+                                 (cl2 (make-mcpclient (mcpclient-name cl) t -1 0 t "" nil
+                                        (mcpclient-session-id cl) (mcpclient-proto-ver cl) (fx+ id 1)
+                                        (mcpclient-tools cl) (mcpclient-tool-map cl) (mcpclient-cmd-argv cl)
+                                        (mcpclient-extra-env cl) (mcpclient-exclude-env cl) tmo0)))
+                            (cons cl2 (tools/make-toolresult call-id nil (at st 1) nil)))))))
+                    (t
+                     (match (http-rpc-abort (mcpclient-url cl) (mcpclient-headers cl)
+                              (mcpclient-session-id cl) (mcpclient-proto-ver cl) id "tools/call" params tmo cf)
+                       ((res/Err e)
+                        (let ((cl2 (make-mcpclient (mcpclient-name cl) nil -1 0 nil
+                                     (mcpclient-url cl) (mcpclient-headers cl) (mcpclient-session-id cl)
+                                     (mcpclient-proto-ver cl) (fx+ id 1) (mcpclient-tools cl)
+                                     (mcpclient-tool-map cl) nil nil nil tmo0)))
+                          (cons cl2 (tools/make-toolresult call-id nil e nil))))
+                       ((res/Ok pr)
+                        (let ((cl2 (make-mcpclient (mcpclient-name cl) nil -1 0 nil
+                                     (mcpclient-url cl) (mcpclient-headers cl) (car pr)
+                                     (mcpclient-proto-ver cl) (fx+ id 1) (mcpclient-tools cl)
+                                     (mcpclient-tool-map cl) nil nil nil tmo0)))
+                          (cons cl2 (decode-tool-call-resp call-id (cdr pr))))))))))))))))
 
   ;; Invoke a discovered MCP tool by raw-name (used by McpHub's global alias table).
   (def mcp-call-tool-raw ((cl McpClient) (call-id str) (raw-name str) (args-json str))
       -> (pair McpClient tools/ToolResult) (!io !fs !fs-ro !exec !actors !try)
-    (mcp-call-raw-ex cl call-id raw-name args-json nil))
+    (mcp-call-raw-ex cl call-id raw-name args-json 0 nil))
 
   ;; Invoke a discovered MCP tool by client-local qualified name; kills/poisons stdio on timeout/abort.
   (def mcp-call-tool ((cl McpClient) (call-id str) (tool-name str) (args-json str))
@@ -925,7 +1033,7 @@
     (let ((raw-opt (get (mcpclient-tool-map cl) tool-name)))
       (if (null raw-opt)
         (cons cl (tools/make-toolresult call-id nil (cat "undiscovered MCP tool rejected: " tool-name) nil))
-        (mcp-call-raw-ex cl call-id raw-opt args-json nil))))
+        (mcp-call-raw-ex cl call-id raw-opt args-json 0 nil))))
 
   ;; Find the MCP client owning an exact discovered qualified tool name, or nil if none matches.
   (def mcp-find-tool-client ((clients (list McpClient)) (tool-name str)) -> (? McpClient)
@@ -1065,7 +1173,7 @@
                 (wrk (spawn
                        (lambda () -> bool
                          (let ((r (xa-try (lambda () -> (pair McpClient tools/ToolResult)
-                                            (mcp-call-raw-ex cl call-id raw-name args-json cf)))))
+                                            (mcp-call-raw-ex cl call-id raw-name args-json eff-dl cf)))))
                            (send caller (vec 'hub-wrk-done wref r))
                            t))
                        nil)))
@@ -1089,6 +1197,99 @@
     (if (null cs)
       t
       (progn (mcp-close (car cs)) (hub-close-all (cdr cs)))))
+
+  ;; Compute effective timeout capped by remaining absolute deadline dl-ns (<= 0 means expired).
+  (def- bounded-deadline-ms ((base-tmo i64) (dl-ns i64)) -> i64 !io
+    (let ((b (if (fx<= base-tmo 0) 15000 base-tmo)))
+      (if (fx<= dl-ns 0)
+        b
+        (let ((rem (fx/ (fx- dl-ns (sys-time-ns)) 1000000)))
+          (cond
+            ((fx<= rem 0) 0)
+            ((fx< rem b) rem)
+            (t b))))))
+
+  ;; Dispatch one raw MCP JSON-RPC method (resources/list, resources/read, prompts/list, prompts/get)
+  ;; under absolute deadline dl-ns and cooperative cancellation flag cf across reconnect & transport.
+  (def- hub-raw-rpc-loop ((cs (list McpClient)) (server str) (method str) (params-json str)
+                          (dl-ns i64) (cf (? (pid CancelMsg))) (acc (list McpClient)))
+      -> (pair (list McpClient) (res/Result str str)) (!io !fs !fs-ro !exec !actors !try)
+    (if (null cs)
+      (cons (reverse acc)
+        (res/Err (if (fx= (len server) 0) "no MCP servers connected" (cat "unknown MCP server: " server))))
+      (let ((cl0 (car cs)))
+        (if (or (fx= (len server) 0) (equal (mcpclient-name cl0) server))
+          (let ((rem0 (bounded-deadline-ms (mcpclient-timeout-ms cl0) dl-ns)))
+            (cond
+              ((cancel-flag-p cf)
+               (cons (append (reverse acc) cs) (res/Err (cat "MCP " method " aborted"))))
+              ((fx<= rem0 0)
+               (cons (append (reverse acc) cs) (res/Err (cat "MCP " method " deadline exceeded"))))
+              ((mcpclient-is-stdio cl0)
+               (match (maybe-reconnect-stdio cl0 dl-ns cf)
+                 ((res/Err re) (cons (append (reverse acc) cs) (res/Err re)))
+                 ((res/Ok cl)
+                  ;; Hand off provisional restarted stdio server ownership from cf to hub before cancel-stop!
+                  (let* ((adopted-h (if (and (mcpclient-dead cl0) (not (mcpclient-dead cl)))
+                                      (mcpclient-proc-h cl) -1))
+                         (_clr (cancel-clear-prov cf adopted-h))
+                         (id (mcpclient-next-id cl))
+                         (tmo (bounded-deadline-ms (mcpclient-timeout-ms cl0) dl-ns)))
+                    (if (or (cancel-flag-p cf) (fx<= tmo 0))
+                      (let ((cl-r (make-mcpclient (mcpclient-name cl) t (mcpclient-proc-h cl) (mcpclient-pgid cl)
+                                    (mcpclient-dead cl) (mcpclient-url cl) (mcpclient-headers cl)
+                                    (mcpclient-session-id cl) (mcpclient-proto-ver cl) id
+                                    (mcpclient-tools cl) (mcpclient-tool-map cl) (mcpclient-cmd-argv cl)
+                                    (mcpclient-extra-env cl) (mcpclient-exclude-env cl)
+                                    (mcpclient-timeout-ms cl0))))
+                        (cons (append (reverse acc) (cons cl-r (cdr cs)))
+                          (res/Err (cat "MCP " method (if (cancel-flag-p cf) " aborted" " deadline exceeded")))))
+                      (let ((sr (stdio-rpc-abort-status (mcpclient-proc-h cl) id method params-json tmo cf)))
+                        (cond
+                          ((eq (at sr 0) 'ok)
+                           (let ((cl2 (make-mcpclient (mcpclient-name cl) t (mcpclient-proc-h cl) (mcpclient-pgid cl)
+                                        (mcpclient-dead cl) (mcpclient-url cl) (mcpclient-headers cl)
+                                        (mcpclient-session-id cl) (mcpclient-proto-ver cl) (fx+ id 1)
+                                        (mcpclient-tools cl) (mcpclient-tool-map cl) (mcpclient-cmd-argv cl)
+                                        (mcpclient-extra-env cl) (mcpclient-exclude-env cl)
+                                        (mcpclient-timeout-ms cl0))))
+                             (cons (append (reverse acc) (cons cl2 (cdr cs))) (res/Ok (at sr 1)))))
+                          ((eq (at sr 0) 'aborted-clean)
+                           ;; Server cleanly acknowledged cancellation: keep live process without poisoning!
+                           (let ((cl2 (make-mcpclient (mcpclient-name cl) t (mcpclient-proc-h cl) (mcpclient-pgid cl)
+                                        (mcpclient-dead cl) (mcpclient-url cl) (mcpclient-headers cl)
+                                        (mcpclient-session-id cl) (mcpclient-proto-ver cl) (fx+ id 1)
+                                        (mcpclient-tools cl) (mcpclient-tool-map cl) (mcpclient-cmd-argv cl)
+                                        (mcpclient-extra-env cl) (mcpclient-exclude-env cl)
+                                        (mcpclient-timeout-ms cl0))))
+                             (cons (append (reverse acc) (cons cl2 (cdr cs))) (res/Err (at sr 1)))))
+                          (t
+                           (let* ((cl-bad (poison-client-on-hub-err cl))
+                                  (cl-adv (make-mcpclient (mcpclient-name cl-bad) t (mcpclient-proc-h cl-bad)
+                                            (mcpclient-pgid cl-bad) (mcpclient-dead cl-bad) (mcpclient-url cl-bad)
+                                            (mcpclient-headers cl-bad) (mcpclient-session-id cl-bad)
+                                            (mcpclient-proto-ver cl-bad) (fx+ id 1) (mcpclient-tools cl-bad)
+                                            (mcpclient-tool-map cl-bad) (mcpclient-cmd-argv cl-bad)
+                                            (mcpclient-extra-env cl-bad) (mcpclient-exclude-env cl-bad)
+                                            (mcpclient-timeout-ms cl0))))
+                             (cons (append (reverse acc) (cons cl-adv (cdr cs))) (res/Err (at sr 1))))))))))))
+              (t
+               (let ((id (mcpclient-next-id cl0)))
+                 (match (http-rpc-abort-ex (mcpclient-url cl0) (mcpclient-headers cl0) (mcpclient-session-id cl0)
+                          (mcpclient-proto-ver cl0) id method params-json rem0 cf)
+                   ((res/Err ep)
+                    (let ((cl-adv (make-mcpclient (mcpclient-name cl0) nil -1 0 nil (mcpclient-url cl0)
+                                    (mcpclient-headers cl0) (mcpclient-session-id cl0)
+                                    (mcpclient-proto-ver cl0) (fx+ (cdr ep) 1) (mcpclient-tools cl0)
+                                    (mcpclient-tool-map cl0) nil nil nil (mcpclient-timeout-ms cl0))))
+                      (cons (append (reverse acc) (cons cl-adv (cdr cs))) (res/Err (car ep)))))
+                   ((res/Ok tu)
+                    (let ((cl2 (make-mcpclient (mcpclient-name cl0) nil -1 0 nil (mcpclient-url cl0)
+                                 (mcpclient-headers cl0) (at tu 0) (mcpclient-proto-ver cl0) (fx+ (at tu 2) 1)
+                                 (mcpclient-tools cl0) (mcpclient-tool-map cl0) nil nil nil
+                                 (mcpclient-timeout-ms cl0))))
+                      (cons (append (reverse acc) (cons cl2 (cdr cs))) (res/Ok (at tu 1))))))))))
+          (hub-raw-rpc-loop (cdr cs) server method params-json dl-ns cf (cons cl0 acc))))))
 
   ;; Main actor loop for McpHub preserving global cross-server aliases & updated client state.
   ;; Always stops cf when HubCallTool finishes or skips so timed-out calls never leak cancel actors.
@@ -1115,6 +1316,21 @@
               (cancel-stop cf)
               (send r (vec 'hub-call ref (cdr pr)))
               (mcp-hub-loop (car pr) aliases))))))
+      ((HubRawRpc ref srv meth params dl-ns cf r)
+       (cond
+         ((cancel-flag-p cf)
+          (cancel-stop cf)
+          (send r (vec 'hub-raw ref (res/Err (cat "MCP " meth " aborted"))))
+          (mcp-hub-loop cs aliases))
+         ((and (fx> dl-ns 0) (fx>= (sys-time-ns) dl-ns))
+          (cancel-stop cf)
+          (send r (vec 'hub-raw ref (res/Err (cat "MCP " meth " deadline exceeded before dispatch"))))
+          (mcp-hub-loop cs aliases))
+         (t
+          (let ((pr (hub-raw-rpc-loop cs srv meth params dl-ns cf nil)))
+            (cancel-stop cf)
+            (send r (vec 'hub-raw ref (cdr pr)))
+            (mcp-hub-loop (car pr) aliases)))))
       ((HubClose ref r)
        (let ((ok (hub-close-all cs)))
          (send r (vec 'hub-close ref ok))
@@ -1190,6 +1406,176 @@
          (send cf (CancelSet))
          (tools/make-toolresult call-id nil
            "MCP hub call timed out (outcome unknown; cancellation requested)" nil)))))
+
+  ;; Poll for HubRawRpc reply every 50 ms checking cooperative abort & absolute deadline.
+  (def- (wait-hub-raw-abort !e) ((ref i64) (method str) (cf (pid CancelMsg)) (dl-ns i64)
+                                 (check-abort (fn () bool !e))) -> (res/Result str str) (!io !actors !e)
+    (let ((now (sys-time-ns)))
+      (cond
+        ((check-abort)
+         (send cf (CancelSet))
+         (res/Err (cat "MCP " method " aborted")))
+        ((fx>= now dl-ns)
+         (send cf (CancelSet))
+         (res/Err (cat "MCP " method " timed out")))
+        (t
+         (let* ((rem-ms (fx/ (fx- dl-ns now) 1000000))
+                (step
+                  (cond
+                    ((fx> rem-ms 50) 50)
+                    ((fx< rem-ms 1) 1)
+                    (t rem-ms))))
+           (recv-match
+             ((vec 'hub-raw r ans) :when (fx= r ref) ans)
+             ((:after step) (wait-hub-raw-abort ref method cf dl-ns check-abort))))))))
+
+  ;; Send a raw JSON-RPC method request through McpHub with explicit remaining wait budget (ms)
+  ;; and cooperative abort callback carried into the hub actor and transport waits.
+  (def- (mcp-hub-raw-rpc-ms-abort !e) ((hub McpHubPid) (server str) (method str) (params-json str)
+                                       (wait-ms i64) (check-abort (fn () bool !e)))
+      -> (res/Result str str) (!io !fs-ro !exec !actors !try !e)
+    (cond
+      ((check-abort) (res/Err (cat "MCP " method " aborted")))
+      ((fx<= wait-ms 0) (res/Err (cat "MCP " method " deadline exceeded")))
+      (t
+       (let* ((ref (sys-time-ns))
+              (dl-ns (fx+ ref (fx* wait-ms 1000000)))
+              (cf (spawn (lambda () -> bool (cancel-flag-loop nil -1 0)) nil)))
+         (send (mcphubhandle-actor hub) (HubRawRpc ref server method params-json dl-ns cf (self)))
+         (wait-hub-raw-abort ref method cf dl-ns check-abort)))))
+
+  ;; Send a raw JSON-RPC method request through McpHub with 20 s bounded wait and abort check.
+  (def- (mcp-hub-raw-rpc-abort !e) ((hub McpHubPid) (server str) (method str) (params-json str)
+                                    (check-abort (fn () bool !e)))
+      -> (res/Result str str) (!io !fs-ro !exec !actors !try !e)
+    (mcp-hub-raw-rpc-ms-abort hub server method params-json 20000 check-abort))
+
+  ;; Take at most n elements from list xs preserving order.
+  (def- (take-n-items a) ((xs (list a)) (n i64) (acc (list a))) -> (list a)
+    (if (or (null xs) (fx<= n 0))
+      (reverse acc)
+      (take-n-items (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Paginate resources/list across nextCursor under one shared wall-clock deadline (20 s total),
+  ;; cooperative abort checking before every page, and strict 1000-item / 20-page caps.
+  (def- (list-resources-paged !e) ((hub McpHubPid) (server str) (cursor str) (rem-pages i64)
+                                   (deadline-ns i64) (check-abort (fn () bool !e))
+                                   (acc (list mcpa/McpResource)))
+      -> (res/Result (pair (list mcpa/McpResource) bool) str) (!io !fs-ro !exec !actors !try !e)
+    (let ((rem-ms (fx/ (fx- deadline-ns (sys-time-ns)) 1000000)))
+      (cond
+        ((check-abort) (res/Err "MCP resources/list aborted"))
+        ((fx<= rem-ms 0)
+         (if (null acc) (res/Err "MCP resources/list deadline exceeded") (res/Ok (cons acc t))))
+        (t
+         (match (mcp-hub-raw-rpc-ms-abort hub server "resources/list"
+                  (mcpa/encode-resources-list-params cursor) rem-ms check-abort)
+           ((res/Err e)
+            (if (or (check-abort) (null acc))
+              (res/Err e)
+              (res/Err (cat "pagination failed after " (str (len acc)) " resource(s): " e))))
+           ((res/Ok raw)
+            (if (check-abort)
+              (res/Err "MCP resources/list aborted")
+              (match (mcpa/decode-resources-list raw)
+                ((res/Err e) (res/Err e))
+                ((res/Ok pr)
+                 (let* ((got (car pr))
+                        (nxt (cdr pr))
+                        (room (fx- 1000 (len acc)))
+                        (clipped (fx> (len got) room))
+                        (take (if clipped (take-n-items got room nil) got))
+                        (all (append acc take))
+                        (more-pages (fx> (len nxt) 0)))
+                   (cond
+                     ((or clipped (and (fx>= (len all) 1000) more-pages) (and (fx<= rem-pages 1) more-pages))
+                      (res/Ok (cons all t)))
+                     ((not more-pages) (res/Ok (cons all nil)))
+                     (t (list-resources-paged hub server nxt (fx- rem-pages 1) deadline-ns check-abort all)))))))))))))
+
+  ;; List MCP resources from server with cooperative abort callback, returning (items . partial).
+  (def (mcp-hub-list-resources-abort !e) ((hub McpHubPid) (server str) (check-abort (fn () bool !e)))
+      -> (res/Result (pair (list mcpa/McpResource) bool) str) (!io !fs-ro !exec !actors !try !e)
+    (list-resources-paged hub server "" 20 (fx+ (sys-time-ns) 20000000000) check-abort nil))
+
+  ;; List MCP resources from server (or first connected server if empty), returning (items . partial).
+  (def mcp-hub-list-resources ((hub McpHubPid) (server str))
+      -> (res/Result (pair (list mcpa/McpResource) bool) str) (!io !fs-ro !exec !actors !try)
+    (mcp-hub-list-resources-abort hub server (lambda () -> bool nil)))
+
+  ;; Read one MCP resource by URI from server with cooperative abort callback.
+  (def (mcp-hub-read-resource-abort !e) ((hub McpHubPid) (server str) (uri str)
+                                         (check-abort (fn () bool !e)))
+      -> (res/Result str str) (!io !fs-ro !exec !actors !try !e)
+    (match (mcp-hub-raw-rpc-abort hub server "resources/read" (mcpa/encode-resource-read-params uri) check-abort)
+      ((res/Err e) (res/Err e))
+      ((res/Ok raw) (mcpa/decode-resource-read raw))))
+
+  ;; Read one MCP resource by URI from server (or first connected server if empty).
+  (def mcp-hub-read-resource ((hub McpHubPid) (server str) (uri str))
+      -> (res/Result str str) (!io !fs-ro !exec !actors !try)
+    (mcp-hub-read-resource-abort hub server uri (lambda () -> bool nil)))
+
+  ;; Paginate prompts/list across nextCursor under one shared wall-clock deadline (20 s total),
+  ;; cooperative abort checking before every page, and strict 1000-item / 20-page caps.
+  (def- (list-prompts-paged !e) ((hub McpHubPid) (server str) (cursor str) (rem-pages i64)
+                                 (deadline-ns i64) (check-abort (fn () bool !e))
+                                 (acc (list mcpa/McpPrompt)))
+      -> (res/Result (pair (list mcpa/McpPrompt) bool) str) (!io !fs-ro !exec !actors !try !e)
+    (let ((rem-ms (fx/ (fx- deadline-ns (sys-time-ns)) 1000000)))
+      (cond
+        ((check-abort) (res/Err "MCP prompts/list aborted"))
+        ((fx<= rem-ms 0)
+         (if (null acc) (res/Err "MCP prompts/list deadline exceeded") (res/Ok (cons acc t))))
+        (t
+         (match (mcp-hub-raw-rpc-ms-abort hub server "prompts/list"
+                  (mcpa/encode-prompts-list-params cursor) rem-ms check-abort)
+           ((res/Err e)
+            (if (or (check-abort) (null acc))
+              (res/Err e)
+              (res/Err (cat "pagination failed after " (str (len acc)) " prompt(s): " e))))
+           ((res/Ok raw)
+            (if (check-abort)
+              (res/Err "MCP prompts/list aborted")
+              (match (mcpa/decode-prompts-list raw)
+                ((res/Err e) (res/Err e))
+                ((res/Ok pr)
+                 (let* ((got (car pr))
+                        (nxt (cdr pr))
+                        (room (fx- 1000 (len acc)))
+                        (clipped (fx> (len got) room))
+                        (take (if clipped (take-n-items got room nil) got))
+                        (all (append acc take))
+                        (more-pages (fx> (len nxt) 0)))
+                   (cond
+                     ((or clipped (and (fx>= (len all) 1000) more-pages) (and (fx<= rem-pages 1) more-pages))
+                      (res/Ok (cons all t)))
+                     ((not more-pages) (res/Ok (cons all nil)))
+                     (t (list-prompts-paged hub server nxt (fx- rem-pages 1) deadline-ns check-abort all)))))))))))))
+
+  ;; List MCP prompts from server with cooperative abort callback, returning (items . partial).
+  (def (mcp-hub-list-prompts-abort !e) ((hub McpHubPid) (server str) (check-abort (fn () bool !e)))
+      -> (res/Result (pair (list mcpa/McpPrompt) bool) str) (!io !fs-ro !exec !actors !try !e)
+    (list-prompts-paged hub server "" 20 (fx+ (sys-time-ns) 20000000000) check-abort nil))
+
+  ;; List MCP prompts from server (or first connected server if empty), returning (items . partial).
+  (def mcp-hub-list-prompts ((hub McpHubPid) (server str))
+      -> (res/Result (pair (list mcpa/McpPrompt) bool) str) (!io !fs-ro !exec !actors !try)
+    (mcp-hub-list-prompts-abort hub server (lambda () -> bool nil)))
+
+  ;; Render one MCP prompt by name with cooperative abort callback.
+  (def (mcp-hub-get-prompt-abort !e) ((hub McpHubPid) (server str) (name str) (args-json str)
+                                      (check-abort (fn () bool !e)))
+      -> (res/Result str str) (!io !fs-ro !exec !actors !try !e)
+    (match (mcp-hub-raw-rpc-abort hub server "prompts/get"
+             (mcpa/encode-prompt-get-params name args-json) check-abort)
+      ((res/Err e) (res/Err e))
+      ((res/Ok raw) (mcpa/decode-prompt-get raw))))
+
+  ;; Render one MCP prompt by name (with optional JSON arguments object) from server.
+  (def mcp-hub-get-prompt ((hub McpHubPid) (server str) (name str) (args-json str))
+      -> (res/Result str str) (!io !fs-ro !exec !actors !try)
+    (mcp-hub-get-prompt-abort hub server name args-json (lambda () -> bool nil)))
 
   ;; Return number of MCP servers registered with McpHub (lock-free O(1)).
   (def mcp-hub-count ((hub McpHubPid)) -> i64

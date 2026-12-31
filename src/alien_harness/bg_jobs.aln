@@ -1,0 +1,1075 @@
+(module alien_harness.bg_jobs
+  (import result :as res)
+  (import sh :as sh)
+  (import alien_harness.os_fd :as osfd)
+  (import alien_harness.sandbox :as sb)
+  (import alien_harness.tools :as tools)
+  (export
+    BgJobInfo make-bgjobinfo bgjobinfo-id bgjobinfo-cmd bgjobinfo-pgid
+    bgjobinfo-status bgjobinfo-exit-code bgjobinfo-started-ms bgjobinfo-out-bytes
+    BgJobHubPid
+    bg-hub-start
+    bg-hub-stop
+    bg-hub-start-job
+    bg-hub-start-job-abort
+    bg-hub-list
+    bg-hub-list-res
+    bg-hub-tail
+    bg-hub-kill
+    read-file-chunk-from
+    format-bg-jobs-list)
+
+  ;; ================================================================
+  ;; Background Shell Job Supervisor (/bg, /jobs [list|tail|kill])
+  ;; Hardened against PGID reuse (finished jobs are reaped and zeroed),
+  ;; bounded live output (32 MiB cap + rc written after pipe EOF, no LD_PRELOAD),
+  ;; bounded running concurrency (32 running, oldest finished evicted),
+  ;; and req-id correlated hub replies with cancellation and launch deadlines.
+  ;; ================================================================
+
+  (struct BgJobInfo
+    (id str)
+    (cmd str)
+    (pgid i64)
+    (status str)
+    (exit-code i64)
+    (started-ms i64)
+    (out-bytes i64))
+
+  (struct BgJobRec
+    (id str)
+    (owner str)
+    (cmd str)
+    (pgid i64)
+    (ph i64)
+    (status str)
+    (exit-code i64)
+    (started-ms i64)
+    (out-path str)
+    (rc-path str)
+    (plan sb/SandboxPlan))
+
+  (data BgHubMsg
+    (BgStart (rid str) (reply (pid (tuple sym str (res/Result BgJobInfo str)))) (owner str) (cmd str) (ws str) (root-fd i64) (sb-pol sb/SandboxPolicy) (excl (list str)) (dl-ns i64))
+    (BgCancelStart (rid str))
+    (BgList (rid str) (reply (pid (tuple sym str (list BgJobInfo)))) (owner str))
+    (BgTail (rid str) (reply (pid (tuple sym str (res/Result str str)))) (owner str) (jid str) (max-bytes i64))
+    (BgKill (rid str) (reply (pid (tuple sym str (res/Result str str)))) (owner str) (jid str))
+    (BgPumpDone (jid str))
+    (BgStop (rid str) (reply (pid (tuple sym str bool)))))
+
+  (type BgJobHubPid (pid BgHubMsg))
+
+  ;; Parse decimal exit-code string (possibly negative or trailed by newline).
+  (def- parse-rc-str ((s str) (i i64) (n i64) (acc i64) (neg bool)) -> i64
+    (if (fx>= i n)
+      (if neg (fx* acc -1) acc)
+      (let ((c (byte s i)))
+        (cond
+          ((and (fx= i 0) (fx= c 45)) (parse-rc-str s 1 n acc t))
+          ((and (fx>= c 48) (fx<= c 57))
+           (parse-rc-str s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)) neg))
+          (t (if neg (fx* acc -1) acc))))))
+
+  ;; Read up to max-len bytes from file path starting at offset off (O_NOFOLLOW on POSIX),
+  ;; sanitizing invalid UTF-8 bytes so JSONL/TUI consumers never see broken UTF-8 frames.
+  (def read-file-chunk-from ((path str) (off i64) (max-len i64)) -> (pair str i64) (!fs !fs-ro !try)
+    (let* ((flags (if (osfd/windows-p) 0 448))
+           (fd (osfd/os-openat -100 path flags 0)))
+      (if (fx< fd 0)
+        (cons "" off)
+        (let* ((st (osfd/os-fstat fd))
+               (sz (if (vecp st) (at st 4) 0))
+               (rd (if (fx> sz off)
+                     (xa-try (lambda () -> str (fd-pread fd max-len off)))
+                     (vec 'ok "")))
+               (_c (xa-try (lambda () -> i64 (fd-close fd)))))
+          (if (eq (at rd 0) 'ok)
+            (let ((chunk (at rd 1)))
+              (cons (tools/sanitize-utf8-str chunk) (fx+ off (len chunk))))
+            (cons "" off))))))
+
+  ;; Return regular file byte size or 0 if missing.
+  (def- file-size-or-zero ((path str)) -> i64 (!fs !fs-ro !try)
+    (let* ((flags (if (osfd/windows-p) 0 448))
+           (fd (osfd/os-openat -100 path flags 0)))
+      (if (fx< fd 0)
+        0
+        (let* ((st (osfd/os-fstat fd))
+               (_c (xa-try (lambda () -> i64 (fd-close fd)))))
+          (if (vecp st) (at st 4) 0)))))
+
+  ;; Read exit-code file if present; returns nil while job is still running.
+  (def- read-rc-if-done ((rc-path str)) -> (? i64) (!fs !fs-ro !try)
+    (let* ((flags (if (osfd/windows-p) 0 448))
+           (fd (osfd/os-openat -100 rc-path flags 0)))
+      (if (fx< fd 0)
+        nil
+        (let* ((rd (xa-try (lambda () -> str (fd-pread fd 32 0))))
+               (_c (xa-try (lambda () -> i64 (fd-close fd)))))
+          (if (and (eq (at rd 0) 'ok) (fx> (len (at rd 1)) 0))
+            (parse-rc-str (at rd 1) 0 (len (at rd 1)) 0 nil)
+            nil)))))
+
+  ;; Strip trailing newline/CR from line.
+  (def- strip-nl ((s str)) -> str
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) "")
+        ((or (fx= (byte s (fx- n 1)) 10) (fx= (byte s (fx- n 1)) 13))
+         (strip-nl (sub s 0 (fx- n 1))))
+        (t s))))
+
+  ;; Convert internal job record to public immutable BgJobInfo snapshot.
+  ;; Convert internal job record to display BgJobInfo (renders internal stopping-* states as "stopping").
+  (def- rec-to-info ((j BgJobRec)) -> BgJobInfo (!fs !fs-ro !try)
+    (let* ((st0 (bgjobrec-status j))
+           (disp-st (if (or (equal st0 "stopping-done") (equal st0 "stopping-eof")) "stopping" st0)))
+      (make-bgjobinfo (bgjobrec-id j) (bgjobrec-cmd j) (bgjobrec-pgid j)
+        disp-st (bgjobrec-exit-code j) (bgjobrec-started-ms j)
+        (file-size-or-zero (bgjobrec-out-path j)))))
+
+  ;; Parse newline-separated decimal PGIDs from batch census stdout into a live-PGID set.
+  (def- parse-live-pgids-loop ((s str) (pos i64) (n i64) (acc (map i64 bool))) -> (map i64 bool)
+    (if (fx>= pos n)
+      acc
+      (let* ((nl (string-find s "\n" pos))
+             (e (if (fx< nl 0) n nl))
+             (tok (strip-nl (sub s pos e)))
+             (nxt (if (fx< nl 0) n (fx+ nl 1))))
+        (parse-live-pgids-loop s nxt n
+          (if (fx> (len tok) 0) (put acc (parse-rc-str tok 0 (len tok) 0 nil) t) acc)))))
+
+  ;; Single-pass batch process-group census across all target PGIDs in `pgs`:
+  ;; Returns (res/Ok live-pgid-map) where a PGID is in `live-pgid-map` iff it still has at least
+  ;; one non-leader process OR a non-zombie leader; returns (res/Err nil) fail-closed on ANY
+  ;; census/read/parse error!
+  ;; - Linux: pure POSIX sh whole-record scan of /proc/[0-9]*/stat (zero `ps`, zero `awk`!),
+  ;;   reading EVERY line of each stat file before stripping up to the FINAL ") " (correctly
+  ;;   handling comm with ") " AND embedded newlines!), distinguishing vanished PIDs from errors.
+  ;; - macOS/BSD: validates `ps -x -o pid=,pgid=,stat=` strictly; falls back to non-setuid `pgrep`
+  ;;   only when setuid `ps` is blocked by a host sandbox and after-kill is true.
+  (def- pgrp-live-set-scan ((pgs (list str)) (after-kill bool))
+      -> (res/Result (map i64 bool) bool) (!fs-ro !exec !try)
+    (cond
+      ((null pgs) (res/Ok (map)))
+      ((osfd/windows-p) (res/Ok (map)))
+      (t
+       (let* ((ak (if after-kill "1" "0"))
+              (probe
+                (cat "ak=$1; shift; want=\" $* \"; "
+                     "if [ -r /proc/self/stat ]; then "
+                     "seen=0; "
+                     "for f in /proc/[0-9]*/stat; do "
+                     "[ -e \"$f\" ] || continue; "
+                     "if ! { l=''; while IFS= read -r seg || [ -n \"$seg\" ]; do l=\"${l}${seg}\"; done; } < \"$f\" 2>/dev/null; then "
+                     "[ -e \"$f\" ] && exit 2; continue; fi; "
+                     "[ -n \"$l\" ] || { [ -e \"$f\" ] && exit 2; continue; }; "
+                     "seen=1; "
+                     "case \"$l\" in *') '*) ;; *) exit 2 ;; esac; "
+                     "p=${l%% *}; r=${l##*') '}; set -- $r; st=${1-}; pgr=${3-}; "
+                     "shift 17 2>/dev/null || exit 2; nt=${1-}; "
+                     "case \"$p\" in ''|*[!0-9]*) exit 2 ;; esac; "
+                     "case \"$st\" in [A-Za-z]) ;; *) exit 2 ;; esac; "
+                     "case \"$pgr\" in ''|*[!0-9]*) exit 2 ;; esac; "
+                     "case \"$nt\" in ''|*[!0-9]*) exit 2 ;; esac; "
+                     "case \"$want\" in *\" $pgr \"*) "
+                     "if { [ \"$st\" != \"Z\" ] && [ \"$st\" != \"X\" ]; } || [ \"$nt\" -gt 1 ]; then printf '%s\\n' \"$pgr\"; fi ;; esac; "
+                     "done; [ \"$seen\" -eq 1 ] || exit 2; exit 0; "
+                     "elif out=$(ps -x -o pid=,pgid=,stat= 2>/dev/null) && [ -n \"$out\" ]; then "
+                     "seen=0; while read -r p pgr st rest; do "
+                     "[ -n \"$p\" ] || continue; seen=1; "
+                     "case \"$p\" in ''|*[!0-9]*) exit 2 ;; esac; "
+                     "case \"$pgr\" in ''|*[!0-9]*) exit 2 ;; esac; "
+                     "s1=$(printf '%s' \"$st\" | cut -c1); case \"$s1\" in [A-Za-z]) ;; *) exit 2 ;; esac; "
+                     "case \"$want\" in *\" $pgr \"*) "
+                     "if [ \"$s1\" != \"Z\" ] && [ \"$s1\" != \"X\" ]; then printf '%s\\n' \"$pgr\"; fi ;; esac; "
+                     "done <<EOF\n$out\nEOF\n[ \"$seen\" -eq 1 ] || exit 2; exit 0; "
+                     "elif [ \"$ak\" = \"1\" ] && command -v pgrep >/dev/null 2>&1; then "
+                     "for g in \"$@\"; do "
+                     "out=$(pgrep -g \"$g\" 2>/dev/null); rc=$?; "
+                     "if [ \"$rc\" -eq 1 ]; then continue; elif [ \"$rc\" -ne 0 ]; then exit 2; fi; "
+                     "while read -r p rest; do [ -n \"$p\" ] || continue; "
+                     "case \"$p\" in ''|*[!0-9]*) exit 2 ;; esac; "
+                     "if [ \"$p\" != \"$g\" ]; then printf '%s\\n' \"$g\"; break; fi; "
+                     "done <<EOF\n$out\nEOF\ndone; exit 0; "
+                     "else exit 2; fi"))
+              (av (cons "/bin/sh" (cons "-c" (cons probe (cons "_" (cons ak pgs))))))
+              (r (xa-try (lambda () -> (tuple i64 str str) (sh/exec-cmd av "")))))
+         (if (and (eq (at r 0) 'ok) (fx= (at (at r 1) 0) 0))
+           (let ((out (at (at r 1) 1)))
+             (res/Ok (parse-live-pgids-loop out 0 (len out) (map))))
+           (res/Err nil))))))
+
+  ;; True iff ZERO non-leader processes remain in POSIX process group pg AND leader pg itself is
+  ;; already a zombie (unreaped) or gone (delegates to strict pgrp-live-set-scan; FAILS CLOSED!).
+  (def- pgrp-ready-to-reap-p ((pg i64) (after-kill bool)) -> bool (!fs-ro !exec !try)
+    (cond
+      ((fx<= pg 1) nil)
+      ((osfd/windows-p) t)
+      (t
+       (match (pgrp-live-set-scan (list (str pg)) after-kill)
+         ((res/Err _) nil)
+         ((res/Ok live) (not (has live pg)))))))
+
+  ;; Poll pgrp-ready-to-reap-p up to tries short slices (escalating to SIGKILL while leader ph is
+  ;; STILL UNREAPED so PGID pg stays kernel-pinned and identity-bound).
+  (def- wait-pgrp-ready-poll ((pg i64) (tries i64) (after-kill bool)) -> bool (!io !fs-ro !exec !actors !try)
+    (cond
+      ((pgrp-ready-to-reap-p pg after-kill) t)
+      ((fx<= tries 0) nil)
+      (t
+       (let ((_k (xa-try (lambda () -> i64 (at (sh/exec-cmd (tools/kill-pgrp-argv "KILL" pg) "") 0))))
+             (_w (recv-match ((:after 30) t))))
+         (wait-pgrp-ready-poll pg (fx- tries 1) t)))))
+
+  ;; True iff the bounded log writer recorded a 32 MiB .cap overflow marker for job j.
+  (def- log-capped-p ((j BgJobRec)) -> bool (!fs-ro !try)
+    (let ((r (xa-try (lambda () -> bool (sh/exists-p (cat (bgjobrec-out-path j) ".cap"))))))
+      (and (eq (at r 0) 'ok) (at r 1))))
+
+  ;; Return non-empty log capture error message recorded in .err (e.g. ENOSPC / EFBIG / short write).
+  (def- log-err-str ((j BgJobRec)) -> str (!fs !fs-ro !try)
+    (let* ((ep (cat (bgjobrec-out-path j) ".err"))
+           (ex (xa-try (lambda () -> bool (sh/exists-p ep)))))
+      (if (not (and (eq (at ex 0) 'ok) (at ex 1)))
+        ""
+        (let* ((pr (read-file-chunk-from ep 0 256))
+               (s (strip-nl (car pr))))
+          (if (fx> (len s) 0) s "log capture write failed")))))
+
+  ;; Identity-bound reap: NEVER calls proc-wait-typed until pgrp-ready-to-reap-p confirms ZERO live
+  ;; descendants and zombie/exited leader, AND NEVER returns confirmed (car = t) when ph < 0 or
+  ;; proc-wait-typed fails/times out! Returns (reaped-p . new-ph):
+  ;; - (t . -1): confirmed terminal wait on ph.
+  ;; - (nil . ph) with ph >= 0: group not yet ready; ph kept intact for retry.
+  ;; - (nil . -1): wait handle already consumed without confirmation -> caller marks "unconfirmed".
+  (def- confirm-reap-job ((ph i64) (pg i64) (after-kill bool)) -> (pair bool i64) (!io !fs-ro !exec !actors !try)
+    (cond
+      ((fx< ph 0) (cons nil -1))
+      ((not (wait-pgrp-ready-poll pg 6 after-kill)) (cons nil ph))
+      (t
+       (let ((wr (tools/proc-wait-typed ph 1500)))
+         (cons (eq (at wr 0) 'ok) -1)))))
+
+  ;; Refresh one running or stopping job: if its rc file appeared (written AFTER capture pipe closed),
+  ;; terminate any detached descendants while leader ph is STILL unreaped (identity-bound), confirm
+  ;; ready-to-reap + confirmed terminal proc-wait-typed, and ONLY THEN clear pgid=0/ph=-1.
+  ;; An unconfirmed wait transitions to explicit "unconfirmed" (never promoted to reaped on a later pass).
+  (def- refresh-job ((j BgJobRec)) -> BgJobRec (!io !fs !fs-ro !exec !actors !try)
+    (let ((st (bgjobrec-status j)))
+      (cond
+        ((and (not (equal st "running")) (not (equal st "stopping"))) j)
+        ((equal st "stopping")
+         (let* ((ph0 (bgjobrec-ph j))
+                (pg0 (bgjobrec-pgid j))
+                (rr (confirm-reap-job ph0 pg0 t)))
+           (if (car rr)
+             (let ((_cl (sb/cleanup-sandbox-plan (bgjobrec-plan j)))
+                   (lerr (log-err-str j))
+                   (capped (log-capped-p j)))
+               (make-bgjobrec (bgjobrec-id j) (bgjobrec-owner j) (bgjobrec-cmd j) 0 -1
+                 (cond ((fx> (len lerr) 0) "log-error") (capped "log-capped") (t "killed"))
+                 (bgjobrec-exit-code j)
+                 (bgjobrec-started-ms j) (bgjobrec-out-path j) (bgjobrec-rc-path j)
+                 (sb/make-sandboxplan "none" nil "" nil)))
+             (make-bgjobrec (bgjobrec-id j) (bgjobrec-owner j) (bgjobrec-cmd j)
+               pg0 (cdr rr) (if (fx< (cdr rr) 0) "unconfirmed" "stopping") (bgjobrec-exit-code j)
+               (bgjobrec-started-ms j) (bgjobrec-out-path j) (bgjobrec-rc-path j)
+               (bgjobrec-plan j)))))
+        (t
+         (let ((rc (read-rc-if-done (bgjobrec-rc-path j))))
+           (if (null rc)
+             j
+             (let* ((pg (bgjobrec-pgid j))
+                    (ph (bgjobrec-ph j))
+                    (_td (if (and (fx>= ph 0) (fx> pg 1))
+                           (let* ((_t (xa-try (lambda () -> i64 (at (sh/exec-cmd (tools/kill-pgrp-argv "TERM" pg) "") 0))))
+                                  (_w (recv-match ((:after 20) t)))
+                                  (_k (xa-try (lambda () -> i64 (at (sh/exec-cmd (tools/kill-pgrp-argv "KILL" pg) "") 0)))))
+                             t)
+                           t))
+                    (rr (confirm-reap-job ph pg t))
+                    (lerr (log-err-str j))
+                    (capped (log-capped-p j))
+                    (fin-st (cond ((fx> (len lerr) 0) "log-error") (capped "log-capped") (t "done")))
+                    (fin-rc (if (and capped (fx= (len lerr) 0) (fx= rc 0)) -141 rc)))
+               (if (car rr)
+                 (let ((_cl (sb/cleanup-sandbox-plan (bgjobrec-plan j))))
+                   (make-bgjobrec (bgjobrec-id j) (bgjobrec-owner j) (bgjobrec-cmd j) 0 -1 fin-st fin-rc
+                     (bgjobrec-started-ms j) (bgjobrec-out-path j) (bgjobrec-rc-path j)
+                     (sb/make-sandboxplan "none" nil "" nil)))
+                 (make-bgjobrec (bgjobrec-id j) (bgjobrec-owner j) (bgjobrec-cmd j)
+                   pg (cdr rr) (if (fx< (cdr rr) 0) "unconfirmed" "stopping") fin-rc
+                   (bgjobrec-started-ms j) (bgjobrec-out-path j) (bgjobrec-rc-path j)
+                   (bgjobrec-plan j))))))))))
+
+  ;; Settle one job after its wrapper stdout pipe hits EOF (including external wrapper-only SIGKILL):
+  ;; terminates any surviving descendants while leader ph is STILL unreaped, and ONLY reaps ph +
+  ;; clears pgid=0 once pgrp-ready-to-reap-p AND proc-wait-typed both confirm terminal exit!
+  (def- settle-eof-one ((j BgJobRec)) -> BgJobRec (!io !fs !fs-ro !exec !actors !try)
+    (let ((j0 (refresh-job j)))
+      (if (not (job-signalable-p j0))
+        j0
+        (let* ((ph (bgjobrec-ph j0))
+               (pg (bgjobrec-pgid j0)))
+          (if (fx< ph 0)
+            (make-bgjobrec (bgjobrec-id j0) (bgjobrec-owner j0) (bgjobrec-cmd j0) pg -1 "unconfirmed"
+              (bgjobrec-exit-code j0) (bgjobrec-started-ms j0) (bgjobrec-out-path j0)
+              (bgjobrec-rc-path j0) (bgjobrec-plan j0))
+            (let* ((_td (if (fx> pg 1)
+                          (let* ((_t (xa-try (lambda () -> i64 (at (sh/exec-cmd (tools/kill-pgrp-argv "TERM" pg) "") 0))))
+                                 (_w (recv-match ((:after 20) t)))
+                                 (_k (xa-try (lambda () -> i64 (at (sh/exec-cmd (tools/kill-pgrp-argv "KILL" pg) "") 0)))))
+                            t)
+                          t))
+                   (ready (wait-pgrp-ready-poll pg 6 t))
+                   (lerr (log-err-str j0))
+                   (capped (log-capped-p j0)))
+              (if (not ready)
+                (make-bgjobrec (bgjobrec-id j0) (bgjobrec-owner j0) (bgjobrec-cmd j0) pg ph "stopping"
+                  (bgjobrec-exit-code j0) (bgjobrec-started-ms j0) (bgjobrec-out-path j0)
+                  (bgjobrec-rc-path j0) (bgjobrec-plan j0))
+                (let* ((wr (tools/proc-wait-typed ph 1500))
+                       (ok-w (eq (at wr 0) 'ok))
+                       (rc (if ok-w (at wr 1) (bgjobrec-exit-code j0))))
+                  (if ok-w
+                    (let ((_cl (sb/cleanup-sandbox-plan (bgjobrec-plan j0))))
+                      (make-bgjobrec (bgjobrec-id j0) (bgjobrec-owner j0) (bgjobrec-cmd j0) 0 -1
+                        (cond ((fx> (len lerr) 0) "log-error") (capped "log-capped") ((fx= rc 0) "done") (t "killed"))
+                        (if (and capped (fx= (len lerr) 0) (fx= rc 0)) -141 rc)
+                        (bgjobrec-started-ms j0) (bgjobrec-out-path j0) (bgjobrec-rc-path j0)
+                        (sb/make-sandboxplan "none" nil "" nil)))
+                    (make-bgjobrec (bgjobrec-id j0) (bgjobrec-owner j0) (bgjobrec-cmd j0) pg -1 "unconfirmed" rc
+                      (bgjobrec-started-ms j0) (bgjobrec-out-path j0) (bgjobrec-rc-path j0)
+                      (bgjobrec-plan j0)))))))))))
+
+  ;; Apply settle-eof-one to the job matching jid in js.
+  (def- settle-eof-job ((js (list BgJobRec)) (jid str) (acc (list BgJobRec)))
+      -> (list BgJobRec) (!io !fs !fs-ro !exec !actors !try)
+    (if (null js)
+      (reverse acc)
+      (let ((j (car js)))
+        (settle-eof-job (cdr js) jid
+          (cons (if (equal (bgjobrec-id j) jid) (settle-eof-one j) j) acc)))))
+
+  ;; Stop ONLY runaway active jobs whose own .out log hit the 32 MiB cap (never caps workspace files!).
+  (def- enforce-log-caps ((js (list BgJobRec)) (acc (list BgJobRec)))
+      -> (list BgJobRec) (!io !fs !fs-ro !exec !actors !try)
+    (if (null js)
+      (reverse acc)
+      (let ((j (car js)))
+        (if (and (job-active-p j)
+                 (or (log-capped-p j) (fx> (file-size-or-zero (bgjobrec-out-path j)) 33554432)))
+          (let* ((jk (kill-one-job j))
+                 (jk2 (if (not (job-active-p jk))
+                        (make-bgjobrec (bgjobrec-id jk) (bgjobrec-owner jk) (bgjobrec-cmd jk) 0 -1
+                          "log-capped" -141 (bgjobrec-started-ms jk) (bgjobrec-out-path jk)
+                          (bgjobrec-rc-path jk) (bgjobrec-plan jk))
+                        jk)))
+            (enforce-log-caps (cdr js) (cons jk2 acc)))
+          (enforce-log-caps (cdr js) (cons j acc))))))
+
+  ;; Collect jobs in js that are ready to settle (stopping*, EOF-signaled, or .rc written).
+  (def- collect-settle-targets ((js (list BgJobRec)) (eof-set (map str bool)) (acc (list BgJobRec)))
+      -> (list BgJobRec) (!io !fs !fs-ro !try)
+    (if (null js)
+      (reverse acc)
+      (let* ((j (car js))
+             (st (bgjobrec-status j))
+             (need (or (equal st "stopping") (equal st "stopping-done") (equal st "stopping-eof")
+                       (and (equal st "running")
+                            (or (has eof-set (bgjobrec-id j))
+                                (not (null (read-rc-if-done (bgjobrec-rc-path j)))))))))
+        (collect-settle-targets (cdr js) eof-set (if need (cons j acc) acc)))))
+
+  ;; Preserve why a target job entered stopping (self-finished "stopping-done" vs "stopping-eof" vs "stopping")
+  ;; so slow-to-die children keep `done(rc=N)` AND census failures NEVER lose a drained EOF notification!
+  (def- mark-target-stopping ((j BgJobRec)) -> BgJobRec (!io !fs !fs-ro !try)
+    (let* ((st (bgjobrec-status j))
+           (rc-opt (read-rc-if-done (bgjobrec-rc-path j)))
+           (next-st (cond
+                      ((equal st "stopping") "stopping")
+                      ((not (null rc-opt)) "stopping-done")
+                      ((equal st "stopping-done") "stopping-done")
+                      (t "stopping-eof")))
+           (next-rc (if (null rc-opt) (bgjobrec-exit-code j) rc-opt)))
+      (make-bgjobrec (bgjobrec-id j) (bgjobrec-owner j) (bgjobrec-cmd j)
+        (bgjobrec-pgid j) (bgjobrec-ph j) next-st next-rc
+        (bgjobrec-started-ms j) (bgjobrec-out-path j) (bgjobrec-rc-path j) (bgjobrec-plan j))))
+
+  ;; Apply mark-target-stopping to all jobs in tset when a process-table census fails transiently.
+  (def- mark-targets-stopping-loop ((js (list BgJobRec)) (tset (map str bool)) (acc (list BgJobRec)))
+      -> (list BgJobRec) (!io !fs !fs-ro !try)
+    (if (null js)
+      (reverse acc)
+      (let ((j (car js)))
+        (mark-targets-stopping-loop (cdr js) tset
+          (cons (if (has tset (bgjobrec-id j)) (mark-target-stopping j) j) acc)))))
+
+  ;; Finalize one target job using one shared pre-scanned live-pgs map (no per-job /proc scan!).
+  (def- finalize-one-batched ((j BgJobRec) (live-pgs (map i64 bool))) -> BgJobRec (!io !fs !fs-ro !exec !actors !try)
+    (let* ((st (bgjobrec-status j))
+           (ph (bgjobrec-ph j))
+           (pg (bgjobrec-pgid j))
+           (lerr (log-err-str j))
+           (capped (log-capped-p j))
+           (rc-opt (read-rc-if-done (bgjobrec-rc-path j)))
+           (ready (or (fx<= pg 1) (not (has live-pgs pg)))))
+      (cond
+        ((fx< ph 0)
+         (make-bgjobrec (bgjobrec-id j) (bgjobrec-owner j) (bgjobrec-cmd j) pg -1 "unconfirmed"
+           (if (null rc-opt) (bgjobrec-exit-code j) rc-opt)
+           (bgjobrec-started-ms j) (bgjobrec-out-path j) (bgjobrec-rc-path j) (bgjobrec-plan j)))
+        ((not ready)
+         (mark-target-stopping j))
+        (t
+         (let* ((wr (tools/proc-wait-typed ph 1500))
+                (ok-w (eq (at wr 0) 'ok))
+                (rc (cond ((not (null rc-opt)) rc-opt) (ok-w (at wr 1)) (t (bgjobrec-exit-code j))))
+                (fin-st (cond
+                          ((fx> (len lerr) 0) "log-error")
+                          (capped "log-capped")
+                          ((equal st "stopping") "killed")
+                          ((or (equal st "stopping-done") (not (null rc-opt))) "done")
+                          ((fx= rc 0) "done")
+                          (t "killed")))
+                (fin-rc (if (and capped (fx= (len lerr) 0) (fx= rc 0)) -141 rc)))
+           (if ok-w
+             (let ((_cl (sb/cleanup-sandbox-plan (bgjobrec-plan j))))
+               (make-bgjobrec (bgjobrec-id j) (bgjobrec-owner j) (bgjobrec-cmd j) 0 -1 fin-st fin-rc
+                 (bgjobrec-started-ms j) (bgjobrec-out-path j) (bgjobrec-rc-path j)
+                 (sb/make-sandboxplan "none" nil "" nil)))
+             (make-bgjobrec (bgjobrec-id j) (bgjobrec-owner j) (bgjobrec-cmd j) pg -1 "unconfirmed" fin-rc
+               (bgjobrec-started-ms j) (bgjobrec-out-path j) (bgjobrec-rc-path j) (bgjobrec-plan j))))))))
+
+  ;; Apply batched settlement results back into js.
+  (def- apply-batched-settle ((js (list BgJobRec)) (tset (map str bool)) (live-pgs (map i64 bool))
+                              (acc (list BgJobRec))) -> (list BgJobRec) (!io !fs !fs-ro !exec !actors !try)
+    (if (null js)
+      (reverse acc)
+      (let ((j (car js)))
+        (apply-batched-settle (cdr js) tset live-pgs
+          (cons (if (has tset (bgjobrec-id j)) (finalize-one-batched j live-pgs) j) acc)))))
+
+  ;; Build id -> t map from job list.
+  (def- jobs-id-set ((js (list BgJobRec)) (acc (map str bool))) -> (map str bool)
+    (if (null js) acc (jobs-id-set (cdr js) (put acc (bgjobrec-id (car js)) t))))
+
+  ;; Return t iff any job in targets has its live PGID present in live.
+  (def- any-target-pg-live-p ((targets (list BgJobRec)) (live (map i64 bool))) -> bool
+    (cond
+      ((null targets) nil)
+      ((and (fx> (bgjobrec-pgid (car targets)) 1) (has live (bgjobrec-pgid (car targets)))) t)
+      (t (any-target-pg-live-p (cdr targets) live))))
+
+  ;; Poll one batched pgrp-live-set-scan up to rem times (re-issuing batch SIGKILL on slow-exiting children).
+  (def- batch-live-pgs-poll ((pgs (list str)) (targets (list BgJobRec)) (dl-ns i64) (rem i64))
+      -> (res/Result (map i64 bool) bool) (!io !fs-ro !exec !actors !try)
+    (match (pgrp-live-set-scan pgs t)
+      ((res/Err e) (res/Err e))
+      ((res/Ok live)
+       (if (or (fx<= rem 1) (not (any-target-pg-live-p targets live)) (fx>= (sys-time-ns) dl-ns))
+         (res/Ok live)
+         (progn
+           (if (fx= rem 5) (signal-active-jobs targets "KILL" dl-ns) t)
+           (recv-match ((:after 30) t))
+           (batch-live-pgs-poll pgs targets dl-ns (fx- rem 1)))))))
+
+  ;; Settle ALL finished/EOF/stopping jobs in js using ONE batched TERM/KILL + ONE process-table scan.
+  (def- settle-jobs-batch ((js (list BgJobRec)) (eof-set (map str bool)))
+      -> (list BgJobRec) (!io !fs !fs-ro !exec !actors !try)
+    (let ((targets (collect-settle-targets js eof-set nil)))
+      (if (null targets)
+        js
+        (let* ((dl-ns (fx+ (sys-time-ns) 2500000000))
+               (pgs (collect-active-pgid-strs targets nil))
+               (_t (if (not (null pgs)) (signal-active-jobs targets "TERM" dl-ns) t))
+               (_w (if (not (null pgs)) (recv-match ((:after 20) t)) t))
+               (_k (if (not (null pgs)) (signal-active-jobs targets "KILL" dl-ns) t))
+               (live-r (if (null pgs) (res/Ok (map)) (batch-live-pgs-poll pgs targets dl-ns 8)))
+               (tset (jobs-id-set targets (map))))
+          (match live-r
+            ((res/Err _) (mark-targets-stopping-loop js tset nil))
+            ((res/Ok live) (apply-batched-settle js tset live nil)))))))
+
+  ;; Non-blockingly drain any additional queued BgPumpDone messages so burst completions batch together.
+  (def- drain-pump-done-jids ((acc (map str bool))) -> (map str bool) !actors
+    (recv-match
+      ((BgPumpDone jid) (drain-pump-done-jids (put acc jid t)))
+      ((:after 0) acc)))
+
+  ;; Refresh all job records in list via one batched process-table scan.
+  (def- refresh-all ((js (list BgJobRec)) (acc (list BgJobRec))) -> (list BgJobRec) (!io !fs !fs-ro !exec !actors !try)
+    (settle-jobs-batch js (map)))
+
+  ;; True when job can still be signalled and reaped via its live wait handle ph (running/stopping).
+  (def- job-signalable-p ((j BgJobRec)) -> bool
+    (let ((st (bgjobrec-status j)))
+      (or (equal st "running") (equal st "stopping") (equal st "stopping-done") (equal st "stopping-eof"))))
+
+  ;; True when job is NOT confirmed reaped (running, stopping*, OR unconfirmed): counts toward cap
+  ;; and is NEVER evicted or reported as confirmed reaped!
+  (def- job-active-p ((j BgJobRec)) -> bool
+    (let ((st (bgjobrec-status j)))
+      (or (equal st "running") (equal st "stopping") (equal st "stopping-done")
+          (equal st "stopping-eof") (equal st "unconfirmed"))))
+
+  ;; Count currently active jobs (running + stopping) for concurrency cap & eviction safety.
+  (def- count-running ((js (list BgJobRec)) (acc i64)) -> i64
+    (if (null js)
+      acc
+      (count-running (cdr js) (if (job-active-p (car js)) (fx+ acc 1) acc))))
+
+  ;; Unlink temp files for one evicted finished job record (out, cap, err, rc, raw, tmp).
+  (def- unlink-job-files ((j BgJobRec)) -> bool (!fs !try)
+    (let ((_u1 (xa-try (lambda () -> i64 (osfd/os-unlinkat -100 (bgjobrec-out-path j) 0))))
+          (_u2 (xa-try (lambda () -> i64 (osfd/os-unlinkat -100 (cat (bgjobrec-out-path j) ".cap") 0))))
+          (_u2e (xa-try (lambda () -> i64 (osfd/os-unlinkat -100 (cat (bgjobrec-out-path j) ".err") 0))))
+          (_u3 (xa-try (lambda () -> i64 (osfd/os-unlinkat -100 (bgjobrec-rc-path j) 0))))
+          (_u4 (xa-try (lambda () -> i64 (osfd/os-unlinkat -100 (cat (bgjobrec-rc-path j) ".raw") 0))))
+          (_u5 (xa-try (lambda () -> i64 (osfd/os-unlinkat -100 (cat (bgjobrec-rc-path j) ".tmp") 0)))))
+      t))
+
+  ;; Evict oldest finished ("done"/"killed") records beyond cap-fin; NEVER evicts running or stopping jobs.
+  (def- evict-finished-loop ((js (list BgJobRec)) (drop-n i64) (acc (list BgJobRec)))
+      -> (list BgJobRec) (!fs !try)
+    (if (null js)
+      (reverse acc)
+      (let ((j (car js)))
+        (if (and (fx> drop-n 0) (not (job-active-p j)))
+          (let ((_u (unlink-job-files j)))
+            (evict-finished-loop (cdr js) (fx- drop-n 1) acc))
+          (evict-finished-loop (cdr js) drop-n (cons j acc))))))
+
+  ;; Keep finished job history bounded (max 64 finished records) so long sessions stay O(1) memory.
+  (def- prune-finished ((js (list BgJobRec))) -> (list BgJobRec) (!fs !try)
+    (let ((fin-n (fx- (len js) (count-running js 0))))
+      (if (fx<= fin-n 64)
+        js
+        (evict-finished-loop js (fx- fin-n 64) nil))))
+
+  ;; Find job by id owned by owner in list (enforces cross-session isolation).
+  (def- find-job-owned ((js (list BgJobRec)) (owner str) (jid str)) -> (? BgJobRec)
+    (cond
+      ((null js) nil)
+      ((and (equal (bgjobrec-id (car js)) jid) (equal (bgjobrec-owner (car js)) owner)) (car js))
+      (t (find-job-owned (cdr js) owner jid))))
+
+  ;; Replace job matching id in list.
+  (def- replace-job ((js (list BgJobRec)) (nj BgJobRec) (acc (list BgJobRec))) -> (list BgJobRec)
+    (if (null js)
+      (reverse acc)
+      (let ((j (car js)))
+        (replace-job (cdr js) nj (cons (if (equal (bgjobrec-id j) (bgjobrec-id nj)) nj j) acc)))))
+
+  ;; Terminate one STILL-RUNNING (or stopping) background job's process group, confirm reap via
+  ;; proc-wait-typed, and clear pgid=0/ph=-1 ONLY after confirmed reap.
+  (def- kill-one-job ((j BgJobRec)) -> BgJobRec (!io !fs !fs-ro !exec !actors !try)
+    (let* ((j0 (refresh-job j))
+           (st (bgjobrec-status j0)))
+      (if (and (not (equal st "running")) (not (equal st "stopping")))
+        j0
+        (let* ((pg (bgjobrec-pgid j0))
+               (ph (bgjobrec-ph j0))
+               (_t (if (fx> pg 1)
+                     (xa-try (lambda () -> i64 (at (sh/exec-cmd (tools/kill-pgrp-argv "TERM" pg) "") 0)))
+                     (vec 'ok 0)))
+               (_w (recv-match ((:after 60) t)))
+               (_k (if (fx> pg 1)
+                     (xa-try (lambda () -> i64 (at (sh/exec-cmd (tools/kill-pgrp-argv "KILL" pg) "") 0)))
+                     (vec 'ok 0)))
+               (rr (confirm-reap-job ph pg t)))
+          (if (car rr)
+            (let ((_cl (sb/cleanup-sandbox-plan (bgjobrec-plan j0))))
+              (make-bgjobrec (bgjobrec-id j0) (bgjobrec-owner j0) (bgjobrec-cmd j0) 0 -1 "killed" -9
+                (bgjobrec-started-ms j0) (bgjobrec-out-path j0) (bgjobrec-rc-path j0)
+                (sb/make-sandboxplan "none" nil "" nil)))
+            (make-bgjobrec (bgjobrec-id j0) (bgjobrec-owner j0) (bgjobrec-cmd j0)
+              pg (cdr rr) (if (fx< (cdr rr) 0) "unconfirmed" "stopping") -9
+              (bgjobrec-started-ms j0) (bgjobrec-out-path j0) (bgjobrec-rc-path j0)
+              (bgjobrec-plan j0)))))))
+
+  ;; Collect decimal PGID strings for all signalable jobs with a live pinned wait handle (ph >= 0).
+  (def- collect-active-pgid-strs ((js (list BgJobRec)) (acc (list str))) -> (list str)
+    (if (null js)
+      (reverse acc)
+      (let ((j (car js)))
+        (collect-active-pgid-strs (cdr js)
+          (if (and (job-signalable-p j) (fx>= (bgjobrec-ph j) 0) (fx> (bgjobrec-pgid j) 1))
+            (cons (str (bgjobrec-pgid j)) acc)
+            acc)))))
+
+  ;; Signal all active jobs individually on Win64 (bounded by dl-ns).
+  (def- signal-active-win ((js (list BgJobRec)) (sig str) (dl-ns i64)) -> bool (!io !fs-ro !exec !try)
+    (if (or (null js) (fx>= (sys-time-ns) dl-ns))
+      t
+      (let* ((j (car js))
+             (pg (bgjobrec-pgid j))
+             (_s (if (and (job-signalable-p j) (fx>= (bgjobrec-ph j) 0) (fx> pg 1))
+                   (xa-try (lambda () -> i64 (at (sh/exec-cmd (tools/kill-pgrp-argv sig pg) "") 0)))
+                   (vec 'ok 0))))
+        (signal-active-win (cdr js) sig dl-ns))))
+
+  ;; Send signal sig ("TERM" or "KILL") to EVERY signalable job's process group in ONE fast POSIX batch
+  ;; (or deadline-bounded loop on Win64) so 32 jobs signal in ~1 ms without eating the shutdown budget.
+  (def- signal-active-jobs ((js (list BgJobRec)) (sig str) (dl-ns i64)) -> bool (!io !fs-ro !exec !try)
+    (cond
+      ((fx>= (sys-time-ns) dl-ns) t)
+      ((osfd/windows-p) (signal-active-win js sig dl-ns))
+      (t
+       (let ((pgs (collect-active-pgid-strs js nil)))
+         (if (null pgs)
+           t
+           (let ((av (cons "/bin/sh" (cons "-c" (cons "s=$1; shift; for p in \"$@\"; do kill -s \"$s\" -- \"-$p\" 2>/dev/null; done"
+                       (cons "_" (cons sig pgs)))))))
+             (xa-try (lambda () -> i64 (at (sh/exec-cmd av "") 0)))
+             t))))))
+
+  ;; Strictly deadline-bounded identity-bound fast reap poll during shutdown using pre-scanned
+  ;; live-pgs map (ONE /proc scan per pass instead of N scans!): NEVER calls proc-wait-typed while
+  ;; pg is in live-pgs, and ONLY declares killed/reaped when ph >= 0 and proc-wait-typed returns 'ok.
+  (def- try-reap-one-fast ((j BgJobRec) (dl-ns i64) (live-pgs (map i64 bool)))
+      -> BgJobRec (!io !fs !fs-ro !exec !actors !try)
+    (if (or (not (job-signalable-p j)) (fx>= (sys-time-ns) dl-ns))
+      j
+      (let* ((ph0 (bgjobrec-ph j))
+             (pg (bgjobrec-pgid j)))
+        (cond
+          ((fx< ph0 0)
+           (make-bgjobrec (bgjobrec-id j) (bgjobrec-owner j) (bgjobrec-cmd j) pg -1 "unconfirmed" -9
+             (bgjobrec-started-ms j) (bgjobrec-out-path j) (bgjobrec-rc-path j)
+             (bgjobrec-plan j)))
+          ((or (fx<= pg 1) (has live-pgs pg)) j)
+          (t
+           (let* ((rem-ms (fx/ (fx- dl-ns (sys-time-ns)) 1000000))
+                  (tmo (cond ((fx<= rem-ms 0) 5) ((fx< rem-ms 150) rem-ms) (t 150)))
+                  (wr (tools/proc-wait-typed ph0 tmo)))
+             (if (eq (at wr 0) 'ok)
+               (let ((_cl (sb/cleanup-sandbox-plan (bgjobrec-plan j))))
+                 (make-bgjobrec (bgjobrec-id j) (bgjobrec-owner j) (bgjobrec-cmd j) 0 -1 "killed" -9
+                   (bgjobrec-started-ms j) (bgjobrec-out-path j) (bgjobrec-rc-path j)
+                   (sb/make-sandboxplan "none" nil "" nil)))
+               (make-bgjobrec (bgjobrec-id j) (bgjobrec-owner j) (bgjobrec-cmd j) pg -1 "unconfirmed" -9
+                 (bgjobrec-started-ms j) (bgjobrec-out-path j) (bgjobrec-rc-path j)
+                 (bgjobrec-plan j)))))))))
+
+  ;; Poll-reap all jobs in js against a single pre-scanned live-pgs set, bounded by dl-ns.
+  (def- reap-all-fast-loop ((js (list BgJobRec)) (dl-ns i64) (live-pgs (map i64 bool))
+                            (acc (list BgJobRec))) -> (list BgJobRec) (!io !fs !fs-ro !exec !actors !try)
+    (cond
+      ((null js) (reverse acc))
+      ((fx>= (sys-time-ns) dl-ns) (append (reverse acc) js))
+      (t (reap-all-fast-loop (cdr js) dl-ns live-pgs (cons (try-reap-one-fast (car js) dl-ns live-pgs) acc)))))
+
+  ;; Single-scan batch reap pass: scans process table ONCE for all signalable jobs in js.
+  (def- reap-all-fast ((js (list BgJobRec)) (dl-ns i64) (after-kill bool))
+      -> (list BgJobRec) (!io !fs !fs-ro !exec !actors !try)
+    (let ((pgs (collect-active-pgid-strs js nil)))
+      (if (null pgs)
+        js
+        (match (pgrp-live-set-scan pgs after-kill)
+          ((res/Err _) js)
+          ((res/Ok live) (reap-all-fast-loop js dl-ns live nil))))))
+
+  ;; Reap all active jobs under ONE end-to-end 5 s wall-clock deadline: SIGTERM all in one batch,
+  ;; escalate remaining active jobs to SIGKILL at 1 s, and return t ONLY when EVERY job is reaped.
+  (def- reap-jobs-deadline ((js (list BgJobRec)) (kill-ns i64) (dl-ns i64) (sent-kill bool))
+      -> bool (!io !fs !fs-ro !exec !actors !try)
+    (let ((js1 (reap-all-fast js dl-ns sent-kill)))
+      (cond
+        ((fx= (count-running js1 0) 0) t)
+        ((fx>= (sys-time-ns) dl-ns) nil)
+        (t
+         (let* ((now (sys-time-ns))
+                (do-kill (and (not sent-kill) (fx>= now kill-ns)))
+                (_k (if do-kill (signal-active-jobs js1 "KILL" dl-ns) t))
+                (rem-ms (fx/ (fx- dl-ns (sys-time-ns)) 1000000))
+                (nap (cond ((fx<= rem-ms 0) 0) ((fx< rem-ms 35) rem-ms) (t 35)))
+                (_w (if (fx> nap 0) (recv-match ((:after nap) t)) t)))
+           (reap-jobs-deadline js1 kill-ns dl-ns (or sent-kill do-kill)))))))
+
+  ;; Kill ONLY running or stopping jobs under one strict end-to-end 5 s deadline started BEFORE any work.
+  (def- kill-running-jobs ((js (list BgJobRec))) -> bool (!io !fs !fs-ro !exec !actors !try)
+    (let* ((t0 (sys-time-ns))
+           (dl-ns (fx+ t0 5000000000))
+           (kill-ns (fx+ t0 1000000000)))
+      (if (fx= (count-running js 0) 0)
+        t
+        (let ((_t (signal-active-jobs js "TERM" dl-ns)))
+          (reap-jobs-deadline js kill-ns dl-ns nil)))))
+
+  ;; Pure-Alien EOF watcher: waits for child wrapper stdout pipe EOF (ignoring empty lines, exiting
+  ;; ONLY on nil/error) and immediately notifies hub so completed jobs are reaped without delay.
+  (def- bg-watch-loop ((ph i64) (jid str) (hub BgJobHubPid)) -> bool (!io !exec !actors !try)
+    (let ((r (xa-try (lambda () -> (? str) (proc-read-line ph)))))
+      (if (or (not (eq (at r 0) 'ok)) (null (at r 1)))
+        (progn (send hub (BgPumpDone jid)) t)
+        (bg-watch-loop ph jid hub))))
+
+  ;; Resolve first existing system executable from candidates or return fallback.
+  (def- resolve-bg-exe ((xs (list str)) (fallback str)) -> str !fs-ro
+    (cond
+      ((null xs) fallback)
+      ((sh/exists-p (car xs)) (car xs))
+      (t (resolve-bg-exe (cdr xs) fallback))))
+
+  ;; Unlink temp files for one failed background launch (out, cap, err, rc, raw, tmp).
+  (def- unlink-bg-paths ((out-p str) (rc-p str)) -> bool (!fs !try)
+    (let ((_u1 (xa-try (lambda () -> i64 (osfd/os-unlinkat -100 out-p 0))))
+          (_u2 (xa-try (lambda () -> i64 (osfd/os-unlinkat -100 (cat out-p ".cap") 0))))
+          (_u2e (xa-try (lambda () -> i64 (osfd/os-unlinkat -100 (cat out-p ".err") 0))))
+          (_u3 (xa-try (lambda () -> i64 (osfd/os-unlinkat -100 rc-p 0))))
+          (_u4 (xa-try (lambda () -> i64 (osfd/os-unlinkat -100 (cat rc-p ".raw") 0))))
+          (_u5 (xa-try (lambda () -> i64 (osfd/os-unlinkat -100 (cat rc-p ".tmp") 0)))))
+      t))
+
+  ;; Spawn one detached background shell job owned by owner, pinned to workspace root-fd identity
+  ;; (dev:ino), streaming exact raw stdout+stderr bytes directly to private mode-0600 out-p without
+  ;; imposing RLIMIT_FSIZE or LD_PRELOAD on the child (32 MiB log cap enforced by collector + hub).
+  (def- spawn-bg-job ((jid str) (owner str) (cmd str) (ws str) (root-fd i64) (sb-pol sb/SandboxPolicy)
+                      (excl (list str)) (base-dir str) (hub BgJobHubPid))
+      -> (res/Result BgJobRec str) (!io !fs !fs-ro !exec !actors !try)
+    (let* ((out-p (cat base-dir "/" jid ".out"))
+           (rc-p (cat base-dir "/" jid ".rc"))
+           (st-ws (if (fx>= root-fd 0) (osfd/os-fstat root-fd) (osfd/os-fstatat -100 ws 0))))
+      (if (and (fx>= root-fd 0) (not (vecp st-ws)))
+        (res/Err "bg spawn refused: pinned workspace root descriptor is invalid")
+        (let* ((root-id (if (vecp st-ws) (cat (str (at st-ws 0)) ":" (str (at st-ws 1))) ""))
+               (pinned-flag (if (fx>= root-fd 0) "1" "0"))
+               (stat-bin (resolve-bg-exe (list "/usr/bin/stat" "/bin/stat") "stat"))
+               (plan-r (if (vecp st-ws)
+                         (sb/prepare-sandbox-plan-pinned sb-pol ws (at st-ws 0) (at st-ws 1) cmd)
+                         (sb/prepare-sandbox-plan sb-pol ws cmd))))
+          (match plan-r
+            ((res/Err se) (res/Err se))
+            ((res/Ok plan)
+             (let* ((use-sb (not (equal (sb/sandboxplan-backend plan) "none")))
+                    (child-av (if use-sb (sb/sandboxplan-argv plan) (list "/bin/sh" "-c" cmd)))
+                    (script (cat "echo \"$$\"; WD=\"$1\"; RF=\"$2\"; RID=\"$3\"; STB=\"$4\"; PIN=\"$5\"; OF=\"$6\"; shift 6; "
+                              "trap 'if [ ! -f \"$RF\" ]; then printf \"127\\n\" >\"$RF\"; fi' EXIT; "
+                              "cd -P -- \"$WD\" || { printf '126\\n' >\"$RF\"; exit 126; }; "
+                              "if [ \"$PIN\" = \"1\" ]; then "
+                              "CUR=$(\"$STB\" -c '%d:%i' . 2>/dev/null || \"$STB\" -f '%d:%i' . 2>/dev/null); "
+                              "{ [ -n \"$RID\" ] && [ \"$CUR\" = \"$RID\" ]; } || { printf '126\\n' >\"$RF\"; exit 126; }; fi; "
+                              "RT=\"$RF.tmp\"; R0=\"$RF.raw\"; CF=\"$OF.cap\"; EF=\"$OF.err\"; "
+                              "if [ -x /usr/bin/perl ]; then "
+                              "( \"$@\" </dev/null 2>&1; printf '%d\\n' \"$?\" >\"$R0\" ) | "
+                              "/usr/bin/perl -e '$SIG{XFSZ}=\"IGNORE\";$SIG{PIPE}=\"IGNORE\";my($of,$cf,$ef,$cap)=@ARGV;my $err=0;my $fh;"
+                              "sub fe{my $m=shift;if(!$err){$err=1;if(open(my $e,\">\",$ef)){print $e \"$m\\n\";close $e;}}if(defined $fh){close($fh);undef $fh;}}"
+                              "open($fh,\">>\",$of) or fe(\"open: $!\"); my $t=0;"
+                              "while(1){my $n=sysread(STDIN,my $b,65536);if(!defined($n)){next if $!{EINTR};fe(\"read: $!\");last;}last if $n==0;"
+                              "next if $err; my $r=$cap-$t;my $w=($n<=$r)?$n:$r;my $o=0;"
+                              "while($o<$w){my $k=syswrite($fh,$b,$w-$o,$o);if(!defined($k)){next if $!{EINTR};fe(\"write: $!\");last;}"
+                              "if($k<=0){fe(\"short write\");last;}$o+=$k;$t+=$k;}"
+                              "if(!$err && $n>$r){if(open(my $c,\">\",$cf)){print $c \"1\\n\";close $c;}close($fh) or fe(\"close: $!\");undef $fh;exit 0;}}"
+                              "if(defined $fh){close($fh) or fe(\"close: $!\");}' \"$OF\" \"$CF\" \"$EF\" 33554432 >/dev/null 2>&1; "
+                              "CRC=$?; if [ \"$CRC\" -ne 0 ] && [ ! -f \"$EF\" ]; then printf 'capture failed (rc=%d)\\n' \"$CRC\" >\"$EF\" 2>/dev/null || :; fi; "
+                              "else ( \"$@\" </dev/null 2>&1; printf '%d\\n' \"$?\" >\"$R0\" ) | "
+                              "( head -c 33554432 >\"$OF\" || { printf 'write failed\\n' >\"$EF\"; cat >/dev/null; }; if [ \"$(head -c 1 | wc -c)\" -gt 0 ]; then printf '1\\n' >\"$CF\"; fi ) >/dev/null 2>&1; fi; "
+                              "if [ -f \"$R0\" ]; then mv -f \"$R0\" \"$RF\"; else printf '127\\n' >\"$RT\" && mv -f \"$RT\" \"$RF\"; fi"))
+                    (sh-av (cons "/bin/sh" (cons "-c" (cons script (cons "_"
+                             (cons ws (cons rc-p (cons root-id (cons stat-bin (cons pinned-flag (cons out-p child-av)))))))))))
+                    (env-av (tools/build-clean-env-argv-ex ws nil excl sh-av))
+                    (has-setsid (or (sh/exists-p "/usr/bin/setsid") (sh/exists-p "/bin/setsid")))
+                    (is-linux (sh/exists-p "/proc/self/exe"))
+                    (full-av (cond
+                               ((sh/exists-p "/usr/bin/setsid") (cons "/usr/bin/setsid" env-av))
+                               ((sh/exists-p "/bin/setsid") (cons "/bin/setsid" env-av))
+                               (is-linux env-av)
+                               (t (tools/wrap-setsid-argv env-av nil))))
+                    (out-fd (osfd/os-openat -100 out-p 77 384)))
+               (if (fx< out-fd 0)
+                 (let ((_c (sb/cleanup-sandbox-plan plan)))
+                   (res/Err "bg spawn failed: cannot create private output log"))
+                 (let* ((_cf (xa-try (lambda () -> i64 (fd-close out-fd))))
+                        ;; Use setsid when installed; on Linux without setsid use native proc-spawn-pgrp
+                        ;; (zero Perl dependency); on macOS fall back to POSIX::setsid via /usr/bin/perl.
+                        (sp-r (xa-try (lambda () -> i64
+                                        (if (and (not has-setsid) is-linux)
+                                          (proc-spawn-pgrp full-av)
+                                          (proc-spawn full-av))))))
+                   (if (not (eq (at sp-r 0) 'ok))
+                     (let ((_u (unlink-bg-paths out-p rc-p))
+                           (_c (sb/cleanup-sandbox-plan plan)))
+                       (res/Err (cat "bg spawn failed: " (str (at sp-r 1)))))
+                     (let* ((ph (at sp-r 1))
+                            (hdr-r (tools/proc-read-line-deadline ph 3000))
+                            (pg (if (eq (at hdr-r 0) 'line)
+                                  (let ((s (strip-nl (at hdr-r 1))))
+                                    (if (fx> (len s) 0) (parse-rc-str s 0 (len s) 0 nil) 0))
+                                  0))
+                            (now (fx* (sys-wall-seconds) 1000)))
+                       (if (fx<= pg 0)
+                         (let ((_kp (xa-try (lambda () -> bool (proc-kill-pgrp ph))))
+                               (_wt (tools/proc-wait-typed ph 1500))
+                               (_u (unlink-bg-paths out-p rc-p))
+                               (_cl (sb/cleanup-sandbox-plan plan)))
+                           (res/Err "bg spawn failed: child did not report a valid process group id"))
+                         (let ((_pmp (spawn (lambda () -> bool (bg-watch-loop ph jid hub)) nil)))
+                           (res/Ok (make-bgjobrec jid owner cmd pg ph "running" 0 now out-p rc-p plan)))))))))))))))
+
+  ;; Create private mode-0700 temp directory for background job output logs.
+  (def- make-bg-dir () -> str (!fs !fs-ro)
+    (let* ((p (cat "/tmp/ah-bg-" (sh/rand-hex 6)))
+           (_rc (osfd/os-mkdirat -100 p 448)))
+      p))
+
+  ;; Convert ONLY jobs owned by owner into public BgJobInfo snapshots (enforces cross-session isolation).
+  (def- recs-to-infos-owned ((js (list BgJobRec)) (owner str) (acc (list BgJobInfo)))
+      -> (list BgJobInfo) (!fs !fs-ro !try)
+    (if (null js)
+      (reverse acc)
+      (let ((j (car js)))
+        (recs-to-infos-owned (cdr js) owner
+          (if (equal (bgjobrec-owner j) owner) (cons (rec-to-info j) acc) acc)))))
+
+  ;; Non-blocking drain of any pending BgCancelStart messages in the hub's mailbox, returning
+  ;; (updated-cancel-map . newly-drained-rids) so cancellations for ALREADY-launched jobs are
+  ;; executed through the exact same kill path as standalone BgCancelStart (never swallowed!).
+  (def- drain-cancel-starts ((canc (map str bool)) (rids (list str))) -> (pair (map str bool) (list str)) !actors
+    (recv-match
+      ((BgCancelStart rid)
+       (let ((c2 (if (fx> (len canc) 256) (put (map) rid t) (put canc rid t))))
+         (drain-cancel-starts c2 (cons rid rids))))
+      ((:after 0) (cons canc (reverse rids)))))
+
+  ;; Apply every newly drained BgCancelStart rid to any already-launched active job registered in rid-jids.
+  (def- apply-drained-cancels ((jobs (list BgJobRec)) (rids (list str)) (rid-jids (map str str)))
+      -> (list BgJobRec) (!io !fs !fs-ro !exec !actors !try)
+    (if (null rids)
+      jobs
+      (let ((jid-opt (get rid-jids (car rids))))
+        (if (null jid-opt)
+          (apply-drained-cancels jobs (cdr rids) rid-jids)
+          (let ((j (find-job-any jobs jid-opt)))
+            (if (or (null j) (not (job-active-p j)))
+              (apply-drained-cancels jobs (cdr rids) rid-jids)
+              (apply-drained-cancels (replace-job jobs (kill-one-job j) nil) (cdr rids) rid-jids)))))))
+
+  ;; Bounded map insertion helper for hub rid->jid / cancel tracking.
+  (def- put-bounded-str-map ((m (map str str)) (k str) (v str)) -> (map str str)
+    (if (fx> (len m) 256) (put (map) k v) (put m k v)))
+
+  ;; Find a job by id regardless of owner (used internally for hub-side BgCancelStart cleanup).
+  (def- find-job-any ((js (list BgJobRec)) (jid str)) -> (? BgJobRec)
+    (cond
+      ((null js) nil)
+      ((equal (bgjobrec-id (car js)) jid) (car js))
+      (t (find-job-any (cdr js) jid))))
+
+  ;; Main actor loop for background job hub (all replies tagged with caller's req-id; jobs isolated per owner).
+  (def- bg-hub-loop ((base-dir str) (next-id i64) (jobs (list BgJobRec))
+                     (canc (map str bool)) (rid-jids (map str str))) -> bool (!io !fs !fs-ro !exec !actors !try)
+    (recv-match
+      ((BgCancelStart rid)
+       (let* ((c2 (if (fx> (len canc) 256) (put (map) rid t) (put canc rid t)))
+              (jobs2 (apply-drained-cancels jobs (list rid) rid-jids)))
+         (bg-hub-loop base-dir next-id jobs2 c2 rid-jids)))
+      ((BgStart rid reply owner cmd ws root-fd sb-pol excl dl-ns)
+       (let* ((jobs0 (prune-finished (enforce-log-caps (refresh-all jobs nil) nil)))
+              (dc1 (drain-cancel-starts canc nil))
+              (canc1 (car dc1))
+              (jobs1 (apply-drained-cancels jobs0 (cdr dc1) rid-jids))
+              (running-n (count-running jobs1 0)))
+         (cond
+           ((or (has canc1 rid) (fx>= (sys-time-ns) dl-ns))
+            (send reply (vec 'bg-reply rid (res/Err "bg cancelled")))
+            (bg-hub-loop base-dir next-id jobs1 canc1 rid-jids))
+           ((fx>= running-n 32)
+            (send reply (vec 'bg-reply rid (res/Err "background job concurrency limit reached (max 32 running); kill one with /jobs kill <id>")))
+            (bg-hub-loop base-dir next-id jobs1 canc1 rid-jids))
+           (t
+            (let ((jid (cat "j-" (str next-id)))
+                  (nid2 (fx+ next-id 1)))
+              (match (spawn-bg-job jid owner cmd ws root-fd sb-pol excl base-dir (self))
+                ((res/Err e)
+                 (let* ((dc2 (drain-cancel-starts canc1 nil))
+                        (jobs2 (apply-drained-cancels jobs1 (cdr dc2) rid-jids)))
+                   (send reply (vec 'bg-reply rid (res/Err e)))
+                   (bg-hub-loop base-dir nid2 jobs2 (car dc2) rid-jids)))
+                ((res/Ok rec)
+                 ;; Re-drain cancellations arriving DURING synchronous sandbox/process preparation
+                 ;; AND apply any drained cancellations for OTHER already-running jobs too!
+                 (let* ((dc2 (drain-cancel-starts canc1 nil))
+                        (canc2 (car dc2))
+                        (jobs2 (apply-drained-cancels jobs1 (cdr dc2) rid-jids)))
+                   (if (or (has canc2 rid) (fx>= (sys-time-ns) dl-ns))
+                     (let ((jk (kill-one-job rec)))
+                       (if (job-active-p jk)
+                         (progn
+                           (send reply (vec 'bg-reply rid
+                                         (res/Err (cat "bg cancel requested while launch finished; termination not confirmed (job " jid ", check /jobs list)"))))
+                           (bg-hub-loop base-dir nid2 (append jobs2 (list jk)) canc2 (put-bounded-str-map rid-jids rid jid)))
+                         (let ((_ul (unlink-bg-paths (bgjobrec-out-path jk) (bgjobrec-rc-path jk))))
+                           (send reply (vec 'bg-reply rid (res/Err "bg cancelled")))
+                           (bg-hub-loop base-dir nid2 jobs2 canc2 rid-jids))))
+                     (progn
+                       (send reply (vec 'bg-reply rid (res/Ok (rec-to-info rec))))
+                       (bg-hub-loop base-dir nid2 (append jobs2 (list rec)) canc2 (put-bounded-str-map rid-jids rid jid))))))))))))
+      ((BgList rid reply owner)
+       (let* ((jobs1 (prune-finished (enforce-log-caps (refresh-all jobs nil) nil)))
+              (infos (recs-to-infos-owned jobs1 owner nil)))
+         (send reply (vec 'bg-reply rid infos))
+         (bg-hub-loop base-dir next-id jobs1 canc rid-jids)))
+      ((BgTail rid reply owner jid max-bytes)
+        (let* ((jobs1 (prune-finished (enforce-log-caps (refresh-all jobs nil) nil)))
+               (j (find-job-owned jobs1 owner jid)))
+          (if (null j)
+            (send reply (vec 'bg-reply rid (res/Err (cat "unknown background job: " jid))))
+            (let* ((sz (file-size-or-zero (bgjobrec-out-path j)))
+                   (cap
+                     (cond
+                       ((fx<= max-bytes 0) 8192)
+                       ((fx> max-bytes 65536) 65536)
+                       (t max-bytes)))
+                   (off (if (fx> sz cap) (fx- sz cap) 0))
+                   (pr (read-file-chunk-from (bgjobrec-out-path j) off cap))
+                   (lerr (log-err-str j))
+                   (txt (if (fx> (len lerr) 0)
+                          (cat (car pr) "\n[bg log capture error: " lerr "; output truncated]")
+                          (car pr))))
+              (send reply (vec 'bg-reply rid (res/Ok txt)))))
+          (bg-hub-loop base-dir next-id jobs1 canc rid-jids)))
+      ((BgKill rid reply owner jid)
+       (let* ((jobs1 (prune-finished (enforce-log-caps (refresh-all jobs nil) nil)))
+              (j (find-job-owned jobs1 owner jid)))
+         (cond
+           ((null j)
+            (send reply (vec 'bg-reply rid (res/Err (cat "unknown background job: " jid))))
+            (bg-hub-loop base-dir next-id jobs1 canc rid-jids))
+           ((not (job-active-p j))
+            (send reply (vec 'bg-reply rid (res/Err (cat "background job " jid " already " (bgjobrec-status j)))))
+            (bg-hub-loop base-dir next-id jobs1 canc rid-jids))
+           (t
+            (let* ((pre-pg (bgjobrec-pgid j))
+                   (jk (kill-one-job j))
+                   (jobs2 (replace-job jobs1 jk nil)))
+              (if (job-active-p jk)
+                (let* ((st0 (bgjobrec-status jk))
+                       (disp-st (if (or (equal st0 "stopping-done") (equal st0 "stopping-eof")) "stopping" st0)))
+                  (send reply (vec 'bg-reply rid (res/Err (cat "background job " jid " termination not confirmed (status=" disp-st ")")))))
+                (send reply (vec 'bg-reply rid (res/Ok (cat "Killed background job " jid " (pgid " (str pre-pg) ")")))))
+              (bg-hub-loop base-dir next-id jobs2 canc rid-jids))))))
+      ((BgPumpDone jid)
+       (let ((eofs (drain-pump-done-jids (put (map) jid t))))
+         (bg-hub-loop base-dir next-id (prune-finished (settle-jobs-batch jobs eofs)) canc rid-jids)))
+      ((BgStop rid reply)
+       (let* ((all-reaped (kill-running-jobs jobs))
+              (_rm (if all-reaped (xa-try (lambda () -> bool (sh/rm-rf base-dir))) (vec 'ok nil))))
+         (send reply (vec 'bg-reply rid all-reaped))
+         all-reaped))
+      ((:after 200)
+       (if (fx> (count-running jobs 0) 0)
+         (bg-hub-loop base-dir next-id (prune-finished (enforce-log-caps (refresh-all jobs nil) nil)) canc rid-jids)
+         (bg-hub-loop base-dir next-id jobs canc rid-jids)))))
+
+  ;; Start the background job supervisor actor.
+  (def bg-hub-start () -> BgJobHubPid (!io !fs !fs-ro !exec !actors !try)
+    (let ((d (make-bg-dir)))
+      (spawn (lambda () -> bool (bg-hub-loop d 1 nil (map) (map))) nil)))
+
+  ;; Stop the background job supervisor under a strict end-to-end 5 s cleanup deadline, returning t iff all reaped.
+  (def bg-hub-stop ((hub BgJobHubPid)) -> bool (!io !fs-ro !actors)
+    (let ((rid (sh/rand-hex 6))
+          (mref (monitor hub)))
+      (send hub (BgStop rid (self)))
+      (recv-match
+        ((vec 'bg-reply r ok) :when (equal r rid) ok)
+        ((vec 'DOWN mr _ _ _) :when (fx= mr mref) nil)
+        ((:after 7000) nil))))
+
+  ;; Wait for a BgStart reply while polling check-abort every 50 ms until dl-ns:
+  ;; - On abort: sends BgCancelStart and waits for the hub's confirmation (never reporting definite
+  ;;   "bg cancelled" without hub confirmation; if the hub already launched, kills and verifies!).
+  ;; - On deadline expiry: sends BgCancelStart and reports an explicit unknown-outcome timeout.
+  (def- (wait-bg-start-abort !e) ((hub BgJobHubPid) (owner str) (rid str) (dl-ns i64)
+                                  (check-abort (fn () bool !e)))
+      -> (res/Result BgJobInfo str) (!io !fs-ro !actors !e)
+    (cond
+      ((check-abort)
+       (send hub (BgCancelStart rid))
+       (recv-match
+         ((vec 'bg-reply r ans) :when (equal r rid)
+          (match ans
+            ((res/Ok j)
+             (match (bg-hub-kill hub owner (bgjobinfo-id j))
+               ((res/Ok _) (res/Err "bg cancelled"))
+               ((res/Err ke) (res/Err (cat "bg abort requested, job termination unconfirmed (" ke "; check /jobs list)")))))
+            ((res/Err e) (res/Err e))))
+         ((:after 3000) (res/Err "bg cancel requested while launch in progress (outcome unknown; check /jobs list)"))))
+      ((fx>= (sys-time-ns) dl-ns)
+       (send hub (BgCancelStart rid))
+       (res/Err "bg job start timed out (outcome unknown; check /jobs list)"))
+      (t
+       (recv-match
+         ((vec 'bg-reply r ans) :when (equal r rid) ans)
+         ((:after 50) (wait-bg-start-abort hub owner rid dl-ns check-abort))))))
+
+  ;; Start one background shell command on hub with cooperative cancellation and launch deadline.
+  (def (bg-hub-start-job-abort !e) ((hub BgJobHubPid) (owner str) (cmd str) (ws str) (root-fd i64)
+                                    (sb-pol sb/SandboxPolicy) (excl (list str))
+                                    (check-abort (fn () bool !e)))
+      -> (res/Result BgJobInfo str) (!io !fs-ro !actors !e)
+    (if (check-abort)
+      (res/Err "bg cancelled")
+      (let ((rid (sh/rand-hex 6))
+            (dl-ns (fx+ (sys-time-ns) 5000000000)))
+        (send hub (BgStart rid (self) owner cmd ws root-fd sb-pol excl dl-ns))
+        (wait-bg-start-abort hub owner rid dl-ns check-abort))))
+
+  ;; Start one background shell command on hub owned by owner; returns BgJobInfo or error.
+  (def bg-hub-start-job ((hub BgJobHubPid) (owner str) (cmd str) (ws str) (root-fd i64)
+                         (sb-pol sb/SandboxPolicy) (excl (list str)))
+      -> (res/Result BgJobInfo str) (!io !fs-ro !actors)
+    (bg-hub-start-job-abort hub owner cmd ws root-fd sb-pol excl (lambda () -> bool nil)))
+
+  ;; List all tracked background jobs owned by owner, distinguishing a hub timeout from an empty list.
+  (def bg-hub-list-res ((hub BgJobHubPid) (owner str)) -> (res/Result (list BgJobInfo) str) (!io !fs-ro !actors)
+    (let ((rid (sh/rand-hex 6)))
+      (send hub (BgList rid (self) owner))
+      (recv-match
+        ((vec 'bg-reply r xs) :when (equal r rid) (res/Ok xs))
+        ((:after 3000) (res/Err "background job hub timed out while listing jobs")))))
+
+  ;; List all tracked background jobs owned by owner (compatibility wrapper returning nil on timeout).
+  (def bg-hub-list ((hub BgJobHubPid) (owner str)) -> (list BgJobInfo) (!io !fs-ro !actors)
+    (match (bg-hub-list-res hub owner) ((res/Ok xs) xs) ((res/Err _) nil)))
+
+  ;; Read up to max-bytes tail of one background job owned by owner.
+  (def bg-hub-tail ((hub BgJobHubPid) (owner str) (jid str) (max-bytes i64))
+      -> (res/Result str str) (!io !fs-ro !actors)
+    (let ((rid (sh/rand-hex 6)))
+      (send hub (BgTail rid (self) owner jid max-bytes))
+      (recv-match
+        ((vec 'bg-reply r ans) :when (equal r rid) ans)
+        ((:after 3000) (res/Err "bg job tail timed out")))))
+
+  ;; Terminate one still-running background job owned by owner cleanly.
+  (def bg-hub-kill ((hub BgJobHubPid) (owner str) (jid str)) -> (res/Result str str) (!io !fs-ro !actors)
+    (let ((rid (sh/rand-hex 6)))
+      (send hub (BgKill rid (self) owner jid))
+      (recv-match
+        ((vec 'bg-reply r ans) :when (equal r rid) ans)
+        ((:after 4000) (res/Err "bg job kill timed out")))))
+
+  ;; Format background job list for /jobs display.
+  (def- fmt-jobs-loop ((xs (list BgJobInfo)) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str sb)
+      (let* ((j (car xs))
+             (st (bgjobinfo-status j))
+             (st-s (cond
+                     ((equal st "done") (cat "done(rc=" (str (bgjobinfo-exit-code j)) ")"))
+                     ((equal st "log-error") (cat "log-error(rc=" (str (bgjobinfo-exit-code j)) ")"))
+                     ((equal st "log-capped") "log-capped(log exceeded 32 MiB)")
+                     (t st)))
+             (ln (cat "- " (bgjobinfo-id j) " [" st-s "] pgid=" (str (bgjobinfo-pgid j))
+                   " bytes=" (str (bgjobinfo-out-bytes j)) " :: " (bgjobinfo-cmd j) "\n")))
+        (fmt-jobs-loop (cdr xs) (strbuf-push-str! sb ln)))))
+
+  ;; Render human-readable /jobs list.
+  (def format-bg-jobs-list ((xs (list BgJobInfo))) -> str
+    (if (null xs)
+      "(no background jobs; start one with /bg <command>)"
+      (cat "Background jobs:\n" (fmt-jobs-loop xs (strbuf-new 256))))))

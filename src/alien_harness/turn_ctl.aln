@@ -3,6 +3,12 @@
 
 (module alien_harness.turn_ctl
   (export
+    AcpSessionRec make-acpsessionrec acpsessionrec-sid acpsessionrec-mode-id
+    acpsessionrec-provider acpsessionrec-model acpsessionrec-tool-pol
+    acpsessionrec-entries-rev acpsessionrec-chat-hist acpsessionrec-leaf-id
+    acpsessionrec-next-entry-id acpsessionrec-stamp
+    AcpRegMsg AcpRegSave AcpRegGet AcpRegCurMode AcpRegSetCurMode AcpRegStop
+    acp-reg-loop acp-reg-cur-mode acp-merge-validated-disk-rec serialized-web-rewind
     BlockReq
     TurnCtlPid
     blk-clear-staged
@@ -11,9 +17,31 @@
     blk-stop
     blk-tool-call
     block-actor-loop
+    build-approval-diff
     build-sandboxed-subproc-argv
     connect-http-mcps
     connect-stdio-mcps
+    dispatch-worktree-tool
+    fmt-events-loop
+    fmt-hits-loop
+    fmt-mcp-hub
+    fmt-workers-loop
+    sync-turn-asst-hist
+    handle-allow-slash
+    handle-bg-slash
+    handle-jobs-slash
+    handle-mcp-slash
+    handle-worktree-slash
+    resume-bg-note
+    make-scope-key
+    format-cost-report
+    resolve-embed-api-key
+    active-branch-name
+    skills->cmd-pairs
+    fmt-skills-loop
+    canonical-session-path
+    check-oauth-token-isolation
+    validate-runtime-startup
     ctl-abort
     ctl-crash-reset
     ctl-drain-steers
@@ -26,7 +54,11 @@
     ctl-try-begin-rewind
     ctl-try-push-followup
     ctl-try-push-steer
+    emit-cancel-followups
     extract-acp-history
+    followup-msgs
+    extract-rpc-prompt-images
+    rpc-line-has-images-p
     format-help-text
     join-words
     list-at-or
@@ -52,12 +84,23 @@
   (import alien_harness.tools :as tools)
   (import alien_harness.llm :as llm)
   (import alien_harness.mcp :as mcp)
+  (import alien_harness.mcp_auth :as mcpa)
+  (import alien_harness.session_ux :as sux)
   (import alien_harness.hooks :as hooks)
   (import alien_harness.sandbox :as sb)
   (import alien_harness.daemon :as dm)
   (import alien_harness.agentview :as av)
   (import alien_harness.cli_opts :as co)
   (import alien_harness.session_io :as sio)
+  (import alien_harness.multimodal :as mm)
+  (import alien_harness.store :as store)
+  (import alien_harness.context :as ctxmod)
+  (import alien_harness.worktree :as wt)
+  (import alien_harness.bg_jobs :as bgj)
+  (import alien_harness.sandbox :as sb)
+  (import alien_harness.os_fd :as osfd)
+  (import alien_harness.cli_opts :as co)
+  (import sh)
 
   ;; Yield briefly to let green actors process exits and restarts deterministically.
   (def wait-ms ((ms i64)) -> bool !actors
@@ -122,8 +165,10 @@
          "- /branches | /fork <name> [parent] | /switch <name> | /diff <a> <b> | /merge | /rewind <name> <lsn>\n"
          "  (branches isolate blackboard notes and code index; tasks, locks, mailbox, and active chat stay shared)\n"
          "- /spawn-branch <name> <task> -- run isolated CoW branch subagent with 3-way merge\n"
-         "- /worktree create|diff|merge|remove|list [id] | /webfetch <url> -- isolated git worktrees & SSRF-guarded fetch\n"
-         "- /hooks | /sandbox -- inspect active fail-closed hooks and OS kernel bash sandbox\n"
+         "- /worktree create|diff|merge|remove|list [id] | /spawn-worktree <id1:task1 ; id2:task2> | /spawn-worktree merge <ids...>\n"
+         "- /bg <cmd> | /jobs [list|tail <id>|kill <id>] | /resume [query|<id>] | /allow [list|add <tool>:<pfx>|clear]\n"
+         "- /mcp [resources [srv] | resource [srv] <uri> | prompts [srv] | prompt [srv] <name> [json_args] | oauth pkce <cid> <auth> <redir>]\n"
+         "- /webfetch <url> | /hooks | /sandbox -- SSRF-guarded fetch, fail-closed hooks & OS kernel sandbox\n"
          "- /fleet | /spawn | /stop | /reset | /crash | /msg | /lock | /checkpoint | /mcp\n"
          "- /quit | /exit -- exit interactive TUI (use --ui web to abort a running turn)"))
 
@@ -325,7 +370,7 @@
     (CtlCancelStart (ref i64) (reply (pid (tuple sym i64 bool))))
     (CtlTryPushSteer (ref i64) (msg str) (reply (pid (tuple sym i64 bool))))
     (CtlDrainSteers (ref i64) (reply (pid (tuple sym i64 (list str)))))
-    (CtlTryPushFollowUp (ref i64) (msg str) (reply (pid (tuple sym i64 bool))))
+    (CtlTryPushFollowUp (ref i64) (id str) (msg str) (reply (pid (tuple sym i64 bool))))
     (CtlSetPgid (ref i64) (pgid i64) (reply (pid (tuple sym i64 bool))))
     (CtlAbort (ref i64) (reply (pid (tuple sym i64 bool))))
     (CtlCrashReset (ref i64) (reply (pid (tuple sym i64 bool))))
@@ -333,7 +378,7 @@
     (CtlEndRewind (ref i64) (reply (pid (tuple sym i64 bool))))
     (CtlIsAborted (ref i64) (reply (pid (tuple sym i64 bool))))
     (CtlIsBusy (ref i64) (reply (pid (tuple sym i64 bool))))
-    (CtlTakeNextOrFinish (ref i64) (reply (pid (tuple sym i64 (tuple bool bool str (list str))))))
+    (CtlTakeNextOrFinish (ref i64) (reply (pid (tuple sym i64 (tuple bool bool str str (list str))))))
     (CtlStop (ref i64) (reply (pid (tuple sym i64 bool)))))
 
   (type TurnCtlPid (pid TurnCtlReq))
@@ -355,9 +400,9 @@
       ((fx= (car (car ws)) target) (cons (append (reverse acc) (cdr ws)) t))
       (t (remove-start-waiter (cdr ws) target (cons (car ws) acc)))))
 
-  ;; Actor loop holding atomic busy state, rewind lock, queued start waiters, last granted waiter ref, abort, steers, follow-ups, and PGID.
+  ;; Actor loop holding atomic busy state, rewind lock, queued start waiters, last granted waiter ref, abort, steers, follow-ups (id . msg), and PGID.
   (def- turn-ctl-loop ((busy bool) (rewinding bool) (aborted bool) (steers (list str))
-                       (fups (list str)) (pgid i64)
+                       (fups (list (pair str str))) (pgid i64)
                        (waiters (list (pair i64 (pid (tuple sym i64 bool)))))
                        (granted-ref i64)) -> bool (!fs-ro !exec !actors !try)
     (match (recv)
@@ -398,11 +443,11 @@
       ((CtlDrainSteers ref r)
        (send r (vec 'ctl-list ref steers))
        (turn-ctl-loop busy rewinding aborted nil fups pgid waiters granted-ref))
-      ((CtlTryPushFollowUp ref m r)
+      ((CtlTryPushFollowUp ref fid m r)
        (if busy
          (progn
            (send r (vec 'ctl-bool ref t))
-           (turn-ctl-loop busy rewinding aborted steers (append fups (list m)) pgid waiters granted-ref))
+           (turn-ctl-loop busy rewinding aborted steers (append fups (list (cons fid m))) pgid waiters granted-ref))
          (progn
            (send r (vec 'ctl-bool ref nil))
            (turn-ctl-loop busy rewinding aborted steers fups pgid waiters granted-ref))))
@@ -412,8 +457,9 @@
        (turn-ctl-loop busy rewinding aborted steers fups (if aborted 0 p) waiters granted-ref))
       ((CtlAbort ref r)
        (if (fx> pgid 1) (tools/kill-pgrp! pgid) t)
-       (send r (vec 'ctl-bool ref busy))
-       (turn-ctl-loop busy rewinding (if busy t aborted) nil nil 0 waiters granted-ref))
+       (let ((active (or busy rewinding)))
+         (send r (vec 'ctl-bool ref active))
+         (turn-ctl-loop busy rewinding (if active t aborted) nil nil 0 waiters granted-ref)))
       ((CtlCrashReset ref r)
        (if (fx> pgid 1) (tools/kill-pgrp! pgid) t)
        (send r (vec 'ctl-bool ref t))
@@ -425,11 +471,11 @@
            (turn-ctl-loop busy rewinding aborted steers fups pgid waiters granted-ref))
          (progn
            (send r (vec 'ctl-bool ref t))
-           (turn-ctl-loop nil t aborted steers fups pgid waiters 0))))
+           (turn-ctl-loop nil t nil steers fups pgid waiters 0))))
       ((CtlEndRewind ref r)
        (send r (vec 'ctl-bool ref t))
        (if (null waiters)
-         (turn-ctl-loop busy nil aborted steers fups pgid nil 0)
+         (turn-ctl-loop busy nil nil steers fups pgid nil 0)
          (let ((w0 (car waiters)))
            (send (cdr w0) (vec 'ctl-bool (car w0) t))
            (deny-start-waiters (cdr waiters))
@@ -442,11 +488,11 @@
        (turn-ctl-loop busy rewinding aborted steers fups pgid waiters granted-ref))
       ((CtlTakeNextOrFinish ref r)
        (if (and (not aborted) (not (null fups)))
-         (progn
-           (send r (vec 'ctl-next ref (vec nil nil (car fups) nil)))
+         (let ((hd (car fups)))
+           (send r (vec 'ctl-next ref (vec nil nil (car hd) (cdr hd) nil)))
            (turn-ctl-loop t rewinding nil steers (cdr fups) 0 waiters granted-ref))
          (progn
-           (send r (vec 'ctl-next ref (vec t aborted "" (if aborted nil steers))))
+           (send r (vec 'ctl-next ref (vec t aborted "" "" (if aborted nil steers))))
            (turn-ctl-loop nil rewinding nil nil nil 0 waiters 0))))
       ((CtlStop ref r)
        (if (fx> pgid 1) (tools/kill-pgrp! pgid) t)
@@ -496,11 +542,14 @@
       (send ctl (CtlEndRewind ref me))
       (recv-match ((vec 'ctl-bool r v) :when (fx= r ref) v))))
 
-  ;; Atomically try to push one mid-turn steer (returns nil if the turn already settled).
+  ;; Atomically try to push one mid-turn steer (enforces the shared local-slash guard for ALL
+  ;; live-steer transports including RPC and web inspector; returns nil if rejected or turn settled).
   (def ctl-try-push-steer ((ctl TurnCtlPid) (msg str)) -> bool (!io !actors)
-    (let ((me (self)) (ref (sys-time-ns)))
-      (send ctl (CtlTryPushSteer ref msg me))
-      (recv-match ((vec 'ctl-bool r v) :when (fx= r ref) v))))
+    (if (llm/local-slash-text-p msg)
+      nil
+      (let ((me (self)) (ref (sys-time-ns)))
+        (send ctl (CtlTryPushSteer ref msg me))
+        (recv-match ((vec 'ctl-bool r v) :when (fx= r ref) v)))))
 
   ;; Atomically drain all queued steering messages from TurnCtl (ref-correlated).
   (def ctl-drain-steers ((ctl TurnCtlPid)) -> (list str) (!io !actors)
@@ -508,17 +557,29 @@
       (send ctl (CtlDrainSteers ref me))
       (recv-match ((vec 'ctl-list r v) :when (fx= r ref) v))))
 
-  ;; Atomically try to push one mid-turn follow_up (returns nil if the turn already settled).
-  (def ctl-try-push-followup ((ctl TurnCtlPid) (msg str)) -> bool (!io !actors)
+  ;; Atomically try to push one mid-turn follow_up carrying its request ID (returns nil if turn settled).
+  (def ctl-try-push-followup ((ctl TurnCtlPid) (id str) (msg str)) -> bool (!io !actors)
     (let ((me (self)) (ref (sys-time-ns)))
-      (send ctl (CtlTryPushFollowUp ref msg me))
+      (send ctl (CtlTryPushFollowUp ref id msg me))
       (recv-match ((vec 'ctl-bool r v) :when (fx= r ref) v))))
 
-  ;; Atomically take the next follow-up (staying busy=t) or settle #(done aborted next-msg leftover-steers).
-  (def ctl-take-next-or-finish ((ctl TurnCtlPid)) -> (tuple bool bool str (list str)) (!io !actors)
+  ;; Atomically take the next follow-up (staying busy=t) or settle #(done aborted next-id next-msg leftover-steers).
+  (def ctl-take-next-or-finish ((ctl TurnCtlPid)) -> (tuple bool bool str str (list str)) (!io !actors)
     (let ((me (self)) (ref (sys-time-ns)))
       (send ctl (CtlTakeNextOrFinish ref me))
       (recv-match ((vec 'ctl-next r v) :when (fx= r ref) v))))
+
+  ;; Extract message strings from queued follow-up (id . msg) pairs for clear_queue responses.
+  (def followup-msgs ((fq (list (pair str str))) (acc (list str))) -> (list str)
+    (if (null fq) (reverse acc) (followup-msgs (cdr fq) (cons (cdr (car fq)) acc))))
+
+  ;; Emit one correlated cancellation response for each discarded queued follow_up (id . msg).
+  (def emit-cancel-followups ((em fl/EmitterPid) (fq (list (pair str str))) (reason str)) -> bool (!io !actors)
+    (if (null fq)
+      (progn (fl/emitter-flush em) t)
+      (progn
+        (fl/emitter-emit em (wire/encode-simple-resp (car (car fq)) "follow_up" nil reason))
+        (emit-cancel-followups em (cdr fq) reason))))
 
   ;; Record or clear the active bash process-group ID on TurnCtl (ref-correlated).
   (def ctl-set-pgid ((ctl TurnCtlPid) (pgid i64)) -> bool (!io !actors)
@@ -589,7 +650,7 @@
 
   ;; Connect configured --mcp-http "name=http://..." specs with timeout cleanly at startup.
   (def connect-http-mcps ((specs (list str)) (tmo i64) (acc (list mcp/McpClient)))
-      -> (list mcp/McpClient) (!io !fs-ro !actors !try)
+      -> (list mcp/McpClient) (!io !fs !fs-ro !exec !actors !try)
     (if (null specs)
       (reverse acc)
       (let* ((s (car specs))
@@ -619,27 +680,32 @@
             (if first (strbuf-push-str! sb tx) (strbuf-push-str! (strbuf-push-byte! sb 10) tx)))
           (extract-msg-text-vec v (fx+ i 1) n first sb)))))
 
-  ;; Extract (role . content) pairs in chronological order from reversed journal entries for ACP session/load.
-  (def extract-acp-history ((rev-ents (list (pair str str))) (acc (list (pair str str)))) -> (list (pair str str))
+  ;; Join chronological (id . raw-json) entries onto a strbuf for validated projection replay.
+  (def- join-replay-entries ((es (list (pair str str))) (sb !strbuf)) -> str
+    (if (null es)
+      (strbuf-to-str sb)
+      (join-replay-entries (cdr es) (strbuf-push-byte! (strbuf-push-str! sb (cdr (car es))) 10))))
+
+  ;; Convert validated chronological ChatMsg list into ACP (role . content) replay pairs.
+  (def- chat-hist->acp-pairs ((hist (list llm/ChatMsg)) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null hist)
+      (reverse acc)
+      (let* ((m (car hist))
+             (role (llm/chatmsg-role m))
+             (body (llm/chatmsg-content m))
+             (keep (and (or (equal role "user") (equal role "assistant")) (fx> (len body) 0))))
+        (chat-hist->acp-pairs (cdr hist) (if keep (cons (cons role body) acc) acc)))))
+
+  ;; Extract chronological (role . content) replay pairs along the EXACT validated active lineage
+  ;; (including durable /compact checkpoint summaries & offline turns, excluding inactive branches).
+  (def extract-acp-history ((rev-ents (list (pair str str))) (chat-hist (list llm/ChatMsg))) -> (list (pair str str))
     (if (null rev-ents)
-      acc
-      (let* ((raw (cdr (car rev-ents)))
-             (pr (js/parse raw))
-             (acc2 (if (and (car pr) (mapp (cdr pr)))
-                     (let* ((v0 (cdr pr))
-                            (v (if (and (has v0 "message") (mapp (get v0 "message"))) (get v0 "message") v0))
-                            (role (js/json-get-str v "role" ""))
-                            (body (cond
-                                    ((not (has v "content")) "")
-                                    ((stringp (get v "content")) (js/json-get-str v "content" ""))
-                                    ((vecp (get v "content"))
-                                     (extract-msg-text-vec (get v "content") 0 (len (get v "content")) t (strbuf-new 64)))
-                                    (t ""))))
-                       (if (and (fx> (len role) 0) (fx> (len body) 0))
-                         (cons (cons role body) acc)
-                         acc))
-                     acc)))
-        (extract-acp-history (cdr rev-ents) acc2))))
+      (chat-hist->acp-pairs chat-hist nil)
+      (let* ((hdr "{\"type\":\"session\",\"version\":3,\"id\":\"acp-replay\",\"cwd\":\"/\"}\n")
+             (body (join-replay-entries (reverse rev-ents) (strbuf-push-str! (strbuf-new 512) hdr))))
+        (match (sio/load-session-jsonl-raw-replay body "acp-replay" (fx+ (len body) 1))
+          ((res/Ok tup) (chat-hist->acp-pairs (at tup 0) nil))
+          ((res/Err _) (chat-hist->acp-pairs chat-hist nil))))))
 
   ;; Resolve running daemon (port, token, used-discovery) from explicit CLI flags or discovery file.
   (def- resolve-daemon-conn ((opts co/CliOpts)) -> (res/Result (tuple i64 str bool) str) (!fs !fs-ro !exec !try)
@@ -684,30 +750,37 @@
              (t
               (let* ((sp-pair (match pm-start ((res/Ok pr) pr) (_ (cons raw-p (co/cliopts-model opts)))))
                      (sb-pol (co/build-sandbox-policy-from-opts opts))
+                     (dws0 (co/cliopts-workspace opts))
                      (emb-key-env (co/extopts-embed-key-env ex))
-                     (ex1 (cons "ALIEN_EMBED_API_KEY"
-                            (if (fx> (len (co/cliopts-api-key-env opts)) 0) (list (co/cliopts-api-key-env opts)) nil)))
+                     (ex1 (cons "ALIEN_MCP_OAUTH_TOKEN_FILE"
+                            (cons "ALIEN_EMBED_API_KEY"
+                              (if (fx> (len (co/cliopts-api-key-env opts)) 0)
+                                (list (co/cliopts-api-key-env opts))
+                                nil))))
                      (excl-env (if (fx> (len emb-key-env) 0) (cons emb-key-env ex1) ex1)))
-                (match (hooks/load-hook-set (co/v07opts-hooks-files v) -1 nil)
-                  ((res/Err e) (print-err (cat "alien-harness daemon: hooks load failed: " e)) 2)
-                  ((res/Ok hs)
-                   (let* ((mcp-env (resolve-mcp-extra-env (co/cliopts-mcp-env-keys opts) excl-env nil))
-                          (mcp-tmo (co/cliopts-mcp-timeout-ms opts))
-                          (mcps (append (connect-stdio-mcps (co/cliopts-mcp-stdio-specs opts) mcp-env excl-env mcp-tmo nil)
-                                  (connect-http-mcps (co/cliopts-mcp-http-specs opts) mcp-tmo nil)))
-                          (hub (mcp/start-mcp-hub mcps)))
-                     (match (dm/daemon-start-ex (co/v07opts-daemon-port v)
-                              (co/v07opts-daemon-token v) sf hub hs
-                              (co/v07opts-hooks-files v) (co/v07opts-trust-repo-hooks v)
-                              sb-pol (co/cliopts-bash-mode opts) (co/cliopts-write-mode opts)
-                              (car sp-pair) (cdr sp-pair)
-                              (co/cliopts-api-base opts) (co/cliopts-api-key-env opts)
-                              emb-key-env (co/cliopts-live-llm opts) (co/v07opts-volatile-sessions v) excl-env)
-                       ((res/Err e) (mcp/mcp-hub-close hub) (print-err (cat "alien-harness daemon: " e)) 1)
-                       ((res/Ok dh)
-                        (print-err (cat "alien-harness daemon listening on http://127.0.0.1:"
-                                     (str (dm/daemon-port dh)) " (state: " sf ")"))
-                        (dm/daemon-wait-shutdown dh) (dm/daemon-stop dh) (mcp/mcp-hub-close hub) 0))))))))))
+                (match (check-oauth-token-isolation dws0 sb-pol (co/cliopts-bash-mode opts))
+                  ((res/Err e) (print-err (cat "alien-harness daemon: " e)) 2)
+                  ((res/Ok _)
+                   (match (hooks/load-hook-set (co/v07opts-hooks-files v) -1 nil)
+                     ((res/Err e) (print-err (cat "alien-harness daemon: hooks load failed: " e)) 2)
+                     ((res/Ok hs)
+                      (let* ((mcp-env (resolve-mcp-extra-env (co/cliopts-mcp-env-keys opts) excl-env nil))
+                             (mcp-tmo (co/cliopts-mcp-timeout-ms opts))
+                             (mcps (append (connect-stdio-mcps (co/cliopts-mcp-stdio-specs opts) mcp-env excl-env mcp-tmo nil)
+                                     (connect-http-mcps (co/cliopts-mcp-http-specs opts) mcp-tmo nil)))
+                             (hub (mcp/start-mcp-hub mcps)))
+                        (match (dm/daemon-start-ex (co/v07opts-daemon-port v)
+                                 (co/v07opts-daemon-token v) sf hub hs
+                                 (co/v07opts-hooks-files v) (co/v07opts-trust-repo-hooks v)
+                                 sb-pol (co/cliopts-bash-mode opts) (co/cliopts-write-mode opts)
+                                 (car sp-pair) (cdr sp-pair)
+                                 (co/cliopts-api-base opts) (co/cliopts-api-key-env opts)
+                                 emb-key-env (co/cliopts-live-llm opts) (co/v07opts-volatile-sessions v) excl-env)
+                          ((res/Err e) (mcp/mcp-hub-close hub) (print-err (cat "alien-harness daemon: " e)) 1)
+                          ((res/Ok dh)
+                           (print-err (cat "alien-harness daemon listening on http://127.0.0.1:"
+                                        (str (dm/daemon-port dh)) " (state: " sf ")"))
+                           (dm/daemon-wait-shutdown dh) (dm/daemon-stop dh) (mcp/mcp-hub-close hub) 0))))))))))))
         (t
          (match (resolve-daemon-conn opts)
            ((res/Err e) (print-err (cat "alien-harness daemon: " e)) 1)
@@ -820,4 +893,590 @@
               "' (set " (llm/resolve-provider-env-key (co/cliopts-provider raw-opts)) " or --api-key-env)"))
         (t ""))))
 
-)
+  ;; Append discovered MCP tool names into !strbuf.
+  (def- fmt-mcp-spec-names ((ts (list tools/ToolSpec)) (out !strbuf)) -> str
+    (if (null ts)
+      (strbuf-to-str out)
+      (fmt-mcp-spec-names (cdr ts)
+        (strbuf-push-str! out (cat "- " (tools/toolspec-name (car ts)) "\n")))))
+
+  ;; Format connected MCP server count and discovered tool list from McpHub for /mcp.
+  (def fmt-mcp-hub ((hub mcp/McpHubPid)) -> str (!io !actors)
+    (let ((cnt (mcp/mcp-hub-count hub))
+          (ts (mcp/mcp-hub-specs hub)))
+      (if (fx= cnt 0)
+        "No MCP servers connected. Pass --mcp-stdio name=/path/to/bin or --mcp-http name=http://url."
+        (cat "Connected MCP servers: " (str cnt) " (" (str (len ts)) " discovered tools)\n"
+          (fmt-mcp-spec-names ts (strbuf-new 256))))))
+
+  ;; Canonicalize a session journal path EVEN BEFORE the file exists by resolving its existing parent
+  ;; directory (so relative "sess.jsonl" and "/abs/dir/sess.jsonl" always yield the exact same scope key!).
+  (def canonical-session-path ((spath str)) -> str (!fs-ro !exec !try)
+    (cond
+      ((fx= (len spath) 0) "")
+      ((sh/exists-p spath) (sb/canonicalize-path spath))
+      (t
+       (let* ((dir (sh/dirname spath))
+              (base (sh/basename spath))
+              (rdir (sb/canonicalize-path (if (fx> (len dir) 0) dir "."))))
+         (if (equal rdir "/") (cat "/" base) (cat rdir "/" base))))))
+
+  ;; True iff canonical path p equals root or lies strictly beneath directory root/.
+  (def- path-under-root-p ((p str) (root str)) -> bool
+    (let ((rp (len p)) (rr (len root)))
+      (cond
+        ((or (fx= rp 0) (fx= rr 0)) nil)
+        ((equal p root) t)
+        ((equal root "/") (and (fx> rp 0) (fx= (byte p 0) 47)))
+        ((fx<= rp rr) nil)
+        (t (and (string-eq-at p 0 root) (fx= (byte p rr) 47))))))
+
+  ;; Check whether canonical token path p lies inside any path in roots.
+  (def- path-under-any-p ((p str) (roots (list str))) -> bool (!fs-ro !exec !try)
+    (if (null roots)
+      nil
+      (let ((cr (sb/canonicalize-path (car roots))))
+        (if (path-under-root-p p cr)
+          t
+          (path-under-any-p p (cdr roots))))))
+
+  ;; Implicit system directories mounted readable by Linux (bwrap/unshare/landlock) and macOS (Seatbelt) sandboxes.
+  (def- sandbox-implicit-ro-roots () -> (list str)
+    (list "/bin" "/sbin" "/lib" "/lib64" "/usr" "/etc" "/opt" "/dev" "/proc"
+          "/System" "/Library" "/private/etc" "/private/var/db/timezone" "/private/var/db/dyld"))
+
+  ;; True iff bash-mode permits shell execution and kernel sandbox confinement is inactive/unavailable.
+  (def- oauth-bash-unconfined-p ((sb-pol sb/SandboxPolicy) (bash-mode str)) -> bool (!fs-ro !exec !try)
+    (if (equal bash-mode "deny")
+      nil
+      (let ((sm (sb/sandboxpolicy-mode sb-pol)))
+        (or (equal sm "off")
+            (not (sb/sandboxprobe-available
+                   (sb/probe-sandbox-backend sm (sb/sandboxpolicy-net-allow sb-pol))))))))
+
+  ;; Enforce OAuth credential isolation against the FULL effective sandbox policy: refuse
+  ;; ALIEN_MCP_OAUTH_TOKEN_FILE when shell execution is unconfined (bash enabled + --sandbox off
+  ;; or unavailable kernel sandbox) OR when the file lies inside the workspace, any --sandbox-ro /
+  ;; --sandbox-rw grant, or any implicit sandbox-readable system mount (/etc, /opt, /usr, etc.).
+  (def check-oauth-token-isolation ((ws str) (sb-pol sb/SandboxPolicy) (bash-mode str)) -> (res/Result bool str) (!fs-ro !exec !try)
+    (let ((tf (sh/getenv "ALIEN_MCP_OAUTH_TOKEN_FILE")))
+      (if (or (null tf) (fx= (len tf) 0))
+        (res/Ok t)
+        (let* ((ctf (canonical-session-path tf))
+               (cws (sb/canonicalize-path ws)))
+          (cond
+            ((oauth-bash-unconfined-p sb-pol bash-mode)
+             (res/Err (cat "refusing ALIEN_MCP_OAUTH_TOKEN_FILE with unconfined bash (" ctf
+                        "); omit --allow-bash, or enable --sandbox auto|strict with an available kernel sandbox")))
+            ((path-under-root-p ctf cws)
+             (res/Err (cat "refusing ALIEN_MCP_OAUTH_TOKEN_FILE inside workspace (" ctf
+                        "); store OAuth credentials outside the workspace with mode 0600")))
+            ((or (path-under-any-p ctf (sb/sandboxpolicy-extra-ro sb-pol))
+                 (path-under-any-p ctf (sb/sandboxpolicy-extra-rw sb-pol))
+                 (path-under-any-p ctf (sandbox-implicit-ro-roots)))
+             (res/Err (cat "refusing ALIEN_MCP_OAUTH_TOKEN_FILE inside sandbox-readable path (" ctf
+                        "); store OAuth credentials in a private directory outside workspace and system mounts with mode 0600")))
+            (t (res/Ok t)))))))
+
+  ;; Startup validation covering OAuth credential isolation (refusing tokens with unconfined bash
+  ;; or inside workspace/sandbox mounts) and Win64 fail-closed writable journal startup check.
+  (def validate-runtime-startup ((opts co/CliOpts) (ws str) (sb-pol sb/SandboxPolicy)) -> str (!fs-ro !exec !try)
+    (match (check-oauth-token-isolation ws sb-pol (co/cliopts-bash-mode opts))
+      ((res/Err e) e)
+      ((res/Ok _)
+       (let* ((exto (co/cliopts-ext opts))
+              (no-sess (not (null (get (co/extopts-explicit exto) "--no-session"))))
+              (has-sf (fx> (len (co/extopts-session-file exto)) 0))
+              (acp-db (and (equal (co/cliopts-mode opts) "acp") (fx> (len (co/cliopts-db-dir opts)) 0))))
+         (if (and (osfd/windows-p) (not no-sess) (or has-sf acp-db))
+           "writable session journals are disabled on win64 until native OS file locking and file identity are supported; re-run with --no-session"
+           "")))))
+
+  ;; Handle `/bg <shell command>` cleanly outside main.aln, enforcing PreToolUse/PostToolUse bash hooks
+  ;; fail-closed and propagating cooperative turn abort through hook execution before launching.
+  (def (handle-bg-slash !e) ((bgh (? bgj/BgJobHubPid)) (sid str) (raw-msg str) (pol tools/ToolPolicy)
+                             (sb-pol sb/SandboxPolicy) (hs hooks/HookSet) (check-abort (fn () bool !e)))
+      -> str (!io !fs !fs-ro !exec !actors !try !e)
+    (let ((bcmd (sux/extract-slash-rest raw-msg "/bg"))
+          (ws (tools/toolpolicy-workspace pol)))
+      (cond
+        ((not (equal (tools/toolpolicy-bash-mode pol) "allow"))
+         "bg denied: background shell execution requires --allow-bash")
+        ((or (null bgh) (fx= (len bcmd) 0))
+         "bg error: usage: /bg <shell command>")
+        ((check-abort)
+         "bg cancelled")
+        ((hooks/has-matching-hook-p hs "PostToolUse" "bash")
+         "bg denied: PostToolUse hooks match 'bash' and cannot withhold asynchronous /jobs tail output; run in foreground bash")
+        (t
+         (let ((args-j (cat "{\"command\":" (js/json-quote-str bcmd) "}")))
+           (match (hooks/run-pre-hooks-ex hs ws "bash" args-j check-abort)
+             ((hooks/PreDeny reason _ns)
+              (cat "bg denied by PreToolUse hook: " reason))
+             ((hooks/PreAsk _ea reason _ns)
+              (cat "bg denied: PreToolUse hook requires interactive approval (" reason "); run in foreground bash"))
+             ((hooks/PreAllow eff-args _ns)
+              (let ((eff-cmd (tools/extract-json-str-arg eff-args "command" "")))
+                (cond
+                  ((check-abort) "bg cancelled")
+                  ((fx= (len eff-cmd) 0)
+                   "bg denied: PreToolUse hook produced invalid or empty bash command")
+                  (t
+                   (match (bgj/bg-hub-start-job-abort bgh sid eff-cmd ws
+                            (tools/toolpolicy-root-fd pol) sb-pol (tools/toolpolicy-exclude-env pol) check-abort)
+                     ((res/Err e) (if (equal e "bg cancelled") e (cat "bg error: " e)))
+                     ((res/Ok j) (cat "Started background job " (bgj/bgjobinfo-id j)
+                                   " (pgid=" (str (bgj/bgjobinfo-pgid j)) "): " eff-cmd)))))))))))))
+
+  ;; Handle `/jobs [list | tail <id> | kill <id>]` subcommand cleanly outside main.aln.
+  (def handle-jobs-slash ((bgh (? bgj/BgJobHubPid)) (sid str) (toks (list str))) -> str (!io !fs-ro !actors)
+    (if (null bgh)
+      "No background job hub active."
+      (let ((op (list-at-or toks 1 "list"))
+            (jid (list-at-or toks 2 "")))
+        (cond
+          ((equal op "list")
+           (match (bgj/bg-hub-list-res bgh sid)
+             ((res/Ok xs) (bgj/format-bg-jobs-list xs))
+             ((res/Err e) (cat "jobs error: " e))))
+          ((equal op "tail")
+           (match (bgj/bg-hub-tail bgh sid jid 16384) ((res/Ok o) o) ((res/Err e) (cat "jobs error: " e))))
+          ((equal op "kill")
+           (match (bgj/bg-hub-kill bgh sid jid) ((res/Ok o) o) ((res/Err e) (cat "jobs error: " e))))
+          (t "jobs error: usage: /jobs [list | tail <id> | kill <id>]")))))
+
+  ;; Skip horizontal spaces/tabs starting at i in s[0..n).
+  (def- skip-hspace ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (or (fx= (byte s i) 32) (fx= (byte s i) 9)))
+      (skip-hspace s (fx+ i 1) n)
+      i))
+
+  ;; Skip one non-space token starting at i in s[0..n).
+  (def- skip-non-hspace ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (not (fx= (byte s i) 32)) (not (fx= (byte s i) 9)))
+      (skip-non-hspace s (fx+ i 1) n)
+      i))
+
+  ;; Extract raw rule operand after `/allow add ` preserving ALL internal and trailing spaces!
+  (def- extract-raw-allow-add-spec ((raw str)) -> str
+    (let* ((n (len raw))
+           (i0 (skip-hspace raw 0 n))
+           (i1 (skip-non-hspace raw i0 n))
+           (i2 (skip-hspace raw i1 n))
+           (i3 (skip-non-hspace raw i2 n)))
+      (if (and (fx< i3 n) (or (fx= (byte raw i3) 32) (fx= (byte raw i3) 9)))
+        (sub raw (fx+ i3 1) n)
+        "")))
+
+  ;; Count active (running/stopping/unconfirmed) background jobs in list.
+  (def- count-active-bg-infos ((xs (list bgj/BgJobInfo)) (acc i64)) -> i64
+    (if (null xs)
+      acc
+      (let ((st (bgj/bgjobinfo-status (car xs))))
+        (count-active-bg-infos (cdr xs)
+          (if (or (equal st "running") (equal st "stopping") (equal st "unconfirmed"))
+            (fx+ acc 1) acc)))))
+
+  ;; Build an explicit note when /resume switches away from a session that still has active /bg jobs.
+  (def resume-bg-note ((bgh (? bgj/BgJobHubPid)) (old-sid str)) -> str (!io !fs-ro !actors)
+    (if (null bgh)
+      ""
+      (let ((n (count-active-bg-infos (bgj/bg-hub-list bgh old-sid) 0)))
+        (if (fx> n 0)
+          (cat "\nNote: " (str n) " background job(s) from the previous session remain active and isolated to that session (they will be reaped on exit).")
+          ""))))
+
+  ;; Reconcile a freshly validated disk ACP session snapshot with an existing in-memory session
+  ;; record: when the validated disk journal's stamp AND raw entries are byte-for-byte identical
+  ;; to the saved snapshot, preserve mem-found's live chat-hist (retaining structured toolCall
+  ;; and toolResult messages while STILL validating disk against corruption or external edits!).
+  (def acp-merge-validated-disk-rec ((disk-rec (? AcpSessionRec)) (mem-found (? AcpSessionRec))) -> (? AcpSessionRec)
+    (cond
+      ((or (null disk-rec) (null mem-found)) disk-rec)
+      ((and (equal (acpsessionrec-stamp disk-rec) (acpsessionrec-stamp mem-found))
+            (equal (acpsessionrec-entries-rev disk-rec) (acpsessionrec-entries-rev mem-found)))
+       (make-acpsessionrec (acpsessionrec-sid disk-rec) (acpsessionrec-mode-id disk-rec)
+         (acpsessionrec-provider disk-rec) (acpsessionrec-model disk-rec) (acpsessionrec-tool-pol disk-rec)
+         (acpsessionrec-entries-rev disk-rec) (acpsessionrec-chat-hist mem-found)
+         (acpsessionrec-leaf-id disk-rec) (acpsessionrec-next-entry-id disk-rec) (acpsessionrec-stamp disk-rec)))
+      (t disk-rec)))
+
+  ;; Compute collision-free, length-prefixed runtime approval & /bg scope key with disjoint tags
+  ;; ("file:" vs "ephem:") so distinct journal IDs/paths can NEVER collide across session switches!
+  (def make-scope-key ((sid str) (spath str)) -> str (!fs-ro !exec !try)
+    (if (fx> (len spath) 0)
+      (let ((cp (canonical-session-path spath)))
+        (cat "file:" (str (len sid)) ":" sid ":" (str (len cp)) ":" cp))
+      (cat "ephem:" (str (len sid)) ":" sid ":" (sh/rand-hex 6))))
+
+  ;; Format cumulative session token, cache hit rate, and micro-USD cost ledger for /cost.
+  (def format-cost-report ((cl llm/CostLedger)) -> str
+    (cat "Session cost ledger:\n"
+         "- turns: " (str (llm/costledger-turns cl)) "\n"
+         "- input_tokens: " (str (llm/costledger-in-tokens cl)) "\n"
+         "- output_tokens: " (str (llm/costledger-out-tokens cl)) "\n"
+         "- cache_read_tokens: " (str (llm/costledger-cache-read cl)) "\n"
+         "- cache_write_tokens: " (str (llm/costledger-cache-write cl)) "\n"
+         "- cache_hit_rate: " (sux/format-cache-hit-rate
+                                 (llm/costledger-in-tokens cl)
+                                 (llm/costledger-cache-read cl)
+                                 (llm/costledger-cache-write cl)) "\n"
+         "- total_cost_usd: " (llm/format-micro-usd (llm/costledger-total-cost-micro-usd cl))))
+
+  ;; Resolve dedicated embeddings credential strictly isolated from primary LLM provider keys.
+  (def resolve-embed-api-key ((eurl str) (key-env str)) -> str !exec
+    (let* ((k0 (if (fx> (len key-env) 0) (let ((v (sh/getenv key-env))) (if (null v) "" v)) ""))
+           (k1 (if (fx> (len k0) 0)
+                 k0
+                 (let ((v (sh/getenv "ALIEN_EMBED_API_KEY"))) (if (null v) "" v)))))
+      (if (fx> (len k1) 0)
+        k1
+        (match (llm/parse-url eurl)
+          ((res/Ok u)
+           (if (and (at u 0)
+                    (equal (string-downcase (at u 1)) "api.openai.com")
+                    (fx= (at u 2) 443))
+             (llm/resolve-provider-api-key "openai" "")
+             ""))
+          ((res/Err _) "")))))
+
+  ;; Query the true current active AlienDB branch name via ReqBranchActive (for UI display fallback only).
+  (def active-branch-name ((st-pid store/StorePid)) -> str (!io !actors)
+    (match (store/store-call st-pid (store/ReqBranchActive) 3000)
+      ((store/RespBranchActive an) (if (fx> (len an) 0) an "main"))
+      (_ "main")))
+
+  ;; Convert discovered SkillMeta list into ("skill:<name>" . description) pairs for get_commands RPC.
+  (def skills->cmd-pairs ((sks (list ctxmod/SkillMeta)) (acc (list (pair str str))))
+      -> (list (pair str str))
+    (if (null sks)
+      (reverse acc)
+      (let ((s (car sks)))
+        (skills->cmd-pairs (cdr sks)
+          (cons (cons (cat "skill:" (ctxmod/skillmeta-name s)) (ctxmod/skillmeta-description s)) acc)))))
+
+  ;; Format discovered skills as readable bullet lines for /skills.
+  (def fmt-skills-loop ((sks (list ctxmod/SkillMeta)) (out !strbuf)) -> str
+    (if (null sks)
+      (let ((s (strbuf-to-str out)))
+        (if (fx= (len s) 0) "(no skills discovered; place SKILL.md under .alien-harness/skills/ or .agents/skills/ or pass --skills-dir)" s))
+      (let* ((sk (car sks))
+             (line (cat "- /skill:" (ctxmod/skillmeta-name sk) " -- "
+                     (ctxmod/skillmeta-description sk) " (" (ctxmod/skillmeta-location sk) ")\n")))
+        (fmt-skills-loop (cdr sks) (strbuf-push-str! out line)))))
+
+  ;; Handle `/worktree create|diff|merge|remove|list [id]` slash command outside main.aln.
+  (def handle-worktree-slash ((toks (list str)) (pol tools/ToolPolicy) (sb-pol sb/SandboxPolicy))
+      -> str (!io !fs !fs-ro !exec !actors !try)
+    (let* ((op (list-at-or toks 1 "list"))
+           (wid (list-at-or toks 2 ""))
+           (ws (tools/toolpolicy-workspace pol)))
+      (cond
+        ((equal op "list")
+         (match (wt/worktree-list-ex ws sb-pol)
+           ((res/Err e) (cat "worktree error: " e))
+           ((res/Ok xs) (if (null xs) "Active worktrees: (none)" (cat "Active worktrees: " (join-words xs))))))
+        ((not (equal (tools/toolpolicy-write-mode pol) "allow"))
+         "worktree error: mutations require --allow-write")
+        ((equal op "create")
+         (match (wt/worktree-create-ex ws wid sb-pol)
+           ((res/Err e) (cat "worktree error: " e))
+           ((res/Ok h) (cat "Created git worktree '" (wt/worktreehandle-id h) "' at " (wt/worktreehandle-wt-path h)))))
+        ((equal op "diff")
+         (match (wt/worktree-open-ex ws wid sb-pol)
+           ((res/Err e) (cat "worktree error: " e))
+           ((res/Ok h)
+            (match (wt/worktree-diff-ex h sb-pol)
+              ((res/Err e) (cat "worktree error: " e))
+              ((res/Ok d) (if (fx= (len d) 0) "(no changes)" d))))))
+        ((equal op "merge")
+         (match (wt/worktree-open-ex ws wid sb-pol)
+           ((res/Err e) (cat "worktree error: " e))
+           ((res/Ok h)
+            (match (wt/worktree-merge-ex h sb-pol)
+              ((res/Err e) (cat "worktree error: " e))
+              ((res/Ok m) m)))))
+        ((equal op "remove")
+         (match (wt/worktree-open-ex ws wid sb-pol)
+           ((res/Err e) (cat "worktree error: " e))
+           ((res/Ok h)
+            (match (wt/worktree-remove-ex h sb-pol)
+              ((res/Err e) (cat "worktree error: " e))
+              ((res/Ok _) (cat "Removed git worktree '" wid "'"))))))
+        (t "worktree error: usage: /worktree create|diff|merge|remove|list [id]"))))
+
+  ;; Ensure live chat-history carries the journaled assistant entry (aid, reply-text) even on
+  ;; pre-stream provider errors where run-agent-loop-tagged-mm returned without appending an assistant
+  ;; message, keeping live and post-reload persisted compaction boundaries 100% identical.
+  (def sync-turn-asst-hist ((ms (list llm/ChatMsg)) (aid str) (reply-text str)) -> (list llm/ChatMsg)
+    (if (or (fx= (len aid) 0) (fx= (len reply-text) 0))
+      ms
+      (let ((has-aid (and (not (null ms))
+                          (equal (llm/chatmsg-entry-id (car (reverse ms))) aid))))
+        (if has-aid
+          ms
+          (append ms (list (llm/make-chatmsg-ex "assistant" reply-text "" "" nil aid nil)))))))
+
+  ;; Format live worker rows into bullet lines.
+  (def fmt-workers-loop ((vs (list fl/LiveView)) (out !strbuf)) -> str
+    (if (null vs)
+      (strbuf-to-str out)
+      (let* ((v (car vs))
+             (line (cat "- " (fl/liveview-name v) " [" (fl/liveview-state v) "] role=" (fl/liveview-role v)
+                        " strategy=" (fl/liveview-strategy v) " model=" (fl/liveview-provider v) "/"
+                        (fl/liveview-model v) " gen=" (str (fl/liveview-generation v))
+                        " restarts=" (str (fl/liveview-restarts v)) "\n")))
+        (fmt-workers-loop (cdr vs) (strbuf-push-str! out line)))))
+
+  ;; Format recent audit events into bullet lines.
+  (def fmt-events-loop ((evs (list sch/EventRec)) (out !strbuf)) -> str
+    (if (null evs)
+      (strbuf-to-str out)
+      (let* ((e (car evs))
+             (line (cat "- #" (str (sch/eventrec-pk e)) " [" (sch/eventrec-kind e) "] "
+                        (sch/eventrec-actor e) ": " (sch/eventrec-detail e) "\n")))
+        (fmt-events-loop (cdr evs) (strbuf-push-str! out line)))))
+
+  ;; Format BM25 recall hits into bullet lines.
+  (def fmt-hits-loop ((hits (list sch/RecallHit)) (out !strbuf)) -> str
+    (if (null hits)
+      (strbuf-to-str out)
+      (let* ((h (car hits))
+             (n (sch/recallhit-note h))
+             (line (cat "- [" (sch/noterec-ns n) "/" (sch/noterec-key-name n) "] by="
+                        (sch/noterec-author n) " score=" (str (sch/recallhit-score h))
+                        ": " (sch/noterec-content n) "\n")))
+        (fmt-hits-loop (cdr hits) (strbuf-push-str! out line)))))
+
+  ;; Extract optional validated multimodal ImageBlocks from raw RPC prompt JSON line.
+  (def extract-rpc-prompt-images ((line str)) -> (res/Result (list mm/ImageBlock) str)
+    (let ((pr (js/parse line)))
+      (if (or (not (car pr)) (not (mapp (cdr pr))) (not (has (cdr pr) "images")))
+        (res/Ok nil)
+        (let ((iv (get (cdr pr) "images")))
+          (if (vecp iv)
+            (mm/parse-image-blocks-from-vec iv)
+            (res/Err "RPC prompt 'images' field must be an array"))))))
+
+  ;; Return true iff raw RPC JSON line carries a non-empty "images" field.
+  (def rpc-line-has-images-p ((line str)) -> bool
+    (let ((pr (js/parse line)))
+      (and (car pr) (mapp (cdr pr)) (has (cdr pr) "images")
+           (let ((iv (get (cdr pr) "images")))
+             (or (not (vecp iv)) (fx> (len iv) 0))))))
+
+  ;; Handle `/allow [list | add <tool>:<prefix> | clear]` cleanly outside main.aln, preserving raw
+  ;; internal and trailing whitespace on `add` operands so exact POSIX filenames remain distinct.
+  (def handle-allow-slash ((ah (? sux/AllowHubPid)) (sid str) (raw-msg str) (toks (list str))) -> str (!io !fs-ro !actors)
+    (if (null ah)
+      "Session allow hub unavailable."
+      (let ((op (list-at-or toks 1 "list"))
+            (spec (extract-raw-allow-add-spec raw-msg)))
+        (cond
+          ((equal op "list") (sux/format-allow-rules (sux/allow-hub-list ah sid)))
+          ((equal op "clear") (sux/allow-hub-clear ah sid) "Cleared session allow rules.")
+          ((equal op "add")
+           (match (sux/parse-allow-rule spec)
+             ((res/Err e) (cat "allow error: " e))
+             ((res/Ok r)
+              (if (sux/allow-hub-add ah sid r)
+                (cat "Added session allow rule: " (sux/allowrule-tool r) ":" (sux/allowrule-prefix r))
+                "allow error: rule limit reached (max 64)"))))
+          (t "allow error: usage: /allow [list | add <tool>:<prefix> | clear]")))))
+
+  ;; Handle `/mcp resources|resource|prompts|prompt|oauth pkce` subcommands with cooperative abort propagation.
+  (def (handle-mcp-slash !e) ((hub mcp/McpHubPid) (raw-msg str) (toks (list str))
+                              (cleanup-db bool) (db-dir str) (ws str) (sb-pol sb/SandboxPolicy)
+                              (bash-mode str) (check-abort (fn () bool !e)))
+      -> str (!io !fs !fs-ro !exec !actors !try !e)
+    (let ((op (list-at-or toks 1 "")))
+      (cond
+        ((equal op "resources")
+         (match (mcp/mcp-hub-list-resources-abort hub (list-at-or toks 2 "") check-abort)
+           ((res/Err e) (cat "mcp resources error: " e))
+           ((res/Ok pr)
+            (let ((txt (sux/fmt-mcp-resources (car pr) (strbuf-new 256))))
+              (if (cdr pr) (cat txt "\n[truncated: reached 1000-item, 20-page, or 20s deadline limit]") txt)))))
+        ((equal op "resource")
+         (let ((a2 (list-at-or toks 2 ""))
+               (a3 (list-at-or toks 3 "")))
+           (if (fx= (len a2) 0)
+             "mcp error: usage: /mcp resource [server] <uri>"
+             (let ((srv (if (fx> (len a3) 0) a2 ""))
+                   (uri (if (fx> (len a3) 0) a3 a2)))
+               (match (mcp/mcp-hub-read-resource-abort hub srv uri check-abort)
+                 ((res/Err e) (cat "mcp resource error: " e))
+                 ((res/Ok txt) txt))))))
+        ((equal op "prompts")
+         (match (mcp/mcp-hub-list-prompts-abort hub (list-at-or toks 2 "") check-abort)
+           ((res/Err e) (cat "mcp prompts error: " e))
+           ((res/Ok pr)
+            (let ((txt (sux/fmt-mcp-prompts (car pr) (strbuf-new 256))))
+              (if (cdr pr) (cat txt "\n[truncated: reached 1000-item, 20-page, or 20s deadline limit]") txt)))))
+        ((equal op "prompt")
+         (match (sux/parse-mcp-prompt-args raw-msg)
+           ((res/Err e) e)
+           ((res/Ok pt)
+            (match (mcp/mcp-hub-get-prompt-abort hub (at pt 0) (at pt 1) (at pt 2) check-abort)
+              ((res/Err e) (cat "mcp prompt error: " e))
+              ((res/Ok txt) txt)))))
+        ((and (equal op "oauth") (equal (list-at-or toks 2 "") "pkce"))
+         (let* ((cid (list-at-or toks 3 ""))
+                (aurl (list-at-or toks 4 ""))
+                (ruri (list-at-or toks 5 ""))
+                (scp (list-at-or toks 6 "mcp"))
+                (pk (mcpa/pkce-generate))
+                (st (sh/rand-hex 8)))
+           (match (mcpa/build-oauth-authorize-url aurl cid ruri scp st pk)
+             ((res/Err e) (cat "mcp oauth error: " e))
+             ((res/Ok u)
+              (let* ((pdir (if (and (not cleanup-db) (fx> (len db-dir) 0)) db-dir "/tmp"))
+                     (cpdir (canonical-session-path pdir))
+                     (cws (sb/canonicalize-path ws))
+                     (bad-loc (or (path-under-root-p cpdir cws)
+                                  (path-under-any-p cpdir (sb/sandboxpolicy-extra-ro sb-pol))
+                                  (path-under-any-p cpdir (sb/sandboxpolicy-extra-rw sb-pol))
+                                  (path-under-any-p cpdir (sandbox-implicit-ro-roots))))
+                     (pfile (cat pdir "/pkce-" st ".json")))
+                (cond
+                  ((oauth-bash-unconfined-p sb-pol bash-mode)
+                   "mcp oauth error: refusing to store PKCE verifier with unconfined bash (--sandbox off); omit --allow-bash, or enable --sandbox auto|strict with an available kernel sandbox")
+                  (bad-loc
+                   (cat "mcp oauth error: refusing to store PKCE verifier inside workspace or sandbox-readable path (" cpdir
+                     "); pass --db <private-dir-outside-workspace>"))
+                  (t
+                   (match (mcpa/oauth-save-pkce-state pfile st (mcpa/pkcepair-verifier pk) aurl ruri)
+                     ((res/Err se) (cat "mcp oauth error: failed saving private PKCE state: " se))
+                     ((res/Ok _)
+                      (cat "OAuth 2.1 PKCE S256 authorize URL:\n" u
+                        "\nstate=" st "\ncode_challenge=" (mcpa/pkcepair-challenge pk)
+                        " (method=S256)\nprivate_pkce_state_file=" pfile
+                        " (mode 0600; verifier withheld from transcript/journal)"))))))))))
+        (t "mcp error: usage: /mcp [resources [srv] | resource [srv] <uri> | prompts [srv] | prompt [srv] <name> [json_args] | oauth pkce <client-id> <auth-url> <redirect-uri>]"))))
+
+  ;; Build an accurate raw-content preview diff string for write/edit tool approval prompts.
+  (def build-approval-diff ((pol tools/ToolPolicy) (nm str) (args str)) -> str (!io !fs !fs-ro !exec !actors !try)
+    (cond
+      ((equal nm "edit")
+       (let ((p (tools/extract-json-str-arg args "path" ""))
+             (ot (tools/extract-json-str-arg args "old_text" ""))
+             (nt (tools/extract-json-str-arg args "new_text" "")))
+         (tools/format-inline-diff p ot nt 24)))
+      ((equal nm "write")
+       (let* ((p (tools/extract-json-str-arg args "path" ""))
+              (nt (tools/extract-json-str-arg args "content" ""))
+              (ot (if (fx> (len p) 0)
+                    (match (tools/read-raw-file-bounded pol p 65536)
+                      ((res/Ok raw) raw)
+                      ((res/Err _) ""))
+                    "")))
+         (tools/format-inline-diff p ot nt 24)))
+      (t "")))
+
+  ;; Serialize web POST /api/branch/rewind atomically against TurnCtl turn admission.
+  (def serialized-web-rewind ((ctl TurnCtlPid) (st-pid store/StorePid) (name str) (lsn i64))
+      -> (pair i64 str) (!io !actors !try)
+    (if (not (ctl-try-begin-rewind ctl))
+      (cons 409 "{\"ok\":false,\"error\":\"cannot rewind branch while a turn is active\"}")
+      (let* ((tr (xa-try (lambda () -> store/StoreResp
+                           (store/store-call st-pid (store/ReqBranchRewind name lsn) 8000))))
+             (definite (and (eq (at tr 0) 'ok)
+                            (match (at tr 1)
+                              ((store/RespRewind _ _) t)
+                              ((store/RespErr _) t)
+                              (_ nil))))
+             (safe-to-open (or definite (sio/confirm-store-barrier st-pid 6)))
+             (_end (if safe-to-open (ctl-end-rewind ctl) nil)))
+        (if (eq (at tr 0) 'ok)
+          (match (at tr 1)
+            ((store/RespRewind note-cnt rlsn)
+             (cons 200 (cat "{\"ok\":true,\"name\":" (js/json-quote-str name)
+                         ",\"lsn\":" (str rlsn) ",\"notes\":" (str note-cnt) "}")))
+            ((store/RespErr msg)
+             (cons 400 (cat "{\"ok\":false,\"error\":" (js/json-quote-str msg) "}")))
+            (_ (cons 503 "{\"ok\":false,\"error\":\"store rewind timed out or unavailable\"}")))
+          (cons 500 (cat "{\"ok\":false,\"error\":" (js/json-quote-str (str (at tr 1))) "}"))))))
+
+  ;; Full isolated per-session record stored by the in-process ACP multi-session registry.
+  (struct AcpSessionRec
+    (sid str)
+    (mode-id str)
+    (provider str)
+    (model str)
+    (tool-pol tools/ToolPolicy)
+    (entries-rev (list (pair str str)))
+    (chat-hist (list llm/ChatMsg))
+    (leaf-id str)
+    (next-entry-id i64)
+    (stamp str))
+
+  ;; Messages for the in-process ACP multi-session registry actor.
+  (data AcpRegMsg
+    (AcpRegSave (rec AcpSessionRec))
+    (AcpRegGet (sid str) (reply (pid (tuple sym (? AcpSessionRec)))))
+    (AcpRegCurMode (reply (pid (tuple sym str))))
+    (AcpRegSetCurMode (mode-id str))
+    (AcpRegStop))
+
+  ;; In-process ACP session registry actor loop (isolates mode, policy, provider, model, journal & LLM history).
+  (def acp-reg-loop ((cur-mode str) (tbl (map str AcpSessionRec))) -> bool !actors
+    (recv-match
+      ((AcpRegSave rec) (acp-reg-loop cur-mode (put tbl (acpsessionrec-sid rec) rec)))
+      ((AcpRegGet sid reply)
+       (send reply (vec 'acp-reg (if (has tbl sid) (get tbl sid) nil)))
+       (acp-reg-loop cur-mode tbl))
+      ((AcpRegCurMode reply)
+       (send reply (vec 'acp-mode cur-mode))
+       (acp-reg-loop cur-mode tbl))
+      ((AcpRegSetCurMode nm) (acp-reg-loop nm tbl))
+      ((AcpRegStop) t)))
+
+  ;; Read current active ACP modeId from registry actor.
+  (def acp-reg-cur-mode ((reg (pid AcpRegMsg)) (fallback str)) -> str !actors
+    (send reg (AcpRegCurMode (self)))
+    (recv-match ((vec 'acp-mode m) m) ((:after 500) fallback)))
+
+  ;; Execute spawn_subagent mode='worktree' actions (list/create/diff/merge/remove).
+  (def dispatch-worktree-tool ((pol tools/ToolPolicy) (sb-pol sb/SandboxPolicy) (cid str) (wn str) (args str))
+      -> tools/ToolResult (!io !fs !fs-ro !exec !actors !try)
+    (let ((act (tools/extract-json-str-arg args "action" "create"))
+          (ws (tools/toolpolicy-workspace pol)))
+      (cond
+        ((equal act "list")
+         (match (wt/worktree-list-ex ws sb-pol)
+           ((res/Err e) (tools/make-toolresult cid nil e nil))
+           ((res/Ok xs) (tools/make-toolresult cid t (if (null xs) "(none)" (join-words xs)) nil))))
+        ((not (equal (tools/toolpolicy-write-mode pol) "allow"))
+         (tools/make-toolresult cid nil
+           "policy denied spawn_subagent mode='worktree' (pass --allow-write to enable)" nil))
+        ((equal act "create")
+         (match (wt/worktree-create-ex ws wn sb-pol)
+           ((res/Err e) (tools/make-toolresult cid nil e nil))
+           ((res/Ok h)
+            (tools/make-toolresult cid t
+              (cat "{\"id\":" (js/json-quote-str (wt/worktreehandle-id h))
+                ",\"path\":" (js/json-quote-str (wt/worktreehandle-wt-path h))
+                ",\"base_sha\":" (js/json-quote-str (wt/worktreehandle-base-sha h)) "}")
+              nil))))
+        ((equal act "diff")
+         (match (wt/worktree-open-ex ws wn sb-pol)
+           ((res/Err e) (tools/make-toolresult cid nil e nil))
+           ((res/Ok h)
+            (match (wt/worktree-diff-ex h sb-pol)
+              ((res/Err e) (tools/make-toolresult cid nil e nil))
+              ((res/Ok d) (tools/make-toolresult cid t (if (fx= (len d) 0) "(no changes)" d) nil))))))
+        ((equal act "merge")
+         (match (wt/worktree-open-ex ws wn sb-pol)
+           ((res/Err e) (tools/make-toolresult cid nil e nil))
+           ((res/Ok h)
+            (match (wt/worktree-merge-ex h sb-pol)
+              ((res/Err e) (tools/make-toolresult cid nil e nil))
+              ((res/Ok m) (tools/make-toolresult cid t m nil))))))
+        ((equal act "remove")
+         (match (wt/worktree-open-ex ws wn sb-pol)
+           ((res/Err e) (tools/make-toolresult cid nil e nil))
+           ((res/Ok h)
+            (match (wt/worktree-remove-ex h sb-pol)
+              ((res/Err e) (tools/make-toolresult cid nil e nil))
+              ((res/Ok _) (tools/make-toolresult cid t (cat "removed worktree " wn) nil))))))
+        (t (tools/make-toolresult cid nil (cat "unknown worktree action: " act) nil))))))

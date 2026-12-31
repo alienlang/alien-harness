@@ -74,13 +74,87 @@ MCP client support, and a live SSE web inspector (`--ui web`).
   binding when unprivileged user namespaces are available (falling back to
   verified-CWD execution under `--sandbox off`/`auto` on userns-restricted
   kernels such as Ubuntu 24.04 AppArmor, while `--sandbox strict` fails
-  closed), and dry-run conflict checks before merging back, while `--mode acp`
-  persists JSONL session journals under `--db` so `session/load` replays full
-  history across process restarts.
+  closed), and dry-run conflict checks plus FD-confined rollback preimage
+  snapshots (up to 32 MiB combined untracked files + workspace preimage
+  snapshot + lane-side postimage snapshot budget per lane merge; hard-linked
+  targets with `nlink > 1` are refused fail-closed
+  before mutation, as are type transitions that an empty tracked file would
+  make unrollbackable in either direction, although ordinary empty added
+  files stay allowed, and permission or I/O errors during snapshotting
+  refuse the merge by path rather than looking like absence; every target
+  preserves its owning uid/gid, while targets with extended POSIX ACLs also
+  preserve and verify ACLs and special mode bits on rollback via
+  `getfacl`/`setfacl`/`chgrp`/`chown` and refuse fail-closed before mutation
+  when those tools are absent or ownership cannot be restored; in v0.9.0 a
+  merge that touches a file owned by somebody else is refused, which earlier
+  builds allowed, while editing your own file below a teammate's directory
+  still works, although any deletion, rename, or type change below it is refused
+  because the siblings keeping it alive could vanish before apply, and
+  rollback removes ACL entries a recreated directory inherited but the
+  original didn't have before it publishes anything there (successful
+  merges apply through `git apply`, which replaces modified target files and
+  can also remove and recreate a directory that was briefly empty, leaving
+  that directory at default permissions with its ACL gone; rollback restores
+  enclosing directory permissions before it publishes restored files when
+  identity evidence attributes a directory to Git or to rollback itself,
+  while files under a directory rollback couldn't verify stay in the private
+  backup instead of being published, and the rollback reports incomplete;
+  filesystems without rename flags use a direct directory creation whose
+  descriptor identity carries a small race, and POSIX still has no unlink by descriptor, so
+  directory pruning checks identity immediately before the unlink rather
+  than claiming the path can't change in that last instant);
+  symlink rollback fails closed
+  preserving its backup on filesystems lacking atomic `RENAME_NOREPLACE`)
+  before merging back, while `--mode acp`
+  persists JSONL session journals under `--db` on POSIX hosts (with automatic
+  oldest-turn rotation under the 2 MiB loader limit, exclusive sibling `flock`
+  serialization across cooperating harness writers, and `RENAME_NOREPLACE` for
+  initial creation where supported, falling back to flock-serialized
+  absence-checked rename on filesystems without `RENAME_NOREPLACE`;
+  non-locking external edits to a live journal file are outside POSIX
+  `rename(2)` CAS serialization) so `session/load` replays
+  the retained history across process restarts. On Windows (`win64`), durable
+  session journals are currently disabled fail-closed until native OS locking
+  and file identity are supported (pass `--no-session` for ephemeral sessions).
+- **Streaming `bash` output, background `/jobs`, parallel `/spawn-worktree`, fuzzy `/resume`, `/allow` rules & MCP resources/prompts (v0.9.0):**
+  Live UTF-8-safe incremental stdout/stderr delta streaming during foreground
+  `bash` (`tool_execution_update` / ACP `tool_call_update` with full post-EOF
+  flush; automatically buffered when a `PostToolUse` hook matches `bash` so
+  failed-hook withholding never leaks raw output), sandboxed background shell
+  jobs (`/bg <cmd>` preserving raw whitespace without injecting `LD_PRELOAD`,
+  enforcing `PreToolUse` bash hooks with turn-abort propagation and failing
+  closed when `PostToolUse` hooks match `bash`, session-scoped per active
+  session across RPC/TUI/ACP, native `setsid` on Linux, live `/jobs tail` streaming bytes
+  flushed by the child via unbuffered Perl 32 MiB log capture or a bounded
+  POSIX `head -c` fallback when Perl is absent; programs that block-buffer
+  piped stdout use their own flush flag such as `python3 -u`, `req-id`-correlated
+  replies, 32-running cap with automatic finished-history eviction, and
+  identity-bound `/proc` + `ps` process-group (`-pgid`) teardown that keeps each
+  group leader unreaped until all processes in that PGID exit; under the Linux
+  PID-namespace sandbox the entire PID namespace is terminated, whereas with
+  `--sandbox off` any grandchild that detaches into a new process group via
+  `setsid`/`setpgid` is outside the job's PGID),
+  concurrent worktree subagent lanes (`/spawn-worktree id1:task1 ; id2:task2`
+  routed through full PreToolUse/PostToolUse hooks + cooperative abort/deadline
+  cancellation, plus smallest-diff-first conflict-checked `/spawn-worktree merge`),
+  fuzzy durable session search and workspace-verified direct load
+  (`/resume [query|<id>]` scanning up to full 2 MiB journals sorted by mtime
+  and persisting subsequent turns), session-ID-isolated `/allow` rules
+  (`bash:`/`write:`/`edit:` with `/` path boundaries and metacharacter denial,
+  strictly within startup CLI ceilings), live paginated `/mcp resources|resource|prompts|prompt [srv] <name> [json_args]`
+  + idempotent-only bounded exponential-backoff HTTP retry + `/mcp oauth pkce`
+  (RFC 7636 S256 authorize URL with exact loopback authority validation and
+  server-bound, expiry-checked mode-0600 POSIX Bearer token loading via
+  `ALIEN_MCP_OAUTH_TOKEN_FILE`, which must be stored outside the workspace and
+  any `--sandbox-ro`/`--sandbox-rw` path grant, e.g.
+  `~/.config/alien-harness/mcp-oauth.json`), structured compaction checkpoints
+  in `/compact` and auto-compaction, and prompt-cache hit-rate telemetry
+  (`cache_read / (uncached_in + cache_read + cache_write)`) in `/cost`.
 - **Native Windows `x86_64` support (`alien-harness.exe`):**
   Portable `alien_harness.os_fd` platform layer compiles `alien-harness` with
   `--target win64 --acr` (zero C) and links a native Windows console binary
-  (`alien-harness-windows-x86_64.zip`).
+  (`alien-harness-windows-x86_64.zip`). Use `--no-session` on Win64 because
+  writable session journals fail closed without OS file locking and file identity.
 - **OS-native kernel `bash` and subprocess sandboxing (`--sandbox`):**
   Defense-in-depth fail-closed kernel confinement around `bash` and
   `spawn_subagent` / `/spawn` subprocess commands on both Linux (`bwrap` with

@@ -376,7 +376,7 @@
 
   ;; T29: Verify hardened git worktrees: .git write refusal, real hook sentinel block, subfolder/ID guard,
   ;; symlink & dangling dst block, committed + non-ASCII + 0755 executable script merge, and cleanup.
-  (def t29-worktree-subagents () -> (pair bool str) (!io !fs !fs-ro !exec !try)
+  (def t29-worktree-subagents () -> (pair bool str) (!io !fs !fs-ro !exec !actors !try)
     (let* ((id-ok (and (wt/valid-worktree-id-p "sub_1-ok")
                        (not (wt/valid-worktree-id-p "../escape"))
                        (not (wt/valid-worktree-id-p "-badflag"))
@@ -451,19 +451,16 @@
       (cons (and id-ok ok-git)
             "T29: Hardened git worktrees (.git-deny/real-hook-block/FD-openat/0755-preserve/committed+UTF8-z)")))
 
-  ;; Drain all remaining stdout lines from a spawned ACP child process into sb until EOF.
-  (def- drain-proc-lines ((ph i64) (sb !strbuf) (lim i64)) -> str (!io !exec !try)
+  ;; Drain all remaining stdout lines from a spawned ACP child process with bounded per-line deadline.
+  (def- drain-proc-lines ((ph i64) (sb !strbuf) (lim i64)) -> str (!io !exec !actors !try)
     (if (fx<= lim 0)
       (strbuf-to-str sb)
-      (let ((r (xa-try (lambda () -> (? str) (proc-read-line ph)))))
-        (if (not (eq (at r 0) 'ok))
+      (let ((r (tools/proc-read-line-deadline ph 10000)))
+        (if (not (eq (at r 0) 'line))
           (strbuf-to-str sb)
-          (let ((ln (at r 1)))
-            (if (null ln)
-              (strbuf-to-str sb)
-              (let* (((sb1 !strbuf) (strbuf-push-str! sb ln))
-                     ((sb2 !strbuf) (strbuf-push-byte! sb1 10)))
-                (drain-proc-lines ph sb2 (fx- lim 1)))))))))
+          (let* (((sb1 !strbuf) (strbuf-push-str! sb (at r 1)))
+                 ((sb2 !strbuf) (strbuf-push-byte! sb1 10)))
+            (drain-proc-lines ph sb2 (fx- lim 1)))))))
 
   ;; Extract result.sessionId from an ACP JSON-RPC response line in Pure Alien (no sed/awk).
   (def- extract-acp-sid ((line str)) -> str
@@ -473,23 +470,22 @@
           (if (mapp res-v) (js/json-get-str res-v "sessionId" "") ""))
         "")))
 
-  ;; Spawn an interactive ACP subprocess over real anonymous pipes (initialize -> session/new ->
-  ;; optional 0500 DB chmod -> session/prompt /help -> stdin EOF -> drain + reap).
+  ;; Spawn an interactive ACP subprocess over real anonymous pipes with explicit read/wait deadlines
+  ;; (initialize -> session/new -> optional 0500 DB chmod -> session/prompt /help -> stdin EOF -> drain + reap).
   (def- run-acp-pipe-session ((self-bin str) (db str) (ws str) (chmod-ro-db bool))
-      -> (tuple i64 str str) (!io !fs !fs-ro !exec !try)
+      -> (tuple i64 str str) (!io !fs !fs-ro !exec !actors !try)
     (let ((sp (xa-try (lambda () -> i64 (proc-spawn (list self-bin "--mode" "acp" "--db" db "--workspace" ws))))))
       (if (not (eq (at sp 0) 'ok))
         (vec 1 "" "")
         (let* ((ph (at sp 1))
                (_w1 (xa-try (lambda () -> bool
                               (proc-write ph "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n"))))
-               (_l1 (xa-try (lambda () -> (? str) (proc-read-line ph))))
+               (_l1 (tools/proc-read-line-deadline ph 10000))
                (new-req (cat "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":"
                           (js/json-quote-str ws) "}}\n"))
                (_w2 (xa-try (lambda () -> bool (proc-write ph new-req))))
-               (l2r (xa-try (lambda () -> (? str) (proc-read-line ph))))
-               (l2o (if (eq (at l2r 0) 'ok) (at l2r 1) nil))
-               (l2 (if (null l2o) "" l2o))
+               (l2r (tools/proc-read-line-deadline ph 10000))
+               (l2 (if (eq (at l2r 0) 'line) (at l2r 1) ""))
                (sid (extract-acp-sid l2))
                (_ch (if chmod-ro-db
                       (let ((dfd (osfd/os-openat -100 db 576 0)))
@@ -500,14 +496,39 @@
                (_w3 (xa-try (lambda () -> bool (proc-write ph pr-req))))
                (_cl (xa-try (lambda () -> bool (proc-write ph nil))))
                (out (drain-proc-lines ph (strbuf-new 256) 64))
-               (wr (xa-try (lambda () -> i64 (proc-wait ph))))
+               (wr (tools/proc-wait-typed ph 5000))
+               (_kl (if (eq (at wr 0) 'ok)
+                      t
+                      (let ((_k (xa-try (lambda () -> bool (proc-kill-pgrp ph))))
+                            (_r (tools/proc-wait-typed ph 2000)))
+                        nil)))
                (rc (if (eq (at wr 0) 'ok) (at wr 1) 1)))
           (vec rc sid out)))))
+
+  ;; Run one non-interactive ACP stdin batch over anonymous pipes with bounded read/wait deadlines
+  ;; and confirmed reap on timeout (no unbounded blocking exec calls in T30).
+  (def- run-acp-pipe-batch ((self-bin str) (db str) (ws str) (stdin-txt str))
+      -> (tuple i64 str) (!io !fs-ro !exec !actors !try)
+    (let ((sp (xa-try (lambda () -> i64 (proc-spawn (list self-bin "--mode" "acp" "--db" db "--workspace" ws))))))
+      (if (not (eq (at sp 0) 'ok))
+        (vec 1 "")
+        (let* ((ph (at sp 1))
+               (_w1 (xa-try (lambda () -> bool (proc-write ph stdin-txt))))
+               (_cl (xa-try (lambda () -> bool (proc-write ph nil))))
+               (out (drain-proc-lines ph (strbuf-new 512) 128))
+               (wr (tools/proc-wait-typed ph 5000))
+               (_kl (if (eq (at wr 0) 'ok)
+                      t
+                      (let ((_k (xa-try (lambda () -> bool (proc-kill-pgrp ph))))
+                            (_r (tools/proc-wait-typed ph 2000)))
+                        nil)))
+               (rc (if (eq (at wr 0) 'ok) (at wr 1) 1)))
+          (vec rc out)))))
 
   ;; T30: Verify LIVE DOUBLE-RESTART durable ACP session/load (process #1 new+prompt -> restart #1 ->
   ;; process #2 load+prompt #2 -> restart #2 -> process #3 load verifies BOTH turns replay cleanly)
   ;; AND verify a journal with mismatched cwd is refused fail-closed.
-  (def t30-acp-durable-load-and-platform () -> (pair bool str) (!io !fs !fs-ro !exec !try)
+  (def t30-acp-durable-load-and-platform () -> (pair bool str) (!io !fs !fs-ro !exec !actors !try)
     (let* ((tmp (cat "/tmp/ah-t30-" (sh/rand-hex 6)))
            (db (cat tmp "/db"))
            (ws (cat tmp "/ws"))
@@ -530,18 +551,18 @@
                                 "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/load\",\"params\":{\"sessionId\":\"" sid "\",\"cwd\":\"" ws "\"}}\n"
                                 "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"" sid "\",\"prompt\":[{\"type\":\"text\",\"text\":\"/cost\"}]}}\n"))
                       (r2 (if mode-ok
-                            (sh/exec-cmd (list self-bin "--mode" "acp" "--db" db "--workspace" ws) in2)
-                            (vec 1 "" "")))
+                            (run-acp-pipe-batch self-bin db ws in2)
+                            (vec 1 "")))
                       ;; Process #3: SECOND restart load MUST succeed and replay BOTH /help AND /cost!
                       (in3 (cat "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n"
                                 "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/load\",\"params\":{\"sessionId\":\"" sid "\",\"cwd\":\"" ws "\"}}\n"))
                       (r3 (if (fx= (at r2 0) 0)
-                            (sh/exec-cmd (list self-bin "--mode" "acp" "--db" db "--workspace" ws) in3)
-                            (vec 1 "" "")))
+                            (run-acp-pipe-batch self-bin db ws in3)
+                            (vec 1 "")))
                       ;; Mismatched workspace (--workspace ws2) MUST REFUSE loading the journal saved for ws!
                       (in4 (cat "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n"
                                 "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/load\",\"params\":{\"sessionId\":\"" sid "\",\"cwd\":\"" ws2 "\"}}\n"))
-                      (r4 (sh/exec-cmd (list self-bin "--mode" "acp" "--db" db "--workspace" ws2) in4))
+                      (r4 (run-acp-pipe-batch self-bin db ws2 in4))
                       ;; Making DB dir read-only (0500) after session/new MUST surface persistence failure as JSON-RPC error!
                       (ro-db (cat tmp "/rodb"))
                       (_mkro (osfd/os-mkdirat -100 ro-db 448))

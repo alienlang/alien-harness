@@ -19,7 +19,7 @@
     PreHookDecision PreAllow PreAsk PreDeny
     PostHookOutcome make-posthookoutcome posthookoutcome-output posthookoutcome-force-error
     posthookoutcome-notes
-    empty-hook-set hook-set-count hook-matcher-matches-p
+    empty-hook-set hook-set-count hook-matcher-matches-p has-matching-hook-p
     parse-hooks-json parse-pre-hook-response parse-post-hook-response
     load-hooks-file load-repo-hooks-fd load-hook-set
     run-pre-hooks run-pre-hooks-ex run-post-hooks run-post-hooks-ex
@@ -69,6 +69,21 @@
   (def hook-set-count ((hs HookSet)) -> i64
     (fx+ (len (hookset-operator-rules hs))
          (if (hookset-trust-repo hs) (len (hookset-repo-rules hs)) 0)))
+
+  ;; Return t iff any rule in rs matches both event and tool-name.
+  (def- rules-match-event-tool-p ((rs (list HookRule)) (event str) (tool-name str)) -> bool
+    (cond
+      ((null rs) nil)
+      ((and (equal (hookrule-event (car rs)) event)
+            (hook-matcher-matches-p (hookrule-matcher (car rs)) tool-name))
+       t)
+      (t (rules-match-event-tool-p (cdr rs) event tool-name))))
+
+  ;; Return t iff any active hook rule in hs matches event and tool-name.
+  (def has-matching-hook-p ((hs HookSet) (event str) (tool-name str)) -> bool
+    (or (rules-match-event-tool-p (hookset-operator-rules hs) event tool-name)
+        (and (hookset-trust-repo hs)
+             (rules-match-event-tool-p (hookset-repo-rules hs) event tool-name))))
 
   ;; Maximum number of rules allowed across a loaded HookSet.
   (def- HOOK-MAX-RULES () -> i64 128)

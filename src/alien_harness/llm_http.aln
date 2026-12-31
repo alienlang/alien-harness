@@ -5,6 +5,7 @@
 (module alien_harness.llm_http
   (export
     LlmError LlmRateLimited LlmHttpErr LlmNetErr LlmParseErr LlmMidStreamErr LlmAborted
+    DispatchErr make-dispatcherr dispatcherr-err dispatcherr-may-have-dispatched
     llm-error-msg llm-error-retryable-p
     StreamConn ConnPlain ConnTls ConnTlsDuplex ConnClosed
     ReadChunk ReadData ReadEof ReadAborted ReadErr
@@ -14,7 +15,7 @@
     tls-write-all-abort format-http-post format-http-get
     parse-http-status parse-resp-headers te-has-chunked-p decode-chunked-buf
     read-http-head-abort read-http-body-all read-http-body-all-abort read-http-body-bounded-abort
-    http-post-json http-post-json-ex http-post-sse-until http-post-sse-until-abort
+    http-post-json http-post-json-ex http-post-sse-until http-post-sse-until-abort http-post-sse-until-abort-ex
     embed-url-safe-p parse-embedding-json fetch-embedding-vec)
 
   (import result :as res)
@@ -32,6 +33,10 @@
     (LlmParseErr (msg str))
     (LlmMidStreamErr (msg str) (partial-text str) (partial-thinking str))
     (LlmAborted (partial-text str) (partial-thinking str)))
+
+  ;; Transport error plus whether request bytes may have reached the server. The flag stays
+  ;; false until a monitored write worker spawns, because only that worker can write bytes.
+  (struct DispatchErr (err LlmError) (may-have-dispatched bool))
 
   ;; Unified plain TCP, single-owner TLS 1.3, duplex-split TLS 1.3, or closed connection handle.
   (data StreamConn
@@ -97,6 +102,16 @@
               (res/Err (LlmNetErr (cat "DNS resolution failed for host: " host)))
               (res/Ok (pick-dial-ip ips (car ips)))))))))
 
+  ;; Load a system CA bundle on Linux and macOS. The upstream loader checks the Debian and
+  ;; Red Hat paths, while macOS ships its bundle at /etc/ssl/cert.pem, so HTTPS needs that
+  ;; standard path too rather than failing before it even connects.
+  (def- system-ca-bundle () -> str (!fs-ro !try)
+    (let ((ca (tls/acr-tls-load-system-ca)))
+      (if (fx> (len ca) 0)
+        ca
+        (let ((r (xa-try (lambda () -> str (read-file "/etc/ssl/cert.pem")))))
+          (if (eq (at r 0) 'ok) (at r 1) "")))))
+
   ;; Open plain TCP (IPv4 or IPv6) or verified TLS 1.3 connection to an explicit pre-resolved dial-ip
   ;; (eliminating DNS rebinding TOCTOU while preserving TLS SNI verification against host).
   (def- conn-open-pinned ((is-tls bool) (dial-ip str) (host str) (port i64) (dl-ns i64))
@@ -106,7 +121,7 @@
         ((fx<= rem 0)
          (res/Err (LlmNetErr "request deadline expired before connect")))
         (is-tls
-         (let ((ca (tls/acr-tls-load-system-ca)))
+         (let ((ca (system-ca-bundle)))
            (if (fx= (len ca) 0)
              (res/Err (LlmNetErr "TLS system CA trust store unavailable"))
              (let* ((opts (put (put (map) 'ca-pem ca) 'timeout-ms (str rem)))
@@ -491,22 +506,22 @@
 
   ;; Write all bytes on plain TCP using the FULL remaining deadline rem in a monitored worker
   ;; (zero fatal short slice timeout under backpressure, instant <50 ms abort via acr-tcp-close).
-  (def- (conn-write-plain-abort !e) ((fd i64) (data str) (dl-ns i64)
-                                     (check-abort (fn () bool !e)))
-      -> (res/Result StreamConn (pair StreamConn LlmError)) (!io !actors !try !e)
+  (def- (conn-write-plain-abort-ex !e) ((fd i64) (data str) (dl-ns i64)
+                                        (check-abort (fn () bool !e)))
+      -> (res/Result StreamConn (tuple StreamConn LlmError bool)) (!io !actors !try !e)
     (let ((rem (ms-left dl-ns)))
       (match (try-check-abort check-abort)
         ((res/Err emsg)
          (if (fx>= fd 0) (net/acr-tcp-close fd) t)
-         (res/Err (cons (ConnClosed) (LlmNetErr (cat "abort check fault: " emsg)))))
+         (res/Err (vec (ConnClosed) (LlmNetErr (cat "abort check fault: " emsg)) nil)))
         ((res/Ok ab)
          (cond
            (ab
             (if (fx>= fd 0) (net/acr-tcp-close fd) t)
-            (res/Err (cons (ConnClosed) (LlmAborted "" ""))))
+            (res/Err (vec (ConnClosed) (LlmAborted "" "") nil)))
            ((fx<= rem 0)
             (if (fx>= fd 0) (net/acr-tcp-close fd) t)
-            (res/Err (cons (ConnClosed) (LlmNetErr "HTTP request write timed out"))))
+            (res/Err (vec (ConnClosed) (LlmNetErr "HTTP request write timed out") nil)))
            (t
             (let* ((caller (self))
                    (cref (sys-time-ns))
@@ -519,7 +534,10 @@
                               t))
                           nil)))
               (monitor wrk)
-              (wait-plain-write-abort fd wrk cref check-abort))))))))
+              ;; The worker is running now, so any wait error may follow a partial write.
+              (match (wait-plain-write-abort fd wrk cref check-abort)
+                ((res/Ok c) (res/Ok c))
+                ((res/Err ce) (res/Err (vec (car ce) (cdr ce) t)))))))))))
 
   ;; Scrub an optional idle RX duplex TLS connection safely.
   (def- scrub-opt-tls! ((c (? tls/TLSConnection))) -> bool
@@ -584,28 +602,28 @@
   ;; Write all TLS bytes under the FULL remaining deadline dl-ns in a monitored worker actor,
   ;; guaranteeing zero short-slice backpressure failures AND <50 ms cooperative abort via acr-tls-abort!.
   ;; Uses bidirectional monitor + 'take/'drop handoff so caller death or send failure never orphans slots.
-  (def- (conn-write-tls-abort !e) ((txc tls/TLSConnection) (rxc-opt (? tls/TLSConnection))
-                                   (data str) (dl-ns i64) (check-abort (fn () bool !e)))
-      -> (res/Result StreamConn (pair StreamConn LlmError)) (!io !actors !try !e)
+  (def- (conn-write-tls-abort-ex !e) ((txc tls/TLSConnection) (rxc-opt (? tls/TLSConnection))
+                                      (data str) (dl-ns i64) (check-abort (fn () bool !e)))
+      -> (res/Result StreamConn (tuple StreamConn LlmError bool)) (!io !actors !try !e)
     (let ((rem (ms-left dl-ns)))
       (match (try-check-abort check-abort)
         ((res/Err emsg)
          (let ((_1 (tls/acr-tls-abort! txc))
                (_2 (tls/acr-tls-scrub txc))
                (_3 (scrub-opt-tls! rxc-opt)))
-           (res/Err (cons (ConnClosed) (LlmNetErr (cat "abort check fault: " emsg))))))
+           (res/Err (vec (ConnClosed) (LlmNetErr (cat "abort check fault: " emsg)) nil))))
         ((res/Ok ab)
          (cond
            (ab
             (let ((_1 (tls/acr-tls-abort! txc))
                   (_2 (tls/acr-tls-scrub txc))
                   (_3 (scrub-opt-tls! rxc-opt)))
-              (res/Err (cons (ConnClosed) (LlmAborted "" "")))))
+              (res/Err (vec (ConnClosed) (LlmAborted "" "") nil))))
            ((fx<= rem 0)
             (let ((_1 (tls/acr-tls-abort! txc))
                   (_2 (tls/acr-tls-scrub txc))
                   (_3 (scrub-opt-tls! rxc-opt)))
-              (res/Err (cons (ConnClosed) (LlmNetErr "HTTP request write timed out")))))
+              (res/Err (vec (ConnClosed) (LlmNetErr "HTTP request write timed out") nil))))
            (t
             (let* ((caller (self))
                    (cref (sys-time-ns))
@@ -640,25 +658,38 @@
                                   t))))
                           nil)))
               (monitor wrk)
-              (wait-tls-write-abort txc rxc-opt wrk cref check-abort))))))))
+              ;; The worker is running now, so any wait error may follow a partial write.
+              (match (wait-tls-write-abort txc rxc-opt wrk cref check-abort)
+                ((res/Ok c) (res/Ok c))
+                ((res/Err ce) (res/Err (vec (car ce) (cdr ce) t)))))))))))
+
+  ;; Write complete HTTP request bytes cooperatively under the FULL remaining deadline dl-ns,
+  ;; reporting whether bytes may have reached the server. Every check before a plain TCP or
+  ;; TLS write worker spawns is undispatched; errors from the worker wait are dispatched.
+  (def- (conn-write-all-abort-ex !e) ((conn StreamConn) (data str) (dl-ns i64)
+                                      (check-abort (fn () bool !e)))
+      -> (res/Result StreamConn (tuple StreamConn LlmError bool)) (!io !actors !try !e)
+    (match (try-check-abort check-abort)
+      ((res/Err emsg)
+       (res/Err (vec (conn-abort-idle! conn) (LlmNetErr (cat "abort check fault: " emsg)) nil)))
+      ((res/Ok ab)
+       (if ab
+         (res/Err (vec (conn-abort-idle! conn) (LlmAborted "" "") nil))
+         (let ((c2 (conn-to-duplex conn)))
+           (match c2
+             ((ConnClosed) (res/Err (vec (ConnClosed) (LlmNetErr "connection closed") nil)))
+             ((ConnPlain fd) (conn-write-plain-abort-ex fd data dl-ns check-abort))
+             ((ConnTls tc) (conn-write-tls-abort-ex tc nil data dl-ns check-abort))
+             ((ConnTlsDuplex txc rxc) (conn-write-tls-abort-ex txc rxc data dl-ns check-abort))))))))
 
   ;; Write complete HTTP request bytes cooperatively under the FULL remaining deadline dl-ns:
   ;; both plain TCP and TLS run in monitored full-deadline workers woken immediately on abort.
   (def (conn-write-all-abort !e) ((conn StreamConn) (data str) (dl-ns i64)
                                    (check-abort (fn () bool !e)))
       -> (res/Result StreamConn (pair StreamConn LlmError)) (!io !actors !try !e)
-    (match (try-check-abort check-abort)
-      ((res/Err emsg)
-       (res/Err (cons (conn-abort-idle! conn) (LlmNetErr (cat "abort check fault: " emsg)))))
-      ((res/Ok ab)
-       (if ab
-         (res/Err (cons (conn-abort-idle! conn) (LlmAborted "" "")))
-         (let ((c2 (conn-to-duplex conn)))
-           (match c2
-             ((ConnClosed) (res/Err (cons (ConnClosed) (LlmNetErr "connection closed"))))
-             ((ConnPlain fd) (conn-write-plain-abort fd data dl-ns check-abort))
-             ((ConnTls tc) (conn-write-tls-abort tc nil data dl-ns check-abort))
-             ((ConnTlsDuplex txc rxc) (conn-write-tls-abort txc rxc data dl-ns check-abort))))))))
+    (match (conn-write-all-abort-ex conn data dl-ns check-abort)
+      ((res/Ok c) (res/Ok c))
+      ((res/Err ce) (res/Err (cons (at ce 0) (at ce 1))))))
 
   ;; Public helper: write full payload over a TLSConnection under dl-ns with 50 ms cooperative abort.
   ;; On Ok returns the updated TX/duplex connection closed cleanly after flush; on Err returns LlmError.
@@ -1154,34 +1185,36 @@
                        (stream-mcp-sse-loop c2 chunked cl (cat rem-raw bytes) lbuf2 cur2
                          (fx+ seen (len bytes)) dl-ns match-event check-abort))))))))))))))
 
-  ;; Perform abortable HTTP/HTTPS POST JSON with incremental multi-line SSE matching.
-  (def (http-post-sse-until-abort !e1 !e2) ((url str) (headers (list (pair str str))) (body str)
+  ;; Perform abortable HTTP/HTTPS POST JSON with incremental multi-line SSE matching, carrying
+  ;; dispatch state in the error. Parsing, connecting, and every pre-spawn write check are
+  ;; undispatched; once a write worker spawns, write and read errors are all dispatched.
+  (def (http-post-sse-until-abort-ex !e1 !e2) ((url str) (headers (list (pair str str))) (body str)
                                             (timeout-ms i64)
                                             (match-event (fn (str) (? str) !e1))
                                             (check-abort (fn () bool !e2)))
-      -> (res/Result (tuple i64 (map str str) str) LlmError) (!io !fs-ro !actors !try !e1 !e2)
+      -> (res/Result (tuple i64 (map str str) str) DispatchErr) (!io !fs-ro !actors !try !e1 !e2)
     (match (try-check-abort check-abort)
-      ((res/Err emsg) (res/Err (LlmNetErr (cat "abort check fault: " emsg))))
+      ((res/Err emsg) (res/Err (make-dispatcherr (LlmNetErr (cat "abort check fault: " emsg)) nil)))
       ((res/Ok ab)
        (if ab
-         (res/Err (LlmAborted "" ""))
+         (res/Err (make-dispatcherr (LlmAborted "" "") nil))
          (match (lcost/parse-url url)
-           ((res/Err msg) (res/Err (LlmNetErr msg)))
+           ((res/Err msg) (res/Err (make-dispatcherr (LlmNetErr msg) nil)))
            ((res/Ok u)
             (let* ((is-tls (at u 0)) (host (at u 1)) (port (at u 2)) (path (at u 3))
                    (tmo (if (fx<= timeout-ms 0) 30000 timeout-ms))
                    (dl-ns (fx+ (sys-time-ns) (fx* tmo 1000000))))
            (match (format-http-post host port is-tls path headers body)
-             ((res/Err e) (res/Err e))
+             ((res/Err e) (res/Err (make-dispatcherr e nil)))
              ((res/Ok req-bytes)
               (match (conn-open-abort is-tls host port dl-ns check-abort)
-                ((res/Err e) (res/Err e))
+                ((res/Err e) (res/Err (make-dispatcherr e nil)))
                 ((res/Ok c0)
-                 (match (conn-write-all-abort c0 req-bytes dl-ns check-abort)
-                   ((res/Err ce) (conn-close (car ce)) (res/Err (cdr ce)))
+                 (match (conn-write-all-abort-ex c0 req-bytes dl-ns check-abort)
+                   ((res/Err ce) (conn-close (at ce 0)) (res/Err (make-dispatcherr (at ce 1) (at ce 2))))
                    ((res/Ok c1)
                     (match (read-http-head-abort c1 "" dl-ns 4 check-abort)
-                      ((res/Err ce) (conn-close (car ce)) (res/Err (cdr ce)))
+                      ((res/Err ce) (conn-close (car ce)) (res/Err (make-dispatcherr (cdr ce) t)))
                       ((res/Ok hd)
                        (let* ((c2 (at hd 0)) (st (at hd 1)) (hdrs (at hd 2))
                               (chkd (at hd 3)) (cl (at hd 4)) (pref (at hd 5))
@@ -1189,11 +1222,21 @@
                               (is-sse (and (fx>= st 200) (fx< st 300) (fx>= (string-find ct "text/event-stream" 0) 0))))
                          (if is-sse
                            (match (stream-mcp-sse-loop c2 chkd cl pref "" nil (len pref) dl-ns match-event check-abort)
-                             ((res/Err ce) (conn-close (car ce)) (res/Err (cdr ce)))
+                             ((res/Err ce) (conn-close (car ce)) (res/Err (make-dispatcherr (cdr ce) t)))
                              ((res/Ok pr) (conn-close (car pr)) (res/Ok (vec st hdrs (cdr pr)))))
                            (match (read-http-body-all-abort c2 chkd cl pref "" 4194304 dl-ns check-abort)
-                             ((res/Err ce) (conn-close (car ce)) (res/Err (cdr ce)))
+                             ((res/Err ce) (conn-close (car ce)) (res/Err (make-dispatcherr (cdr ce) t)))
                              ((res/Ok pr) (conn-close (car pr)) (res/Ok (vec st hdrs (cdr pr))))))))))))))))))))))
+
+  ;; Perform abortable HTTP/HTTPS POST JSON with incremental multi-line SSE matching.
+  (def (http-post-sse-until-abort !e1 !e2) ((url str) (headers (list (pair str str))) (body str)
+                                            (timeout-ms i64)
+                                            (match-event (fn (str) (? str) !e1))
+                                            (check-abort (fn () bool !e2)))
+      -> (res/Result (tuple i64 (map str str) str) LlmError) (!io !fs-ro !actors !try !e1 !e2)
+    (match (http-post-sse-until-abort-ex url headers body timeout-ms match-event check-abort)
+      ((res/Ok v) (res/Ok v))
+      ((res/Err de) (res/Err (dispatcherr-err de)))))
 
   ;; Perform HTTP/HTTPS POST JSON with incremental multi-line SSE matching (no abort callback).
   (def (http-post-sse-until !e) ((url str) (headers (list (pair str str))) (body str) (timeout-ms i64)

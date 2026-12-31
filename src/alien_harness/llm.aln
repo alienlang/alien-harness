@@ -15,6 +15,7 @@
     chatmsg-tool-name chatmsg-tool-calls chatmsg-entry-id chatmsg-reasoning-items
     chatmsg-images chatmsg-with-images
     chatmsg-with-entry-id chatmsg-with-content chatmsg-with-tool-calls
+    chatmsg-untrusted-p chatmsg-with-untrusted local-slash-text-p skill-prompt-p trim-leading-ascii-ws
     chatmsg-with-reasoning-model strip-reasoning-items
     StreamDelta DeltaText DeltaThinking DeltaToolCall DeltaUsage DeltaCacheUsage DeltaDone
     SseAcc sseacc-text sseacc-thinking sseacc-tool-calls sseacc-reasoning-items sseacc-in-tokens sseacc-out-tokens
@@ -23,6 +24,7 @@
     LlmError
     llm-error-msg llm-error-retryable-p
     AgentTurnOutcome make-agentturnoutcome agentturnoutcome-ok agentturnoutcome-text
+    build-structured-checkpoint
     agentturnoutcome-thinking agentturnoutcome-tool-results
     agentturnoutcome-history agentturnoutcome-in-tokens agentturnoutcome-out-tokens
     agentturnoutcome-turns agentturnoutcome-provider agentturnoutcome-model
@@ -40,6 +42,7 @@
     model-cost-rates estimate-turn-cost-micro-usd estimate-turn-cost-with-opts
     estimate-turn-cost-breakdown
     parse-url http-post-json http-post-json-ex http-post-sse-until http-post-sse-until-abort
+    http-post-sse-until-abort-ex DispatchErr dispatcherr-err dispatcherr-may-have-dispatched
     tls-write-all-abort
     build-provider-request build-provider-request-ex build-request-body build-request-body-ex
     stream-llm-completion stream-llm-completion-ex
@@ -76,10 +79,12 @@
   (def default-llm-ext-opts () -> LlmExtOpts (make-llmextopts t "" "" 0 0))
 
   ;; Conversation turn message ("user", "assistant", or "tool") carrying exact journal entry ID,
-  ;; optional OpenAI Responses API reasoning items, and optional validated multimodal ImageBlocks.
+  ;; optional OpenAI Responses API reasoning items, optional validated multimodal ImageBlocks,
+  ;; and external-output untrusted provenance (excluded from user-role compaction checkpoints).
   (struct ChatMsgCore
     (role str) (content str) (tool-call-id str) (tool-name str) (tool-calls (list tools/ToolCall))
-    (entry-id str) (reasoning-items (list str)) (reasoning-model str) (images (list mm/ImageBlock)))
+    (entry-id str) (reasoning-items (list str)) (reasoning-model str) (images (list mm/ImageBlock))
+    (untrusted bool))
 
   ;; Public ChatMsg type alias preserving 5-arg make-chatmsg compatibility.
   (type ChatMsg ChatMsgCore)
@@ -87,11 +92,11 @@
   ;; Construct a ChatMsg with explicit entry-id and optional Responses reasoning items.
   (def make-chatmsg-ex ((role str) (content str) (tcid str) (tnm str)
                         (tcs (list tools/ToolCall)) (eid str) (ritems (list str))) -> ChatMsg
-    (make-chatmsgcore role content tcid tnm tcs eid ritems "" nil))
+    (make-chatmsgcore role content tcid tnm tcs eid ritems "" nil nil))
 
   ;; Construct a ChatMsg (5-arg backward-compatible constructor).
   (def make-chatmsg ((role str) (content str) (tcid str) (tnm str) (tcs (list tools/ToolCall))) -> ChatMsg
-    (make-chatmsgcore role content tcid tnm tcs "" nil "" nil))
+    (make-chatmsgcore role content tcid tnm tcs "" nil "" nil nil))
 
   ;; Read message role ("user", "assistant", or "tool").
   (def chatmsg-role ((m ChatMsg)) -> str (chatmsgcore-role m))
@@ -117,36 +122,48 @@
   ;; Read validated multimodal ImageBlocks attached to this ChatMsg.
   (def chatmsg-images ((m ChatMsg)) -> (list mm/ImageBlock) (chatmsgcore-images m))
 
+  ;; Return true iff ChatMsg m carries external/untrusted output provenance.
+  (def chatmsg-untrusted-p ((m ChatMsg)) -> bool (chatmsgcore-untrusted m))
+
+  ;; Return a copy of ChatMsg m with updated untrusted external-output provenance.
+  (def chatmsg-with-untrusted ((m ChatMsg) (untr bool)) -> ChatMsg
+    (make-chatmsgcore (chatmsgcore-role m) (chatmsgcore-content m) (chatmsgcore-tool-call-id m)
+      (chatmsgcore-tool-name m) (chatmsgcore-tool-calls m) (chatmsgcore-entry-id m)
+      (chatmsgcore-reasoning-items m) (chatmsgcore-reasoning-model m) (chatmsgcore-images m) untr))
+
   ;; Return a copy of ChatMsg m with updated multimodal ImageBlocks.
   (def chatmsg-with-images ((m ChatMsg) (imgs (list mm/ImageBlock))) -> ChatMsg
     (make-chatmsgcore (chatmsgcore-role m) (chatmsgcore-content m) (chatmsgcore-tool-call-id m)
       (chatmsgcore-tool-name m) (chatmsgcore-tool-calls m) (chatmsgcore-entry-id m)
-      (chatmsgcore-reasoning-items m) (chatmsgcore-reasoning-model m) imgs))
+      (chatmsgcore-reasoning-items m) (chatmsgcore-reasoning-model m) imgs (chatmsgcore-untrusted m)))
 
   ;; Return a copy of ChatMsg m with updated journal entry ID.
   (def chatmsg-with-entry-id ((m ChatMsg) (eid str)) -> ChatMsg
     (make-chatmsgcore (chatmsgcore-role m) (chatmsgcore-content m) (chatmsgcore-tool-call-id m)
       (chatmsgcore-tool-name m) (chatmsgcore-tool-calls m) eid
-      (chatmsgcore-reasoning-items m) (chatmsgcore-reasoning-model m) (chatmsgcore-images m)))
+      (chatmsgcore-reasoning-items m) (chatmsgcore-reasoning-model m) (chatmsgcore-images m)
+      (chatmsgcore-untrusted m)))
 
   ;; Return a copy of ChatMsg m with replaced text content (used by Pi context_edit replacements).
   (def chatmsg-with-content ((m ChatMsg) (content str)) -> ChatMsg
     (make-chatmsgcore (chatmsgcore-role m) content (chatmsgcore-tool-call-id m)
       (chatmsgcore-tool-name m) (chatmsgcore-tool-calls m)
       (chatmsgcore-entry-id m) (chatmsgcore-reasoning-items m) (chatmsgcore-reasoning-model m)
-      (chatmsgcore-images m)))
+      (chatmsgcore-images m) (chatmsgcore-untrusted m)))
 
   ;; Return a copy of ChatMsg m with updated tool-calls list (used when context_edit omits a toolResult).
   (def chatmsg-with-tool-calls ((m ChatMsg) (tcs (list tools/ToolCall))) -> ChatMsg
     (make-chatmsgcore (chatmsgcore-role m) (chatmsgcore-content m) (chatmsgcore-tool-call-id m)
       (chatmsgcore-tool-name m) tcs (chatmsgcore-entry-id m)
-      (chatmsgcore-reasoning-items m) (chatmsgcore-reasoning-model m) (chatmsgcore-images m)))
+      (chatmsgcore-reasoning-items m) (chatmsgcore-reasoning-model m) (chatmsgcore-images m)
+      (chatmsgcore-untrusted m)))
 
   ;; Return a copy of ChatMsg m tagged with exact producing "provider/model" reasoning provenance.
   (def chatmsg-with-reasoning-model ((m ChatMsg) (rmodel str)) -> ChatMsg
     (make-chatmsgcore (chatmsgcore-role m) (chatmsgcore-content m) (chatmsgcore-tool-call-id m)
       (chatmsgcore-tool-name m) (chatmsgcore-tool-calls m) (chatmsgcore-entry-id m)
-      (chatmsgcore-reasoning-items m) (string-downcase rmodel) (chatmsgcore-images m)))
+      (chatmsgcore-reasoning-items m) (string-downcase rmodel) (chatmsgcore-images m)
+      (chatmsgcore-untrusted m)))
 
   ;; Strip Responses API reasoning output items from every ChatMsg (called on model switch/failover).
   (def strip-reasoning-items ((ms (list ChatMsg))) -> (list ChatMsg)
@@ -158,7 +175,7 @@
                 (make-chatmsgcore (chatmsgcore-role m) (chatmsgcore-content m)
                   (chatmsgcore-tool-call-id m) (chatmsgcore-tool-name m)
                   (chatmsgcore-tool-calls m) (chatmsgcore-entry-id m) nil ""
-                  (chatmsgcore-images m)))
+                  (chatmsgcore-images m) (chatmsgcore-untrusted m)))
           (strip-reasoning-items (cdr ms))))))
 
   ;; Streaming incremental events emitted token-by-token while reading SSE.
@@ -172,6 +189,15 @@
 
   ;; Public alias for transport/protocol error type defined in alien_harness.llm_http.
   (type LlmError lh/LlmError)
+
+  ;; Public alias for a transport error plus whether bytes may have reached the server.
+  (type DispatchErr lh/DispatchErr)
+
+  ;; Read the transport error carried by a DispatchErr.
+  (def dispatcherr-err ((e DispatchErr)) -> LlmError (lh/dispatcherr-err e))
+
+  ;; True only when request bytes may have reached the server before the error.
+  (def dispatcherr-may-have-dispatched ((e DispatchErr)) -> bool (lh/dispatcherr-may-have-dispatched e))
 
   ;; Format a concise human-readable message for any LlmError.
   (def llm-error-msg ((e LlmError)) -> str (lh/llm-error-msg e))
@@ -202,6 +228,15 @@
                                             (check-abort (fn () bool !e2)))
       -> (res/Result (tuple i64 (map str str) str) LlmError) (!io !fs-ro !actors !try !e1 !e2)
     (lh/http-post-sse-until-abort url headers body timeout-ms match-event check-abort))
+
+  ;; Perform HTTP/HTTPS POST JSON with incremental SSE matching, cooperative abort, and
+  ;; dispatch state in the error so callers never cancel an ID the server cannot have seen.
+  (def (http-post-sse-until-abort-ex !e1 !e2) ((url str) (headers (list (pair str str))) (body str)
+                                               (timeout-ms i64)
+                                               (match-event (fn (str) (? str) !e1))
+                                               (check-abort (fn () bool !e2)))
+      -> (res/Result (tuple i64 (map str str) str) DispatchErr) (!io !fs-ro !actors !try !e1 !e2)
+    (lh/http-post-sse-until-abort-ex url headers body timeout-ms match-event check-abort))
 
   ;; Perform HTTP/HTTPS POST JSON with incremental SSE matching.
   (def (http-post-sse-until !e) ((url str) (headers (list (pair str str))) (body str) (timeout-ms i64)
@@ -704,11 +739,54 @@
           (and (fx>= (len m) 5) (string-eq-at m 0 "gpt-5"))
           (fx>= (string-find m "codex" 0) 0))))
 
+  ;; Skip leading ASCII whitespace (space, tab, CR, LF) and return index of first non-space byte.
+  (def- skip-ws-idx ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((c (byte s i)))
+        (if (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13))
+          (skip-ws-idx s (fx+ i 1) n)
+          i))))
+
+  ;; Trim leading ASCII whitespace (space, tab, CR, LF) using the canonical classifier index.
+  (def trim-leading-ascii-ws ((s str)) -> str
+    (let* ((n (len s))
+           (i (skip-ws-idx s 0 n)))
+      (if (fx= i 0) s (sub s i n))))
+
+  ;; Canonical shared classifier for `/skill:<name>` prompts (matching local-slash-text-p's leading
+  ;; whitespace rules so indented `/skill:` prompts both route to live inference and expand cleanly).
+  (def skill-prompt-p ((s str)) -> bool
+    (let* ((t0 (trim-leading-ascii-ws s)))
+      (and (fx> (len t0) 7) (equal (sub t0 0 7) "/skill:"))))
+
+  ;; Canonical shared classifier for local slash commands across all ingress & replay paths:
+  ;; true iff the first non-whitespace byte is '/' and the command is NOT `/skill:` (which expands
+  ;; into a live LLM prompt).
+  (def local-slash-text-p ((s str)) -> bool
+    (let* ((t0 (trim-leading-ascii-ws s))
+           (rem (len t0)))
+      (and (fx> rem 0)
+           (fx= (byte t0 0) 47)
+           (not (skill-prompt-p t0)))))
+
+  ;; Omit messages tagged untrusted (slash-command prompts and external-output replies) from
+  ;; outbound LLM provider requests without adjacency heuristics, so compaction checkpoints
+  ;; (always trusted) are never dropped and slash prompts/replies never reach any provider
+  ;; even after automatic or manual compaction.
+  (def- filter-provider-msgs ((ms (list ChatMsg)) (acc (list ChatMsg))) -> (list ChatMsg)
+    (cond
+      ((null ms) (reverse acc))
+      ((chatmsgcore-untrusted (car ms))
+       (filter-provider-msgs (cdr ms) acc))
+      (t (filter-provider-msgs (cdr ms) (cons (car ms) acc)))))
+
   ;; Build provider-specific streaming JSON request body and HTTP headers honoring LlmExtOpts.
   (def build-provider-request-ex ((cfg LlmConfig) (history (list ChatMsg))
                                   (specs (list tools/ToolSpec)) (opts LlmExtOpts))
       -> (pair (list (pair str str)) str)
-    (let* ((d (effective-dialect (llmconfig-provider cfg) opts))
+    (let* ((prov-hist (filter-provider-msgs history nil))
+           (d (effective-dialect (llmconfig-provider cfg) opts))
            (ec (llmextopts-enable-cache opts))
            (max-t (if (fx<= (llmconfig-max-tokens cfg) 0) 4096 (llmconfig-max-tokens cfg)))
            (sys (llmconfig-system-prompt cfg))
@@ -730,13 +808,13 @@
                         ",\"stream\":true"
                         sys-part
                         (if (fx> (len tools-str) 0) (cat ",\"tools\":[" tools-str "]") "")
-                        ",\"messages\":[" (encode-anthropic-msgs-ex history ec t (strbuf-new 1024)) "]}")))
+                        ",\"messages\":[" (encode-anthropic-msgs-ex prov-hist ec t (strbuf-new 1024)) "]}")))
            (cons hdrs body)))
         ((equal d "google")
          (let* ((hdrs (list (cons "content-type" "application/json")
                         (cons "accept" "text/event-stream")
                         (cons "x-goog-api-key" key)))
-                (body (cat "{\"contents\":[" (encode-gemini-msgs history t (strbuf-new 1024)) "]"
+                (body (cat "{\"contents\":[" (encode-gemini-msgs prov-hist t (strbuf-new 1024)) "]"
                         (if (fx> (len sys) 0)
                           (cat ",\"systemInstruction\":{\"parts\":[{\"text\":" (js/json-quote-str sys) "}]}")
                           "")
@@ -763,7 +841,7 @@
                         re-part inc-part
                         (if (fx> (len tools-str) 0) (cat ",\"tools\":[" tools-str "]") "")
                         ",\"input\":["
-                        (encode-responses-input history
+                        (encode-responses-input prov-hist
                           (if is-rm
                             (cat (string-downcase (llmconfig-provider cfg)) "/"
                               (string-downcase (llmconfig-model cfg)))
@@ -776,7 +854,7 @@
                 (hdrs (if (fx> (len key) 0) (cons (cons "authorization" (cat "Bearer " key)) base-hdrs) base-hdrs))
                 (sys-msg (if (fx> (len sys) 0)
                            (cat "{\"role\":\"system\",\"content\":" (js/json-quote-str sys) "}"
-                             (if (null history) "" ","))
+                             (if (null prov-hist) "" ","))
                            ""))
                 (p-low (string-downcase (llmconfig-provider cfg)))
                 (b-low (string-downcase (llmconfig-api-base cfg)))
@@ -788,7 +866,7 @@
                         ",\"" tok-field "\":" (str max-t)
                         ",\"stream\":true,\"stream_options\":{\"include_usage\":true}"
                         (if (fx> (len tools-str) 0) (cat ",\"tools\":[" tools-str "]") "")
-                        ",\"messages\":[" sys-msg (encode-openai-msgs history t (strbuf-new 1024)) "]}")))
+                        ",\"messages\":[" sys-msg (encode-openai-msgs prov-hist t (strbuf-new 1024)) "]}")))
            (cons hdrs body))))))
 
   ;; Build provider-specific streaming JSON request body and HTTP headers with default options.
@@ -1650,20 +1728,207 @@
        (skip-orphan-tools (cdr ms) (fx+ extra 1)))
       (t (cons ms extra))))
 
-  ;; Compact conversation history above 40 messages on a safe turn boundary
-  ;; (preserving opening goal without stale entry-id, summary notice, and exact tagged recent tail).
+  ;; Take first n elements from list xs preserving order.
+  (def- take-msgs ((ms (list ChatMsg)) (n i64) (acc (list ChatMsg))) -> (list ChatMsg)
+    (if (or (null ms) (fx<= n 0))
+      (reverse acc)
+      (take-msgs (cdr ms) (fx- n 1) (cons (car ms) acc))))
+
+  ;; Return true iff bytes s[i..end) are valid UTF-8 continuation bytes (0x80..0xBF).
+  (def- utf8-conts-p ((s str) (i i64) (end i64)) -> bool
+    (if (fx>= i end)
+      t
+      (let ((b (byte s i)))
+        (if (and (fx>= b 128) (fx<= b 191))
+          (utf8-conts-p s (fx+ i 1) end)
+          nil))))
+
+  ;; Push bytes s[i..end) onto strbuf out.
+  (def- push-slice-bytes ((s str) (i i64) (end i64) (out !strbuf)) -> !strbuf
+    (if (fx>= i end) out (push-slice-bytes s (fx+ i 1) end (strbuf-push-byte! out (byte s i)))))
+
+  ;; Collapse ASCII whitespace into single spaces and clip to max-len bytes at UTF-8 code-point boundaries.
+  (def- ckpt-one-line ((s str) (i i64) (n i64) (max-len i64) (out !strbuf)) -> str
+    (if (or (fx>= i n) (fx>= (strbuf-len out) max-len))
+      (strbuf-to-str out)
+      (let ((b (byte s i)))
+        (cond
+          ((or (fx= b 10) (fx= b 13) (fx= b 9))
+           (ckpt-one-line s (fx+ i 1) n max-len (strbuf-push-byte! out 32)))
+          ((fx< b 32) (ckpt-one-line s (fx+ i 1) n max-len out))
+          ((fx< b 128) (ckpt-one-line s (fx+ i 1) n max-len (strbuf-push-byte! out b)))
+          (t
+           (let ((w (cond
+                      ((and (fx>= b 194) (fx<= b 223)) 2)
+                      ((and (fx>= b 224) (fx<= b 239)) 3)
+                      ((and (fx>= b 240) (fx<= b 244)) 4)
+                      (t 0))))
+             (cond
+               ((or (fx= w 0) (fx> (fx+ i w) n) (not (utf8-conts-p s (fx+ i 1) (fx+ i w))))
+                (ckpt-one-line s (fx+ i 1) n max-len out))
+               ((fx> (fx+ (strbuf-len out) w) max-len) (strbuf-to-str out))
+               (t (ckpt-one-line s (fx+ i w) n max-len (push-slice-bytes s i (fx+ i w) out))))))))))
+
+  ;; Extract the first non-empty line immediately following "## Goal\n" inside a prior checkpoint.
+  (def- extract-prior-goal ((txt str)) -> str
+    (let ((gpos (string-find txt "## Goal\n" 0)))
+      (if (fx< gpos 0)
+        ""
+        (let* ((start (fx+ gpos 8))
+               (nl (string-find txt "\n" start))
+               (end (if (fx< nl 0) (len txt) nl)))
+          (ckpt-one-line (sub txt start end) 0 (fx- end start) 160 (strbuf-new 160))))))
+
+  ;; Collect non-placeholder bullet lines from section `heading` inside a prior checkpoint in
+  ;; chronological order (accumulated reversed in `acc`) so newest bullets can be retained first!
+  (def- collect-prior-section-lines ((txt str) (pos i64) (end i64) (acc (list str))) -> (list str)
+    (if (fx>= pos end)
+      acc
+      (let* ((nl (string-find txt "\n" pos))
+             (lend (if (or (fx< nl 0) (fx> nl end)) end nl))
+             (next-pos (if (or (fx< nl 0) (fx>= nl end)) end (fx+ nl 1)))
+             (ln (sub txt pos lend)))
+        (cond
+          ((and (fx>= (len ln) 3) (string-eq-at ln 0 "## ")) acc)
+          ((and (fx>= (len ln) 2) (string-eq-at ln 0 "- ")
+                (not (string-eq-at ln 0 "- Compacted "))
+                (not (string-eq-at ln 0 "- (no earlier "))
+                (not (string-eq-at ln 0 "- Preserve workspace invariants,")))
+           (let ((clean (ckpt-one-line ln 0 (len ln) 220 (strbuf-new 220))))
+             (collect-prior-section-lines txt next-pos end (cons (cat clean "\n") acc))))
+          (t (collect-prior-section-lines txt next-pos end acc))))))
+
+  ;; Extract bullet lines from a named Markdown section inside a prior checkpoint (reversed in `acc`).
+  (def- collect-prior-section ((txt str) (heading str) (acc (list str))) -> (list str)
+    (let ((hp (string-find txt heading 0)))
+      (if (fx< hp 0)
+        acc
+        (collect-prior-section-lines txt (fx+ hp (len heading)) (len txt) acc))))
+
+  ;; Keep the NEWEST bullet lines from reversed list `rev-xs` up to `max-b` bytes, returning them
+  ;; in chronological order so later overrides (e.g. "switch to MYSQL") NEVER get crowded out by old lines!
+  (def- keep-newest-loop ((rev-xs (list str)) (used i64) (max-b i64) (kept (list str))) -> (list str)
+    (if (null rev-xs)
+      kept
+      (let* ((ln (car rev-xs))
+             (n (len ln)))
+        (if (fx> (fx+ used n) max-b)
+          kept
+          (keep-newest-loop (cdr rev-xs) (fx+ used n) max-b (cons ln kept))))))
+
+  ;; Join a list of strings in order into a single string via strbuf.
+  (def- join-strs-sb ((xs (list str)) (out !strbuf)) -> str
+    (if (null xs) (strbuf-to-str out) (join-strs-sb (cdr xs) (strbuf-push-str! out (car xs)))))
+
+  ;; Render the newest bullets from reversed list `rev-xs` fitting within `max-b` bytes in chronological order.
+  (def- keep-newest-bullets ((rev-xs (list str)) (max-b i64)) -> str
+    (join-strs-sb (keep-newest-loop rev-xs 0 max-b nil) (strbuf-new 256)))
+
+  ;; Extract user goal, carried constraints, user progress, assistant decisions, and safe tool metadata
+  ;; by section across repeated compactions, retaining the NEWEST bullets per section when budgets fill
+  ;; (NEVER copying raw untrusted tool output into user-role text).
+  (def- ckpt-extract ((ms (list ChatMsg)) (goal str) (cons-rev (list str)) (prog-rev (list str))
+                      (decs-rev (list str)) (tmeta-rev (list str)) (cnt i64))
+      -> (tuple str str str str str i64)
+    (if (null ms)
+      (vec goal
+        (keep-newest-bullets cons-rev 1000)
+        (keep-newest-bullets prog-rev 1800)
+        (keep-newest-bullets decs-rev 1400)
+        (keep-newest-bullets tmeta-rev 400)
+        cnt)
+      (let* ((m (car ms))
+             (role (chatmsg-role m))
+             (txt (chatmsg-content m))
+             (untr (chatmsgcore-untrusted m))
+             (is-prior (and (not untr) (equal role "user") (fx= (string-find txt "[Compacted context summary]" 0) 0)))
+             (pgoal (if is-prior (extract-prior-goal txt) ""))
+             (snip (if untr "" (ckpt-one-line txt 0 (len txt) 180 (strbuf-new 180))))
+             (g1 (cond
+                   ((fx> (len goal) 0) goal)
+                   ((and is-prior (fx> (len pgoal) 0)) pgoal)
+                   ((and (not untr) (equal role "user") (fx> (len snip) 0)) snip)
+                   (t goal)))
+             (c1 (if is-prior (collect-prior-section txt "## Constraints\n" cons-rev) cons-rev))
+             (p1 (cond
+                   (is-prior (collect-prior-section txt "## Progress\n" prog-rev))
+                   ((and (not untr) (equal role "user") (fx> (len snip) 0))
+                    (cons (cat "- [user] " snip "\n") prog-rev))
+                   (t prog-rev)))
+             (d1 (cond
+                   (is-prior (collect-prior-section txt "## Key Decisions\n" decs-rev))
+                   ((and (not untr) (equal role "assistant") (fx> (len snip) 0))
+                    (cons (cat "- [assistant] " snip "\n") decs-rev))
+                   (t decs-rev)))
+             (tm1 (cond
+                    ((equal role "tool")
+                     (cons (cat "- tool " (chatmsg-tool-name m) " (" (str (len txt)) " bytes, omitted)\n") tmeta-rev))
+                    ((and untr (equal role "assistant"))
+                     (cons (cat "- external output (" (str (len txt)) " bytes, omitted)\n") tmeta-rev))
+                    (t tmeta-rev))))
+        (ckpt-extract (cdr ms) g1 c1 p1 d1 tm1 (fx+ cnt 1)))))
+
+  ;; Build a deterministic structured Markdown compaction checkpoint with optional seed-goal
+  ;; (used by auto-compaction so message 0's original trusted objective stays in ## Goal).
+  (def- build-structured-checkpoint-ex ((dropped (list ChatMsg)) (focus str) (seed-goal str)) -> str
+    (let* ((parts (ckpt-extract dropped seed-goal nil nil nil nil 0))
+           (goal (at parts 0))
+           (cons-prev (at parts 1))
+           (prog (at parts 2))
+           (decs (at parts 3))
+           (tmeta (at parts 4))
+           (cnt (at parts 5))
+           (focus-ln (if (fx> (len focus) 0)
+                       (cat "- Focus instruction: " (ckpt-one-line focus 0 (len focus) 240 (strbuf-new 240)) "\n")
+                       ""))
+           (cons-all (cat cons-prev focus-ln)))
+      (cat "## Goal\n"
+           (if (fx> (len goal) 0) goal "(continue active session objective)") "\n\n"
+           "## Constraints\n"
+           (if (fx> (len cons-all) 0)
+             cons-all
+             "- Preserve workspace invariants, tool safety policy, and active branch state.\n")
+           "\n## Progress\n"
+           "- Compacted " (str cnt) " earlier messages.\n"
+           (if (fx> (len prog) 0) prog "- (no earlier user messages)\n")
+           (if (fx> (len tmeta) 0) (cat "- Tool invocations (raw output omitted):\n" tmeta) "")
+           "\n## Key Decisions\n"
+           (if (fx> (len decs) 0) decs "- (no earlier assistant decisions recorded)\n")
+           "\n## Next Steps\n"
+           "- Continue from the retained recent turns below without repeating completed work.\n")))
+
+  ;; Build a deterministic structured Markdown compaction checkpoint with Goal, Constraints,
+  ;; Progress, Key Decisions, and Next Steps sections (shared by automatic and manual compaction;
+  ;; raw untrusted tool output is never promoted into user-role instructions).
+  (def build-structured-checkpoint ((dropped (list ChatMsg)) (focus str)) -> str
+    (build-structured-checkpoint-ex dropped focus ""))
+
+  ;; Extract the trusted original goal from a retained opening ChatMsg ("" if untrusted or non-user).
+  (def- goal-from-opening-msg ((m ChatMsg)) -> str
+    (if (or (chatmsgcore-untrusted m) (not (equal (chatmsg-role m) "user")))
+      ""
+      (let ((txt (chatmsg-content m)))
+        (if (fx= (string-find txt "[Compacted context summary]" 0) 0)
+          (extract-prior-goal txt)
+          (ckpt-one-line txt 0 (len txt) 180 (strbuf-new 180))))))
+
+  ;; Compact conversation history above 40 messages on a safe turn boundary using the EXACT same
+  ;; `[Compacted context summary]` checkpoint format as manual `/compact` so repeated auto & manual
+  ;; compactions carry forward Goal, Constraints, Progress, and Key Decisions identically.
   (def compact-history ((ms (list ChatMsg))) -> (list ChatMsg)
     (let ((n (len ms)))
       (if (fx<= n 40)
         ms
         (let* ((first-msg (chatmsg-with-entry-id (car ms) ""))
+               (seed-goal (goal-from-opening-msg first-msg))
                (raw-drop (fx- n 17))
                (raw-tail (drop-msgs (cdr ms) raw-drop))
                (aligned (skip-orphan-tools raw-tail 0))
                (tail (car aligned))
-               (dropped (fx+ raw-drop (cdr aligned)))
-               (summary (make-chatmsg "user"
-                          (cat "[Compacted " (str dropped) " earlier messages to fit context window]")
+               (dropped-n (fx+ raw-drop (cdr aligned)))
+               (dropped-msgs (take-msgs (cdr ms) dropped-n nil))
+               (summary (make-chatmsg "user" (cat "[Compacted context summary]\n"
+                                               (build-structured-checkpoint-ex dropped-msgs "" seed-goal))
                           "" "" nil)))
           (cons first-msg (cons summary tail))))))
 
@@ -1872,7 +2137,7 @@
                      (tcs (sseacc-tool-calls acc))
                      (a-msg (make-chatmsgcore "assistant" (sseacc-text acc) "" "" tcs ""
                               (sseacc-reasoning-items acc)
-                              (cat (string-downcase prov) "/" (string-downcase mod)) nil))
+                              (cat (string-downcase prov) "/" (string-downcase mod)) nil nil))
                      (hist1 (append hist0 (list a-msg))))
                 (if (null tcs)
                   (let* ((la1 (loopacc-advance la acc prov mod opts2 tr-acc))
@@ -1992,6 +2257,4 @@
                                              (check-abort (fn () bool !e4))
                                              (on-failover (fn (str str str) (? LlmConfig) !e5)))
       -> AgentTurnOutcome (!io !fs-ro !actors !try !e1 !e2 !e3 !e4 !e5)
-    (run-agent-loop cfg history user-prompt specs on-delta exec-tool poll-steers check-abort on-failover))
-
-)
+    (run-agent-loop cfg history user-prompt specs on-delta exec-tool poll-steers check-abort on-failover)))

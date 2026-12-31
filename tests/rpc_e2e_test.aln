@@ -323,7 +323,7 @@
     (write-file (cat sk-dir "/SKILL.md")
       "---\nname: check-build\ndescription: Verify build health\n---\nRun make test.")
     (let* ((ver-r (sh/exec-cmd (list bin "--version") ""))
-           (ver-ok (and (fx= (at ver-r 0) 0) (has-sub-p (at ver-r 1) "alien-harness 0.8.0")))
+           (ver-ok (and (fx= (at ver-r 0) 0) (has-sub-p (at ver-r 1) "alien-harness 0.9.0")))
            (tui-r (sh/exec-cmd
                     (list bin "--ui" "tui" "--workspace" ws "--db" db-tui)
                     "/help\n/cost\n/skills\n/index\n/spawn-branch audit check hello\n/quit\n"))
@@ -335,8 +335,9 @@
                         (has-sub-p tui-out "/skill:check-build")
                         (has-sub-p tui-out "indexed 2 file(s)")
                         (has-sub-p tui-out "3-way merged at LSN=")))
+           (rpc-sess (cat root "/sess.jsonl"))
            (rpc-r (sh/exec-cmd
-                    (list bin "--mode" "rpc" "--workspace" ws "--db" db-rpc "--session-file" "/tmp/sess.jsonl")
+                    (list bin "--mode" "rpc" "--workspace" ws "--db" db-rpc "--session-file" rpc-sess)
                     (cat "{\"id\":\"s1\",\"type\":\"get_state\"}\n"
                          "{\"id\":\"c1\",\"type\":\"get_commands\"}\n"
                          "{\"id\":\"p0\",\"type\":\"prompt\",\"message\":\"/note k1 v1 keep-me\"}\n"
@@ -349,13 +350,13 @@
            (ge1-line (find-jsonl-line rpc-out 0 (len rpc-out) "\"id\":\"ge1\""))
            (s2-line (find-jsonl-line rpc-out 0 (len rpc-out) "\"id\":\"s2\""))
            (rpc-ok (and (fx= (at rpc-r 0) 0) (fx= (cdr rpc-jl) 0)
-                        (has-sub-p rpc-out "\"sessionFile\":\"/tmp/sess.jsonl\"")
+                        (has-sub-p rpc-out (cat "\"sessionFile\":\"" rpc-sess "\""))
                         (has-sub-p rpc-out "\"name\":\"skill:check-build\"")
                         (has-sub-p rpc-out "\"source\":\"skill\"")
                         (has-sub-p rpc-out "\"id\":\"sw-bad\",\"type\":\"response\",\"command\":\"switch_session\",\"success\":false")
                         (has-sub-p ge1-line "keep-me")
                         (has-sub-p ge1-line "\"leafId\":\"e-2\"")
-                        (has-sub-p s2-line "\"sessionFile\":\"/tmp/sess.jsonl\"")
+                        (has-sub-p s2-line (cat "\"sessionFile\":\"" rpc-sess "\""))
                         (has-sub-p rpc-out "\"id\":\"sw1\",\"type\":\"response\",\"command\":\"switch_session\",\"success\":true"))))
       (sh/rm-rf root)
       (and ver-ok tui-ok rpc-ok))))
@@ -624,7 +625,7 @@
                         (has-sub-p acp-load-a "\"currentModeId\":\"plan\"")
                         (has-sub-p acp-out "\"protocolVersion\":1")
                         (not (has-sub-p acp-out "\"protocolVersion\":999"))
-                        (has-sub-p acp-out "\"version\":\"0.8.0\"")
+                        (has-sub-p acp-out "\"version\":\"0.9.0\"")
                         (has-sub-p acp-out "-32700")
                         (has-sub-p acp-out "-32003")
                         (has-sub-p acp-out "-32602")
@@ -675,7 +676,7 @@
                        (sh/exists-p st-file)
                        (not (sh/exists-p ab-file))
                        (fx= (at pr-r 0) 0) (has-sub-p (at pr-r 1) "\"accepted\":true")
-                       (fx= (at av-r 0) 0) (has-sub-p (at av-r 1) "ALIEN-HARNESS AGENTVIEW v0.8.0")
+                       (fx= (at av-r 0) 0) (has-sub-p (at av-r 1) "ALIEN-HARNESS AGENTVIEW v0.9.0")
                        (has-sub-p (at av-r 1) "e2e-alpha")
                        (has-sub-p (at av-r 1) "AIMD:")
                        (fx= (at sp-r 0) 0) (fx= dm-rc 0)
@@ -809,7 +810,7 @@
     (if all-ok
       (progn
         (print (cat "[PASS] Pure-Alien live RPC E2E: " (str good-lines)
-                    " + " (str (car jl2)) " valid JSONL frames (23/23 settled), --version 0.8.0, --ui tui, --mode acp, persistent daemon + --ui agentview, fail-closed hooks, switch_session, skills, compaction, --mcp-http, live security, cooperative bash abort & auto follow_up verified"))
+                    " + " (str (car jl2)) " valid JSONL frames (23/23 settled), --version 0.9.0, --ui tui, --mode acp, persistent daemon + --ui agentview, fail-closed hooks, switch_session, skills, compaction, --mcp-http, live security, cooperative bash abort & auto follow_up verified"))
         0)
       (progn
         (print (cat "[FAIL] Pure-Alien live RPC E2E rc=" (str rc)

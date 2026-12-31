@@ -39,9 +39,12 @@
 (import alien_harness.multimodal :as mm)
 (import alien_harness.worktree :as wt)
 (import alien_harness.os_fd :as osfd)
+(import alien_harness.bg_jobs :as bgj)
+(import alien_harness.session_ux :as sux)
+(import alien_harness.mcp_auth :as mcpa)
 
 ;; Current alien-harness release version string.
-(def- HARNESS-VERSION () -> str "0.8.0")
+(def- HARNESS-VERSION () -> str "0.9.0")
 
 ;; ================================================================
 ;; Interactive Formatting & RPC / TUI / ACP Turn Execution
@@ -70,7 +73,16 @@
   (acp-ev-pid (? (pid acp/AcpStreamEv)))
   (acp-perm-pid (? acp/AcpPermBrokerPid))
   (allow-web-fetch bool)
-  (pending-images (list mm/ImageBlock)))
+  (pending-images (list mm/ImageBlock))
+  (bg-hub (? bgj/BgJobHubPid))
+  (allow-hub (? sux/AllowHubPid))
+  (no-session bool)
+  (session-writable bool)
+  (session-stamp str)
+  (scope-key str)
+  (bash-ceil str)
+  (saved-leaf str)
+  (unconfirmed-map (map str bool)))
 
 ;; Rebuild ExtCtx updating cost-ledger, turn-seq, next-entry-id, and optional dialect clear.
 (def- extctx-with-turn-ex ((e ExtCtx) (cl llm/CostLedger) (seq i64) (nid i64)
@@ -82,47 +94,46 @@
                   (llm/llmextopts-cost-in-per-mtok-micro lo)
                   (llm/llmextopts-cost-out-per-mtok-micro lo))
                 lo)))
-    (make-extctx (extctx-wcfg e) (extctx-session-file e) (extctx-system-prompt e)
-      (extctx-docs-count e) (extctx-skills e) lo2 cl
-      (extctx-embed-url e) (extctx-embed-model e) (extctx-embed-key-env e)
-      (extctx-bus e) seq (extctx-approval-pid e) (extctx-tui-color e) (extctx-tui-ev-pid e) nid
-      (extctx-hook-set e) (extctx-sandbox-pol e) (extctx-acp-ev-pid e) (extctx-acp-perm-pid e)
-      (extctx-allow-web-fetch e) nil)))
+    (make-extctx (extctx-wcfg e) (extctx-session-file e) (extctx-system-prompt e) (extctx-docs-count e) (extctx-skills e) lo2 cl
+      (extctx-embed-url e) (extctx-embed-model e) (extctx-embed-key-env e) (extctx-bus e) seq (extctx-approval-pid e) (extctx-tui-color e) (extctx-tui-ev-pid e) nid
+      (extctx-hook-set e) (extctx-sandbox-pol e) (extctx-acp-ev-pid e) (extctx-acp-perm-pid e) (extctx-allow-web-fetch e) nil (extctx-bg-hub e) (extctx-allow-hub e)
+      (extctx-no-session e) (extctx-session-writable e) (extctx-session-stamp e) (extctx-scope-key e) (extctx-bash-ceil e) (extctx-saved-leaf e) (extctx-unconfirmed-map e))))
 
 ;; Rebuild ExtCtx updating cost-ledger, turn-seq, and monotonic next-entry-id.
 (def- extctx-with-turn ((e ExtCtx) (cl llm/CostLedger) (seq i64) (nid i64)) -> ExtCtx
   (extctx-with-turn-ex e cl seq nid nil))
 
-;; Rebuild ExtCtx updating session-file and monotonic next-entry-id floor.
-(def- extctx-with-session ((e ExtCtx) (sf str) (min-nid i64)) -> ExtCtx
+;; Rebuild ExtCtx updating session fields + unconfirmed-map.
+(def- extctx-with-session-ex ((e ExtCtx) (sf str) (min-nid i64) (writable bool) (stamp str)
+                              (skey str) (sleaf str) (umap (map str bool))) -> ExtCtx
   (let ((nid (if (fx> min-nid (extctx-next-entry-id e)) min-nid (extctx-next-entry-id e))))
-    (make-extctx (extctx-wcfg e) sf (extctx-system-prompt e)
-      (extctx-docs-count e) (extctx-skills e) (extctx-llm-opts e) (extctx-cost-ledger e)
-      (extctx-embed-url e) (extctx-embed-model e) (extctx-embed-key-env e)
-      (extctx-bus e) (extctx-turn-seq e) (extctx-approval-pid e) (extctx-tui-color e)
-      (extctx-tui-ev-pid e) nid
-      (extctx-hook-set e) (extctx-sandbox-pol e) (extctx-acp-ev-pid e) (extctx-acp-perm-pid e)
-      (extctx-allow-web-fetch e) (extctx-pending-images e))))
+    (make-extctx (extctx-wcfg e) sf (extctx-system-prompt e) (extctx-docs-count e) (extctx-skills e) (extctx-llm-opts e) (extctx-cost-ledger e)
+      (extctx-embed-url e) (extctx-embed-model e) (extctx-embed-key-env e) (extctx-bus e) (extctx-turn-seq e) (extctx-approval-pid e) (extctx-tui-color e) (extctx-tui-ev-pid e) nid
+      (extctx-hook-set e) (extctx-sandbox-pol e) (extctx-acp-ev-pid e) (extctx-acp-perm-pid e) (extctx-allow-web-fetch e) (extctx-pending-images e) (extctx-bg-hub e) (extctx-allow-hub e)
+      (extctx-no-session e) (and writable (not (extctx-no-session e))) stamp skey (extctx-bash-ceil e) sleaf umap)))
+
+;; Rebuild ExtCtx updating session fields while preserving unconfirmed-map across reloads.
+(def- extctx-with-session-full ((e ExtCtx) (sf str) (min-nid i64) (writable bool) (stamp str) (skey str) (sleaf str)) -> ExtCtx
+  (extctx-with-session-ex e sf min-nid writable stamp skey sleaf (extctx-unconfirmed-map e)))
+
+;; Rebuild ExtCtx updating session-file and monotonic next-entry-id floor (preserves writable/stamp/scope/saved-leaf).
+(def- extctx-with-session ((e ExtCtx) (sf str) (min-nid i64)) -> ExtCtx
+  (extctx-with-session-full e sf min-nid (extctx-session-writable e) (extctx-session-stamp e) (extctx-scope-key e) (extctx-saved-leaf e)))
 
 ;; Rebuild ExtCtx updating the per-turn TUI stream event actor handle.
 (def- extctx-with-tui-ev ((e ExtCtx) (evp (? (pid tui/TuiStreamEv)))) -> ExtCtx
-  (make-extctx (extctx-wcfg e) (extctx-session-file e) (extctx-system-prompt e)
-    (extctx-docs-count e) (extctx-skills e) (extctx-llm-opts e) (extctx-cost-ledger e)
-    (extctx-embed-url e) (extctx-embed-model e) (extctx-embed-key-env e)
-    (extctx-bus e) (extctx-turn-seq e) (extctx-approval-pid e) (extctx-tui-color e) evp
-    (extctx-next-entry-id e)
-    (extctx-hook-set e) (extctx-sandbox-pol e) (extctx-acp-ev-pid e) (extctx-acp-perm-pid e)
-    (extctx-allow-web-fetch e) (extctx-pending-images e)))
+  (make-extctx (extctx-wcfg e) (extctx-session-file e) (extctx-system-prompt e) (extctx-docs-count e) (extctx-skills e) (extctx-llm-opts e) (extctx-cost-ledger e)
+    (extctx-embed-url e) (extctx-embed-model e) (extctx-embed-key-env e) (extctx-bus e) (extctx-turn-seq e) (extctx-approval-pid e) (extctx-tui-color e) evp (extctx-next-entry-id e)
+    (extctx-hook-set e) (extctx-sandbox-pol e) (extctx-acp-ev-pid e) (extctx-acp-perm-pid e) (extctx-allow-web-fetch e) (extctx-pending-images e) (extctx-bg-hub e) (extctx-allow-hub e)
+    (extctx-no-session e) (extctx-session-writable e) (extctx-session-stamp e) (extctx-scope-key e) (extctx-bash-ceil e) (extctx-saved-leaf e) (extctx-unconfirmed-map e)))
 
 ;; Rebuild ExtCtx updating the per-turn ACP stream event, permission broker, and optional ImageBlocks.
 (def- extctx-with-acp-mm ((e ExtCtx) (aev (? (pid acp/AcpStreamEv)))
                           (apb (? acp/AcpPermBrokerPid)) (imgs (list mm/ImageBlock))) -> ExtCtx
-  (make-extctx (extctx-wcfg e) (extctx-session-file e) (extctx-system-prompt e)
-    (extctx-docs-count e) (extctx-skills e) (extctx-llm-opts e) (extctx-cost-ledger e)
-    (extctx-embed-url e) (extctx-embed-model e) (extctx-embed-key-env e)
-    (extctx-bus e) (extctx-turn-seq e) (extctx-approval-pid e) (extctx-tui-color e)
-    (extctx-tui-ev-pid e) (extctx-next-entry-id e)
-    (extctx-hook-set e) (extctx-sandbox-pol e) aev apb (extctx-allow-web-fetch e) imgs))
+  (make-extctx (extctx-wcfg e) (extctx-session-file e) (extctx-system-prompt e) (extctx-docs-count e) (extctx-skills e) (extctx-llm-opts e) (extctx-cost-ledger e)
+    (extctx-embed-url e) (extctx-embed-model e) (extctx-embed-key-env e) (extctx-bus e) (extctx-turn-seq e) (extctx-approval-pid e) (extctx-tui-color e) (extctx-tui-ev-pid e) (extctx-next-entry-id e)
+    (extctx-hook-set e) (extctx-sandbox-pol e) aev apb (extctx-allow-web-fetch e) imgs (extctx-bg-hub e) (extctx-allow-hub e)
+    (extctx-no-session e) (extctx-session-writable e) (extctx-session-stamp e) (extctx-scope-key e) (extctx-bash-ceil e) (extctx-saved-leaf e) (extctx-unconfirmed-map e)))
 
 ;; Rebuild ExtCtx updating the per-turn ACP stream event and permission broker handles.
 (def- extctx-with-acp ((e ExtCtx) (aev (? (pid acp/AcpStreamEv)))
@@ -136,15 +147,12 @@
 ;; Rebuild ExtCtx updating reasoning-effort inside LlmExtOpts when thinking level changes.
 (def- extctx-with-thinking ((e ExtCtx) (lvl str)) -> ExtCtx
   (let ((lo (extctx-llm-opts e)))
-    (make-extctx (extctx-wcfg e) (extctx-session-file e) (extctx-system-prompt e)
-      (extctx-docs-count e) (extctx-skills e)
+    (make-extctx (extctx-wcfg e) (extctx-session-file e) (extctx-system-prompt e) (extctx-docs-count e) (extctx-skills e)
       (llm/make-llmextopts (llm/llmextopts-enable-cache lo) (llm/llmextopts-api-dialect lo) lvl
         (llm/llmextopts-cost-in-per-mtok-micro lo) (llm/llmextopts-cost-out-per-mtok-micro lo))
-      (extctx-cost-ledger e) (extctx-embed-url e) (extctx-embed-model e) (extctx-embed-key-env e)
-      (extctx-bus e) (extctx-turn-seq e) (extctx-approval-pid e) (extctx-tui-color e)
-      (extctx-tui-ev-pid e) (extctx-next-entry-id e)
-      (extctx-hook-set e) (extctx-sandbox-pol e) (extctx-acp-ev-pid e) (extctx-acp-perm-pid e)
-      (extctx-allow-web-fetch e) (extctx-pending-images e))))
+      (extctx-cost-ledger e) (extctx-embed-url e) (extctx-embed-model e) (extctx-embed-key-env e) (extctx-bus e) (extctx-turn-seq e) (extctx-approval-pid e) (extctx-tui-color e) (extctx-tui-ev-pid e) (extctx-next-entry-id e)
+      (extctx-hook-set e) (extctx-sandbox-pol e) (extctx-acp-ev-pid e) (extctx-acp-perm-pid e) (extctx-allow-web-fetch e) (extctx-pending-images e) (extctx-bg-hub e) (extctx-allow-hub e)
+      (extctx-no-session e) (extctx-session-writable e) (extctx-session-stamp e) (extctx-scope-key e) (extctx-bash-ceil e) (extctx-saved-leaf e) (extctx-unconfirmed-map e))))
 
 ;; Runtime session state held by the RPC coordinator, including LLM config, tools, McpHub, and inspector.
 (struct RpcCtx
@@ -162,7 +170,7 @@
   (leaf-id str)
   (entries-rev (list (pair str str)))
   (steering-q (list str))
-  (followup-q (list str))
+  (followup-q (list (pair str str)))
   (live-llm bool)
   (primary-provider str)
   (primary-api-base str)
@@ -176,90 +184,38 @@
 
 ;; Rebuild RpcCtx updating dynamic session fields while keeping fixed handles intact.
 (def- ctx-with ((ctx RpcCtx) (prov str) (mod str) (think str) (cnt i64)
-                (leaf str) (ents (list (pair str str))) (sq (list str)) (fq (list str))) -> RpcCtx
-  (make-rpcctx (rpcctx-session-id ctx) (rpcctx-db-dir ctx) (rpcctx-cleanup-db ctx)
-    (rpcctx-clock-off ctx) (rpcctx-store ctx) (rpcctx-emitter ctx) (rpcctx-fleet ctx)
-    prov mod think cnt leaf ents sq fq (rpcctx-live-llm ctx) (rpcctx-primary-provider ctx)
-    (rpcctx-primary-api-base ctx) (rpcctx-primary-api-key-env ctx)
-    (rpcctx-max-turns ctx) (rpcctx-tool-pol ctx) (rpcctx-chat-history ctx)
-    (rpcctx-mcp-hub ctx) (rpcctx-inspector ctx) (rpcctx-ext ctx)))
+                (leaf str) (ents (list (pair str str))) (sq (list str)) (fq (list (pair str str)))) -> RpcCtx
+  (make-rpcctx (rpcctx-session-id ctx) (rpcctx-db-dir ctx) (rpcctx-cleanup-db ctx) (rpcctx-clock-off ctx) (rpcctx-store ctx) (rpcctx-emitter ctx) (rpcctx-fleet ctx)
+    prov mod think cnt leaf ents sq fq (rpcctx-live-llm ctx) (rpcctx-primary-provider ctx) (rpcctx-primary-api-base ctx) (rpcctx-primary-api-key-env ctx)
+    (rpcctx-max-turns ctx) (rpcctx-tool-pol ctx) (rpcctx-chat-history ctx) (rpcctx-mcp-hub ctx) (rpcctx-inspector ctx) (rpcctx-ext ctx)))
 
 ;; Rebuild RpcCtx also updating conversation history after a live LLM turn.
 (def- ctx-with-llm ((ctx RpcCtx) (prov str) (mod str) (hist (list llm/ChatMsg))) -> RpcCtx
-  (make-rpcctx (rpcctx-session-id ctx) (rpcctx-db-dir ctx) (rpcctx-cleanup-db ctx)
-    (rpcctx-clock-off ctx) (rpcctx-store ctx) (rpcctx-emitter ctx) (rpcctx-fleet ctx)
-    prov mod (rpcctx-thinking ctx) (rpcctx-msg-count ctx) (rpcctx-leaf-id ctx)
-    (rpcctx-entries-rev ctx) (rpcctx-steering-q ctx) (rpcctx-followup-q ctx)
-    (rpcctx-live-llm ctx) (rpcctx-primary-provider ctx) (rpcctx-primary-api-base ctx)
-    (rpcctx-primary-api-key-env ctx) (rpcctx-max-turns ctx)
+  (make-rpcctx (rpcctx-session-id ctx) (rpcctx-db-dir ctx) (rpcctx-cleanup-db ctx) (rpcctx-clock-off ctx) (rpcctx-store ctx) (rpcctx-emitter ctx) (rpcctx-fleet ctx)
+    prov mod (rpcctx-thinking ctx) (rpcctx-msg-count ctx) (rpcctx-leaf-id ctx) (rpcctx-entries-rev ctx) (rpcctx-steering-q ctx) (rpcctx-followup-q ctx)
+    (rpcctx-live-llm ctx) (rpcctx-primary-provider ctx) (rpcctx-primary-api-base ctx) (rpcctx-primary-api-key-env ctx) (rpcctx-max-turns ctx)
     (rpcctx-tool-pol ctx) hist (rpcctx-mcp-hub ctx) (rpcctx-inspector ctx) (rpcctx-ext ctx)))
+
+;; Rebuild RpcCtx updating session-id (used on `/resume` and `switch_session`).
+(def- ctx-with-sid ((ctx RpcCtx) (new-sid str)) -> RpcCtx
+  (make-rpcctx new-sid (rpcctx-db-dir ctx) (rpcctx-cleanup-db ctx) (rpcctx-clock-off ctx) (rpcctx-store ctx) (rpcctx-emitter ctx) (rpcctx-fleet ctx)
+    (rpcctx-provider ctx) (rpcctx-model ctx) (rpcctx-thinking ctx) (rpcctx-msg-count ctx) (rpcctx-leaf-id ctx) (rpcctx-entries-rev ctx) (rpcctx-steering-q ctx) (rpcctx-followup-q ctx)
+    (rpcctx-live-llm ctx) (rpcctx-primary-provider ctx) (rpcctx-primary-api-base ctx) (rpcctx-primary-api-key-env ctx) (rpcctx-max-turns ctx)
+    (rpcctx-tool-pol ctx) (rpcctx-chat-history ctx) (rpcctx-mcp-hub ctx) (rpcctx-inspector ctx) (rpcctx-ext ctx)))
 
 ;; Rebuild RpcCtx updating ExtCtx cleanly.
 (def- ctx-with-ext ((ctx RpcCtx) (e ExtCtx)) -> RpcCtx
-  (make-rpcctx (rpcctx-session-id ctx) (rpcctx-db-dir ctx) (rpcctx-cleanup-db ctx)
-    (rpcctx-clock-off ctx) (rpcctx-store ctx) (rpcctx-emitter ctx) (rpcctx-fleet ctx)
-    (rpcctx-provider ctx) (rpcctx-model ctx) (rpcctx-thinking ctx) (rpcctx-msg-count ctx)
-    (rpcctx-leaf-id ctx) (rpcctx-entries-rev ctx) (rpcctx-steering-q ctx) (rpcctx-followup-q ctx)
-    (rpcctx-live-llm ctx) (rpcctx-primary-provider ctx) (rpcctx-primary-api-base ctx)
-    (rpcctx-primary-api-key-env ctx) (rpcctx-max-turns ctx) (rpcctx-tool-pol ctx)
-    (rpcctx-chat-history ctx) (rpcctx-mcp-hub ctx) (rpcctx-inspector ctx) e))
+  (make-rpcctx (rpcctx-session-id ctx) (rpcctx-db-dir ctx) (rpcctx-cleanup-db ctx) (rpcctx-clock-off ctx) (rpcctx-store ctx) (rpcctx-emitter ctx) (rpcctx-fleet ctx)
+    (rpcctx-provider ctx) (rpcctx-model ctx) (rpcctx-thinking ctx) (rpcctx-msg-count ctx) (rpcctx-leaf-id ctx) (rpcctx-entries-rev ctx) (rpcctx-steering-q ctx) (rpcctx-followup-q ctx)
+    (rpcctx-live-llm ctx) (rpcctx-primary-provider ctx) (rpcctx-primary-api-base ctx) (rpcctx-primary-api-key-env ctx) (rpcctx-max-turns ctx)
+    (rpcctx-tool-pol ctx) (rpcctx-chat-history ctx) (rpcctx-mcp-hub ctx) (rpcctx-inspector ctx) e))
 
 ;; Rebuild RpcCtx updating ToolPolicy write/bash modes cleanly (for ACP session/set_mode).
 (def- ctx-with-pol ((ctx RpcCtx) (pol tools/ToolPolicy)) -> RpcCtx
-  (make-rpcctx (rpcctx-session-id ctx) (rpcctx-db-dir ctx) (rpcctx-cleanup-db ctx)
-    (rpcctx-clock-off ctx) (rpcctx-store ctx) (rpcctx-emitter ctx) (rpcctx-fleet ctx)
-    (rpcctx-provider ctx) (rpcctx-model ctx) (rpcctx-thinking ctx) (rpcctx-msg-count ctx)
-    (rpcctx-leaf-id ctx) (rpcctx-entries-rev ctx) (rpcctx-steering-q ctx) (rpcctx-followup-q ctx)
-    (rpcctx-live-llm ctx) (rpcctx-primary-provider ctx) (rpcctx-primary-api-base ctx)
-    (rpcctx-primary-api-key-env ctx) (rpcctx-max-turns ctx) pol
-    (rpcctx-chat-history ctx) (rpcctx-mcp-hub ctx) (rpcctx-inspector ctx) (rpcctx-ext ctx)))
-
-;; Convert discovered SkillMeta list into ("skill:<name>" . description) pairs for get_commands RPC.
-(def- skills->cmd-pairs ((sks (list ctxmod/SkillMeta)) (acc (list (pair str str))))
-    -> (list (pair str str))
-  (if (null sks)
-    (reverse acc)
-    (let ((s (car sks)))
-      (skills->cmd-pairs (cdr sks)
-        (cons (cons (cat "skill:" (ctxmod/skillmeta-name s)) (ctxmod/skillmeta-description s)) acc)))))
-
-;; Format discovered skills as readable bullet lines for /skills.
-(def- fmt-skills-loop ((sks (list ctxmod/SkillMeta)) (out !strbuf)) -> str
-  (if (null sks)
-    (let ((s (strbuf-to-str out)))
-      (if (fx= (len s) 0) "(no skills discovered; place SKILL.md under .alien-harness/skills/ or .agents/skills/ or pass --skills-dir)" s))
-    (let* ((sk (car sks))
-           (line (cat "- /skill:" (ctxmod/skillmeta-name sk) " -- "
-                   (ctxmod/skillmeta-description sk) " (" (ctxmod/skillmeta-location sk) ")\n")))
-      (fmt-skills-loop (cdr sks) (strbuf-push-str! out line)))))
-
-;; Format cumulative session token, cache, and micro-USD cost ledger for /cost.
-(def- format-cost-report ((cl llm/CostLedger)) -> str
-  (cat "Session cost ledger:\n"
-       "- turns: " (str (llm/costledger-turns cl)) "\n"
-       "- input_tokens: " (str (llm/costledger-in-tokens cl)) "\n"
-       "- output_tokens: " (str (llm/costledger-out-tokens cl)) "\n"
-       "- cache_read_tokens: " (str (llm/costledger-cache-read cl)) "\n"
-       "- cache_write_tokens: " (str (llm/costledger-cache-write cl)) "\n"
-       "- total_cost_usd: " (llm/format-micro-usd (llm/costledger-total-cost-micro-usd cl))))
-
-;; Resolve dedicated embeddings credential strictly isolated from primary LLM provider keys.
-;; Uses --embed-api-key-env, else ALIEN_EMBED_API_KEY, else OPENAI_API_KEY ONLY for https://api.openai.com:443.
-(def- resolve-embed-api-key ((eurl str) (key-env str)) -> str !exec
-  (let* ((k0 (if (fx> (len key-env) 0) (let ((v (sh/getenv key-env))) (if (null v) "" v)) ""))
-         (k1 (if (fx> (len k0) 0)
-               k0
-               (let ((v (sh/getenv "ALIEN_EMBED_API_KEY"))) (if (null v) "" v)))))
-    (if (fx> (len k1) 0)
-      k1
-      (match (llm/parse-url eurl)
-        ((res/Ok u)
-         (if (and (at u 0)
-                  (equal (string-downcase (at u 1)) "api.openai.com")
-                  (fx= (at u 2) 443))
-           (llm/resolve-provider-api-key "openai" "")
-           ""))
-        ((res/Err _) "")))))
+  (make-rpcctx (rpcctx-session-id ctx) (rpcctx-db-dir ctx) (rpcctx-cleanup-db ctx) (rpcctx-clock-off ctx) (rpcctx-store ctx) (rpcctx-emitter ctx) (rpcctx-fleet ctx)
+    (rpcctx-provider ctx) (rpcctx-model ctx) (rpcctx-thinking ctx) (rpcctx-msg-count ctx) (rpcctx-leaf-id ctx) (rpcctx-entries-rev ctx) (rpcctx-steering-q ctx) (rpcctx-followup-q ctx)
+    (rpcctx-live-llm ctx) (rpcctx-primary-provider ctx) (rpcctx-primary-api-base ctx) (rpcctx-primary-api-key-env ctx) (rpcctx-max-turns ctx)
+    pol (rpcctx-chat-history ctx) (rpcctx-mcp-hub ctx) (rpcctx-inspector ctx) (rpcctx-ext ctx)))
 
 ;; Fetch a dense embedding vector when --embed-url is configured (HTTPS/numeric-loopback only, isolated key).
 (def- (maybe-fetch-embed !e) ((ctx RpcCtx) (text str) (check-abort (fn () bool !e)))
@@ -269,7 +225,7 @@
     (if (or (fx= (len eurl) 0) (not (llm/embed-url-safe-p eurl)))
       nil
       (let* ((emod (let ((m (extctx-embed-model ex))) (if (fx> (len m) 0) m "text-embedding-3-small")))
-             (ek (resolve-embed-api-key eurl (extctx-embed-key-env ex))))
+             (ek (tctl/resolve-embed-api-key eurl (extctx-embed-key-env ex))))
         (match (llm/fetch-embedding-vec eurl emod ek text 8000 check-abort)
           ((res/Ok v) v)
           ((res/Err _) nil))))))
@@ -391,12 +347,6 @@
          (if (fx> tot-errs 0) (cat ", errors=" (str tot-errs)) "")
          ".")))
 
-;; Query the true current active AlienDB branch name via ReqBranchActive (for UI display fallback only).
-(def- active-branch-name ((st-pid store/StorePid)) -> str (!io !actors)
-  (match (store/store-call st-pid (store/ReqBranchActive) 3000)
-    ((store/RespBranchActive an) (if (fx> (len an) 0) an "main"))
-    (_ "main")))
-
 ;; Execute an in-process supervised green-actor subagent on a detached CoW AlienDB branch with
 ;; fail-closed active parent resolution, cooperative abort propagation, 3-way merge, or rollback.
 (def- (run-branch-subagent-cmd !e) ((ctx RpcCtx) (name str) (task-prompt str)
@@ -453,23 +403,25 @@
              (if (fl/branchsubagentoutcome-rolled-back oc) " rolled back cleanly: " " failed: ")
              (fl/branchsubagentoutcome-output oc))))))
 
-;; Expand `/skill:<name> [extra]` via pinned ws-fd no-follow read into a full skill prompt.
+;; Expand `/skill:<name> [extra]` (with optional leading ASCII whitespace, matching llm/skill-prompt-p)
+;; via pinned ws-fd no-follow read into a full skill prompt.
 (def- maybe-expand-skill-prompt ((ctx RpcCtx) (user-text str)) -> (pair bool str) (!fs !fs-ro !try)
-  (if (and (fx> (len user-text) 7) (equal (sub user-text 0 7) "/skill:"))
-    (let* ((toks (tctl/split-words user-text))
-           (head (tctl/list-at-or toks 0 ""))
-           (sname (sub head 7 (len head)))
-           (extra (tctl/join-words (tctl/list-drop toks 1)))
-           (sk (ctxmod/find-skill (extctx-skills (rpcctx-ext ctx)) sname))
-           (pol (rpcctx-tool-pol ctx)))
-      (if (null sk)
-        (cons nil (cat "Unknown skill: " sname))
-        (match (ctxmod/load-skill-body-fd (tools/toolpolicy-root-fd pol) (tools/toolpolicy-workspace pol) sk 32768)
-          ((res/Err e) (cons nil (cat "Failed to load skill '" sname "': " e)))
-          ((res/Ok body)
-           (cons t (cat "Apply skill '" sname "' below:\n\n" body
-                     (if (fx> (len extra) 0) (cat "\n\nUser request:\n" extra) "")))))))
-    (cons nil user-text)))
+  (let ((trimmed (llm/trim-leading-ascii-ws user-text)))
+    (if (llm/skill-prompt-p trimmed)
+      (let* ((toks (tctl/split-words trimmed))
+             (head (tctl/list-at-or toks 0 ""))
+             (sname (sub head 7 (len head)))
+             (extra (tctl/join-words (tctl/list-drop toks 1)))
+             (sk (ctxmod/find-skill (extctx-skills (rpcctx-ext ctx)) sname))
+             (pol (rpcctx-tool-pol ctx)))
+        (if (null sk)
+          (cons nil (cat "Unknown skill: " sname))
+          (match (ctxmod/load-skill-body-fd (tools/toolpolicy-root-fd pol) (tools/toolpolicy-workspace pol) sk 32768)
+            ((res/Err e) (cons nil (cat "Failed to load skill '" sname "': " e)))
+            ((res/Ok body)
+             (cons t (cat "Apply skill '" sname "' below:\n\n" body
+                       (if (fx> (len extra) 0) (cat "\n\nUser request:\n" extra) "")))))))
+      (cons nil user-text))))
 
 ;; Look up a LiveView by worker name.
 (def- view-by-name ((vs (list fl/LiveView)) (name str)) -> (? fl/LiveView)
@@ -477,37 +429,6 @@
     ((null vs) nil)
     ((equal (fl/liveview-name (car vs)) name) (car vs))
     (t (view-by-name (cdr vs) name))))
-
-;; Format live worker rows into bullet lines.
-(def- fmt-workers-loop ((vs (list fl/LiveView)) (out !strbuf)) -> str
-  (if (null vs)
-    (strbuf-to-str out)
-    (let* ((v (car vs))
-           (line (cat "- " (fl/liveview-name v) " [" (fl/liveview-state v) "] role=" (fl/liveview-role v)
-                      " strategy=" (fl/liveview-strategy v) " model=" (fl/liveview-provider v) "/"
-                      (fl/liveview-model v) " gen=" (str (fl/liveview-generation v))
-                      " restarts=" (str (fl/liveview-restarts v)) "\n")))
-      (fmt-workers-loop (cdr vs) (strbuf-push-str! out line)))))
-
-;; Format recent audit events into bullet lines.
-(def- fmt-events-loop ((evs (list sch/EventRec)) (out !strbuf)) -> str
-  (if (null evs)
-    (strbuf-to-str out)
-    (let* ((e (car evs))
-           (line (cat "- #" (str (sch/eventrec-pk e)) " [" (sch/eventrec-kind e) "] "
-                      (sch/eventrec-actor e) ": " (sch/eventrec-detail e) "\n")))
-      (fmt-events-loop (cdr evs) (strbuf-push-str! out line)))))
-
-;; Format BM25 recall hits into bullet lines.
-(def- fmt-hits-loop ((hits (list sch/RecallHit)) (out !strbuf)) -> str
-  (if (null hits)
-    (strbuf-to-str out)
-    (let* ((h (car hits))
-           (n (sch/recallhit-note h))
-           (line (cat "- [" (sch/noterec-ns n) "/" (sch/noterec-key-name n) "] by="
-                      (sch/noterec-author n) " score=" (str (sch/recallhit-score h))
-                      ": " (sch/noterec-content n) "\n")))
-      (fmt-hits-loop (cdr hits) (strbuf-push-str! out line)))))
 
 ;; Render a full fleet and AlienDB status report.
 (def- build-fleet-report ((ctx RpcCtx)) -> str (!io !actors)
@@ -531,9 +452,9 @@
                             " blackboard_notes=" (str (sch/fleetstats-notes-total st)) "\n"))
                       (_ "AlienDB stats unavailable\n")))
          (w-txt (if (null views) "(no live workers yet; run /spawn <name> one-for-one)\n"
-                  (fmt-workers-loop views (strbuf-new 256))))
+                  (tctl/fmt-workers-loop views (strbuf-new 256))))
          (e-txt (match ev-resp
-                  ((store/RespEvents evs) (if (null evs) "(no events)\n" (fmt-events-loop evs (strbuf-new 256))))
+                  ((store/RespEvents evs) (if (null evs) "(no events)\n" (tctl/fmt-events-loop evs (strbuf-new 256))))
                   (_ ""))))
     (cat "alien-harness Fleet (" (rpcctx-session-id ctx) ")\n"
          stats-txt "Live Supervised Workers:\n" w-txt "Recent Events:\n" e-txt)))
@@ -677,18 +598,336 @@
          (_ "checkpoint failed"))))
     (t nil)))
 
+;; Authorize a tool call for a parallel worktree lane without ever blocking on TUI stdin read-line
+;; (keeping TUI REPL as sole stdin owner even on batch timeout/cancel; pre-approved /allow or
+;; cached TUI 'always' grants and async ACP session/request_permission remain fully supported).
+(def- confirm-wt-lane-tool ((lane-ctx RpcCtx) (lid str) (cid str) (tname str) (summ str)
+                            (args str) (allow-cached bool) (cpid (pid wt/WtCancelMsg)))
+    -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((ex (rpcctx-ext lane-ctx))
+         (app (extctx-approval-pid ex))
+         (apb (extctx-acp-perm-pid ex))
+         (ahub (extctx-allow-hub ex)))
+    (cond
+      ((wt/wt-cancel-is-tripped cpid) nil)
+      ((and (not (null app)) (null apb))
+       (let ((rule-tgt (if (equal tname "bash")
+                         (tools/extract-json-str-arg args "command" "")
+                         (tools/extract-json-str-arg args "path" ""))))
+         (and allow-cached
+              (or (and (not (null ahub))
+                       (sux/allow-hub-matches-p ahub (extctx-scope-key ex) tname rule-tgt))
+                  (tui/approval-check app tname)))))
+      ((not (wt/wt-cancel-acquire-approve cpid)) nil)
+      (t
+       (let* ((lsumm (cat "[worktree:" lid "] " summ))
+              (r (xa-try (lambda () -> bool
+                           (and (not (wt/wt-cancel-is-tripped cpid))
+                                (confirm-interactive-tool lane-ctx cid tname lsumm args allow-cached)
+                                (not (wt/wt-cancel-is-tripped cpid))))))
+              (_rel (wt/wt-cancel-release-approve cpid)))
+         (and (eq (at r 0) 'ok) (at r 1)))))))
+
+;; Execute one core tool inside a parallel worktree lane with the FULL fail-closed PreToolUse/PostToolUse
+;; hook pipeline, lane-pinned approval previews, serialized approval prompts, and per-lane PGID tracking.
+(def- execute-wt-lane-tool ((ctx RpcCtx) (wt-pol tools/ToolPolicy) (sb-pol sb/SandboxPolicy)
+                            (lid str) (wpath str) (tc tools/ToolCall) (cpid (pid wt/WtCancelMsg)))
+    -> tools/ToolResult (!io !fs !fs-ro !exec !actors !try)
+  (let* ((cid (tools/toolcall-id tc))
+         (nm (tools/toolcall-name tc))
+         (args (tools/toolcall-args-json tc))
+         (lane-ctx (ctx-with-pol ctx wt-pol))
+         (ex (rpcctx-ext ctx))
+         (hs (extctx-hook-set ex))
+         (pre (hooks/run-pre-hooks-ex hs wpath nm args (lambda () -> bool (wt/wt-cancel-is-tripped cpid)))))
+    (match pre
+      ((hooks/PreDeny reason _ns)
+       (tools/make-toolresult cid nil (cat "PreToolUse hook denied '" nm "': " reason) nil))
+      ((hooks/PreAsk eff-args reason _ns)
+       (let ((ok-ask (confirm-wt-lane-tool lane-ctx lid cid nm (cat reason " | " eff-args) eff-args nil cpid))
+             (tui-no-prompt (and (not (null (extctx-approval-pid ex))) (null (extctx-acp-perm-pid ex)))))
+         (if (not ok-ask)
+           (tools/make-toolresult cid nil
+             (if tui-no-prompt
+               (cat "PreToolUse hook ask denied for '" nm "': parallel worktree lanes cannot prompt interactively in TUI (run in a normal turn): " reason)
+               (cat "PreToolUse hook ask not approved for '" nm "': " reason))
+             nil)
+           (let* ((tr0 (tools/execute-core-tool-sandboxed wt-pol sb-pol (tools/make-toolcall cid nm eff-args)
+                         (lambda ((_t str) (_s str)) (not (wt/wt-cancel-is-tripped cpid)))
+                         (lambda ((pg i64))
+                           (if (fx<= pg 1)
+                             (wt/wt-cancel-clear-pg cpid lid)
+                             (progn (send cpid (wt/WtCancelSetPg lid pg)) t)))
+                         (lambda () -> bool (wt/wt-cancel-is-tripped cpid))))
+                  (_clr (wt/wt-cancel-clear-pg cpid lid))
+                  (po (hooks/run-post-hooks-ex hs wpath nm eff-args
+                        (tools/toolresult-ok tr0) (tools/toolresult-output tr0)
+                        (lambda () -> bool (wt/wt-cancel-is-tripped cpid))))
+                  (ok-f (and (tools/toolresult-ok tr0) (not (hooks/posthookoutcome-force-error po)))))
+             (tools/make-toolresult cid ok-f
+               (hooks/posthookoutcome-output po) (tools/toolresult-truncated tr0))))))
+      ((hooks/PreAllow eff-args _ns)
+       (let* ((tr0 (tools/execute-core-tool-sandboxed wt-pol sb-pol (tools/make-toolcall cid nm eff-args)
+                     (lambda ((tname str) (summ str))
+                       (confirm-wt-lane-tool lane-ctx lid cid tname summ eff-args t cpid))
+                     (lambda ((pg i64))
+                       (if (fx<= pg 1)
+                         (wt/wt-cancel-clear-pg cpid lid)
+                         (progn (send cpid (wt/WtCancelSetPg lid pg)) t)))
+                     (lambda () -> bool (wt/wt-cancel-is-tripped cpid))))
+              (_clr (wt/wt-cancel-clear-pg cpid lid))
+              (po (hooks/run-post-hooks-ex hs wpath nm eff-args
+                    (tools/toolresult-ok tr0) (tools/toolresult-output tr0)
+                    (lambda () -> bool (wt/wt-cancel-is-tripped cpid))))
+              (ok-f (and (tools/toolresult-ok tr0) (not (hooks/posthookoutcome-force-error po)))))
+         (tools/make-toolresult cid ok-f
+           (hooks/posthookoutcome-output po) (tools/toolresult-truncated tr0)))))))
+
+;; Run one isolated worktree subagent lane on its pre-created worktree, running a live LLM turn
+;; when enabled (routing every tool call through PreToolUse/PostToolUse hooks + shared cancellation).
+(def- run-one-worktree-lane ((ctx RpcCtx) (lid str) (task str)
+                             (h-res (res/Result wt/WorktreeHandle str)) (sb-pol sb/SandboxPolicy)
+                             (cpid (pid wt/WtCancelMsg)))
+    -> (tuple str bool str) (!io !fs !fs-ro !exec !actors !try)
+  (if (wt/wt-cancel-is-tripped cpid)
+    (vec lid nil "aborted before start")
+    (match h-res
+      ((res/Err ce) (vec lid nil (cat "ERROR " ce)))
+      ((res/Ok h)
+       (let ((wpath (wt/worktreehandle-wt-path h)))
+         (if (not (rpcctx-live-llm ctx))
+           (vec lid t (cat "ready at " wpath " (offline mode; no live LLM configured for task: " task ")"))
+           (let ((cfg-opt (resolve-live-cfg ctx (rpcctx-provider ctx) (rpcctx-model ctx))))
+             (if (null cfg-opt)
+               (vec lid nil (cat "no API key configured for provider " (rpcctx-provider ctx)))
+               (match (wt/worktree-acquire-lane-lease h)
+                 ((res/Err le) (vec lid nil (cat "lane lease error: " le)))
+                 ((res/Ok lease-fd)
+                  (let* ((pol0 (rpcctx-tool-pol ctx))
+                         (ex (rpcctx-ext ctx))
+                         (wt-pol-r (tools/open-anchored-tool-policy wpath
+                                     (tools/toolpolicy-write-mode pol0)
+                                     (tools/toolpolicy-bash-mode pol0)
+                                     (tools/toolpolicy-max-output-bytes pol0)
+                                     (tools/toolpolicy-bash-timeout-s pol0)
+                                     (tools/toolpolicy-exclude-env pol0)))
+                         (lane-res
+                           (match wt-pol-r
+                             ((res/Err pe) (vec lid nil (cat "policy error in " wpath ": " pe)))
+                             ((res/Ok wt-pol)
+                              (let* ((sub-cfg (llm/make-llmconfig (llm/llmconfig-provider cfg-opt)
+                                                (llm/llmconfig-model cfg-opt) (llm/llmconfig-api-key cfg-opt)
+                                                (llm/llmconfig-api-base cfg-opt) 2048 60000
+                                                (cat (extctx-system-prompt ex)
+                                                  "\n\nYou are a parallel worktree subagent in isolated git worktree '" lid
+                                                  "' at " wpath ". Complete the assigned task cleanly.")
+                                                8))
+                                     (specs (tools/core-tool-specs))
+                                     (mpr (llm/run-agent-loop-ex sub-cfg nil task specs
+                                            (lambda ((_d llm/StreamDelta)) t)
+                                            (lambda ((tc tools/ToolCall))
+                                              (execute-wt-lane-tool ctx wt-pol sb-pol lid wpath tc cpid))
+                                            (lambda () nil)
+                                            (lambda () -> bool (wt/wt-cancel-is-tripped cpid))
+                                            (lambda ((_p str) (_m str) (_w str)) nil)
+                                            (extctx-llm-opts ex)))
+                                     (_cl (tools/close-tool-policy wt-pol))
+                                     (out (car mpr)))
+                                (if (and (llm/agentturnoutcome-ok out) (not (wt/wt-cancel-is-tripped cpid)))
+                                  (vec lid t (cat "completed in " wpath ": " (llm/agentturnoutcome-text out)))
+                                  (vec lid nil (cat "failed in " wpath ": "
+                                                 (if (wt/wt-cancel-is-tripped cpid) "aborted/timed out" (llm/agentturnoutcome-err out)))))))))
+                         (_rl (wt/worktree-release-lane-lease lease-fd)))
+                    lane-res)))))))))))
+
+;; Spawn all pre-created worktree lanes concurrently via green actors and notify cpid when each exits.
+(def- spawn-worktree-lanes-concurrent ((ctx RpcCtx)
+                                       (prepped (list (tuple str str (res/Result wt/WorktreeHandle str))))
+                                       (sb-pol sb/SandboxPolicy) (ref str)
+                                       (parent (pid (tuple sym str (tuple str bool str))))
+                                       (cpid (pid wt/WtCancelMsg)))
+    -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (null prepped)
+    0
+    (let* ((it (car prepped))
+           (lid (at it 0))
+           (_p (spawn (lambda () -> bool
+                        (let ((r (xa-try (lambda () -> (tuple str bool str)
+                                           (run-one-worktree-lane ctx lid (at it 1) (at it 2) sb-pol cpid)))))
+                          (wt/wt-cancel-clear-pg cpid lid)
+                          (send cpid (wt/WtCancelLaneDone))
+                          (if (eq (at r 0) 'ok)
+                            (send parent (vec 'wt-lane-done ref (at r 1)))
+                            (send parent (vec 'wt-lane-done ref (vec lid nil (cat "crash: " (str (at r 1)))))))
+                          t))
+                 nil)))
+      (fx+ 1 (spawn-worktree-lanes-concurrent ctx (cdr prepped) sb-pol ref parent cpid)))))
+
+;; Handle v0.9.0 slash commands (/bg, /jobs, /allow, /mcp, /spawn-worktree); returns nil if unhandled.
+(def- (handle-v09-slash !e) ((ctx RpcCtx) (raw-msg str) (cmd str) (toks (list str))
+                             (check-abort (fn () bool !e)))
+    -> (? str) (!io !fs !fs-ro !exec !actors !try !e)
+  (let* ((ex (rpcctx-ext ctx))
+         (pol (rpcctx-tool-pol ctx))
+         (ws (tools/toolpolicy-workspace pol))
+         (sid (extctx-scope-key ex))
+         (sb-pol (extctx-sandbox-pol ex))
+         (bgh (extctx-bg-hub ex))
+         (ah (extctx-allow-hub ex)))
+    (cond
+      ((equal cmd "/bg") (tctl/handle-bg-slash bgh sid raw-msg pol sb-pol (extctx-hook-set ex) check-abort))
+      ((equal cmd "/jobs") (tctl/handle-jobs-slash bgh sid toks))
+      ((equal cmd "/allow") (tctl/handle-allow-slash ah sid raw-msg toks))
+      ((and (equal cmd "/mcp") (fx> (len (tctl/list-at-or toks 1 "")) 0))
+       (tctl/handle-mcp-slash (rpcctx-mcp-hub ctx) raw-msg toks (rpcctx-cleanup-db ctx) (rpcctx-db-dir ctx) ws sb-pol (extctx-bash-ceil ex) check-abort))
+      ((equal cmd "/spawn-worktree")
+       (let ((op (tctl/list-at-or toks 1 ""))
+             (spec (sux/extract-slash-rest raw-msg "/spawn-worktree")))
+         (cond
+           ((not (equal (tools/toolpolicy-write-mode pol) "allow"))
+            "spawn-worktree error: mutations require --allow-write")
+           ((fx= (len spec) 0)
+            "spawn-worktree error: usage: /spawn-worktree <id1:task1> ; <id2:task2>  OR  /spawn-worktree merge <id1> <id2> ...")
+           ((equal op "merge")
+            (let ((mids (tctl/list-drop toks 2)))
+              (if (null mids)
+                "spawn-worktree error: usage: /spawn-worktree merge <id1> [id2 ...]"
+                (match (wt/worktree-merge-batch-abort-ex ws mids sb-pol check-abort)
+                  ((res/Err e) (cat "spawn-worktree merge error: " e))
+                  ((res/Ok out) (cat "Smallest-diff-first batch merge:\n" out))))))
+           (t
+            (match (wt/parse-worktree-batch spec)
+              ((res/Err e) (cat "spawn-worktree error: " e))
+              ((res/Ok lanes)
+               (let* ((ref (sh/rand-hex 6))
+                      (dl (fx+ (fx/ (sys-time-ns) 1000000) 120000))
+                      (cpid (wt/wt-cancel-start (len lanes)))
+                      (prepped (wt/prepare-worktree-lanes ws lanes sb-pol dl cpid check-abort nil))
+                      (cnt (spawn-worktree-lanes-concurrent ctx prepped sb-pol ref (self) cpid))
+                      (cpr (wt/collect-worktree-lanes-abort ref cnt nil dl cpid check-abort))
+                      (_stp (send cpid (wt/WtCancelParentDone)))
+                      (interrupted (or (cdr cpr) (check-abort) (fx>= (fx/ (sys-time-ns) 1000000) dl)))
+                      (miss-why (if (check-abort) "aborted" "timed out after 120s"))
+                      (done (if interrupted (sux/fill-missing-wt-lanes lanes (car cpr) miss-why) (car cpr)))
+                      (fr (sux/fmt-wt-results done (strbuf-new 256) nil t))
+                      (rep (at fr 0))
+                      (ok-ids (at fr 1))
+                      (all-ok (and (not interrupted) (fx= (len done) cnt) (at fr 2)))
+                      (m-note (cond
+                                (interrupted "\nBatch merge skipped: one or more lanes timed out or were aborted.")
+                                ((and all-ok (rpcctx-live-llm ctx) (not (null ok-ids)))
+                                 (match (wt/worktree-merge-batch-prepped-abort-ex ws ok-ids prepped sb-pol dl check-abort)
+                                   ((res/Ok mo) (cat "\nBatch merge (smallest-diff-first):\n" mo))
+                                   ((res/Err me) (cat "\nBatch merge stopped:\n" me))))
+                                (t ""))))
+                 (cat "Parallel worktree batch (" (str cnt) " lanes):\n" rep m-note))))))))
+      (t nil))))
+
+;; Handle fleet/blackboard slash commands (/fleet, /spawn, /stop, /reset, /crash, /msg, /note, /recall, /lock).
+(def- handle-fleet-slash ((ctx RpcCtx) (cmd str) (toks (list str)) (ts i64)) -> (? str) (!io !fs !fs-ro !exec !actors !try)
+  (cond
+    ((equal cmd "/fleet") (build-fleet-report ctx))
+    ((equal cmd "/spawn")
+     (let* ((wname (tctl/list-at-or toks 1 "worker-1"))
+            (strat (tctl/list-at-or toks 2 "one-for-one"))
+            (sub-argv (tctl/list-drop toks 3))
+            (is-sub (not (null sub-argv)))
+            (pol (rpcctx-tool-pol ctx))
+            (sb-pol (extctx-sandbox-pol (rpcctx-ext ctx))))
+       (if (and is-sub (not (equal (tools/toolpolicy-bash-mode pol) "allow")))
+         "Supervisor error: /spawn with subprocess command denied by bash policy (blocked in plan/ask mode)"
+         (let ((built (if is-sub
+                        (tctl/build-sandboxed-subproc-argv pol sb-pol (tctl/shell-quote-argv sub-argv t (strbuf-new 64)))
+                        (res/Ok nil))))
+           (match built
+             ((res/Err e) (cat "Supervisor error: " e))
+             ((res/Ok clean-argv)
+              (let* ((kind (if is-sub (fl/KindSubproc clean-argv) (fl/KindActor)))
+                     (policy (if is-sub "transient" "permanent"))
+                     (sp (fl/make-workerspec wname "worker" strat policy
+                           (rpcctx-provider ctx) (rpcctx-model ctx) 3 60000 t kind)))
+                (match (fl/fleet-start-worker (rpcctx-fleet ctx) sp)
+                  ((fl/SupOk ok-msg) (cat "Supervisor: " ok-msg " (strategy=" strat ", policy=" policy ")"))
+                  ((fl/SupErr e) (cat "Supervisor error: " e))
+                  (_ "Supervisor: spawned")))))))))
+    ((equal cmd "/stop")
+     (match (fl/fleet-stop-worker (rpcctx-fleet ctx) (tctl/list-at-or toks 1 ""))
+       ((fl/SupOk ok-msg) (cat "Supervisor: " ok-msg))
+       ((fl/SupErr e) (cat "Supervisor error: " e))
+       (_ "stopped")))
+    ((equal cmd "/reset")
+     (match (fl/fleet-reset-worker (rpcctx-fleet ctx) (tctl/list-at-or toks 1 ""))
+       ((fl/SupOk ok-msg) (cat "Supervisor: " ok-msg))
+       ((fl/SupErr e) (cat "Supervisor error: " e))
+       (_ "reset")))
+    ((equal cmd "/crash")
+     (match (fl/fleet-crash-worker (rpcctx-fleet ctx) (tctl/list-at-or toks 1 "") (tctl/list-at-or toks 2 "provider_429"))
+       ((fl/SupOk ok-msg)
+        (tctl/wait-ms 60)
+        (cat "Supervisor: " ok-msg "\n" (build-fleet-report ctx)))
+       ((fl/SupErr e) (cat "Supervisor error: " e))
+       (_ "fault injected")))
+    ((equal cmd "/msg")
+     (match (fl/fleet-send-msg (rpcctx-fleet ctx) "user" (tctl/list-at-or toks 1 "")
+              (tctl/list-at-or toks 2 "note") (tctl/join-words (tctl/list-drop toks 3)))
+       ((fl/SupOk ok-msg) ok-msg)
+       ((fl/SupErr e) (cat "msg error: " e))
+       (_ "sent")))
+    ((equal cmd "/note")
+     (let ((ns (tctl/list-at-or toks 1 "general"))
+           (kname (tctl/list-at-or toks 2 "entry"))
+           (body (tctl/join-words (tctl/list-drop toks 3))))
+       (match (store/store-call (rpcctx-store ctx)
+                (store/ReqPutNote ns "user" "blackboard" kname body ts) 3000)
+         ((store/RespNote n) (cat "Saved AlienDB blackboard note #" (str (sch/noterec-pk n)) " [" ns "/" kname "]"))
+         ((store/RespErr e) (cat "note error: " e))
+         (_ "saved"))))
+    ((equal cmd "/recall")
+     (let ((q (tctl/join-words (tctl/list-drop toks 1))))
+       (match (store/store-call (rpcctx-store ctx) (store/ReqSearchNotes q 5) 3000)
+         ((store/RespHits hits)
+          (if (null hits)
+            (cat "No AlienDB BM25 matches for: " q)
+            (cat "AlienDB BM25 recall for \"" q "\":\n" (tctl/fmt-hits-loop hits (strbuf-new 256)))))
+         ((store/RespErr e) (cat "recall error: " e))
+         (_ "no hits"))))
+    ((equal cmd "/lock")
+     (let ((op (tctl/list-at-or toks 1 "acquire"))
+           (lname (tctl/list-at-or toks 2 "git:push-lock"))
+           (holder (tctl/list-at-or toks 3 "supervisor"))
+           (ep (tctl/parse-i64-or-zero (tctl/list-at-or toks 4 ""))))
+       (if (equal op "release")
+         (if (fx<= ep 0)
+           "Lock error: /lock release requires explicit positive epoch: /lock release <name> <holder> <epoch>"
+           (match (store/store-call (rpcctx-store ctx) (store/ReqReleaseLock lname holder ep ts) 3000)
+             ((store/RespOk ok) (if ok (cat "Released lock " lname) (cat "Lock not held by " holder " at epoch " (str ep))))
+             ((store/RespErr e) (cat "Lock error: " e))
+             (_ "release failed")))
+         (match (store/store-call (rpcctx-store ctx) (store/ReqAcquireLock lname holder 60000 "cli" ts) 3000)
+           ((store/RespLock granted lk)
+            (if granted
+              (cat "Granted lock " lname " to " holder " (epoch=" (str (sch/lockrec-epoch lk)) ")")
+              (cat "Lock busy: " lname " held by " (sch/lockrec-holder lk) " (epoch=" (str (sch/lockrec-epoch lk)) ")")))
+           ((store/RespErr e) (cat "Lock error: " e))
+           (_ "acquire failed")))))
+    (t nil)))
+
 ;; Execute one prompt (slash command or supervised task dispatch) with cooperative abort polling.
 (def- (handle-prompt-body-abort !e) ((ctx RpcCtx) (msg str) (check-abort (fn () bool !e)))
     -> str (!io !fs !fs-ro !exec !actors !try !e)
   (let* ((toks (tctl/split-words msg))
          (cmd (tctl/list-at-or toks 0 ""))
          (ts (fl/wall-now-ms (rpcctx-clock-off ctx)))
-         (br-reply (handle-branch-slash ctx cmd toks ts)))
+         (br-reply (handle-branch-slash ctx cmd toks ts))
+         (v09-reply (if (null br-reply) (handle-v09-slash ctx msg cmd toks check-abort) nil))
+         (fl-reply (if (and (null br-reply) (null v09-reply)) (handle-fleet-slash ctx cmd toks ts) nil)))
     (cond
       ((not (null br-reply)) br-reply)
+      ((not (null v09-reply)) v09-reply)
+      ((not (null fl-reply)) fl-reply)
       ((equal cmd "/help") (tctl/format-help-text))
-      ((equal cmd "/cost") (format-cost-report (extctx-cost-ledger (rpcctx-ext ctx))))
-      ((equal cmd "/skills") (fmt-skills-loop (extctx-skills (rpcctx-ext ctx)) (strbuf-new 256)))
+      ((equal cmd "/cost") (tctl/format-cost-report (extctx-cost-ledger (rpcctx-ext ctx))))
+      ((equal cmd "/skills") (tctl/fmt-skills-loop (extctx-skills (rpcctx-ext ctx)) (strbuf-new 256)))
       ((and (fx> (len cmd) 7) (equal (sub cmd 0 7) "/skill:"))
        (cdr (maybe-expand-skill-prompt ctx msg)))
       ((equal cmd "/index") (run-code-index ctx ts check-abort))
@@ -699,44 +938,7 @@
            "spawn-branch error: usage: /spawn-branch <name> <task>"
            (cdr (run-branch-subagent-cmd ctx bname task check-abort)))))
       ((equal cmd "/worktree")
-       (let* ((op (tctl/list-at-or toks 1 "list"))
-              (wid (tctl/list-at-or toks 2 ""))
-              (pol (rpcctx-tool-pol ctx))
-              (sb-pol (extctx-sandbox-pol (rpcctx-ext ctx)))
-              (ws (tools/toolpolicy-workspace pol)))
-         (cond
-           ((equal op "list")
-            (match (wt/worktree-list-ex ws sb-pol)
-              ((res/Err e) (cat "worktree error: " e))
-              ((res/Ok xs) (if (null xs) "Active worktrees: (none)" (cat "Active worktrees: " (tctl/join-words xs))))))
-           ((not (equal (tools/toolpolicy-write-mode pol) "allow"))
-            "worktree error: mutations require --allow-write")
-           ((equal op "create")
-            (match (wt/worktree-create-ex ws wid sb-pol)
-              ((res/Err e) (cat "worktree error: " e))
-              ((res/Ok h) (cat "Created git worktree '" (wt/worktreehandle-id h) "' at " (wt/worktreehandle-wt-path h)))))
-           ((equal op "diff")
-            (match (wt/worktree-open-ex ws wid sb-pol)
-              ((res/Err e) (cat "worktree error: " e))
-              ((res/Ok h)
-               (match (wt/worktree-diff-ex h sb-pol)
-                 ((res/Err e) (cat "worktree error: " e))
-                 ((res/Ok d) (if (fx= (len d) 0) "(no changes)" d))))))
-           ((equal op "merge")
-            (match (wt/worktree-open-ex ws wid sb-pol)
-              ((res/Err e) (cat "worktree error: " e))
-              ((res/Ok h)
-               (match (wt/worktree-merge-ex h sb-pol)
-                 ((res/Err e) (cat "worktree error: " e))
-                 ((res/Ok m) m)))))
-           ((equal op "remove")
-            (match (wt/worktree-open-ex ws wid sb-pol)
-              ((res/Err e) (cat "worktree error: " e))
-              ((res/Ok h)
-               (match (wt/worktree-remove-ex h sb-pol)
-                 ((res/Err e) (cat "worktree error: " e))
-                 ((res/Ok _) (cat "Removed git worktree '" wid "'"))))))
-           (t "worktree error: usage: /worktree create|diff|merge|remove|list [id]"))))
+       (tctl/handle-worktree-slash toks (rpcctx-tool-pol ctx) (extctx-sandbox-pol (rpcctx-ext ctx))))
       ((equal cmd "/webfetch")
        (let ((u (tctl/list-at-or toks 1 "")))
          (cond
@@ -749,90 +951,6 @@
               ((res/Ok r)
                (cat "HTTP " (str (wf/webfetchresult-status r)) " " (wf/webfetchresult-final-url r)
                     "\n" (wf/webfetchresult-text r))))))))
-      ((equal cmd "/fleet") (build-fleet-report ctx))
-      ((equal cmd "/spawn")
-       (let* ((wname (tctl/list-at-or toks 1 "worker-1"))
-              (strat (tctl/list-at-or toks 2 "one-for-one"))
-              (sub-argv (tctl/list-drop toks 3))
-              (is-sub (not (null sub-argv)))
-              (pol (rpcctx-tool-pol ctx))
-              (sb-pol (extctx-sandbox-pol (rpcctx-ext ctx))))
-         (if (and is-sub (not (equal (tools/toolpolicy-bash-mode pol) "allow")))
-           "Supervisor error: /spawn with subprocess command denied by bash policy (blocked in plan/ask mode)"
-           (let ((built (if is-sub
-                          (tctl/build-sandboxed-subproc-argv pol sb-pol (tctl/shell-quote-argv sub-argv t (strbuf-new 64)))
-                          (res/Ok nil))))
-             (match built
-               ((res/Err e) (cat "Supervisor error: " e))
-               ((res/Ok clean-argv)
-                (let* ((kind (if is-sub (fl/KindSubproc clean-argv) (fl/KindActor)))
-                       (policy (if is-sub "transient" "permanent"))
-                       (sp (fl/make-workerspec wname "worker" strat policy
-                             (rpcctx-provider ctx) (rpcctx-model ctx) 3 60000 t kind)))
-                  (match (fl/fleet-start-worker (rpcctx-fleet ctx) sp)
-                    ((fl/SupOk ok-msg) (cat "Supervisor: " ok-msg " (strategy=" strat ", policy=" policy ")"))
-                    ((fl/SupErr e) (cat "Supervisor error: " e))
-                    (_ "Supervisor: spawned")))))))))
-      ((equal cmd "/stop")
-       (match (fl/fleet-stop-worker (rpcctx-fleet ctx) (tctl/list-at-or toks 1 ""))
-         ((fl/SupOk ok-msg) (cat "Supervisor: " ok-msg))
-         ((fl/SupErr e) (cat "Supervisor error: " e))
-         (_ "stopped")))
-      ((equal cmd "/reset")
-       (match (fl/fleet-reset-worker (rpcctx-fleet ctx) (tctl/list-at-or toks 1 ""))
-         ((fl/SupOk ok-msg) (cat "Supervisor: " ok-msg))
-         ((fl/SupErr e) (cat "Supervisor error: " e))
-         (_ "reset")))
-      ((equal cmd "/crash")
-       (match (fl/fleet-crash-worker (rpcctx-fleet ctx) (tctl/list-at-or toks 1 "") (tctl/list-at-or toks 2 "provider_429"))
-         ((fl/SupOk ok-msg)
-          (tctl/wait-ms 60)
-          (cat "Supervisor: " ok-msg "\n" (build-fleet-report ctx)))
-         ((fl/SupErr e) (cat "Supervisor error: " e))
-         (_ "fault injected")))
-      ((equal cmd "/msg")
-       (match (fl/fleet-send-msg (rpcctx-fleet ctx) "user" (tctl/list-at-or toks 1 "")
-                (tctl/list-at-or toks 2 "note") (tctl/join-words (tctl/list-drop toks 3)))
-         ((fl/SupOk ok-msg) ok-msg)
-         ((fl/SupErr e) (cat "msg error: " e))
-         (_ "sent")))
-      ((equal cmd "/note")
-       (let ((ns (tctl/list-at-or toks 1 "general"))
-             (kname (tctl/list-at-or toks 2 "entry"))
-             (body (tctl/join-words (tctl/list-drop toks 3))))
-         (match (store/store-call (rpcctx-store ctx)
-                  (store/ReqPutNote ns "user" "blackboard" kname body ts) 3000)
-           ((store/RespNote n) (cat "Saved AlienDB blackboard note #" (str (sch/noterec-pk n)) " [" ns "/" kname "]"))
-           ((store/RespErr e) (cat "note error: " e))
-           (_ "saved"))))
-      ((equal cmd "/recall")
-       (let ((q (tctl/join-words (tctl/list-drop toks 1))))
-         (match (store/store-call (rpcctx-store ctx) (store/ReqSearchNotes q 5) 3000)
-           ((store/RespHits hits)
-            (if (null hits)
-              (cat "No AlienDB BM25 matches for: " q)
-              (cat "AlienDB BM25 recall for \"" q "\":\n" (fmt-hits-loop hits (strbuf-new 256)))))
-           ((store/RespErr e) (cat "recall error: " e))
-           (_ "no hits"))))
-      ((equal cmd "/lock")
-       (let ((op (tctl/list-at-or toks 1 "acquire"))
-             (lname (tctl/list-at-or toks 2 "git:push-lock"))
-             (holder (tctl/list-at-or toks 3 "supervisor"))
-             (ep (tctl/parse-i64-or-zero (tctl/list-at-or toks 4 ""))))
-         (if (equal op "release")
-           (if (fx<= ep 0)
-             "Lock error: /lock release requires explicit positive epoch: /lock release <name> <holder> <epoch>"
-             (match (store/store-call (rpcctx-store ctx) (store/ReqReleaseLock lname holder ep ts) 3000)
-               ((store/RespOk ok) (if ok (cat "Released lock " lname) (cat "Lock not held by " holder " at epoch " (str ep))))
-               ((store/RespErr e) (cat "Lock error: " e))
-               (_ "release failed")))
-           (match (store/store-call (rpcctx-store ctx) (store/ReqAcquireLock lname holder 60000 "cli" ts) 3000)
-             ((store/RespLock granted lk)
-              (if granted
-                (cat "Granted lock " lname " to " holder " (epoch=" (str (sch/lockrec-epoch lk)) ")")
-                (cat "Lock busy: " lname " held by " (sch/lockrec-holder lk) " (epoch=" (str (sch/lockrec-epoch lk)) ")")))
-             ((store/RespErr e) (cat "Lock error: " e))
-             (_ "acquire failed")))))
       ((equal cmd "/recall-hybrid")
        (let* ((q (tctl/join-words (tctl/list-drop toks 1)))
               (qv (maybe-fetch-embed ctx q check-abort)))
@@ -840,16 +958,18 @@
            ((store/RespHits hits)
             (if (null hits)
               (cat "No AlienDB Hybrid BM25+Vector matches for: " q)
-              (cat "AlienDB Hybrid BM25+Vector recall for \"" q "\":\n" (fmt-hits-loop hits (strbuf-new 256)))))
+              (cat "AlienDB Hybrid BM25+Vector recall for \"" q "\":\n" (tctl/fmt-hits-loop hits (strbuf-new 256)))))
            ((store/RespErr e) (cat "hybrid recall error: " e))
            (_ "no hits"))))
       ((equal cmd "/mcp")
-       (fmt-mcp-hub (rpcctx-mcp-hub ctx)))
+       (tctl/fmt-mcp-hub (rpcctx-mcp-hub ctx)))
       ((equal cmd "/hooks")
        (hooks/format-hooks-summary (extctx-hook-set (rpcctx-ext ctx))))
       ((equal cmd "/sandbox")
        (sb/sandbox-summary-line-for-ws (extctx-sandbox-pol (rpcctx-ext ctx))
          (tools/toolpolicy-workspace (rpcctx-tool-pol ctx))))
+      ((and (fx> (len cmd) 0) (fx= (byte cmd 0) 47))
+       (cat "Unknown command: " cmd " (type /help for commands)"))
       (t (dispatch-default-prompt ctx msg ts)))))
 
 ;; Execute one prompt (slash command or supervised task dispatch) without a live TurnCtl abort hook.
@@ -864,41 +984,6 @@
            (line (cat "- " (mext/branchsummary-name b) " (lsn=" (str (mext/branchsummary-head-lsn b)) ")\n")))
       (fmt-branches-loop (cdr bs) (strbuf-push-str! out line)))))
 
-;; Format connected MCP server count and discovered tool list from McpHub for /mcp.
-(def- fmt-mcp-hub ((hub mcp/McpHubPid)) -> str (!io !actors)
-  (let ((cnt (mcp/mcp-hub-count hub))
-        (ts (mcp/mcp-hub-specs hub)))
-    (if (fx= cnt 0)
-      "No MCP servers connected. Pass --mcp-stdio name=/path/to/bin or --mcp-http name=http://url."
-      (cat "Connected MCP servers: " (str cnt) " (" (str (len ts)) " discovered tools)\n"
-        (fmt-mcp-spec-names ts (strbuf-new 256))))))
-
-;; Append discovered MCP tool names into !strbuf.
-(def- fmt-mcp-spec-names ((ts (list tools/ToolSpec)) (out !strbuf)) -> str
-  (if (null ts)
-    (strbuf-to-str out)
-    (fmt-mcp-spec-names (cdr ts)
-      (strbuf-push-str! out (cat "- " (tools/toolspec-name (car ts)) "\n")))))
-
-;; Build an accurate raw-content preview diff string for write/edit tool approval prompts in TUI mode.
-(def- build-approval-diff ((pol tools/ToolPolicy) (nm str) (args str)) -> str (!io !fs !fs-ro !exec !actors !try)
-  (cond
-    ((equal nm "edit")
-     (let ((p (tools/extract-json-str-arg args "path" ""))
-           (ot (tools/extract-json-str-arg args "old_text" ""))
-           (nt (tools/extract-json-str-arg args "new_text" "")))
-       (tools/format-inline-diff p ot nt 24)))
-    ((equal nm "write")
-     (let* ((p (tools/extract-json-str-arg args "path" ""))
-            (nt (tools/extract-json-str-arg args "content" ""))
-            (ot (if (fx> (len p) 0)
-                  (match (tools/read-raw-file-bounded pol p 65536)
-                    ((res/Ok raw) raw)
-                    ((res/Err _) ""))
-                  "")))
-       (tools/format-inline-diff p ot nt 24)))
-    (t "")))
-
 ;; Request interactive approval via TUI ApprovalActor or ACP session/request_permission (fail-closed otherwise).
 ;; ACP allow_always grants are scoped per sessionId (never leak across session/new or session/load).
 ;; Hook PreAsk passes allow-cached=nil and always stops its temporary TUI ApprovalActor cleanly.
@@ -908,9 +993,14 @@
          (pol (rpcctx-tool-pol ctx))
          (app (extctx-approval-pid ex))
          (apb (extctx-acp-perm-pid ex))
-         (acp-key (cat (rpcctx-session-id ctx) "::" tname))
-         (dp (build-approval-diff pol tname args)))
+         (ahub (extctx-allow-hub ex))
+         (rule-tgt (if (equal tname "bash")
+                     (tools/extract-json-str-arg args "command" "")
+                     (tools/extract-json-str-arg args "path" "")))
+         (acp-key (cat (extctx-scope-key ex) "::" tname))
+         (dp (tctl/build-approval-diff pol tname args)))
     (cond
+      ((and allow-cached (not (null ahub)) (sux/allow-hub-matches-p ahub (extctx-scope-key ex) tname rule-tgt)) t)
       ((and allow-cached (not (null apb)) (not (null app)) (tui/approval-check app acp-key)) t)
       ((not (null apb))
        (let ((dec (acp/acp-request-permission apb (rpcctx-session-id ctx) tname summ dp)))
@@ -953,48 +1043,7 @@
                  (st (tools/extract-json-str-arg args "strategy" "one-for-one"))
                  (cmd (tools/extract-json-str-arg args "command" "")))
             (cond
-              ((equal mode "worktree")
-               (let ((act (tools/extract-json-str-arg args "action" "create"))
-                     (ws (tools/toolpolicy-workspace pol)))
-                 (cond
-                   ((equal act "list")
-                    (match (wt/worktree-list-ex ws (extctx-sandbox-pol ex))
-                      ((res/Err e) (tools/make-toolresult cid nil e nil))
-                      ((res/Ok xs) (tools/make-toolresult cid t (if (null xs) "(none)" (tctl/join-words xs)) nil))))
-                   ((not (equal (tools/toolpolicy-write-mode pol) "allow"))
-                    (tools/make-toolresult cid nil
-                      "policy denied spawn_subagent mode='worktree' (pass --allow-write to enable)" nil))
-                   ((equal act "create")
-                    (match (wt/worktree-create-ex ws wn (extctx-sandbox-pol ex))
-                      ((res/Err e) (tools/make-toolresult cid nil e nil))
-                      ((res/Ok h)
-                       (tools/make-toolresult cid t
-                         (cat "{\"id\":" (js/json-quote-str (wt/worktreehandle-id h))
-                           ",\"path\":" (js/json-quote-str (wt/worktreehandle-wt-path h))
-                           ",\"base_sha\":" (js/json-quote-str (wt/worktreehandle-base-sha h)) "}")
-                         nil))))
-                   ((equal act "diff")
-                    (match (wt/worktree-open-ex ws wn (extctx-sandbox-pol ex))
-                      ((res/Err e) (tools/make-toolresult cid nil e nil))
-                      ((res/Ok h)
-                       (match (wt/worktree-diff-ex h (extctx-sandbox-pol ex))
-                         ((res/Err e) (tools/make-toolresult cid nil e nil))
-                         ((res/Ok d) (tools/make-toolresult cid t (if (fx= (len d) 0) "(no changes)" d) nil))))))
-                   ((equal act "merge")
-                    (match (wt/worktree-open-ex ws wn (extctx-sandbox-pol ex))
-                      ((res/Err e) (tools/make-toolresult cid nil e nil))
-                      ((res/Ok h)
-                       (match (wt/worktree-merge-ex h (extctx-sandbox-pol ex))
-                         ((res/Err e) (tools/make-toolresult cid nil e nil))
-                         ((res/Ok m) (tools/make-toolresult cid t m nil))))))
-                   ((equal act "remove")
-                    (match (wt/worktree-open-ex ws wn (extctx-sandbox-pol ex))
-                      ((res/Err e) (tools/make-toolresult cid nil e nil))
-                      ((res/Ok h)
-                       (match (wt/worktree-remove-ex h (extctx-sandbox-pol ex))
-                         ((res/Err e) (tools/make-toolresult cid nil e nil))
-                         ((res/Ok _) (tools/make-toolresult cid t (cat "removed worktree " wn) nil))))))
-                   (t (tools/make-toolresult cid nil (cat "unknown worktree action: " act) nil)))))
+              ((equal mode "worktree") (tctl/dispatch-worktree-tool pol (extctx-sandbox-pol ex) cid wn args))
               ((equal mode "branch")
                (if (fx= (len task) 0)
                  (tools/make-toolresult cid nil "spawn_subagent mode='branch' requires non-empty 'prompt' or 'task'" nil)
@@ -1031,7 +1080,7 @@
                (_ (tools/make-toolresult cid t "sent" nil))))))))
       ((equal nm "list_subagents")
        (tools/make-toolresult cid t
-         (fmt-workers-loop (fl/fleet-list-live (rpcctx-fleet ctx)) (strbuf-new 256)) nil))
+         (tctl/fmt-workers-loop (fl/fleet-list-live (rpcctx-fleet ctx)) (strbuf-new 256)) nil))
       ((equal nm "stop_subagent")
        (match (tools/require-json-str-arg args "name")
          ((res/Err e) (tools/make-toolresult cid nil e nil))
@@ -1073,22 +1122,34 @@
                  (qv (maybe-fetch-embed ctx q (lambda () (tctl/ctl-is-aborted ctl)))))
             (match (store/store-call (rpcctx-store ctx) (store/ReqSearchHybridWithVec q qv lim) 3000)
               ((store/RespHits hs)
-               (tools/make-toolresult cid t (if (null hs) "(no matches)" (fmt-hits-loop hs (strbuf-new 256))) nil))
+               (tools/make-toolresult cid t (if (null hs) "(no matches)" (tctl/fmt-hits-loop hs (strbuf-new 256))) nil))
               ((store/RespErr e) (tools/make-toolresult cid nil e nil))
               (_ (tools/make-toolresult cid nil "recall failed" nil)))))))
       ((mcp/mcp-hub-has-tool (rpcctx-mcp-hub ctx) nm)
        (mcp/mcp-hub-call-abort (rpcctx-mcp-hub ctx) cid nm args
          (lambda () -> bool (tctl/ctl-is-aborted ctl))))
       (t
-       (tools/execute-core-tool-sandboxed pol (extctx-sandbox-pol ex) tc
-         (lambda ((tname str) (summ str))
-           (if pre-approved
-             (not (tctl/ctl-is-aborted ctl))
-             (and (not (tctl/ctl-is-aborted ctl))
-                  (confirm-interactive-tool ctx cid tname summ args t)
-                  (not (tctl/ctl-is-aborted ctl)))))
-         (lambda ((pg i64)) (tctl/ctl-set-pgid ctl pg))
-         (lambda () (tctl/ctl-is-aborted ctl)))))))
+       (let ((em (rpcctx-emitter ctx))
+             (aev (extctx-acp-ev-pid ex))
+             (tev (extctx-tui-ev-pid ex))
+             (has-post-hook (hooks/has-matching-hook-p (extctx-hook-set ex) "PostToolUse" nm)))
+         (tools/execute-core-tool-sandboxed-stream pol (extctx-sandbox-pol ex) tc
+           (lambda ((tname str) (summ str))
+             (if pre-approved
+               (not (tctl/ctl-is-aborted ctl))
+               (and (not (tctl/ctl-is-aborted ctl))
+                    (confirm-interactive-tool ctx cid tname summ args t)
+                    (not (tctl/ctl-is-aborted ctl)))))
+           (lambda ((pg i64)) (tctl/ctl-set-pgid ctl pg))
+           (lambda () (tctl/ctl-is-aborted ctl))
+           (lambda ((chunk str)) -> bool
+             (cond
+               (has-post-hook t)
+               ((not (null aev)) (acp/acp-emit-tool aev cid nm "streaming" chunk) t)
+               ((not (null tev)) (send tev (tui/EvText chunk)) t)
+               (t
+                (fl/emitter-emit em (wire/encode-tool-exec-update cid nm chunk))
+                (fl/emitter-flush em))))))))))
 
 ;; Inner fail-closed tool execution pipeline: PreToolUse hooks (abort-aware) -> tool body -> PostToolUse hooks.
 (def- execute-agent-tool-inner ((ctx RpcCtx) (ctl tctl/TurnCtlPid) (tc tools/ToolCall))
@@ -1203,9 +1264,7 @@
 
 ;; True when live LLM inference is enabled and user-text is a normal prompt or `/skill:<name>`.
 (def- use-live-llm-p ((ctx RpcCtx) (user-text str)) -> bool
-  (and (rpcctx-live-llm ctx)
-       (or (not (and (fx> (len user-text) 0) (fx= (byte user-text 0) 47)))
-           (and (fx> (len user-text) 7) (equal (sub user-text 0 7) "/skill:")))))
+  (and (rpcctx-live-llm ctx) (not (llm/local-slash-text-p user-text))))
 
 ;; ================================================================
 ;; Per-Turn Stream Content-Block Tracker & Concurrent Turn Control
@@ -1240,177 +1299,437 @@
             (llm/format-micro-usd (llm/turncoststats-cost-micro-usd cs))))
         t))))
 
-;; Execute one agent turn lifecycle (`agent_start` .. `agent_end`), streaming live LLM when configured.
-(def- run-turn-core ((ctx RpcCtx) (ctl tctl/TurnCtlPid) (user-text str)) -> RpcCtx (!io !fs !fs-ro !exec !actors !try)
+;; Stateful `/resume [query|<id>]` for RPC/TUI (returns #(ctx msg aborted-p); honors cooperative abort in RPC).
+(def- (execute-resume-command !e) ((ctx RpcCtx) (rq str) (check-abort (fn () bool !e)))
+    -> (tuple RpcCtx str bool) (!io !fs !fs-ro !exec !actors !try !e)
+  (let ((ex (rpcctx-ext ctx)))
+    (cond
+      ((check-abort) (vec ctx "resume cancelled: aborted" t))
+      ((osfd/windows-p) (vec ctx "resume error: session journals are disabled on win64 (use --no-session)." nil))
+      ((or (not (null (extctx-acp-ev-pid ex))) (not (null (extctx-acp-perm-pid ex))))
+       (vec ctx "resume error: /resume is unavailable in ACP mode; use ACP session/load to switch sessions." nil))
+      ((extctx-no-session ex)
+       (vec ctx "resume error: --no-session is active (session disk reads and writes are disabled)." nil))
+      (t
+       (let* ((ws-cur (tools/toolpolicy-workspace (rpcctx-tool-pol ctx)))
+              (rq-trim (sux/trim-ws-pub rq))
+              (discard-p (and (fx>= (len rq-trim) 10) (string-eq-at rq-trim 0 "--discard ")))
+              (eff-rq (if discard-p (sux/trim-ws-pub (substring rq-trim 10 (len rq-trim))) rq-trim))
+              (r-direct (if (fx> (len eff-rq) 0) (sux/find-session-journal-exact-abort (rpcctx-db-dir ctx) eff-rq ws-cur check-abort) nil))
+              (r-scan (if (and (null r-direct) (not (check-abort))) (sux/scan-session-journals-query-abort (rpcctx-db-dir ctx) ws-cur eff-rq check-abort) (cons nil nil)))
+              (r-found (car r-scan))
+              (r-trunc (cdr r-scan))
+              (r-exact (cond ((check-abort) nil) ((not (null r-direct)) r-direct) (r-trunc nil) (t (sux/find-resume-match eff-rq r-found)))))
+         (cond
+           ((check-abort) (vec ctx "resume cancelled: aborted" t))
+           ((null r-exact)
+            (let ((lst-s (sux/format-resume-list (sux/filter-rank-sessions eff-rq r-found))))
+              (vec ctx (if r-trunc (cat lst-s "\n(scan budget reached; pass an exact session id to /resume <id>)") lst-s) nil)))
+           (t
+            (let* ((was-dirty (session-dirty-p ctx))
+                   (fl-r (if discard-p (vec 'ok ctx "") (flush-dirty-session-if-needed ctx)))
+                   (fl-k (at fl-r 0)))
+              (if (eq fl-k 'err)
+                (vec ctx (cat "resume aborted: failed saving current session journal before switch: " (at fl-r 2)
+                           " (or run '/resume --discard " (sux/sessionsummary-id r-exact) "' to discard unsaved turns and switch)")
+                  (check-abort))
+                (let* ((_uw (if (eq fl-k 'unconfirmed) (print-err (cat "warning: " (at fl-r 2))) nil))
+                       (ctx-fl (at fl-r 1))
+                       (spath (sux/sessionsummary-path r-exact))
+                       (ex-fl (rpcctx-ext ctx-fl)))
+                  (if (check-abort)
+                    (vec ctx-fl "resume cancelled: aborted" t)
+                    (match (sio/read-session-file-bounded-with-stamp spath)
+                      ((res/Err e) (vec ctx-fl (cat "resume error: " e) (check-abort)))
+                      ((res/Ok pr)
+                       (let* ((raw (car pr))
+                              (stmp (cdr pr))
+                              (rcwd (sio/acp-extract-raw-cwd raw))
+                              (c-pin (sb/canonicalize-path ws-cur))
+                              (c-rec (if (fx> (len rcwd) 0) (sb/canonicalize-path rcwd) ""))
+                              (rid (sio/acp-extract-raw-id raw))
+                              (exp-id (sux/sessionsummary-id r-exact)))
+                         (if (or (fx= (len c-rec) 0) (not (equal c-rec c-pin)) (not (equal rid exp-id)))
+                           (vec ctx-fl (cat "resume error: refusing session with mismatched id/cwd (expected "
+                                         exp-id "@" c-pin ", got " rid "@" c-rec ")") (check-abort))
+                           (match (sio/load-session-jsonl-raw raw spath)
+                             ((res/Err le) (vec ctx-fl (cat "resume error: " le) (check-abort)))
+                             ((res/Ok loaded)
+                              (let ((bg-note (tctl/resume-bg-note (extctx-bg-hub ex-fl) (extctx-scope-key ex-fl))))
+                                (if (check-abort)
+                                  (vec ctx-fl "resume cancelled: aborted" t)
+                                  (let* ((mc (at loaded 3))
+                                         (me (at loaded 4))
+                                         (prov0 (rpcctx-provider ctx-fl))
+                                         (mod0 (rpcctx-model ctx-fl))
+                                         (skey (tctl/make-scope-key rid spath))
+                                         (_rst (let ((ap (extctx-approval-pid ex-fl)))
+                                                 (if (not (null ap)) (tui/approval-reset ap) 'ok)))
+                                         (ctx-sw (ctx-with-sid
+                                                   (ctx-with-ext
+                                                     (ctx-with-llm
+                                                       (ctx-with ctx-fl prov0 mod0 (rpcctx-thinking ctx-fl) mc (at loaded 2) (at loaded 1) nil nil)
+                                                       prov0 mod0 (at loaded 0))
+                                                     (extctx-with-session-full ex-fl spath (if (fx> me mc) me mc) t stmp skey (at loaded 2)))
+                                                   rid))
+                                         (disc-note (if (and discard-p was-dirty) " (discarded unsaved outgoing turns)" ""))
+                                         (unconf-note (if (eq fl-k 'unconfirmed) (cat " (warning: " (at fl-r 2) ")") "")))
+                                    (vec ctx-sw (cat "Resumed session " rid " (" (str (len (at loaded 0))) " messages, " (str mc) " journal entries) from " spath disc-note unconf-note bg-note) nil)))))))))))))))))))))
+
+;; Shared stateful `/compact [instructions]` handler for RPC prompts and TUI: compacts history & journal
+;; with a persistable compaction marker, checkpoints WAL, and commits the writable journal immediately.
+(def- execute-compact-slash ((ctx RpcCtx) (instr str)) -> (pair RpcCtx str) (!io !fs !fs-ro !actors !try)
+  (let* ((ts (fl/wall-now-ms (rpcctx-clock-off ctx)))
+         (ents0 (rpcctx-entries-rev ctx))
+         (hist0 (rpcctx-chat-history ctx))
+         (cplan (sio/compact-history-and-entries hist0 ents0 instr))
+         (dropped (at cplan 4))
+         (hist1 (if (fx> dropped 0) (at cplan 0) hist0))
+         (ents1 (if (fx> dropped 0)
+                  (sio/prepend-compaction-marker (at cplan 1) (at cplan 2) (at cplan 3))
+                  ents0))
+         (summ (at cplan 2))
+         (leaf1 (if (null ents1) "" (car (car ents1))))
+         (sp-res (store/store-call (rpcctx-store ctx)
+                   (store/ReqPutNote "compaction" "supervisor" "compaction_spill"
+                     (cat "compact-" (str (rpcctx-msg-count ctx))) summ ts) 3000)))
+    (match sp-res
+      ((store/RespErr e) (cons ctx (cat "compact error: " e)))
+      (_
+       (match (store/store-call (rpcctx-store ctx) (store/ReqCheckpoint) 5000)
+         ((store/RespOk ok)
+          (if (not ok)
+            (cons ctx "compact error: WAL checkpoint returned false")
+            (let* ((c1 (ctx-with-llm
+                         (ctx-with ctx (rpcctx-provider ctx) (rpcctx-model ctx) (rpcctx-thinking ctx)
+                           (len ents1) leaf1 ents1 (rpcctx-steering-q ctx) (rpcctx-followup-q ctx))
+                         (rpcctx-provider ctx) (rpcctx-model ctx) hist1))
+                   (pr (persist-rpc-session-if-set c1))
+                   (pk (at pr 0)))
+              (cond
+                ((eq pk 'ok)
+                 (cons (at pr 1) (if (fx< (at cplan 4) 0) summ (cat "Compacted session history.\n" summ))))
+                ((eq pk 'unconfirmed)
+                 (cons (at pr 1) (cat "Compacted session history (warning: " (at pr 2) ").\n" summ)))
+                (t (cons ctx (cat "compact error: journal not persisted: " (at pr 2))))))))
+         ((store/RespErr e) (cons ctx (cat "compact error: " e)))
+         (_ (cons ctx "compact error: WAL checkpoint failed")))))))
+
+;; Emit a simple single-text assistant reply onto active RPC/TUI/ACP consumers.
+(def- emit-simple-reply ((ctx RpcCtx) (reply-text str) (ts-end i64) (stop-reason str)) -> bool (!io !actors)
   (let* ((em (rpcctx-emitter ctx))
          (ex (rpcctx-ext ctx))
          (evp (extctx-tui-ev-pid ex))
          (aev (extctx-acp-ev-pid ex))
-         (ts-start (fl/wall-now-ms (rpcctx-clock-off ctx)))
          (prov0 (rpcctx-provider ctx))
          (mod0 (rpcctx-model ctx)))
-    (fl/emitter-emit em (wire/encode-agent-start))
-    (fl/emitter-emit em (wire/encode-turn-start))
-    (fl/emitter-emit em (wire/encode-user-msg-start user-text ts-start))
-    (fl/emitter-emit em (wire/encode-user-msg-end user-text ts-start))
-    (fl/emitter-flush em)
-    (if (use-live-llm-p ctx user-text)
-      (let* ((is-skill-cmd (and (fx> (len user-text) 7) (equal (sub user-text 0 7) "/skill:")))
-             (sk-pr (maybe-expand-skill-prompt ctx user-text))
-             (eff-prompt (cdr sk-pr))
-             (cfg-opt (resolve-live-cfg ctx prov0 mod0)))
-        (if (or (and is-skill-cmd (not (car sk-pr))) (null cfg-opt))
-          (let* ((err-txt (if (and is-skill-cmd (not (car sk-pr)))
-                            eff-prompt
-                            (cat "LLM error: no API key configured for provider " prov0)))
-                 (ts-end (fl/wall-now-ms (rpcctx-clock-off ctx))))
-            (if (not (null evp)) (send evp (tui/EvText err-txt)) t)
-            (if (not (null aev)) (acp/acp-emit-delta aev err-txt) t)
-            (fl/emitter-emit em (wire/encode-assistant-start prov0 mod0 ts-start))
-            (fl/emitter-emit em (wire/encode-text-start))
-            (fl/emitter-emit em (wire/encode-text-delta err-txt))
-            (fl/emitter-emit em (wire/encode-text-end err-txt))
-            (fl/emitter-emit em (wire/encode-assistant-end-usage prov0 mod0 err-txt ts-end 0 0 "error"))
-            (fl/emitter-emit em (wire/encode-turn-end-usage prov0 mod0 err-txt ts-end 0 0 "error"))
-            (fl/emitter-emit em (wire/encode-agent-end-usage prov0 mod0 err-txt ts-end 0 0 "error"))
-            (fl/emitter-flush em)
-            ctx)
-          (let* ((nid0 (extctx-next-entry-id ex))
-                 (uid (cat "e-" (str (fx+ nid0 1))))
-                 (aid (cat "e-" (str (fx+ nid0 2))))
-                 (specs (append (tools/all-builtin-tool-specs) (mcp/mcp-hub-specs (rpcctx-mcp-hub ctx))))
-                 (bp (spawn (lambda () -> bool (tctl/block-actor-loop em 0 'none 0 "" nil nil)) nil))
-                 (_st (fl/emitter-emit em (wire/encode-assistant-start prov0 mod0 ts-start)))
-                 (_fl (fl/emitter-flush em))
-                 (mpr (llm/run-agent-loop-tagged-mm cfg-opt (rpcctx-chat-history ctx) eff-prompt
-                        (extctx-pending-images ex) specs
-                        (lambda ((d llm/StreamDelta))
-                          (match d
-                            ((llm/DeltaText tx)
-                             (if (not (null evp)) (send evp (tui/EvText tx)) t)
-                             (if (not (null aev)) (acp/acp-emit-delta aev tx) t)
-                             (tctl/blk-delta bp 'text tx))
-                            ((llm/DeltaThinking tk)
-                             (if (not (null evp)) (send evp (tui/EvThinking tk)) t)
-                             (if (not (null aev)) (acp/acp-emit-note aev tk) t)
-                             (tctl/blk-delta bp 'thinking tk))
-                            ((llm/DeltaToolCall tc)
-                             (tctl/blk-tool-call bp (tools/toolcall-id tc) (tools/toolcall-name tc)
-                               (tools/toolcall-args-json tc)))
-                            (_ t)))
-                        (lambda ((tc tools/ToolCall))
-                          (tctl/blk-commit-tools bp)
-                          (execute-agent-tool ctx ctl tc))
-                        (lambda () (tctl/ctl-drain-steers ctl))
-                        (lambda () (tctl/ctl-is-aborted ctl))
-                        (lambda ((p str) (m str) (why str))
-                          (tctl/blk-clear-staged bp)
-                          (pick-configured-failover ctx p m why
-                            (fl/wall-now-ms (rpcctx-clock-off ctx)) (map) 8))
-                        (extctx-llm-opts ex) uid aid))
-                 (out (car mpr))
-                 (cs (cdr mpr))
-                 (ok-p (llm/agentturnoutcome-ok out))
-                 (s-rsn (llm/agentturnoutcome-stop-reason out))
-                 (aborted-p (equal s-rsn "aborted"))
-                 (raw-text (llm/agentturnoutcome-text out))
-                 (trs (llm/agentturnoutcome-tool-results out))
-                 (err-note (if (or ok-p aborted-p) "" (cat "LLM error: " (llm/agentturnoutcome-err out))))
-                 (reply-text (cond
-                               (ok-p raw-text)
-                               (aborted-p raw-text)
-                               ((fx> (len raw-text) 0) (cat raw-text "\n[" err-note "]"))
-                               (t err-note)))
-                 (prov (llm/agentturnoutcome-provider out))
-                 (mod (llm/agentturnoutcome-model out))
-                 (crossed-prov (not (equal (string-downcase prov) (string-downcase prov0))))
-                 (in-tok (llm/turncoststats-in-tokens cs))
-                 (out-tok (llm/turncoststats-out-tokens cs))
-                 (cr-tok (llm/turncoststats-cache-read cs))
-                 (cw-tok (llm/turncoststats-cache-write cs))
-                 (costs (llm/turncoststats-breakdown cs))
-                 (ts-end (fl/wall-now-ms (rpcctx-clock-off ctx)))
-                 (lat-ms (let ((d (fx- ts-end ts-start))) (if (fx< d 0) 0 d)))
-                 (tseq (fx+ (extctx-turn-seq ex) 1))
-                 (api-turns (llm/agentturnoutcome-turns out))
-                 (cl2 (llm/cost-ledger-record-turns (extctx-cost-ledger ex) cs api-turns))
-                 (u-ent (wire/encode-journal-entry uid (rpcctx-leaf-id ctx) "user" user-text ts-start))
-                 (a-ent (wire/encode-journal-entry aid uid "assistant" reply-text ts-end)))
-            (if (and (not ok-p) (not aborted-p))
-              (let ((en (if (fx> (len raw-text) 0) (cat "\n[" err-note "]") err-note)))
-                (if (not (null evp)) (send evp (tui/EvText en)) t)
-                (if (not (null aev)) (acp/acp-emit-delta aev en) t)
-                (tctl/blk-delta bp 'text en))
-              t)
-            ;; Clear any unexecuted staged toolCall blocks on error/abort/incomplete Responses streams!
-            (if (or (not ok-p) (not (equal s-rsn "tool_use"))) (tctl/blk-clear-staged bp) t)
-            (publish-turn-telemetry ex tseq ts-end lat-ms prov mod cs (len trs) aborted-p)
-            (let ((blocks (tctl/blk-stop bp)))
-              (fl/emitter-emit em (wire/encode-assistant-end-blocks-cost prov mod blocks ts-end
-                                    in-tok out-tok cr-tok cw-tok costs s-rsn))
-              (fl/emitter-emit em (wire/encode-turn-end-blocks-cost prov mod blocks trs ts-end
-                                    in-tok out-tok cr-tok cw-tok costs s-rsn))
-              (fl/emitter-emit em (wire/encode-agent-end-blocks-cost prov mod blocks ts-end
-                                    in-tok out-tok cr-tok cw-tok costs s-rsn))
-              (fl/emitter-flush em)
-              (ctx-with-ext
-                (ctx-with-llm
-                  (ctx-with ctx prov mod (rpcctx-thinking ctx) (fx+ (rpcctx-msg-count ctx) 2)
-                    aid (cons (cons aid a-ent) (cons (cons uid u-ent) (rpcctx-entries-rev ctx)))
-                    (rpcctx-steering-q ctx) (rpcctx-followup-q ctx))
-                  prov mod (llm/agentturnoutcome-history out))
-                (extctx-with-turn-ex ex cl2 tseq (fx+ nid0 2) crossed-prov))))))
-      (let* ((reply-text (handle-prompt-body-abort ctx user-text (lambda () (tctl/ctl-is-aborted ctl))))
-             (ts-end (fl/wall-now-ms (rpcctx-clock-off ctx)))
-             (lat-ms (let ((d (fx- ts-end ts-start))) (if (fx< d 0) 0 d)))
-             (tseq (fx+ (extctx-turn-seq ex) 1))
-             (nid0 (extctx-next-entry-id ex))
-             (uid (cat "e-" (str (fx+ nid0 1))))
-             (aid (cat "e-" (str (fx+ nid0 2))))
-             (u-ent (wire/encode-journal-entry uid (rpcctx-leaf-id ctx) "user" user-text ts-start))
-             (a-ent (wire/encode-journal-entry aid uid "assistant" reply-text ts-end)))
-        (if (not (null evp)) (send evp (tui/EvText reply-text)) t)
-        (if (not (null aev)) (acp/acp-emit-delta aev reply-text) t)
-        (publish-turn-telemetry ex tseq ts-end lat-ms prov0 mod0
-          (llm/make-turncoststats 0 0 0 0 0) 0 nil)
+    (if (not (null evp)) (send evp (tui/EvText reply-text)) t)
+    (if (not (null aev)) (acp/acp-emit-delta aev reply-text) t)
+    (if (and (null evp) (null aev))
+      (progn
         (fl/emitter-emit em (wire/encode-assistant-start prov0 mod0 ts-end))
         (fl/emitter-emit em (wire/encode-text-start))
         (fl/emitter-emit em (wire/encode-text-delta reply-text))
         (fl/emitter-emit em (wire/encode-text-end reply-text))
-        (fl/emitter-emit em (wire/encode-assistant-end prov0 mod0 reply-text ts-end))
-        (fl/emitter-emit em (wire/encode-turn-end prov0 mod0 reply-text ts-end))
-        (fl/emitter-emit em (wire/encode-agent-end prov0 mod0 reply-text ts-end))
-        (fl/emitter-flush em)
-        (ctx-with-ext
-          (ctx-with ctx prov0 mod0 (rpcctx-thinking ctx) (fx+ (rpcctx-msg-count ctx) 2)
-            aid (cons (cons aid a-ent) (cons (cons uid u-ent) (rpcctx-entries-rev ctx)))
-            (rpcctx-steering-q ctx) (rpcctx-followup-q ctx))
-          (extctx-with-turn ex (extctx-cost-ledger ex) tseq (fx+ nid0 2)))))))
+        (fl/emitter-emit em (wire/encode-assistant-end-usage prov0 mod0 reply-text ts-end 0 0 stop-reason))
+        (fl/emitter-emit em (wire/encode-turn-end-usage prov0 mod0 reply-text ts-end 0 0 stop-reason))
+        (fl/emitter-emit em (wire/encode-agent-end-usage prov0 mod0 reply-text ts-end 0 0 stop-reason))
+        (fl/emitter-flush em))
+      t)))
 
-;; Execute a FIFO list of queued messages sequentially as full turns (stopping cleanly on abort).
-(def- drain-msg-queue ((ctx RpcCtx) (ctl tctl/TurnCtlPid) (qs (list str))) -> RpcCtx (!io !fs !fs-ro !exec !actors !try)
-  (if (or (null qs) (tctl/ctl-is-aborted ctl))
+;; Encode (user, assistant) journal entries whole when <= 1920 KiB, truncating + warning only when oversized.
+(def- encode-turn-entries-safe ((uid str) (aid str) (parent str) (user-text str) (reply-text str)
+                                (ts-start i64) (ts-end i64) (is-slash bool)) -> (pair str str) (!io)
+  (let ((u0 (wire/encode-journal-entry-ex uid parent "user" user-text ts-start is-slash))
+        (a0 (wire/encode-journal-entry-ex aid uid "assistant" reply-text ts-end is-slash)))
+    (if (not (sio/turn-entries-oversized-p u0 a0))
+      (cons u0 a0)
+      (progn
+        (print-err "warning: session journal turn exceeded 1920 KiB per-turn limit (2 MiB journal cap); persisted truncated excerpt (live display unchanged)")
+        (cons (wire/encode-journal-entry-ex uid parent "user" (sio/bound-journal-entry-text user-text) ts-start is-slash)
+              (wire/encode-journal-entry-ex aid uid "assistant" (sio/bound-journal-entry-text reply-text) ts-end is-slash))))))
+
+;; Run one live LLM streaming agentic turn, updating chat history, journal entries, and cost ledger.
+(def- run-turn-live ((ctx RpcCtx) (ctl tctl/TurnCtlPid) (user-text str) (ts-start i64))
+    -> RpcCtx (!io !fs !fs-ro !exec !actors !try)
+  (let* ((em (rpcctx-emitter ctx))
+         (ex (rpcctx-ext ctx))
+         (evp (extctx-tui-ev-pid ex))
+         (aev (extctx-acp-ev-pid ex))
+         (prov0 (rpcctx-provider ctx))
+         (mod0 (rpcctx-model ctx))
+         (is-skill-cmd (llm/skill-prompt-p user-text))
+         (sk-pr (maybe-expand-skill-prompt ctx user-text))
+         (eff-prompt (cdr sk-pr))
+         (cfg-opt (resolve-live-cfg ctx prov0 mod0)))
+    (if (or (and is-skill-cmd (not (car sk-pr))) (null cfg-opt))
+      (let ((err-txt (if (and is-skill-cmd (not (car sk-pr)))
+                       eff-prompt
+                       (cat "LLM error: no API key configured for provider " prov0))))
+        (emit-simple-reply ctx err-txt (fl/wall-now-ms (rpcctx-clock-off ctx)) "error")
+        ctx)
+      (let* ((nid0 (extctx-next-entry-id ex))
+             (uid (cat "e-" (str (fx+ nid0 1))))
+             (aid (cat "e-" (str (fx+ nid0 2))))
+             (specs (append (tools/all-builtin-tool-specs) (mcp/mcp-hub-specs (rpcctx-mcp-hub ctx))))
+             (bp (spawn (lambda () -> bool (tctl/block-actor-loop em 0 'none 0 "" nil nil)) nil))
+             (_st (if (and (null evp) (null aev))
+                    (progn (fl/emitter-emit em (wire/encode-assistant-start prov0 mod0 ts-start))
+                           (fl/emitter-flush em))
+                    t))
+             (mpr (llm/run-agent-loop-tagged-mm cfg-opt (rpcctx-chat-history ctx) eff-prompt
+                    (extctx-pending-images ex) specs
+                    (lambda ((d llm/StreamDelta))
+                      (match d
+                        ((llm/DeltaText tx)
+                         (if (not (null evp)) (send evp (tui/EvText tx)) t)
+                         (if (not (null aev)) (acp/acp-emit-delta aev tx) t)
+                         (tctl/blk-delta bp 'text tx))
+                        ((llm/DeltaThinking tk)
+                         (if (not (null evp)) (send evp (tui/EvThinking tk)) t)
+                         (if (not (null aev)) (acp/acp-emit-note aev tk) t)
+                         (tctl/blk-delta bp 'thinking tk))
+                        ((llm/DeltaToolCall tc)
+                         (tctl/blk-tool-call bp (tools/toolcall-id tc) (tools/toolcall-name tc)
+                           (tools/toolcall-args-json tc)))
+                        (_ t)))
+                    (lambda ((tc tools/ToolCall))
+                      (tctl/blk-commit-tools bp)
+                      (execute-agent-tool ctx ctl tc))
+                    (lambda () (tctl/ctl-drain-steers ctl))
+                    (lambda () (tctl/ctl-is-aborted ctl))
+                    (lambda ((p str) (m str) (why str))
+                      (tctl/blk-clear-staged bp)
+                      (pick-configured-failover ctx p m why
+                        (fl/wall-now-ms (rpcctx-clock-off ctx)) (map) 8))
+                    (extctx-llm-opts ex) uid aid))
+             (out (car mpr))
+             (cs (cdr mpr))
+             (ok-p (llm/agentturnoutcome-ok out))
+             (s-rsn (llm/agentturnoutcome-stop-reason out))
+             (aborted-p (equal s-rsn "aborted"))
+             (raw-text (llm/agentturnoutcome-text out))
+             (trs (llm/agentturnoutcome-tool-results out))
+             (err-note (if (or ok-p aborted-p) "" (cat "LLM error: " (llm/agentturnoutcome-err out))))
+             (reply-text (cond (ok-p raw-text) (aborted-p raw-text)
+                               ((fx> (len raw-text) 0) (cat raw-text "\n[" err-note "]")) (t err-note)))
+             (prov (llm/agentturnoutcome-provider out))
+             (mod (llm/agentturnoutcome-model out))
+             (crossed-prov (not (equal (string-downcase prov) (string-downcase prov0))))
+             (ts-end (fl/wall-now-ms (rpcctx-clock-off ctx)))
+             (lat-ms (let ((d (fx- ts-end ts-start))) (if (fx< d 0) 0 d)))
+             (tseq (fx+ (extctx-turn-seq ex) 1))
+             (cl2 (llm/cost-ledger-record-turns (extctx-cost-ledger ex) cs (llm/agentturnoutcome-turns out)))
+             (epr (encode-turn-entries-safe uid aid (rpcctx-leaf-id ctx) user-text reply-text ts-start ts-end nil))
+             (u-ent (car epr))
+             (a-ent (cdr epr)))
+        (if (and (not ok-p) (not aborted-p))
+          (let ((en (if (fx> (len raw-text) 0) (cat "\n[" err-note "]") err-note)))
+            (if (not (null evp)) (send evp (tui/EvText en)) t)
+            (if (not (null aev)) (acp/acp-emit-delta aev en) t)
+            (tctl/blk-delta bp 'text en))
+          t)
+        (if (or (not ok-p) (not (equal s-rsn "tool_use"))) (tctl/blk-clear-staged bp) t)
+        (publish-turn-telemetry ex tseq ts-end lat-ms prov mod cs (len trs) aborted-p)
+        (let ((blocks (tctl/blk-stop bp)))
+          (if (and (null evp) (null aev))
+            (progn
+              (fl/emitter-emit em (wire/encode-assistant-end-blocks-cost prov mod blocks ts-end
+                                    (llm/turncoststats-in-tokens cs) (llm/turncoststats-out-tokens cs)
+                                    (llm/turncoststats-cache-read cs) (llm/turncoststats-cache-write cs)
+                                    (llm/turncoststats-breakdown cs) s-rsn))
+              (fl/emitter-emit em (wire/encode-turn-end-blocks-cost prov mod blocks trs ts-end
+                                    (llm/turncoststats-in-tokens cs) (llm/turncoststats-out-tokens cs)
+                                    (llm/turncoststats-cache-read cs) (llm/turncoststats-cache-write cs)
+                                    (llm/turncoststats-breakdown cs) s-rsn))
+              (fl/emitter-emit em (wire/encode-agent-end-blocks-cost prov mod blocks ts-end
+                                    (llm/turncoststats-in-tokens cs) (llm/turncoststats-out-tokens cs)
+                                    (llm/turncoststats-cache-read cs) (llm/turncoststats-cache-write cs)
+                                    (llm/turncoststats-breakdown cs) s-rsn))
+              (fl/emitter-flush em))
+            t)
+          (ctx-with-ext
+            (ctx-with-llm
+              (ctx-with ctx prov mod (rpcctx-thinking ctx) (fx+ (rpcctx-msg-count ctx) 2)
+                aid (cons (cons aid a-ent) (cons (cons uid u-ent) (rpcctx-entries-rev ctx)))
+                (rpcctx-steering-q ctx) (rpcctx-followup-q ctx))
+              prov mod (tctl/sync-turn-asst-hist (llm/agentturnoutcome-history out) aid reply-text))
+            (extctx-with-turn-ex ex cl2 tseq (fx+ nid0 2) crossed-prov)))))))
+
+;; Append an offline/slash (user, assistant) turn to ctx using whole-unless-oversized journal encoding.
+(def- append-offline-turn ((ctx RpcCtx) (user-text str) (reply-text str) (ts-start i64) (ts-end i64)) -> RpcCtx (!io)
+  (let* ((ex (rpcctx-ext ctx))
+         (tseq (fx+ (extctx-turn-seq ex) 1))
+         (nid0 (extctx-next-entry-id ex))
+         (uid (cat "e-" (str (fx+ nid0 1))))
+         (aid (cat "e-" (str (fx+ nid0 2))))
+         (is-slash (llm/local-slash-text-p user-text))
+         (epr (encode-turn-entries-safe uid aid (rpcctx-leaf-id ctx) user-text reply-text ts-start ts-end is-slash))
+         (u-msg (llm/chatmsg-with-untrusted (llm/make-chatmsg-ex "user" user-text "" "" nil uid nil) is-slash))
+         (a-msg (llm/chatmsg-with-untrusted (llm/make-chatmsg-ex "assistant" reply-text "" "" nil aid nil) is-slash)))
+    (ctx-with-ext
+      (ctx-with-llm
+        (ctx-with ctx (rpcctx-provider ctx) (rpcctx-model ctx) (rpcctx-thinking ctx)
+          (fx+ (rpcctx-msg-count ctx) 2) aid
+          (cons (cons aid (cdr epr)) (cons (cons uid (car epr)) (rpcctx-entries-rev ctx)))
+          (rpcctx-steering-q ctx) (rpcctx-followup-q ctx))
+        (rpcctx-provider ctx) (rpcctx-model ctx) (append (rpcctx-chat-history ctx) (list u-msg a-msg)))
+      (extctx-with-turn ex (extctx-cost-ledger ex) tseq (fx+ nid0 2)))))
+
+;; Run one offline/slash turn (handling /resume and /compact statefully, or handle-prompt-body-abort).
+(def- run-turn-offline ((ctx RpcCtx) (ctl tctl/TurnCtlPid) (user-text str) (ts-start i64))
+    -> RpcCtx (!io !fs !fs-ro !exec !actors !try)
+  (let* ((ex (rpcctx-ext ctx))
+         (rtoks (tctl/split-words user-text))
+         (cmd0 (tctl/list-at-or rtoks 0 "")))
+    (cond
+      ((equal cmd0 "/resume")
+       (let* ((res-t (execute-resume-command ctx (sux/extract-slash-rest user-text "/resume") (lambda () -> bool (tctl/ctl-is-aborted ctl))))
+              (ts-end (fl/wall-now-ms (rpcctx-clock-off ctx))))
+         (emit-simple-reply ctx (at res-t 1) ts-end (if (at res-t 2) "aborted" "stop"))
+         (at res-t 0)))
+      ((equal cmd0 "/compact")
+       (let* ((cmp-pr (execute-compact-slash ctx (sux/extract-slash-rest user-text "/compact")))
+              (ts-end (fl/wall-now-ms (rpcctx-clock-off ctx))))
+         (emit-simple-reply ctx (cdr cmp-pr) ts-end "stop")
+         (car cmp-pr)))
+      (t
+       (let* ((reply-text (handle-prompt-body-abort ctx user-text (lambda () (tctl/ctl-is-aborted ctl))))
+              (ts-end (fl/wall-now-ms (rpcctx-clock-off ctx)))
+              (lat-ms (let ((d (fx- ts-end ts-start))) (if (fx< d 0) 0 d))))
+         (publish-turn-telemetry ex (fx+ (extctx-turn-seq ex) 1) ts-end lat-ms (rpcctx-provider ctx) (rpcctx-model ctx)
+           (llm/make-turncoststats 0 0 0 0 0) 0 nil)
+         (emit-simple-reply ctx reply-text ts-end (if (tctl/ctl-is-aborted ctl) "aborted" "stop"))
+         (append-offline-turn ctx user-text reply-text ts-start ts-end))))))
+
+;; Execute one agent turn lifecycle (`agent_start` .. `agent_end`), emitting RPC envelopes only when RPC active.
+(def- run-turn-core ((ctx RpcCtx) (ctl tctl/TurnCtlPid) (user-text str)) -> RpcCtx (!io !fs !fs-ro !exec !actors !try)
+  (let* ((em (rpcctx-emitter ctx))
+         (ex (rpcctx-ext ctx))
+         (ts-start (fl/wall-now-ms (rpcctx-clock-off ctx))))
+    (if (and (null (extctx-tui-ev-pid ex)) (null (extctx-acp-ev-pid ex)))
+      (progn
+        (fl/emitter-emit em (wire/encode-agent-start))
+        (fl/emitter-emit em (wire/encode-turn-start))
+        (fl/emitter-emit em (wire/encode-user-msg-start user-text ts-start))
+        (fl/emitter-emit em (wire/encode-user-msg-end user-text ts-start))
+        (fl/emitter-flush em))
+      t)
+    (if (use-live-llm-p ctx user-text)
+      (run-turn-live ctx ctl user-text ts-start)
+      (run-turn-offline ctx ctl user-text ts-start))))
+
+;; Execute a FIFO list of queued messages bound to orig-scope (stopping cleanly on abort or session switch).
+(def- drain-msg-queue ((ctx RpcCtx) (ctl tctl/TurnCtlPid) (qs (list str)) (orig-scope str))
+    -> RpcCtx (!io !fs !fs-ro !exec !actors !try)
+  (if (or (null qs) (tctl/ctl-is-aborted ctl) (not (equal (extctx-scope-key (rpcctx-ext ctx)) orig-scope)))
     ctx
-    (drain-msg-queue (run-turn-core ctx ctl (car qs)) ctl (cdr qs))))
+    (drain-msg-queue (run-turn-core ctx ctl (car qs)) ctl (cdr qs) orig-scope)))
 
-;; Atomically take each queued follow-up while keeping TurnCtl busy=t, or settle atomically.
-(def- drain-or-finish-turn ((ctx RpcCtx) (ctl tctl/TurnCtlPid)) -> (pair RpcCtx bool) (!io !fs !fs-ro !exec !actors !try)
-  (let ((res (tctl/ctl-take-next-or-finish ctl)))
-    (if (at res 0)
-      (let* ((ab (at res 1))
-             (left-st (at res 3))
-             (ctx2 (if (or ab (null left-st))
-                     ctx
-                     (ctx-with ctx (rpcctx-provider ctx) (rpcctx-model ctx) (rpcctx-thinking ctx)
-                       (rpcctx-msg-count ctx) (rpcctx-leaf-id ctx) (rpcctx-entries-rev ctx)
-                       (append (rpcctx-steering-q ctx) left-st) (rpcctx-followup-q ctx)))))
-        (cons ctx2 ab))
-      (drain-or-finish-turn (run-turn-core ctx ctl (at res 2)) ctl))))
+;; Execute a FIFO list of queued follow-ups bound to orig-scope, emitting correlated cancellations
+;; for every remaining follow-up if an earlier turn switches sessions.
+(def- drain-followup-queue ((ctx RpcCtx) (ctl tctl/TurnCtlPid) (fq (list (pair str str))) (orig-scope str))
+    -> RpcCtx (!io !fs !fs-ro !exec !actors !try)
+  (cond
+    ((or (null fq) (tctl/ctl-is-aborted ctl)) ctx)
+    ((not (equal (extctx-scope-key (rpcctx-ext ctx)) orig-scope))
+     (tctl/emit-cancel-followups (rpcctx-emitter ctx) fq "cancelled: session switched before queued follow_up ran")
+     ctx)
+    (t
+     (drain-followup-queue (run-turn-core ctx ctl (cdr (car fq))) ctl (cdr fq) orig-scope))))
+
+;; Atomically take each queued follow-up bound to orig-scope while keeping TurnCtl busy=t,
+;; emitting a correlated cancellation for every outgoing queued follow-up if a turn switched sessions.
+(def- drain-or-finish-turn ((ctx RpcCtx) (ctl tctl/TurnCtlPid) (orig-scope str)) -> (pair RpcCtx bool) (!io !fs !fs-ro !exec !actors !try)
+  (let ((switched (not (equal (extctx-scope-key (rpcctx-ext ctx)) orig-scope)))
+        (res (tctl/ctl-take-next-or-finish ctl)))
+    (cond
+      ((at res 0)
+       (let* ((ab (at res 1))
+              (left-st (at res 4))
+              (ctx2 (if (or ab switched (null left-st))
+                      ctx
+                      (ctx-with ctx (rpcctx-provider ctx) (rpcctx-model ctx) (rpcctx-thinking ctx)
+                        (rpcctx-msg-count ctx) (rpcctx-leaf-id ctx) (rpcctx-entries-rev ctx)
+                        (append (rpcctx-steering-q ctx) left-st) (rpcctx-followup-q ctx)))))
+         (cons ctx2 ab)))
+      (switched
+       (fl/emitter-emit (rpcctx-emitter ctx)
+         (wire/encode-simple-resp (at res 2) "follow_up" nil "cancelled: session switched before queued follow_up ran"))
+       (fl/emitter-flush (rpcctx-emitter ctx))
+       (drain-or-finish-turn ctx ctl orig-scope))
+      (t
+       (drain-or-finish-turn (run-turn-core ctx ctl (at res 3)) ctl orig-scope)))))
+
+;; Classify a checked journal write into (outcome-sym reconciled-ctx human-msg), tracking unconfirmed
+;; dir-fsync stamps by physical file stamp independently of leaf IDs (preserved across reloads).
+(def- classify-journal-publish ((ctx RpcCtx) (btu (tuple str (list (pair str str)) (? (list llm/ChatMsg)) str))
+                                (wr (res/Result str str))) -> (tuple sym RpcCtx str)
+  (let* ((pub-st (match wr ((res/Ok s) s) ((res/Err e) (sio/journal-durability-unconfirmed-stamp e))))
+         (ok-p (match wr ((res/Ok _) t) ((res/Err _) nil))))
+    (if (and (not ok-p) (fx= (len pub-st) 0))
+      (vec 'err ctx (match wr ((res/Err e) e) ((res/Ok _) "")))
+      (let* ((ex (rpcctx-ext ctx))
+             (b-ents (at btu 1))
+             (rot-hist (at btu 2))
+             (b-leaf (at btu 3))
+             (prev-st (extctx-session-stamp ex))
+             (um0 (if (and (fx> (len prev-st) 0) (has (extctx-unconfirmed-map ex) prev-st))
+                    (del (extctx-unconfirmed-map ex) prev-st)
+                    (extctx-unconfirmed-map ex)))
+             (umap1 (if ok-p (if (has um0 pub-st) (del um0 pub-st) um0) (put um0 pub-st t)))
+             (c1 (ctx-with-ext
+                   (ctx-with ctx (rpcctx-provider ctx) (rpcctx-model ctx) (rpcctx-thinking ctx)
+                     (len b-ents) b-leaf b-ents (rpcctx-steering-q ctx) (rpcctx-followup-q ctx))
+                   (extctx-with-session-ex ex (extctx-session-file ex) (extctx-next-entry-id ex)
+                     (extctx-session-writable ex) pub-st (extctx-scope-key ex) b-leaf umap1)))
+             (c2 (if (null rot-hist) c1
+                   (ctx-with-llm c1 (rpcctx-provider c1) (rpcctx-model c1)
+                     (sio/merge-rotated-live-history rot-hist (rpcctx-chat-history c1))))))
+        (if ok-p
+          (vec 'ok c2 "")
+          (vec 'unconfirmed c2 (sio/journal-durability-err-msg (match wr ((res/Err e) e) ((res/Ok _) "")))))))))
+
+;; Atomically persist RPC/TUI session journal when writable and --no-session is NOT active.
+(def- persist-rpc-session-if-set ((ctx RpcCtx)) -> (tuple sym RpcCtx str) (!io !fs !fs-ro !actors !try)
+  (let* ((ex (rpcctx-ext ctx))
+         (spath (extctx-session-file ex))
+         (ents (rpcctx-entries-rev ctx)))
+    (if (or (not (extctx-session-writable ex)) (extctx-no-session ex)
+            (not (null (extctx-acp-ev-pid ex))) (fx= (len spath) 0) (null ents))
+      (vec 'ok ctx "")
+      (let* ((ws (tools/toolpolicy-workspace (rpcctx-tool-pol ctx)))
+             (sid (rpcctx-session-id ctx))
+             (hdr (cat "{\"type\":\"session\",\"version\":3,\"id\":" (js/json-quote-str sid)
+                    ",\"timestamp\":\"" (str (fx* (sys-wall-seconds) 1000))
+                    "\",\"cwd\":" (js/json-quote-str ws) "}\n"))
+             (tmp-p (cat spath ".tmp-" (sh/rand-hex 6))))
+        (match (sio/acp-build-bounded-body hdr ents 2097152 spath)
+          ((res/Err msg) (vec 'err ctx msg))
+          ((res/Ok btu)
+           (classify-journal-publish ctx btu
+             (sio/atomic-write-session-journal-checked spath tmp-p (sh/dirname spath) (at btu 0)
+               (extctx-session-stamp ex)))))))))
+
+;; True iff ctx has unsaved journal entries OR an unconfirmed dir-fsync stamp for the live file.
+(def- session-dirty-p ((ctx RpcCtx)) -> bool
+  (let* ((ex (rpcctx-ext ctx))
+         (st (extctx-session-stamp ex)))
+    (and (extctx-session-writable ex) (not (extctx-no-session ex))
+         (null (extctx-acp-ev-pid ex)) (fx> (len (extctx-session-file ex)) 0)
+         (not (null (rpcctx-entries-rev ctx)))
+         (or (not (equal (rpcctx-leaf-id ctx) (extctx-saved-leaf ex)))
+             (and (fx> (len st) 0) (get-or (extctx-unconfirmed-map ex) st nil))))))
+
+;; Persist outgoing writable journal only when unsaved entries or unconfirmed durability exist in memory.
+(def- flush-dirty-session-if-needed ((ctx RpcCtx)) -> (tuple sym RpcCtx str) (!io !fs !fs-ro !actors !try)
+  (if (session-dirty-p ctx) (persist-rpc-session-if-set ctx) (vec 'ok ctx "")))
 
 ;; Execute a prompt turn inside a worker actor, staying busy across all follow-up turns until
 ;; CtlTakeNextOrFinish atomically closes the window with the final aborted flag & leftover steers.
 ;; Passes prompt-imgs strictly to the owning user-text turn (never to queued idle steers/follow-ups).
-(def- run-full-turn-worker-mm ((ctx RpcCtx) (ctl tctl/TurnCtlPid) (user-text str) (prompt-imgs (list mm/ImageBlock)))
+(def- run-full-turn-worker-mm ((ctx RpcCtx) (ctl tctl/TurnCtlPid) (prompt-id str) (prompt-cmd str)
+                               (user-text str) (prompt-imgs (list mm/ImageBlock)))
     -> (pair RpcCtx bool) (!io !fs !fs-ro !exec !actors !try)
   (let* ((em (rpcctx-emitter ctx))
          (sq (rpcctx-steering-q ctx))
@@ -1419,74 +1738,104 @@
                      (ctx-with ctx (rpcctx-provider ctx) (rpcctx-model ctx) (rpcctx-thinking ctx)
                        (rpcctx-msg-count ctx) (rpcctx-leaf-id ctx) (rpcctx-entries-rev ctx) nil nil)
                      (extctx-with-images (rpcctx-ext ctx) nil)))
-         (ctx1 (drain-msg-queue ctx-base ctl sq))
+         (scope0 (extctx-scope-key (rpcctx-ext ctx)))
+         (ctx1 (drain-msg-queue ctx-base ctl sq scope0))
+         (same-after-sq (equal (extctx-scope-key (rpcctx-ext ctx1)) scope0))
+         (_cp (if (and (not same-after-sq) (not (tctl/ctl-is-aborted ctl)))
+                (fl/emitter-emit em (wire/encode-simple-resp prompt-id prompt-cmd nil
+                                      (cat "cancelled: session switched by queued steer before " prompt-cmd " ran")))
+                t))
          (ctx1-mm (if (null prompt-imgs) ctx1 (ctx-with-ext ctx1 (extctx-with-images (rpcctx-ext ctx1) prompt-imgs))))
-         (ctx2-raw (if (tctl/ctl-is-aborted ctl) ctx1 (run-turn-core ctx1-mm ctl user-text)))
+         (ctx2-raw (if (or (tctl/ctl-is-aborted ctl) (not same-after-sq)) ctx1 (run-turn-core ctx1-mm ctl user-text)))
          (ctx2 (ctx-with-ext ctx2-raw (extctx-with-images (rpcctx-ext ctx2-raw) nil)))
-         (ctx3 (if (tctl/ctl-is-aborted ctl) ctx2 (drain-msg-queue ctx2 ctl fq)))
-         (done-pr (drain-or-finish-turn ctx3 ctl)))
-    (fl/emitter-emit em (wire/encode-agent-settled (cdr done-pr)))
+         (ctx3 (drain-followup-queue ctx2 ctl fq scope0))
+         (done-pr (drain-or-finish-turn ctx3 ctl scope0))
+         (settled-ab (or (cdr done-pr) (not same-after-sq)))
+         (save-r (flush-dirty-session-if-needed (car done-pr)))
+         (ctx-saved (at save-r 1)))
+    (if (not (eq (at save-r 0) 'ok))
+      (let ((em-msg (at save-r 2)))
+        (print-err (cat "error: RPC session journal not durably saved: " em-msg))
+        (fl/emitter-emit em (wire/encode-simple-resp "" "session_persist" nil em-msg)))
+      t)
+    (fl/emitter-emit em (wire/encode-agent-settled settled-ab))
     (fl/emitter-flush em)
-    done-pr))
+    (cons ctx-saved settled-ab)))
 
-;; Execute a text-only prompt turn worker (used by follow-up turns).
-(def- run-full-turn-worker ((ctx RpcCtx) (ctl tctl/TurnCtlPid) (user-text str))
+;; Execute a text-only follow-up turn worker carrying its request ID for correlated cancellation.
+(def- run-full-turn-worker ((ctx RpcCtx) (ctl tctl/TurnCtlPid) (fid str) (user-text str))
     -> (pair RpcCtx bool) (!io !fs !fs-ro !exec !actors !try)
-  (run-full-turn-worker-mm ctx ctl user-text nil))
+  (run-full-turn-worker-mm ctx ctl fid "follow_up" user-text nil))
 
-;; Handle RpcCompact: produces real extractive summary + lockstep history/journal compaction + WAL checkpoint.
-(def- handle-rpc-compact ((ctx RpcCtx) (id str) (instr str)) -> RpcCtx (!io !actors)
+;; Handle RpcCompact: produces structured checkpoint + lockstep history/journal compaction + WAL checkpoint
+;; AND commits the updated journal atomically to disk when a writable session file is active.
+(def- handle-rpc-compact ((ctx RpcCtx) (id str) (instr str)) -> RpcCtx (!io !fs !fs-ro !actors !try)
   (let* ((em (rpcctx-emitter ctx))
          (ts (fl/wall-now-ms (rpcctx-clock-off ctx)))
-         (hist0 (rpcctx-chat-history ctx))
          (ents0 (rpcctx-entries-rev ctx))
+         (hist0 (rpcctx-chat-history ctx))
          (toks-before (sio/estimate-history-tokens hist0 0))
          (cplan (sio/compact-history-and-entries hist0 ents0 instr))
-         (hist1 (at cplan 0))
-         (ents1 (at cplan 1))
+         (dropped (at cplan 4))
+         (hist1 (if (fx> dropped 0) (at cplan 0) hist0))
+         (ents1 (if (fx> dropped 0)
+                  (sio/prepend-compaction-marker (at cplan 1) (at cplan 2) (at cplan 3))
+                  ents0))
          (summ (at cplan 2))
          (fk-id (at cplan 3))
          (leaf1 (if (null ents1) "" (car (car ents1))))
          (_cs (fl/emitter-emit em (wire/encode-compaction-start "manual")))
-         (_fl0 (fl/emitter-flush em))
-         (sp-res (store/store-call (rpcctx-store ctx)
-                   (store/ReqPutNote "compaction" "supervisor" "compaction_spill"
-                     (cat "compact-" (str (rpcctx-msg-count ctx))) summ ts) 3000)))
-    (match sp-res
-      ((store/RespErr e)
-       (fl/emitter-emit em (wire/encode-compaction-end-ex "manual" nil e fk-id toks-before nil nil))
-       (fl/emitter-emit em (wire/encode-simple-resp id "compact" nil e))
-       (fl/emitter-flush em)
-       ctx)
-      (_
-       (match (store/store-call (rpcctx-store ctx) (store/ReqCheckpoint) 5000)
-         ((store/RespOk ok)
-          (if ok
-            (progn
-              (fl/emitter-emit em (wire/encode-compaction-end-ex "manual" t summ fk-id toks-before nil nil))
-              (fl/emitter-emit em (wire/encode-compact-resp id summ toks-before))
-              (fl/emitter-flush em)
-              (ctx-with-llm
-                (ctx-with ctx (rpcctx-provider ctx) (rpcctx-model ctx) (rpcctx-thinking ctx)
-                  (len ents1) leaf1 ents1 (rpcctx-steering-q ctx) (rpcctx-followup-q ctx))
-                (rpcctx-provider ctx) (rpcctx-model ctx) hist1))
-            (progn
-              (fl/emitter-emit em (wire/encode-compaction-end-ex "manual" nil
-                                    "checkpoint returned false" fk-id toks-before nil nil))
-              (fl/emitter-emit em (wire/encode-simple-resp id "compact" nil "checkpoint returned false"))
-              (fl/emitter-flush em)
-              ctx)))
-         ((store/RespErr e)
-          (fl/emitter-emit em (wire/encode-compaction-end-ex "manual" nil e fk-id toks-before nil nil))
-          (fl/emitter-emit em (wire/encode-simple-resp id "compact" nil e))
-          (fl/emitter-flush em)
-          ctx)
-         (_
-          (fl/emitter-emit em (wire/encode-compaction-end-ex "manual" nil
-                                "checkpoint failed" fk-id toks-before nil nil))
-          (fl/emitter-emit em (wire/encode-simple-resp id "compact" nil "checkpoint failed"))
-          (fl/emitter-flush em)
-          ctx))))))
+         (_fl0 (fl/emitter-flush em)))
+    (if (fx< (at cplan 4) 0)
+      (progn
+        (fl/emitter-emit em (wire/encode-compaction-end-ex "manual" nil summ fk-id toks-before nil nil))
+        (fl/emitter-emit em (wire/encode-simple-resp id "compact" nil summ))
+        (fl/emitter-flush em)
+        ctx)
+      (match (store/store-call (rpcctx-store ctx)
+               (store/ReqPutNote "compaction" "supervisor" "compaction_spill"
+                 (cat "compact-" (str (rpcctx-msg-count ctx))) summ ts) 3000)
+        ((store/RespErr e)
+         (fl/emitter-emit em (wire/encode-compaction-end-ex "manual" nil e fk-id toks-before nil nil))
+         (fl/emitter-emit em (wire/encode-simple-resp id "compact" nil e))
+         (fl/emitter-flush em)
+         ctx)
+        (_
+         (match (store/store-call (rpcctx-store ctx) (store/ReqCheckpoint) 5000)
+           ((store/RespOk ok)
+            (if ok
+              (let* ((c1 (ctx-with-llm
+                           (ctx-with ctx (rpcctx-provider ctx) (rpcctx-model ctx) (rpcctx-thinking ctx)
+                             (len ents1) leaf1 ents1 (rpcctx-steering-q ctx) (rpcctx-followup-q ctx))
+                           (rpcctx-provider ctx) (rpcctx-model ctx) hist1))
+                     (pr (persist-rpc-session-if-set c1))
+                     (pk (at pr 0)))
+                (if (eq pk 'ok)
+                  (progn
+                    (fl/emitter-emit em (wire/encode-compaction-end-ex "manual" t summ fk-id toks-before nil nil))
+                    (fl/emitter-emit em (wire/encode-compact-resp id summ toks-before))
+                    (fl/emitter-flush em)
+                    (at pr 1))
+                  (progn
+                    (fl/emitter-emit em (wire/encode-compaction-end-ex "manual" nil (at pr 2) fk-id toks-before nil nil))
+                    (fl/emitter-emit em (wire/encode-simple-resp id "compact" nil (at pr 2)))
+                    (fl/emitter-flush em)
+                    (if (eq pk 'unconfirmed) (at pr 1) ctx))))
+              (progn
+                (fl/emitter-emit em (wire/encode-compaction-end-ex "manual" nil "checkpoint returned false" fk-id toks-before nil nil))
+                (fl/emitter-emit em (wire/encode-simple-resp id "compact" nil "checkpoint returned false"))
+                (fl/emitter-flush em)
+                ctx)))
+           ((store/RespErr e)
+            (fl/emitter-emit em (wire/encode-compaction-end-ex "manual" nil e fk-id toks-before nil nil))
+            (fl/emitter-emit em (wire/encode-simple-resp id "compact" nil e))
+            (fl/emitter-flush em)
+            ctx)
+           (_
+            (fl/emitter-emit em (wire/encode-compaction-end-ex "manual" nil "checkpoint failed" fk-id toks-before nil nil))
+            (fl/emitter-emit em (wire/encode-simple-resp id "compact" nil "checkpoint failed"))
+            (fl/emitter-flush em)
+            ctx)))))))
 
 ;; Rebind active green-actor builder-1 preserving its exact WorkerSpec (strategy/role/budget).
 (def- rebind-builder-model ((ctx RpcCtx) (prov str) (mid str)) -> (pair bool str) (!io !actors)
@@ -1503,7 +1852,8 @@
 ;; Distinct typed entries queued while a turn is active (zero in-band string sentinels).
 (data PendingInput
   (PendRawLine (line str))
-  (PendLateFollowUp (message str)))
+  (PendScopedLine (scope str) (id str) (kind str) (line str))
+  (PendLateFollowUp (scope str) (id str) (message str)))
 
 ;; Coordinator state for concurrent stdin handling + active background turn execution.
 (struct RpcLoopSt
@@ -1537,30 +1887,25 @@
   (let* ((ex (rpcctx-ext ctx))
          (ih (rpcctx-inspector ctx))
          (bus (extctx-bus ex))
-         (app (extctx-approval-pid ex)))
+         (app (extctx-approval-pid ex))
+         (bgh (extctx-bg-hub ex))
+         (ah (extctx-allow-hub ex))
+         (bg-ok (if (not (null bgh)) (bgj/bg-hub-stop bgh) t)))
+    (if (not bg-ok) (print-err "alien-harness shutdown warning: background job reaping not confirmed") t)
+    (if (not (null ah)) (sux/allow-hub-stop ah) t)
     (if (not (null ih)) (insp/inspector-stop ih) t)
     (if (not (null bus)) (insp/inspector-bus-stop bus) t)
-    (if (not (null app)) (tui/approval-stop app) 'ok))
-  (mcp/mcp-hub-close (rpcctx-mcp-hub ctx))
-  (tctl/ctl-stop ctl)
-  (tools/close-tool-policy (rpcctx-tool-pol ctx))
-  (let ((sd (fl/fleet-shutdown (rpcctx-fleet ctx))))
-    (store/store-stop (rpcctx-store ctx))
-    (fl/emitter-stop (rpcctx-emitter ctx))
-    (if (rpcctx-cleanup-db ctx) (sh/rm-rf (rpcctx-db-dir ctx)) nil)
-    (match sd
-      ((fl/SupErr e) (print-err (cat "alien-harness shutdown error: " e)) 1)
-      (_ 0))))
-
-;; Extract optional validated multimodal ImageBlocks from raw RPC prompt JSON line.
-(def- extract-rpc-prompt-images ((line str)) -> (res/Result (list mm/ImageBlock) str)
-  (let ((pr (js/parse line)))
-    (if (or (not (car pr)) (not (mapp (cdr pr))) (not (has (cdr pr) "images")))
-      (res/Ok nil)
-      (let ((iv (get (cdr pr) "images")))
-        (if (vecp iv)
-          (mm/parse-image-blocks-from-vec iv)
-          (res/Err "RPC prompt 'images' field must be an array"))))))
+    (if (not (null app)) (tui/approval-stop app) 'ok)
+    (mcp/mcp-hub-close (rpcctx-mcp-hub ctx))
+    (tctl/ctl-stop ctl)
+    (tools/close-tool-policy (rpcctx-tool-pol ctx))
+    (let ((sd (fl/fleet-shutdown (rpcctx-fleet ctx))))
+      (store/store-stop (rpcctx-store ctx))
+      (fl/emitter-stop (rpcctx-emitter ctx))
+      (if (rpcctx-cleanup-db ctx) (sh/rm-rf (rpcctx-db-dir ctx)) nil)
+      (match sd
+        ((fl/SupErr e) (print-err (cat "alien-harness shutdown error: " e)) 1)
+        (_ (if bg-ok 0 1))))))
 
 ;; Spawn one monitored background prompt turn worker ONLY after positive TurnCtl admission grant.
 ;; Passes imgs explicitly to the owning prompt turn (never attached to idle steers or subsequent turns).
@@ -1582,7 +1927,7 @@
         (fl/emitter-emit em (wire/encode-prompt-resp req-id "started"))
         (fl/emitter-flush em)
         (let ((wp (spawn (lambda () -> bool
-                           (let ((tr (xa-try (lambda () (run-full-turn-worker-mm ctx-cleared ctl message imgs)))))
+                           (let ((tr (xa-try (lambda () (run-full-turn-worker-mm ctx-cleared ctl req-id "prompt" message imgs)))))
                              (match tr
                                ((vec 'ok pr)
                                 (let* ((c1 (car pr))
@@ -1605,15 +1950,8 @@
     -> RpcLoopSt (!io !fs !fs-ro !exec !actors !try)
   (launch-turn-worker-mm st owner req-id message nil))
 
-;; Return true iff raw RPC JSON line carries a non-empty "images" field.
-(def- rpc-line-has-images-p ((line str)) -> bool
-  (let ((pr (js/parse line)))
-    (and (car pr) (mapp (cdr pr)) (has (cdr pr) "images")
-         (let ((iv (get (cdr pr) "images")))
-           (or (not (vecp iv)) (fx> (len iv) 0))))))
-
-;; Launch a monitored async turn worker for an already-acknowledged late follow_up ONLY if TurnCtl admits.
-(def- launch-followup-worker ((st RpcLoopSt) (owner (pid RpcEv)) (message str))
+;; Launch a monitored async turn worker for an already-acknowledged late follow_up carrying its ID.
+(def- launch-followup-worker ((st RpcLoopSt) (owner (pid RpcEv)) (fid str) (message str))
     -> RpcLoopSt (!io !fs !fs-ro !exec !actors !try)
   (let* ((ctx (rpcloopst-ctx st))
          (ctl (rpcloopst-ctl st))
@@ -1621,11 +1959,12 @@
          (tid (rpcloopst-next-turn-id st)))
     (if (not (tctl/ctl-start-turn ctl))
       (progn
+        (fl/emitter-emit em (wire/encode-simple-resp fid "follow_up" nil "cancelled: turn controller busy"))
         (fl/emitter-emit em (wire/encode-agent-settled t))
         (fl/emitter-flush em)
         st)
       (let ((wp (spawn (lambda () -> bool
-                         (let ((tr (xa-try (lambda () (run-full-turn-worker ctx ctl message)))))
+                         (let ((tr (xa-try (lambda () (run-full-turn-worker ctx ctl fid message)))))
                            (match tr
                              ((vec 'ok pr) (send owner (EvTurnDone tid (car pr) (cdr pr))))
                              ((vec 'err _)
@@ -1673,10 +2012,16 @@
          st)
         ((wire/RpcSteer id message)
           (cond
-            ((rpc-line-has-images-p line)
+            ((tctl/rpc-line-has-images-p line)
              (progn
                (fl/emitter-emit em (wire/encode-simple-resp id "steer" nil
                                      "images are only supported on prompt commands"))
+               (fl/emitter-flush em)
+               st))
+            ((and live-busy (llm/local-slash-text-p message))
+             (progn
+               (fl/emitter-emit em (wire/encode-simple-resp id "steer" nil
+                                     "local slash commands cannot be sent as live steer messages; wait for the turn to finish or send as follow_up"))
                (fl/emitter-flush em)
                st))
             (live-busy
@@ -1685,15 +2030,17 @@
                 (fl/emitter-emit em (wire/encode-queued-resp id "steer"))
                 (fl/emitter-flush em)
                 st)
-              ;; Worker already closed TurnCtl window: replay sequentially once EvTurnDone lands!
+              ;; Worker already closed TurnCtl window: replay sequentially if scope still matches!
               (make-rpcloopst ctx ctl (rpcloopst-active-id st) (rpcloopst-active-pid st)
                 (rpcloopst-active-live st) (rpcloopst-next-turn-id st)
-                (append (rpcloopst-pending-lines st) (list (PendRawLine line)))
+                (append (rpcloopst-pending-lines st)
+                  (list (PendScopedLine (extctx-scope-key (rpcctx-ext ctx)) id "steer" line)))
                 (rpcloopst-eof-seen st) (rpcloopst-pending-aborts st))))
             (busy
              (make-rpcloopst ctx ctl (rpcloopst-active-id st) (rpcloopst-active-pid st)
                (rpcloopst-active-live st) (rpcloopst-next-turn-id st)
-               (append (rpcloopst-pending-lines st) (list (PendRawLine line)))
+               (append (rpcloopst-pending-lines st)
+                 (list (PendScopedLine (extctx-scope-key (rpcctx-ext ctx)) id "steer" line)))
                (rpcloopst-eof-seen st) (rpcloopst-pending-aborts st)))
             (t
              (progn
@@ -1707,30 +2054,32 @@
                  (rpcloopst-pending-lines st) (rpcloopst-eof-seen st) (rpcloopst-pending-aborts st))))))
         ((wire/RpcFollowUp id message)
           (cond
-            ((rpc-line-has-images-p line)
+            ((tctl/rpc-line-has-images-p line)
              (progn
                (fl/emitter-emit em (wire/encode-simple-resp id "follow_up" nil
                                      "images are only supported on prompt commands"))
                (fl/emitter-flush em)
                st))
             (live-busy
-            (if (tctl/ctl-try-push-followup ctl message)
-              (progn
-                (fl/emitter-emit em (wire/encode-queued-resp id "follow_up"))
-                (fl/emitter-flush em)
-                st)
-              ;; Worker already settled TurnCtl: ack follow_up and auto-dispatch right after EvTurnDone!
-              (progn
-                (fl/emitter-emit em (wire/encode-queued-resp id "follow_up"))
-                (fl/emitter-flush em)
-                (make-rpcloopst ctx ctl (rpcloopst-active-id st) (rpcloopst-active-pid st)
-                  (rpcloopst-active-live st) (rpcloopst-next-turn-id st)
-                  (append (rpcloopst-pending-lines st) (list (PendLateFollowUp message)))
-                  (rpcloopst-eof-seen st) (rpcloopst-pending-aborts st)))))
+             (if (tctl/ctl-try-push-followup ctl id message)
+               (progn
+                 (fl/emitter-emit em (wire/encode-queued-resp id "follow_up"))
+                 (fl/emitter-flush em)
+                 st)
+               ;; Worker already settled TurnCtl: ack follow_up and auto-dispatch only if scope still matches!
+               (progn
+                 (fl/emitter-emit em (wire/encode-queued-resp id "follow_up"))
+                 (fl/emitter-flush em)
+                 (make-rpcloopst ctx ctl (rpcloopst-active-id st) (rpcloopst-active-pid st)
+                   (rpcloopst-active-live st) (rpcloopst-next-turn-id st)
+                   (append (rpcloopst-pending-lines st)
+                     (list (PendLateFollowUp (extctx-scope-key (rpcctx-ext ctx)) id message)))
+                   (rpcloopst-eof-seen st) (rpcloopst-pending-aborts st)))))
             (busy
              (make-rpcloopst ctx ctl (rpcloopst-active-id st) (rpcloopst-active-pid st)
                (rpcloopst-active-live st) (rpcloopst-next-turn-id st)
-               (append (rpcloopst-pending-lines st) (list (PendRawLine line)))
+               (append (rpcloopst-pending-lines st)
+                 (list (PendScopedLine (extctx-scope-key (rpcctx-ext ctx)) id "follow_up" line)))
                (rpcloopst-eof-seen st) (rpcloopst-pending-aborts st)))
             (t
              (progn
@@ -1739,7 +2088,7 @@
                (make-rpcloopst
                  (ctx-with ctx (rpcctx-provider ctx) (rpcctx-model ctx) (rpcctx-thinking ctx)
                    (rpcctx-msg-count ctx) (rpcctx-leaf-id ctx) (rpcctx-entries-rev ctx)
-                   (rpcctx-steering-q ctx) (append (rpcctx-followup-q ctx) (list message)))
+                   (rpcctx-steering-q ctx) (append (rpcctx-followup-q ctx) (list (cons id message))))
                  ctl 0 nil nil (rpcloopst-next-turn-id st)
                  (rpcloopst-pending-lines st) (rpcloopst-eof-seen st) (rpcloopst-pending-aborts st))))))
         ((wire/RpcGetState id)
@@ -1763,13 +2112,121 @@
              (rpcloopst-eof-seen st) (rpcloopst-pending-aborts st))
            (match cmd
              ((wire/RpcPrompt id message _)
-              (match (extract-rpc-prompt-images line)
+              (match (tctl/extract-rpc-prompt-images line)
                 ((res/Err ie)
                  (fl/emitter-emit em (wire/encode-simple-resp id "prompt" nil (cat "invalid images: " ie)))
                  (fl/emitter-flush em)
                  st)
                 ((res/Ok imgs) (launch-turn-worker-mm st owner id message imgs))))
              (_ (handle-idle-cmd st owner cmd)))))))))
+
+;; Handle RPC switch_session (AlienDB branch switch or workspace-validated JSONL session file load).
+(def- handle-idle-switch-session ((st RpcLoopSt) (id str) (spath str)) -> RpcLoopSt (!io !fs !fs-ro !exec !actors !try)
+  (let* ((ctx (rpcloopst-ctx st))
+         (ctl (rpcloopst-ctl st))
+         (em (rpcctx-emitter ctx))
+         (ts (fl/wall-now-ms (rpcctx-clock-off ctx))))
+    (cond
+      ((fx= (len spath) 0)
+       (progn (fl/emitter-emit em (wire/encode-simple-resp id "switch_session" nil "sessionPath is required"))
+              (fl/emitter-flush em) st))
+      ((sio/store-has-branch-p (rpcctx-store ctx) spath)
+       (if (not (tctl/ctl-try-begin-rewind ctl))
+         (progn
+           (fl/emitter-emit em (wire/encode-simple-resp id "switch_session" nil
+                                 "cannot switch branch while another turn or rewind is active"))
+           (fl/emitter-flush em) st)
+         (let* ((st-pid (rpcctx-store ctx))
+                (sw-r (store/store-call st-pid (store/ReqBranchSwitch spath ts) 5000))
+                (definite (match sw-r ((store/RespOk _) t) ((store/RespErr _) t) (_ nil)))
+                (_end (if (or definite (sio/confirm-store-barrier st-pid 6)) (tctl/ctl-end-rewind ctl) nil)))
+           (match sw-r
+             ((store/RespOk ok)
+              (fl/emitter-emit em (if ok
+                                    (wire/encode-switch-session-resp id t "")
+                                    (wire/encode-simple-resp id "switch_session" nil (cat "branch switch failed: " spath))))
+              (fl/emitter-flush em) st)
+             ((store/RespErr e)
+              (fl/emitter-emit em (wire/encode-simple-resp id "switch_session" nil e))
+              (fl/emitter-flush em) st)
+             (_
+              (fl/emitter-emit em (wire/encode-simple-resp id "switch_session" nil
+                                    "store branch switch timed out or unavailable"))
+              (fl/emitter-flush em) st)))))
+      ((osfd/windows-p)
+       (progn
+         (fl/emitter-emit em (wire/encode-simple-resp id "switch_session" nil
+                               "session journals are disabled on win64; run with --no-session"))
+         (fl/emitter-flush em) st))
+      ((extctx-no-session (rpcctx-ext ctx))
+       (progn
+         (fl/emitter-emit em (wire/encode-simple-resp id "switch_session" nil
+                               "--no-session is active: session file reads and writes are disabled"))
+         (fl/emitter-flush em) st))
+      (t
+       (let* ((fl-r (flush-dirty-session-if-needed ctx))
+              (fl-k (at fl-r 0)))
+         (if (eq fl-k 'err)
+           (progn
+             (fl/emitter-emit em (wire/encode-simple-resp id "switch_session" nil
+                                   (cat "switch aborted: failed saving current session journal before switch: " (at fl-r 2))))
+             (fl/emitter-flush em) st)
+           (let ((ctx-fl (at fl-r 1)))
+             (if (eq fl-k 'unconfirmed)
+               (progn
+                 (print-err (cat "warning: " (at fl-r 2)))
+                 (fl/emitter-emit em (wire/encode-simple-resp "" "session_persist" nil (at fl-r 2))))
+               t)
+             (match (sio/read-session-file-bounded-with-stamp spath)
+            ((res/Err e)
+             (fl/emitter-emit em (wire/encode-simple-resp id "switch_session" nil e))
+             (fl/emitter-flush em)
+             (make-rpcloopst ctx-fl ctl 0 nil nil (rpcloopst-next-turn-id st)
+               (rpcloopst-pending-lines st) (rpcloopst-eof-seen st) (rpcloopst-pending-aborts st)))
+            ((res/Ok pr)
+             (let* ((raw (car pr))
+                    (stmp (cdr pr))
+                    (rcwd (sio/acp-extract-raw-cwd raw))
+                    (c-pin (sb/canonicalize-path (tools/toolpolicy-workspace (rpcctx-tool-pol ctx-fl))))
+                    (c-rec (if (fx> (len rcwd) 0) (sb/canonicalize-path rcwd) "")))
+               (if (or (fx= (len c-rec) 0) (not (equal c-rec c-pin)))
+                 (progn
+                   (fl/emitter-emit em (wire/encode-simple-resp id "switch_session" nil
+                                         (cat "refusing session with missing or mismatched workspace cwd (expected "
+                                           c-pin ", got " c-rec ")")))
+                   (fl/emitter-flush em)
+                   (make-rpcloopst ctx-fl ctl 0 nil nil (rpcloopst-next-turn-id st)
+                     (rpcloopst-pending-lines st) (rpcloopst-eof-seen st) (rpcloopst-pending-aborts st)))
+                 (match (sio/load-session-jsonl-raw raw spath)
+                   ((res/Err e)
+                    (fl/emitter-emit em (wire/encode-simple-resp id "switch_session" nil e))
+                    (fl/emitter-flush em)
+                    (make-rpcloopst ctx-fl ctl 0 nil nil (rpcloopst-next-turn-id st)
+                      (rpcloopst-pending-lines st) (rpcloopst-eof-seen st) (rpcloopst-pending-aborts st)))
+                   ((res/Ok loaded)
+                    (let* ((mc (at loaded 3))
+                           (me (at loaded 4))
+                           (rid0 (sio/acp-extract-raw-id raw))
+                           (rid (if (fx> (len rid0) 0) rid0 (rpcctx-session-id ctx-fl)))
+                           (skey (tctl/make-scope-key rid spath))
+                           (ex0 (rpcctx-ext ctx-fl))
+                           (_rst (let ((ap (extctx-approval-pid ex0)))
+                                   (if (not (null ap)) (tui/approval-reset ap) 'ok)))
+                           (ctx1 (ctx-with-sid
+                                   (ctx-with-ext
+                                     (ctx-with-llm
+                                       (ctx-with ctx-fl (rpcctx-provider ctx-fl) (rpcctx-model ctx-fl)
+                                         (rpcctx-thinking ctx-fl) mc (at loaded 2) (at loaded 1) nil nil)
+                                       (rpcctx-provider ctx-fl) (rpcctx-model ctx-fl) (at loaded 0))
+                                     (extctx-with-session-full ex0 spath (if (fx> me mc) me mc) t stmp skey (at loaded 2)))
+                                   rid)))
+                      (tctl/emit-cancel-followups em (rpcctx-followup-q ctx-fl)
+                        "cancelled: session switched before queued follow_up ran")
+                      (fl/emitter-emit em (wire/encode-switch-session-resp id t ""))
+                      (fl/emitter-flush em)
+                      (make-rpcloopst ctx1 ctl 0 nil nil (rpcloopst-next-turn-id st)
+                        (rpcloopst-pending-lines st) (rpcloopst-eof-seen st)
+                        (rpcloopst-pending-aborts st))))))))))))))))
 
 ;; Dispatch a sequential RPC command when no turn is currently running.
 (def- handle-idle-cmd ((st RpcLoopSt) (owner (pid RpcEv)) (cmd wire/RpcCmd))
@@ -1780,69 +2237,11 @@
     (match cmd
       ((wire/RpcGetCommands id)
        (fl/emitter-emit em (wire/encode-get-commands-resp-ex id
-                             (skills->cmd-pairs (extctx-skills (rpcctx-ext ctx)) nil)))
+                             (tctl/skills->cmd-pairs (extctx-skills (rpcctx-ext ctx)) nil)))
        (fl/emitter-flush em)
        st)
       ((wire/RpcSwitchSession id spath)
-       (if (fx= (len spath) 0)
-         (progn
-           (fl/emitter-emit em (wire/encode-simple-resp id "switch_session" nil "sessionPath is required"))
-           (fl/emitter-flush em)
-           st)
-         (let ((ts (fl/wall-now-ms (rpcctx-clock-off ctx))))
-           (if (sio/store-has-branch-p (rpcctx-store ctx) spath)
-             ;; Serialize AlienDB branch switch under the same TurnCtl gate as web rewind (preserves chat transcript).
-             (if (not (tctl/ctl-try-begin-rewind ctl))
-               (progn
-                 (fl/emitter-emit em (wire/encode-simple-resp id "switch_session" nil
-                                       "cannot switch branch while another turn or rewind is active"))
-                 (fl/emitter-flush em)
-                 st)
-               (let* ((st-pid (rpcctx-store ctx))
-                      (sw-r (store/store-call st-pid (store/ReqBranchSwitch spath ts) 5000))
-                      (definite (match sw-r ((store/RespOk _) t) ((store/RespErr _) t) (_ nil)))
-                      (_end (if (or definite (sio/confirm-store-barrier st-pid 6)) (tctl/ctl-end-rewind ctl) nil)))
-                 (match sw-r
-                   ((store/RespOk ok)
-                    (if ok
-                      (progn
-                        ;; Preserve loaded JSONL sessionFile metadata across AlienDB branch switches.
-                        (fl/emitter-emit em (wire/encode-switch-session-resp id t ""))
-                        (fl/emitter-flush em)
-                        st)
-                      (progn
-                        (fl/emitter-emit em (wire/encode-simple-resp id "switch_session" nil
-                                              (cat "branch switch failed: " spath)))
-                        (fl/emitter-flush em)
-                        st)))
-                   ((store/RespErr e)
-                    (fl/emitter-emit em (wire/encode-simple-resp id "switch_session" nil e))
-                    (fl/emitter-flush em)
-                    st)
-                   (_
-                    (fl/emitter-emit em (wire/encode-simple-resp id "switch_session" nil
-                                          "store branch switch timed out or unavailable"))
-                    (fl/emitter-flush em)
-                    st))))
-             (match (sio/load-session-jsonl-file spath)
-               ((res/Err e)
-                (fl/emitter-emit em (wire/encode-simple-resp id "switch_session" nil e))
-                (fl/emitter-flush em)
-                st)
-               ((res/Ok loaded)
-                (let* ((mc (at loaded 3))
-                       (me (at loaded 4))
-                       (ctx1 (ctx-with-ext
-                               (ctx-with-llm
-                                 (ctx-with ctx (rpcctx-provider ctx) (rpcctx-model ctx)
-                                   (rpcctx-thinking ctx) mc (at loaded 2) (at loaded 1) nil nil)
-                                 (rpcctx-provider ctx) (rpcctx-model ctx) (at loaded 0))
-                               (extctx-with-session (rpcctx-ext ctx) spath (if (fx> me mc) me mc)))))
-                  (fl/emitter-emit em (wire/encode-switch-session-resp id t ""))
-                  (fl/emitter-flush em)
-                  (make-rpcloopst ctx1 ctl 0 nil nil (rpcloopst-next-turn-id st)
-                    (rpcloopst-pending-lines st) (rpcloopst-eof-seen st)
-                    (rpcloopst-pending-aborts st)))))))))
+       (handle-idle-switch-session st id spath))
       ((wire/RpcPrompt id message _)
        (launch-turn-worker st owner id message))
       ((wire/RpcFollowUp id message)
@@ -1851,7 +2250,7 @@
        (make-rpcloopst
          (ctx-with ctx (rpcctx-provider ctx) (rpcctx-model ctx) (rpcctx-thinking ctx)
            (rpcctx-msg-count ctx) (rpcctx-leaf-id ctx) (rpcctx-entries-rev ctx)
-           (rpcctx-steering-q ctx) (append (rpcctx-followup-q ctx) (list message)))
+           (rpcctx-steering-q ctx) (append (rpcctx-followup-q ctx) (list (cons id message))))
          ctl 0 nil nil (rpcloopst-next-turn-id st) (rpcloopst-pending-lines st)
          (rpcloopst-eof-seen st) (rpcloopst-pending-aborts st)))
       ((wire/RpcSetModel id prov mid)
@@ -1910,7 +2309,7 @@
            (rpcloopst-pending-lines st) (rpcloopst-eof-seen st) (rpcloopst-pending-aborts st))))
       ((wire/RpcClearQueue id)
        (fl/emitter-emit em (wire/encode-clear-queue-resp id
-                             (rpcctx-steering-q ctx) (rpcctx-followup-q ctx)))
+                             (rpcctx-steering-q ctx) (tctl/followup-msgs (rpcctx-followup-q ctx) nil)))
        (fl/emitter-flush em)
        (make-rpcloopst
          (ctx-with ctx (rpcctx-provider ctx) (rpcctx-model ctx) (rpcctx-thinking ctx)
@@ -1941,8 +2340,24 @@
            (rest (cdr (rpcloopst-pending-lines st)))
            (st0 (make-rpcloopst (rpcloopst-ctx st) (rpcloopst-ctl st) 0 nil nil
                   (rpcloopst-next-turn-id st) rest (rpcloopst-eof-seen st) (rpcloopst-pending-aborts st)))
+           (cur-sc (extctx-scope-key (rpcctx-ext (rpcloopst-ctx st0))))
            (st1 (match item
-                  ((PendLateFollowUp msg) (launch-followup-worker st0 owner msg))
+                  ((PendLateFollowUp sc id msg)
+                   (if (equal sc cur-sc)
+                     (launch-followup-worker st0 owner id msg)
+                     (let ((em (rpcctx-emitter (rpcloopst-ctx st0))))
+                       (fl/emitter-emit em (wire/encode-simple-resp id "follow_up" nil
+                                             "cancelled: session switched before queued follow_up ran"))
+                       (fl/emitter-flush em)
+                       st0)))
+                  ((PendScopedLine sc id kind ln)
+                   (if (equal sc cur-sc)
+                     (handle-rpc-line st0 owner ln)
+                     (let ((em (rpcctx-emitter (rpcloopst-ctx st0))))
+                       (fl/emitter-emit em (wire/encode-simple-resp id kind nil
+                                             "cancelled: session switched before queued command ran"))
+                       (fl/emitter-flush em)
+                       st0)))
                   ((PendRawLine ln) (handle-rpc-line st0 owner ln)))))
       (drain-pending-lines st1 owner))))
 
@@ -2040,7 +2455,7 @@
   (let* ((ex0 (rpcctx-ext ctx0))
          (pol (rpcctx-tool-pol ctx0))
          (tcfg (tui/make-tuiconfig (extctx-tui-color ex0) (rpcctx-provider ctx0) (rpcctx-model ctx0)
-                 (active-branch-name (rpcctx-store ctx0)) (tools/toolpolicy-workspace pol)
+                 (tctl/active-branch-name (rpcctx-store ctx0)) (tools/toolpolicy-workspace pol)
                  (tools/toolpolicy-bash-mode pol) (tools/toolpolicy-write-mode pol)
                  (extctx-docs-count ex0) (len (extctx-skills ex0))))
          (sp (spawn (lambda () -> bool (tui-state-loop ctx0)) nil))
@@ -2052,7 +2467,7 @@
                     (if (not (tctl/ctl-start-turn ctl))
                       (progn
                         (send evp (tui/EvText "[error: turn rejected while branch rewind is in progress]"))
-                        (tui/make-turnsummary 0 0 0 0 0 0 (active-branch-name (rpcctx-store c0)) t))
+                        (tui/make-turnsummary 0 0 0 0 0 0 (tctl/active-branch-name (rpcctx-store c0)) t))
                       (let* ((c-ev (ctx-with-ext c0 (extctx-with-tui-ev (rpcctx-ext c0) evp)))
                              (sq (rpcctx-steering-q c-ev))
                              (c-sq (if (null sq)
@@ -2061,11 +2476,13 @@
                                        (ctx-with c-ev (rpcctx-provider c-ev) (rpcctx-model c-ev)
                                          (rpcctx-thinking c-ev) (rpcctx-msg-count c-ev)
                                          (rpcctx-leaf-id c-ev) (rpcctx-entries-rev c-ev) nil (rpcctx-followup-q c-ev))
-                                       ctl sq)))
-                             (c1 (run-turn-core c-sq ctl prompt))
+                                       ctl sq (extctx-scope-key (rpcctx-ext c-ev)))))
+                             (c1 (if (equal (extctx-scope-key (rpcctx-ext c-sq)) (extctx-scope-key (rpcctx-ext c-ev)))
+                                   (run-turn-core c-sq ctl prompt)
+                                   c-sq))
                              (fin (tctl/ctl-take-next-or-finish ctl))
                              (ab (at fin 1))
-                             (left-st (at fin 3))
+                             (left-st (at fin 4))
                              (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
                              (cl1 (extctx-cost-ledger (rpcctx-ext c1)))
                              (c-st (if (or ab (null left-st))
@@ -2074,8 +2491,15 @@
                                        (rpcctx-thinking c1) (rpcctx-msg-count c1) (rpcctx-leaf-id c1)
                                        (rpcctx-entries-rev c1) (append (rpcctx-steering-q c1) left-st)
                                        (rpcctx-followup-q c1))))
-                             (c-clean (ctx-with-ext c-st (extctx-with-tui-ev (rpcctx-ext c-st) nil))))
-                        (tst-set sp c-clean)
+                             (c-clean (ctx-with-ext c-st (extctx-with-tui-ev (rpcctx-ext c-st) nil)))
+                             (fl-r (flush-dirty-session-if-needed c-clean))
+                             (c-fin (at fl-r 1))
+                             (_fw (if (not (eq (at fl-r 0) 'ok))
+                                    (send evp (tui/EvText (cat "\n[session save "
+                                                            (if (eq (at fl-r 0) 'unconfirmed) "warning: " "error: ")
+                                                            (at fl-r 2) "]\n")))
+                                    t)))
+                        (tst-set sp c-fin)
                         (tui/make-turnsummary
                           (fx- (llm/costledger-in-tokens cl1) (llm/costledger-in-tokens cl0))
                           (fx- (llm/costledger-out-tokens cl1) (llm/costledger-out-tokens cl0))
@@ -2083,234 +2507,175 @@
                           (fx- (llm/costledger-cache-write cl1) (llm/costledger-cache-write cl0))
                           (fx- (llm/costledger-total-cost-micro-usd cl1)
                                (llm/costledger-total-cost-micro-usd cl0))
-                          dt-ms (active-branch-name (rpcctx-store c-clean)) ab)))))
+                          dt-ms (tctl/active-branch-name (rpcctx-store c-fin)) ab)))))
                 (lambda ((line str)) -> (pair bool str)
-                  ;; Serialize TUI slash commands under TurnCtl; on uncertain Store timeout/error,
-                  ;; reconcile via FIFO Store barrier BEFORE releasing TurnCtl (fail-closed)!
+                  ;; Serialize TUI slash commands under TurnCtl; route /resume statefully so TUI updates ctx.
                   (if (not (tctl/ctl-try-begin-rewind ctl))
                     (cons t "busy: cannot run slash command while a turn or rewind is active")
                     (let* ((c0 (tst-get sp))
-                           (tr (xa-try (lambda () -> str (handle-prompt-body c0 line))))
-                           (reply (if (eq (at tr 0) 'ok) (at tr 1) (cat "command error: " (str (at tr 1)))))
-                           (uncertain (or (not (eq (at tr 0) 'ok))
-                                          (and (fx>= (len reply) 15) (string-eq-at reply 0 "branch timeout:"))))
-                           (safe-to-open (or (not uncertain) (sio/confirm-store-barrier (rpcctx-store c0) 6)))
-                           (_end (if safe-to-open (tctl/ctl-end-rewind ctl) nil)))
-                      (cons t reply))))
+                           (ltoks (tctl/split-words line))
+                           (cmd0 (tctl/list-at-or ltoks 0 "")))
+                      (cond
+                        ((equal cmd0 "/resume")
+                         (let ((rt (execute-resume-command c0 (sux/extract-slash-rest line "/resume") (lambda () -> bool nil))))
+                           (tst-set sp (at rt 0))
+                           (tctl/ctl-end-rewind ctl)
+                           (cons t (at rt 1))))
+                        ((equal cmd0 "/compact")
+                         (let ((cpr (execute-compact-slash c0 (sux/extract-slash-rest line "/compact"))))
+                           (tst-set sp (car cpr))
+                           (tctl/ctl-end-rewind ctl)
+                           (cons t (cdr cpr))))
+                        (t
+                         (let* ((ts0 (fl/wall-now-ms (rpcctx-clock-off c0)))
+                                (tr (xa-try (lambda () -> str
+                                              (handle-prompt-body-abort c0 line (lambda () (tctl/ctl-is-aborted ctl))))))
+                                (reply (if (eq (at tr 0) 'ok) (at tr 1) (cat "command error: " (str (at tr 1)))))
+                                (uncertain (or (not (eq (at tr 0) 'ok))
+                                               (and (fx>= (len reply) 15) (string-eq-at reply 0 "branch timeout:"))))
+                                (fl-r (if (and (not uncertain) (extctx-session-writable (rpcctx-ext c0)))
+                                        (flush-dirty-session-if-needed (append-offline-turn c0 line reply ts0 (fl/wall-now-ms (rpcctx-clock-off c0))))
+                                        (vec 'ok c0 "")))
+                                (_s1 (if (not uncertain) (tst-set sp (at fl-r 1)) nil))
+                                (out-reply (if (eq (at fl-r 0) 'ok) reply
+                                             (cat reply "\n[session save " (if (eq (at fl-r 0) 'unconfirmed) "warning: " "error: ") (at fl-r 2) "]")))
+                                (safe-to-open (or (not uncertain) (sio/confirm-store-barrier (rpcctx-store c0) 6)))
+                                (_end (if safe-to-open (tctl/ctl-end-rewind ctl) nil)))
+                           (cons t out-reply)))))))
                 (lambda () -> bool
                   (tctl/ctl-abort ctl))))
          (final-ctx (tst-stop sp)))
     (shutdown-rpc final-ctx ctl)))
 
-;; Serialize web POST /api/branch/rewind atomically against TurnCtl turn admission.
-;; NEVER releases rewind gate after an uncertain Store timeout unless a FIFO ReqBranchActive barrier confirms!
-(def- serialized-web-rewind ((ctl tctl/TurnCtlPid) (st-pid store/StorePid) (name str) (lsn i64))
-    -> (pair i64 str) (!io !actors !try)
-  (if (not (tctl/ctl-try-begin-rewind ctl))
-    (cons 409 "{\"ok\":false,\"error\":\"cannot rewind branch while a turn is active\"}")
-    (let* ((tr (xa-try (lambda () -> store/StoreResp
-                         (store/store-call st-pid (store/ReqBranchRewind name lsn) 8000))))
-           (definite (and (eq (at tr 0) 'ok)
-                          (match (at tr 1)
-                            ((store/RespRewind _ _) t)
-                            ((store/RespErr _) t)
-                            (_ nil))))
-           (safe-to-open (or definite (sio/confirm-store-barrier st-pid 6)))
-           (_end (if safe-to-open (tctl/ctl-end-rewind ctl) nil)))
-      (if (eq (at tr 0) 'ok)
-        (match (at tr 1)
-          ((store/RespRewind note-cnt rlsn)
-           (cons 200 (cat "{\"ok\":true,\"name\":" (js/json-quote-str name)
-                       ",\"lsn\":" (str rlsn) ",\"notes\":" (str note-cnt) "}")))
-          ((store/RespErr msg)
-           (cons 400 (cat "{\"ok\":false,\"error\":" (js/json-quote-str msg) "}")))
-          (_ (cons 503 "{\"ok\":false,\"error\":\"store rewind timed out or unavailable\"}")))
-        (cons 500 (cat "{\"ok\":false,\"error\":" (js/json-quote-str (str (at tr 1))) "}"))))))
+;; Snapshot RpcCtx + modeId into a tctl/AcpSessionRec (preserving leaf-id, entry counter & optimistic stamp).
+(def- ctx->acp-rec ((c RpcCtx) (mode-id str)) -> tctl/AcpSessionRec
+  (let ((ex (rpcctx-ext c)))
+    (tctl/make-acpsessionrec (rpcctx-session-id c) mode-id (rpcctx-provider c) (rpcctx-model c)
+      (rpcctx-tool-pol c) (rpcctx-entries-rev c) (rpcctx-chat-history c)
+      (rpcctx-leaf-id c) (extctx-next-entry-id ex) (extctx-session-stamp ex))))
 
-;; Full isolated per-session record stored by the in-process ACP multi-session registry.
-(struct AcpSessionRec
-  (sid str)
-  (mode-id str)
-  (provider str)
-  (model str)
-  (tool-pol tools/ToolPolicy)
-  (entries-rev (list (pair str str)))
-  (chat-hist (list llm/ChatMsg))
-  (leaf-id str)
-  (next-entry-id i64))
+;; Restore a saved tctl/AcpSessionRec cleanly onto RpcCtx (including leaf-id, next-entry-id & optimistic stamp).
+(def- ctx-from-acp-rec ((c RpcCtx) (rec tctl/AcpSessionRec)) -> RpcCtx
+  (let* ((ents (tctl/acpsessionrec-entries-rev rec))
+         (leaf (cond ((fx> (len (tctl/acpsessionrec-leaf-id rec)) 0) (tctl/acpsessionrec-leaf-id rec))
+                     ((null ents) "") (t (car (car ents)))))
+         (nid (let ((n0 (tctl/acpsessionrec-next-entry-id rec)) (el (len ents))) (if (fx> n0 el) n0 el)))
+         (ex0 (rpcctx-ext c))
+         (ex1 (extctx-with-session-full ex0 (extctx-session-file ex0) nid (extctx-session-writable ex0)
+                (tctl/acpsessionrec-stamp rec) (cat "acp:" (str (len (tctl/acpsessionrec-sid rec))) ":" (tctl/acpsessionrec-sid rec)) leaf)))
+    (make-rpcctx (tctl/acpsessionrec-sid rec) (rpcctx-db-dir c) (rpcctx-cleanup-db c) (rpcctx-clock-off c) (rpcctx-store c) (rpcctx-emitter c) (rpcctx-fleet c)
+      (tctl/acpsessionrec-provider rec) (tctl/acpsessionrec-model rec) (rpcctx-thinking c) (len ents) leaf ents nil nil
+      (rpcctx-live-llm c) (rpcctx-primary-provider c) (rpcctx-primary-api-base c) (rpcctx-primary-api-key-env c) (rpcctx-max-turns c)
+      (tctl/acpsessionrec-tool-pol rec) (tctl/acpsessionrec-chat-hist rec) (rpcctx-mcp-hub c) (rpcctx-inspector c) ex1)))
 
-;; Messages for the in-process ACP multi-session registry actor.
-(data AcpRegMsg
-  (AcpRegSave (rec AcpSessionRec))
-  (AcpRegGet (sid str) (reply (pid (tuple sym (? AcpSessionRec)))))
-  (AcpRegCurMode (reply (pid (tuple sym str))))
-  (AcpRegSetCurMode (mode-id str))
-  (AcpRegStop))
-
-;; In-process ACP session registry actor loop (isolates mode, policy, provider, model, journal & LLM history).
-(def- acp-reg-loop ((cur-mode str) (tbl (map str AcpSessionRec))) -> bool !actors
-  (recv-match
-    ((AcpRegSave rec) (acp-reg-loop cur-mode (put tbl (acpsessionrec-sid rec) rec)))
-    ((AcpRegGet sid reply)
-     (send reply (vec 'acp-reg (if (has tbl sid) (get tbl sid) nil)))
-     (acp-reg-loop cur-mode tbl))
-    ((AcpRegCurMode reply)
-     (send reply (vec 'acp-mode cur-mode))
-     (acp-reg-loop cur-mode tbl))
-    ((AcpRegSetCurMode nm) (acp-reg-loop nm tbl))
-    ((AcpRegStop) t)))
-
-;; Read current active ACP modeId from registry actor.
-(def- acp-reg-cur-mode ((reg (pid AcpRegMsg)) (fallback str)) -> str !actors
-  (send reg (AcpRegCurMode (self)))
-  (recv-match ((vec 'acp-mode m) m) ((:after 500) fallback)))
-
-;; Snapshot RpcCtx + modeId into an AcpSessionRec (preserving leaf-id & monotonic entry-id counter).
-(def- ctx->acp-rec ((c RpcCtx) (mode-id str)) -> AcpSessionRec
-  (make-acpsessionrec (rpcctx-session-id c) mode-id (rpcctx-provider c) (rpcctx-model c)
-    (rpcctx-tool-pol c) (rpcctx-entries-rev c) (rpcctx-chat-history c)
-    (rpcctx-leaf-id c) (extctx-next-entry-id (rpcctx-ext c))))
-
-;; Restore a saved AcpSessionRec cleanly onto RpcCtx (including leaf-id & monotonic next-entry-id so
-;; subsequent turns after reload never reuse duplicate e-N entry IDs).
-(def- ctx-from-acp-rec ((c RpcCtx) (rec AcpSessionRec)) -> RpcCtx
-  (let* ((ents (acpsessionrec-entries-rev rec))
-         (leaf
-           (cond
-             ((fx> (len (acpsessionrec-leaf-id rec)) 0)
-              (acpsessionrec-leaf-id rec))
-             ((null ents) "")
-             (t (car (car ents)))))
-         (nid (let ((n0 (acpsessionrec-next-entry-id rec))
-                    (el (len ents)))
-                (if (fx> n0 el) n0 el)))
-         (ex1 (extctx-with-session (rpcctx-ext c) (extctx-session-file (rpcctx-ext c)) nid)))
-    (make-rpcctx (acpsessionrec-sid rec) (rpcctx-db-dir c) (rpcctx-cleanup-db c) (rpcctx-clock-off c)
-      (rpcctx-store c) (rpcctx-emitter c) (rpcctx-fleet c)
-      (acpsessionrec-provider rec) (acpsessionrec-model rec) (rpcctx-thinking c)
-      (len ents) leaf ents nil nil
-      (rpcctx-live-llm c) (rpcctx-primary-provider c) (rpcctx-primary-api-base c)
-      (rpcctx-primary-api-key-env c) (rpcctx-max-turns c) (acpsessionrec-tool-pol rec)
-      (acpsessionrec-chat-hist rec) (rpcctx-mcp-hub c) (rpcctx-inspector c) ex1)))
-
-;; Format Pi JSONL lines from reversed journal entries list onto strbuf.
-(def- acp-join-jsonl-entries ((ents (list (pair str str))) (sb !strbuf)) -> str
-  (if (null ents)
-    (strbuf-to-str sb)
-    (acp-join-jsonl-entries (cdr ents)
-      (strbuf-push-str! (strbuf-push-str! sb (cdr (car ents))) "\n"))))
-
-;; Persist an ACP session journal atomically to <db-dir>/acp-<sid>.jsonl when durable storage is active.
-;; Write all bytes of body to open fd starting at off via fd-pwrite.
-(def- acp-pwrite-all ((fd i64) (body str) (off i64) (n i64)) -> bool !fs
-  (if (fx>= off n)
-    t
-    (let* ((chunk (if (fx= off 0) body (sub body off n)))
-           (w (fd-pwrite fd chunk off)))
-      (if (fx<= w 0) nil (acp-pwrite-all fd body (fx+ off w) n)))))
-
-;; Persist an ACP session's JSONL journal durably under <db-dir>/acp-<sid>.jsonl
-;; enforcing the loader's 2 MiB limit, exclusive O_CREAT|O_EXCL|O_NOFOLLOW (77) random temp file,
-;; fd-fsync, atomic rename, and checked os-fsync-dir.
 ;; Durably persist ACP session journal atomically under <db-dir>/acp-<sid>.jsonl (mode 0600,
-;; <= 2 MiB loader limit, fsync file + parent dir) and return explicit Result so failures surface to client.
-(def- acp-persist-session-disk ((ctx RpcCtx) (sid str)) -> (res/Result bool str) (!io !fs !fs-ro !try)
-  (let ((db (rpcctx-db-dir ctx))
-        (ents (rpcctx-entries-rev ctx)))
-    (if (or (rpcctx-cleanup-db ctx) (fx= (len db) 0) (not (wt/valid-worktree-id-p sid)) (null ents))
-      (res/Ok t)
+;; <= 2 MiB rotation, crash-safe flock + optimistic stamp verification) unless --no-session.
+(def- acp-persist-session-disk ((ctx RpcCtx) (sid str))
+    -> (tuple sym RpcCtx str) (!io !fs !fs-ro !actors !try)
+  (let* ((ex (rpcctx-ext ctx))
+         (db (rpcctx-db-dir ctx))
+         (ents (rpcctx-entries-rev ctx))
+         (cur-st (extctx-session-stamp ex)))
+    (if (or (extctx-no-session ex) (rpcctx-cleanup-db ctx) (fx= (len db) 0)
+            (not (wt/valid-worktree-id-p sid)) (null ents))
+      (vec 'ok ctx "")
       (let* ((spath (cat db "/acp-" sid ".jsonl"))
              (tmp-p (cat db "/.acp-" sid "-" (sh/rand-hex 8) ".tmp"))
              (ws (tools/toolpolicy-workspace (rpcctx-tool-pol ctx)))
              (hdr (cat "{\"type\":\"session\",\"version\":3,\"id\":" (js/json-quote-str sid)
                     ",\"timestamp\":\"" (str (fx* (sys-wall-seconds) 1000))
                     "\",\"cwd\":" (js/json-quote-str ws) "}\n"))
-             (body (acp-join-jsonl-entries (reverse ents) (strbuf-push-str! (strbuf-new 512) hdr))))
-        (if (fx> (len body) 2097152)
-          (let ((msg (cat "ACP session journal exceeds 2 MiB persistence limit (" (str (len body)) " bytes)")))
-            (print-err (cat "warning: " msg ": " spath))
-            (res/Err msg))
-          (let* ((wr (xa-try (lambda () -> (res/Result bool str)
-                               (let ((fd (osfd/os-openat -100 tmp-p 77 384)))
-                                 (if (fx< fd 0)
-                                   (res/Err (cat "open temp journal failed (errno=" (str (fx* fd -1)) ")"))
-                                   (let* ((ok-w (acp-pwrite-all fd body 0 (len body)))
-                                          (_f (if ok-w (osfd/os-fchmod fd 384) -1))
-                                          (ok-s (and ok-w (fx= (fd-fsync fd) 0)))
-                                          (_c (fd-close fd)))
-                                     (if (not ok-s)
-                                       (let ((_u (osfd/os-unlinkat -100 tmp-p 0)))
-                                         (res/Err "write/fsync failed on ACP session journal"))
-                                       (let ((rn (osfd/os-renameat2 -100 tmp-p -100 spath 0)))
-                                         (if (not (fx= rn 0))
-                                           (let ((_u (osfd/os-unlinkat -100 tmp-p 0)))
-                                             (res/Err "atomic rename failed on ACP session journal"))
-                                           (if (fx= (osfd/os-fsync-dir db) 0)
-                                             (res/Ok t)
-                                             (res/Err "parent directory fsync failed on ACP session journal")))))))))))
-                 (res0 (if (eq (at wr 0) 'ok) (at wr 1) (res/Err (cat "persist fault: " (str (at wr 1)))))))
-            (match res0
-              ((res/Ok _) res0)
-              ((res/Err e)
-               (print-err (cat "warning: failed durably persisting ACP session journal " spath ": " e))
-               res0))))))))
-
-;; Extract recorded "cwd" string from line 1 of an already-loaded raw JSONL session buffer.
-(def- acp-extract-raw-cwd ((raw str)) -> str
-  (let* ((nl (string-find raw "\n" 0))
-         (line (if (fx< nl 0) raw (sub raw 0 nl)))
-         (pr (js/parse line)))
-    (if (and (car pr) (mapp (cdr pr)) (has (cdr pr) "cwd") (stringp (get (cdr pr) "cwd")))
-      (get (cdr pr) "cwd")
-      "")))
+             (exp-st (if (fx> (len cur-st) 0) cur-st "__NEW__")))
+        (match (sio/acp-build-bounded-body hdr ents 2097152 spath)
+          ((res/Err msg)
+           (print-err (cat "warning: " msg ": " spath))
+           (vec 'err ctx msg))
+          ((res/Ok btu)
+           (let ((pr (classify-journal-publish ctx btu
+                       (sio/atomic-write-session-journal-checked spath tmp-p db (at btu 0) exp-st))))
+             (if (not (eq (at pr 0) 'ok))
+               (print-err (cat "warning: failed durably persisting ACP session journal " spath ": " (at pr 2)))
+               nil)
+             pr)))))))
 
 ;; Attempt to load a persisted ACP session from <db-dir>/acp-<sid>.jsonl across process restarts.
-;; Reads the journal ONCE via O_NOFOLLOW regular-file bounded read, validates canonical cwd against
-;; the pinned startup workspace on THAT exact buffer, and parses history from THAT exact buffer.
+;; Disabled when --no-session is set; single-FD snapshot+stamp read + canonical cwd check.
 (def- acp-try-load-disk ((c0 RpcCtx) (req-sid str) (init-mode str) (init-prov str)
-                         (init-mod str) (pol0 tools/ToolPolicy)) -> (? AcpSessionRec) (!io !fs !fs-ro !exec !try)
+                         (init-mod str) (pol0 tools/ToolPolicy)) -> (? tctl/AcpSessionRec) (!io !fs !fs-ro !exec !try)
   (let ((db (rpcctx-db-dir c0)))
-    (if (or (rpcctx-cleanup-db c0) (fx= (len db) 0) (not (wt/valid-worktree-id-p req-sid)))
+    (if (or (extctx-no-session (rpcctx-ext c0)) (rpcctx-cleanup-db c0) (fx= (len db) 0)
+            (not (wt/valid-worktree-id-p req-sid)))
       nil
       (let ((spath (cat db "/acp-" req-sid ".jsonl")))
-        (match (sio/read-session-file-bounded spath)
+        (match (sio/read-session-file-bounded-with-stamp spath)
           ((res/Err _) nil)
-          ((res/Ok raw)
-           (let* ((rcwd (acp-extract-raw-cwd raw))
+          ((res/Ok pr)
+           (let* ((raw (car pr))
+                  (stmp (cdr pr))
+                  (rid (sio/acp-extract-raw-id raw))
+                  (rcwd (sio/acp-extract-raw-cwd raw))
                   (c-pin (sb/canonicalize-path (tools/toolpolicy-workspace pol0)))
                   (c-rec (if (fx> (len rcwd) 0) (sb/canonicalize-path rcwd) "")))
-             (if (not (equal c-rec c-pin))
+             (if (or (not (equal rid req-sid)) (not (equal c-rec c-pin)))
                (progn
-                 (print-err (cat "warning: refusing ACP journal with mismatched cwd (expected "
-                                 c-pin ", got " c-rec "): " spath))
+                 (print-err (cat "warning: refusing ACP journal with mismatched id/cwd (expected "
+                                 req-sid "@" c-pin ", got " rid "@" c-rec "): " spath))
                  nil)
                (match (sio/load-session-jsonl-raw raw spath)
                  ((res/Err e)
                   (print-err (cat "warning: failed loading ACP session journal " spath ": " e))
                   nil)
                  ((res/Ok tup)
-                  (make-acpsessionrec req-sid init-mode init-prov init-mod pol0
-                    (at tup 1) (at tup 0) (at tup 2) (at tup 4))))))))))))
+                  (tctl/make-acpsessionrec req-sid init-mode init-prov init-mod pol0
+                    (at tup 1) (at tup 0) (at tup 2) (at tup 4) stmp)))))))))))
+
+;; Resolve an ACP session/load target: for durable sessions, ALWAYS validate a fresh bounded disk
+;; snapshot (catching even same-size/same-mtime in-place corruption) and FAIL CLOSED on any error.
+(def- acp-resolve-load-rec ((c0 RpcCtx) (req-sid str) (mem-found (? tctl/AcpSessionRec))
+                            (init-mode str) (init-prov str) (init-mod str)
+                            (pol0 tools/ToolPolicy)) -> (? tctl/AcpSessionRec) (!io !fs !fs-ro !exec !try)
+  (let* ((db-d (rpcctx-db-dir c0))
+         (dur-on (and (not (extctx-no-session (rpcctx-ext c0))) (not (rpcctx-cleanup-db c0))
+                      (fx> (len db-d) 0) (wt/valid-worktree-id-p req-sid)))
+         (disk-st (if dur-on (sio/journal-file-stamp (cat db-d "/acp-" req-sid ".jsonl")) ""))
+         (mem-dur (and dur-on (not (null mem-found))
+                       (fx> (len (tctl/acpsessionrec-stamp mem-found)) 0)
+                       (not (equal (tctl/acpsessionrec-stamp mem-found) "__NEW__"))))
+         (must-read (and dur-on (or (null mem-found) mem-dur (fx> (len disk-st) 0)))))
+    (if (not must-read)
+      mem-found
+      (tctl/acp-merge-validated-disk-rec
+        (acp-try-load-disk c0 req-sid
+          (if (null mem-found) init-mode (tctl/acpsessionrec-mode-id mem-found))
+          (if (null mem-found) init-prov (tctl/acpsessionrec-provider mem-found))
+          (if (null mem-found) init-mod (tctl/acpsessionrec-model mem-found))
+          (if (null mem-found) pol0 (tctl/acpsessionrec-tool-pol mem-found)))
+        mem-found))))
 
 ;; Execute Agent Client Protocol (`--mode acp`) JSON-RPC 2.0 stdio session over the booted runtime.
 ;; Startup write/bash policy acts as a strict ceiling; every session isolates its own mode, policy,
-;; provider/model, journal, LLM chat history, multimodal image attachments, and durable session/load.
+;; provider/model, journal, optimistic stamp, LLM chat history, and durable session/load.
 (def- run-acp-session ((ctx0 RpcCtx) (ctl tctl/TurnCtlPid)) -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((pol0 (rpcctx-tool-pol ctx0))
          (ceil-w (tools/toolpolicy-write-mode pol0))
          (ceil-b (tools/toolpolicy-bash-mode pol0))
          (init-prov (sio/canonical-provider-name (rpcctx-provider ctx0)))
          (init-mod (rpcctx-model ctx0))
-         (ctx-init (ctx-with ctx0 init-prov init-mod (rpcctx-thinking ctx0) (rpcctx-msg-count ctx0)
-                     (rpcctx-leaf-id ctx0) (rpcctx-entries-rev ctx0)
-                     (rpcctx-steering-q ctx0) (rpcctx-followup-q ctx0)))
+         (ex00 (rpcctx-ext ctx0))
+         (ctx-init (ctx-with-ext
+                     (ctx-with ctx0 init-prov init-mod (rpcctx-thinking ctx0) (rpcctx-msg-count ctx0)
+                       (rpcctx-leaf-id ctx0) (rpcctx-entries-rev ctx0)
+                       (rpcctx-steering-q ctx0) (rpcctx-followup-q ctx0))
+                     (extctx-with-session-full ex00 (extctx-session-file ex00) (extctx-next-entry-id ex00)
+                       (extctx-session-writable ex00) "__NEW__"
+                       (cat "acp:" (str (len (rpcctx-session-id ctx0))) ":" (rpcctx-session-id ctx0)) (rpcctx-leaf-id ctx0))))
          (init-mode (cond
                       ((and (equal ceil-w "allow") (equal ceil-b "allow")) "auto")
                       ((and (equal ceil-w "deny") (equal ceil-b "deny")) "plan")
                       (t "ask")))
          (sp (spawn (lambda () -> bool (tui-state-loop ctx-init)) nil))
          (rec0 (ctx->acp-rec ctx-init init-mode))
-         (reg (spawn (lambda () -> bool (acp-reg-loop init-mode (put (map) (rpcctx-session-id ctx0) rec0))) nil))
+         (reg (spawn (lambda () -> bool (tctl/acp-reg-loop init-mode (put (map) (rpcctx-session-id ctx0) rec0))) nil))
          (rc (acp/acp-run-stdio (rpcctx-session-id ctx0) (tools/toolpolicy-workspace pol0)
                init-mode init-prov init-mod
                (lambda () -> bool (tctl/ctl-start-turn ctl))
@@ -2321,12 +2686,22 @@
                         (fin (tctl/ctl-take-next-or-finish ctl))
                         (ab (at fin 1))
                         (c-clean (ctx-with-ext c1 (extctx-with-acp (rpcctx-ext c1) nil nil)))
-                        (cm (acp-reg-cur-mode reg init-mode)))
-                   (tst-set sp c-clean)
-                   (send reg (AcpRegSave (ctx->acp-rec c-clean cm)))
-                   (match (acp-persist-session-disk c-clean (rpcctx-session-id c-clean))
-                     ((res/Ok _) (vec (if ab "cancelled" "end_turn") ""))
-                     ((res/Err pe) (vec "__acp_err__" (cat "ACP turn not persisted: " pe))))))
+                        (cm (tctl/acp-reg-cur-mode reg init-mode)))
+                   (let* ((pr (acp-persist-session-disk c-clean (rpcctx-session-id c-clean)))
+                          (pk (at pr 0)))
+                     (cond
+                       ((eq pk 'ok)
+                        (tst-set sp (at pr 1))
+                        (send reg (tctl/AcpRegSave (ctx->acp-rec (at pr 1) cm)))
+                        (vec (if ab "cancelled" "end_turn") ""))
+                       ((eq pk 'unconfirmed)
+                        ;; Turn published on disk (dir fsync failed): reconcile FULL published state + stamp so
+                        ;; subsequent turns append instead of erasing it, while surfacing durability error!
+                        (tst-set sp (at pr 1))
+                        (send reg (tctl/AcpRegSave (ctx->acp-rec (at pr 1) cm)))
+                        (vec "__acp_err__" (cat "ACP turn durability unconfirmed: " (at pr 2))))
+                       (t
+                        (vec "__acp_err__" (cat "ACP turn not persisted: " (at pr 2))))))))
                (lambda () -> bool (tctl/ctl-abort ctl))
                (lambda () -> bool (tctl/ctl-crash-reset ctl))
                (lambda ((m str)) -> (res/Result str str)
@@ -2347,8 +2722,8 @@
                                   (tools/toolpolicy-exclude-env p0)))
                             (c1 (ctx-with-pol c0 p1)))
                        (tst-set sp c1)
-                       (send reg (AcpRegSetCurMode m))
-                       (send reg (AcpRegSave (ctx->acp-rec c1 m)))
+                       (send reg (tctl/AcpRegSetCurMode m))
+                       (send reg (tctl/AcpRegSave (ctx->acp-rec c1 m)))
                        (res/Ok m)))))
                (lambda ((np str) (nm str)) -> (res/Result (pair str str) str)
                  (let* ((c0 (tst-get sp))
@@ -2379,55 +2754,104 @@
                                                 (rpcctx-leaf-id c0) (rpcctx-entries-rev c0)
                                                 (rpcctx-steering-q c0) (rpcctx-followup-q c0))
                                               ep em hist1))
-                                        (cm (acp-reg-cur-mode reg init-mode)))
+                                        (cm (tctl/acp-reg-cur-mode reg init-mode)))
                                    (tst-set sp c1)
-                                   (send reg (AcpRegSave (ctx->acp-rec c1 cm)))
+                                   (send reg (tctl/AcpRegSave (ctx->acp-rec c1 cm)))
                                    (res/Ok (cons ep em)))))))))))))
                (lambda ((nsid str)) -> (tuple str str str)
                  (let* ((c0 (tst-get sp))
-                        (cm (acp-reg-cur-mode reg init-mode))
-                        (nrec (make-acpsessionrec nsid init-mode init-prov init-mod pol0 nil nil "" 0)))
-                   (send reg (AcpRegSave (ctx->acp-rec c0 cm)))
-                   (send reg (AcpRegSave nrec))
-                   (send reg (AcpRegSetCurMode init-mode))
+                        (cm (tctl/acp-reg-cur-mode reg init-mode))
+                        (nrec (tctl/make-acpsessionrec nsid init-mode init-prov init-mod pol0 nil nil "" 0 "__NEW__")))
+                   (send reg (tctl/AcpRegSave (ctx->acp-rec c0 cm)))
+                   (send reg (tctl/AcpRegSave nrec))
+                   (send reg (tctl/AcpRegSetCurMode init-mode))
                    (tst-set sp (ctx-from-acp-rec c0 nrec))
                    (vec init-mode init-prov init-mod)))
                (lambda ((req-sid str)) -> (? (tuple str str str (list (pair str str))))
                  (let* ((c0 (tst-get sp))
-                        (cm (acp-reg-cur-mode reg init-mode)))
-                   (send reg (AcpRegSave (ctx->acp-rec c0 cm)))
-                   (send reg (AcpRegGet req-sid (self)))
+                        (cm (tctl/acp-reg-cur-mode reg init-mode)))
+                   (send reg (tctl/AcpRegSave (ctx->acp-rec c0 cm)))
+                   (send reg (tctl/AcpRegGet req-sid (self)))
                    (let* ((mem-found (recv-match ((vec 'acp-reg v) v) ((:after 1000) nil)))
-                          (found (if (not (null mem-found))
-                                   mem-found
-                                   (acp-try-load-disk c0 req-sid init-mode init-prov init-mod pol0))))
+                          (found (acp-resolve-load-rec c0 req-sid mem-found init-mode init-prov init-mod pol0)))
                      (if (null found)
                        nil
                        (progn
-                         (send reg (AcpRegSave found))
-                         (send reg (AcpRegSetCurMode (acpsessionrec-mode-id found)))
+                         (send reg (tctl/AcpRegSave found))
+                         (send reg (tctl/AcpRegSetCurMode (tctl/acpsessionrec-mode-id found)))
                          (tst-set sp (ctx-from-acp-rec c0 found))
-                         (vec (acpsessionrec-mode-id found)
-                              (acpsessionrec-provider found)
-                              (acpsessionrec-model found)
-                              (tctl/extract-acp-history (acpsessionrec-entries-rev found) nil)))))))))
-         (_rs (send reg (AcpRegStop)))
-         (final-ctx (tst-stop sp)))
-    (shutdown-rpc final-ctx ctl)
-    rc))
+                         (vec (tctl/acpsessionrec-mode-id found)
+                              (tctl/acpsessionrec-provider found)
+                              (tctl/acpsessionrec-model found)
+                              (tctl/extract-acp-history (tctl/acpsessionrec-entries-rev found)
+                                (tctl/acpsessionrec-chat-hist found))))))))))
+         (_rs (send reg (tctl/AcpRegStop)))
+         (final-ctx (tst-stop sp))
+         (sd-rc (shutdown-rpc final-ctx ctl)))
+    (if (fx= rc 0) sd-rc rc)))
+
+;; Validate and apply startup --session-file onto ctx0 (skipped under --no-session; refuses symlinks,
+;; missing parent dirs, malformed files, or foreign-workspace cwd; single-FD snapshot+stamp read).
+(def- apply-startup-session-file ((ctx0 RpcCtx) (sf0 str) (no-sess bool))
+    -> (res/Result RpcCtx str) (!io !fs !fs-ro !exec !try)
+  (if (or no-sess (fx= (len sf0) 0))
+    (res/Ok ctx0)
+    (let* ((exctx (rpcctx-ext ctx0))
+           (sid (rpcctx-session-id ctx0))
+           (ws-pin (sb/canonicalize-path (tools/toolpolicy-workspace (rpcctx-tool-pol ctx0))))
+           (st0 (sio/journal-file-stamp sf0)))
+      (cond
+        ((equal st0 "ERR")
+         (res/Err "refusing symlink or non-regular --session-file"))
+        ((fx= (len st0) 0)
+         (let ((pst (osfd/os-fstatat -100 (sh/dirname sf0) 0)))
+           (if (and (vecp pst) (fx= (fxand (at pst 3) 61440) 16384))
+             (res/Ok (ctx-with-ext ctx0
+                       (extctx-with-session-full exctx sf0 0 t "__NEW__" (tctl/make-scope-key sid sf0) "")))
+             (res/Err "parent directory of --session-file does not exist"))))
+        (t
+         (match (sio/read-session-file-bounded-with-stamp sf0)
+           ((res/Err e) (res/Err e))
+           ((res/Ok pr)
+            (let* ((raw (car pr))
+                   (stmp (cdr pr))
+                   (rcwd (sio/acp-extract-raw-cwd raw))
+                   (c-rec (if (fx> (len rcwd) 0) (sb/canonicalize-path rcwd) "")))
+              (if (or (fx= (len c-rec) 0) (not (equal c-rec ws-pin)))
+                (res/Err (cat "refusing --session-file with missing or mismatched cwd (expected "
+                           ws-pin ", got " c-rec ")"))
+                (match (sio/load-session-jsonl-raw raw sf0)
+                  ((res/Err le) (res/Err le))
+                  ((res/Ok tup)
+                   (let* ((rid0 (sio/acp-extract-raw-id raw))
+                          (rid (if (fx> (len rid0) 0) rid0 sid))
+                          (mc (at tup 3))
+                          (me (at tup 4)))
+                     (res/Ok (ctx-with-sid
+                               (ctx-with-ext
+                                 (ctx-with-llm
+                                   (ctx-with ctx0 (rpcctx-provider ctx0) (rpcctx-model ctx0)
+                                     (rpcctx-thinking ctx0) mc (at tup 2) (at tup 1) nil nil)
+                                   (rpcctx-provider ctx0) (rpcctx-model ctx0) (at tup 0))
+                                 (extctx-with-session-full exctx sf0 (if (fx> me mc) me mc) t
+                                   stmp (tctl/make-scope-key rid sf0) (at tup 2)))
+                               rid))))))))))))))
 
 ;; Boot AlienDB Store, pin workspace FD FIRST, load confined project context/hooks/skills, and run RPC, TUI, or ACP.
 (def- run-rpc-mode ((raw-opts co/CliOpts)) -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (let* ((verr (tctl/validate-rpc-opts raw-opts))
+  (let* ((verr0 (tctl/validate-rpc-opts raw-opts))
          (ws0 (if (fx> (len (co/cliopts-workspace raw-opts)) 0)
                 (co/cliopts-workspace raw-opts)
                 (let ((c (sh/cwd))) (if (null c) "." c))))
+         (verr (if (fx> (len verr0) 0) verr0
+                 (tctl/validate-runtime-startup raw-opts ws0 (co/build-sandbox-policy-from-opts raw-opts))))
          (raw-ext (co/cliopts-ext raw-opts))
          (emb-key-env (co/extopts-embed-key-env raw-ext))
-         (ex1 (cons "ALIEN_EMBED_API_KEY"
-                (if (fx> (len (co/cliopts-api-key-env raw-opts)) 0)
-                  (list (co/cliopts-api-key-env raw-opts))
-                  nil)))
+         (ex1 (cons "ALIEN_MCP_OAUTH_TOKEN_FILE"
+                (cons "ALIEN_EMBED_API_KEY"
+                  (if (fx> (len (co/cliopts-api-key-env raw-opts)) 0)
+                    (list (co/cliopts-api-key-env raw-opts))
+                    nil))))
          (excl-env0 (if (fx> (len emb-key-env) 0) (cons emb-key-env ex1) ex1)))
     (if (fx> (len verr) 0)
       (progn (print-err (cat "alien-harness: " verr)) 2)
@@ -2494,7 +2918,7 @@
                                                  (lambda () -> bool (tctl/ctl-abort ctl))
                                                  (lambda ((m str)) -> bool (tctl/ctl-try-push-steer ctl m))
                                                  (lambda ((n str) (l i64)) -> (pair i64 str)
-                                                   (serialized-web-rewind ctl st-pid n l)))
+                                                   (tctl/serialized-web-rewind ctl st-pid n l)))
                                           ((res/Ok srv)
                                            (print-err (cat "alien-harness: live inspector listening on http://127.0.0.1:"
                                                         (str (insp/inspector-port srv))
@@ -2505,22 +2929,34 @@
                                            nil))
                                         nil))
                               (app-pid (if (or tui-p acp-p) (tui/approval-start) nil))
-                              (exctx (make-extctx wcfg (co/extopts-session-file exto) sys-prompt (len docs)
+                              (bg-hub (bgj/bg-hub-start))
+                              (allow-hub (sux/allow-hub-start))
+                              (no-sess (has (co/extopts-explicit exto) "--no-session"))
+                              (sf0 (co/extopts-session-file exto))
+                              (init-skey (tctl/make-scope-key sid ""))
+                              (exctx (make-extctx wcfg sf0 sys-prompt (len docs)
                                        skills llm-opts (llm/cost-ledger-empty) (co/extopts-embed-url exto)
                                        (co/extopts-embed-model exto) (co/extopts-embed-key-env exto) bus 0
                                        app-pid (not no-color) nil 0 hook-set sb-pol nil nil
-                                       (co/v07opts-allow-web-fetch (co/extopts-v07 exto)) nil))
-                              (ctx (make-rpcctx sid db-dir (not has-db) clk st-pid em fp
-                                     (co/cliopts-provider opts) (co/cliopts-model opts) (co/cliopts-thinking opts)
-                                     0 "" nil nil nil (co/cliopts-live-llm opts) (co/cliopts-provider opts)
-                                     (co/cliopts-api-base opts) (co/cliopts-api-key-env opts)
-                                     (co/cliopts-max-turns opts) tpol nil hub insp-h exctx)))
-                         (cond
-                           (tui-p (run-tui-session ctx ctl))
-                           (acp-p (run-acp-session ctx ctl))
-                           (t (let* (((me (pid RpcEv)) (self))
-                                     (_rd (spawn (lambda () -> bool (stdin-reader-loop me)) nil)))
-                                (rpc-loop (make-rpcloopst ctx ctl 0 nil nil 1 nil nil nil) me))))))
+                                       (co/v07opts-allow-web-fetch (co/extopts-v07 exto)) nil bg-hub allow-hub
+                                       no-sess nil "" init-skey (co/cliopts-bash-mode opts) "" (map)))
+                              (ctx0 (make-rpcctx sid db-dir (not has-db) clk st-pid em fp
+                                      (co/cliopts-provider opts) (co/cliopts-model opts) (co/cliopts-thinking opts)
+                                      0 "" nil nil nil (co/cliopts-live-llm opts) (co/cliopts-provider opts)
+                                      (co/cliopts-api-base opts) (co/cliopts-api-key-env opts)
+                                      (co/cliopts-max-turns opts) tpol nil hub insp-h exctx)))
+                         (match (apply-startup-session-file ctx0 sf0 no-sess)
+                           ((res/Err sfe)
+                            (print-err (cat "alien-harness: failed loading --session-file " sf0 ": " sfe))
+                            (shutdown-rpc ctx0 ctl)
+                            1)
+                           ((res/Ok ctx)
+                             (cond
+                                (tui-p (run-tui-session ctx ctl))
+                                (acp-p (run-acp-session ctx ctl))
+                                (t (let* (((me (pid RpcEv)) (self))
+                                          (_rd (spawn (lambda () -> bool (stdin-reader-loop me)) nil)))
+                                     (rpc-loop (make-rpcloopst ctx ctl 0 nil nil 1 nil nil nil) me))))))))
                       ((store/RespErr e)
                        (tools/close-tool-policy tpol)
                        (store/store-stop st-pid)

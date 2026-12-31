@@ -1,0 +1,949 @@
+(module alien_harness.session_ux
+  (import result :as res)
+  (import json :as js)
+  (import sh :as sh)
+  (import alien_harness.os_fd :as osfd)
+  (import alien_harness.sandbox :as sb)
+  (import alien_harness.llm :as llm)
+  (import alien_harness.mcp_auth :as mcpa)
+  (export
+    SessionSummary make-sessionsummary sessionsummary-id sessionsummary-path
+    sessionsummary-cwd sessionsummary-turns sessionsummary-last-prompt sessionsummary-mtime-ms
+    AllowRule make-allowrule allowrule-tool allowrule-prefix
+    AllowHubPid
+    trim-ws-pub extract-slash-rest
+    fmt-mcp-resources fmt-mcp-prompts parse-mcp-prompt-args
+    fill-missing-wt-lanes fmt-wt-results
+    scan-session-journals
+    scan-session-journals-ws
+    scan-session-journals-query
+    scan-session-journals-query-abort
+    find-session-journal-exact
+    find-session-journal-exact-abort
+    fuzzy-score
+    filter-rank-sessions
+    find-resume-match
+    format-resume-list
+    parse-allow-rule
+    allow-rule-matches-p
+    allow-hub-start
+    allow-hub-stop
+    allow-hub-add
+    allow-hub-list
+    allow-hub-clear
+    allow-hub-matches-p
+    format-allow-rules
+    build-structured-checkpoint
+    format-cache-hit-rate)
+
+  ;; ================================================================
+  ;; Interactive Session UX: Fuzzy /resume Browser (Full 2 MiB Scan),
+  ;; Session-Scoped /allow Rules (Path-Boundary + Metachar Guard),
+  ;; Structured Compaction Checkpoints & Prompt-Cache Telemetry
+  ;; ================================================================
+
+  (struct SessionSummary
+    (id str)
+    (path str)
+    (cwd str)
+    (turns i64)
+    (last-prompt str)
+    (mtime-ms i64))
+
+  (struct AllowRule
+    (tool str)
+    (prefix str))
+
+  (data AllowHubMsg
+    (AllowAdd (rid str) (reply (pid (tuple sym str bool))) (sid str) (r AllowRule))
+    (AllowList (rid str) (reply (pid (tuple sym str (list AllowRule)))) (sid str))
+    (AllowClear (rid str) (reply (pid (tuple sym str bool))) (sid str))
+    (AllowCheck (rid str) (reply (pid (tuple sym str bool))) (sid str) (tool str) (target str))
+    (AllowStop (rid str) (reply (pid (tuple sym str bool)))))
+
+  (type AllowHubPid (pid AllowHubMsg))
+
+  ;; Advance past leading ASCII whitespace.
+  (def- trim-left-idx ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (let ((c (byte s i))) (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13))))
+      (trim-left-idx s (fx+ i 1) n)
+      i))
+
+  ;; Retreat past trailing ASCII whitespace.
+  (def- trim-right-idx ((s str) (j i64) (lo i64)) -> i64
+    (if (and (fx> j lo) (let ((c (byte s (fx- j 1)))) (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13))))
+      (trim-right-idx s (fx- j 1) lo)
+      j))
+
+  ;; Trim leading/trailing ASCII whitespace.
+  (def- trim-ws ((s str)) -> str
+    (let* ((n (len s))
+           (lo (trim-left-idx s 0 n))
+           (hi (trim-right-idx s n lo)))
+      (sub s lo hi)))
+
+  ;; Return true iff string s ends with suffix suf.
+  (def- ends-with-p ((s str) (suf str)) -> bool
+    (let ((ns (len s))
+          (nu (len suf)))
+      (and (fx>= ns nu) (equal (sub s (fx- ns nu) ns) suf))))
+
+  ;; Return true iff string s starts with prefix pre.
+  (def- starts-with-p ((s str) (pre str)) -> bool
+    (let ((ns (len s))
+          (np (len pre)))
+      (and (fx>= ns np) (equal (sub s 0 np) pre))))
+
+  ;; Return true iff bytes s[i..end) are valid UTF-8 continuation bytes (0x80..0xBF).
+  (def- sux-utf8-conts-p ((s str) (i i64) (end i64)) -> bool
+    (if (fx>= i end)
+      t
+      (let ((b (byte s i)))
+        (if (and (fx>= b 128) (fx<= b 191)) (sux-utf8-conts-p s (fx+ i 1) end) nil))))
+
+  ;; Push bytes s[i..end) onto strbuf sb.
+  (def- sux-push-slice ((s str) (i i64) (end i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i end) sb (sux-push-slice s (fx+ i 1) end (strbuf-push-byte! sb (byte s i)))))
+
+  ;; Collapse newlines/tabs into single spaces and clip to cap bytes at UTF-8 code-point boundaries.
+  (def- preview-one-line ((s str) (i i64) (n i64) (cap i64) (sb !strbuf)) -> str
+    (if (or (fx>= i n) (fx>= (strbuf-len sb) cap))
+      (strbuf-to-str sb)
+      (let ((c (byte s i)))
+        (cond
+          ((or (fx= c 10) (fx= c 13) (fx= c 9))
+           (preview-one-line s (fx+ i 1) n cap (strbuf-push-byte! sb 32)))
+          ((or (fx< c 32) (fx= c 127))
+           (preview-one-line s (fx+ i 1) n cap sb))
+          ((fx< c 128)
+           (preview-one-line s (fx+ i 1) n cap (strbuf-push-byte! sb c)))
+          (t
+           (let ((w (cond
+                      ((and (fx>= c 194) (fx<= c 223)) 2)
+                      ((and (fx>= c 224) (fx<= c 239)) 3)
+                      ((and (fx>= c 240) (fx<= c 244)) 4)
+                      (t 0))))
+             (cond
+               ((or (fx= w 0) (fx> (fx+ i w) n) (not (sux-utf8-conts-p s (fx+ i 1) (fx+ i w))))
+                (preview-one-line s (fx+ i 1) n cap sb))
+               ((fx> (fx+ (strbuf-len sb) w) cap) (strbuf-to-str sb))
+               (t (preview-one-line s (fx+ i w) n cap (sux-push-slice s i (fx+ i w) sb))))))))))
+
+  ;; Parse non-negative integer timestamp string (up to 15 digits, safe for 61-bit i64).
+  (def- parse-ts-digits ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (or (fx>= i n) (fx>= i 15))
+      acc
+      (let ((c (byte s i)))
+        (if (and (fx>= c 48) (fx<= c 57))
+          (parse-ts-digits s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))
+          acc))))
+
+  ;; Scan JSONL lines in raw buffer to extract #(id cwd turns last-prompt latest-ts-ms).
+  (def- scan-jsonl-lines ((raw str) (pos i64) (n i64) (sid str) (cwd str) (turns i64) (lp str) (ts i64))
+      -> (tuple str str i64 str i64)
+    (if (fx>= pos n)
+      (vec sid cwd turns lp ts)
+      (let* ((nl (string-find raw "\n" pos))
+             (end (if (fx< nl 0) n nl))
+             (ln (trim-ws (sub raw pos end)))
+             (nxt (if (fx< nl 0) n (fx+ nl 1))))
+        (if (fx= (len ln) 0)
+          (scan-jsonl-lines raw nxt n sid cwd turns lp ts)
+          (let ((pr (js/parse ln)))
+            (if (or (not (car pr)) (not (mapp (cdr pr))))
+              (scan-jsonl-lines raw nxt n sid cwd turns lp ts)
+              (let* ((o (cdr pr))
+                     (tp (js/json-get-str o "type" ""))
+                     (ts-s (js/json-get-str o "timestamp" ""))
+                     (ts-row (if (fx> (len ts-s) 0)
+                               (parse-ts-digits ts-s 0 (len ts-s) 0)
+                               (js/json-get-int o "timestamp" 0)))
+                     (ts2 (if (fx> ts-row ts) ts-row ts)))
+                (cond
+                  ((equal tp "session")
+                   (scan-jsonl-lines raw nxt n
+                     (js/json-get-str o "id" sid)
+                     (js/json-get-str o "cwd" cwd)
+                     turns lp ts2))
+                  ((equal tp "message")
+                   (let* ((m (get o "message"))
+                          (role (if (mapp m) (js/json-get-str m "role" "") "")))
+                     (if (equal role "user")
+                       (let* ((cv (if (mapp m) (get m "content") nil))
+                              (pt (cond
+                                    ((stringp cv) cv)
+                                    ((and (vecp cv) (fx> (len cv) 0) (mapp (at cv 0)))
+                                     (js/json-get-str (at cv 0) "text" ""))
+                                    (t "")))
+                              (pv (if (fx> (len pt) 0) (preview-one-line pt 0 (len pt) 72 (strbuf-new 72)) lp)))
+                         (scan-jsonl-lines raw nxt n sid cwd (fx+ turns 1) pv ts2))
+                       (scan-jsonl-lines raw nxt n sid cwd turns lp ts2))))
+                  (t (scan-jsonl-lines raw nxt n sid cwd turns lp ts2))))))))))
+
+  ;; Read up to max-bytes from fd in 64 KiB chunks so full 2 MiB journals are scanned accurately.
+  (def- read-fd-bounded-loop ((fd i64) (off i64) (max-bytes i64) (sb !strbuf)) -> (? str) (!fs !try)
+    (if (fx>= off max-bytes)
+      (strbuf-to-str sb)
+      (let* ((rem (fx- max-bytes off))
+             (want (if (fx> rem 65536) 65536 rem))
+             (r (xa-try (lambda () -> str (fd-pread fd want off)))))
+        (if (not (eq (at r 0) 'ok))
+          nil
+          (let ((chunk (at r 1)))
+            (if (fx= (len chunk) 0)
+              (strbuf-to-str sb)
+              (read-fd-bounded-loop fd (fx+ off (len chunk)) max-bytes (strbuf-push-str! sb chunk))))))))
+
+  ;; Convert stat mtime_ns (which may be a bigint on 64-bit Unix epochs) into safe 61-bit epoch ms.
+  (def- stat-mtime-ms-safe ((st (vec i64))) -> i64 !try
+    (let ((r (xa-try (lambda () -> i64
+                       (let* ((raw-s (str (at st 5)))
+                              (n (len raw-s)))
+                         (if (fx> n 6)
+                           (parse-ts-digits (sub raw-s 0 (fx- n 6)) 0 (fx- n 6) 0)
+                           0))))))
+      (if (eq (at r 0) 'ok) (at r 1) 0)))
+
+  ;; Extract line-1 header cwd from a short 4 KiB preview before scanning up to 2 MiB.
+  (def- header-cwd-from-preview ((head str)) -> str
+    (let* ((nl (string-find head "\n" 0))
+           (line (if (fx< nl 0) head (sub head 0 nl)))
+           (pr (js/parse line)))
+      (if (and (car pr) (mapp (cdr pr)) (has (cdr pr) "cwd") (stringp (get (cdr pr) "cwd")))
+        (get (cdr pr) "cwd")
+        "")))
+
+  ;; Read up to full 2 MiB of one regular session journal file via pre-open fstatat(AT_SYMLINK_NOFOLLOW)
+  ;; + O_NOFOLLOW openat + fstat verification (never opens FIFOs or symlinks). Uses a bounded
+  ;; (map str bool) cache (up to 512 distinct raw cwds) so even interleaved multi-workspace foreign
+  ;; journals canonicalize each workspace path at most once.
+  (def- read-journal-summary-cached ((dfd i64) (dir str) (nm str) (want-ws-canon str)
+                                      (cwd-cache (map str bool)))
+      -> (pair (res/Result SessionSummary sym) (map str bool)) (!io !fs !fs-ro !exec !try)
+    (let* ((pre-st
+             (cond
+               ((osfd/windows-p) nil)
+               ((fx>= dfd 0) (osfd/os-fstatat dfd nm 1))
+               (t (osfd/os-fstatat -100 (cat dir "/" nm) 1))))
+           (pre-ok (or (osfd/windows-p) (and (vecp pre-st) (fx= (fxand (at pre-st 3) 61440) 32768)))))
+      (if (not pre-ok)
+        (cons (res/Err 'foreign) cwd-cache)
+        (let* ((flags (if (osfd/windows-p) 0 448))
+               (fd (if (fx>= dfd 0)
+                     (osfd/os-openat dfd nm flags 0)
+                     (osfd/os-openat -100 (cat dir "/" nm) flags 0))))
+          (if (fx< fd 0)
+            (cons (res/Err 'foreign) cwd-cache)
+            (let* ((st (osfd/os-fstat fd))
+                   (is-reg (and (vecp st) (fx= (fxand (at st 3) 61440) 32768)))
+                   (mt-ms (if (vecp st) (stat-mtime-ms-safe st) 0))
+                   (sz (if (vecp st) (at st 4) 0))
+                   (hdr-r (if is-reg (xa-try (lambda () -> str (fd-pread fd 4096 0))) (vec 'err "")))
+                   (hdr-ok (and is-reg (eq (at hdr-r 0) 'ok)))
+                   (cpr
+                     (if (or (not hdr-ok) (fx= (len want-ws-canon) 0))
+                       (cons hdr-ok cwd-cache)
+                       (let ((rcwd (header-cwd-from-preview (at hdr-r 1))))
+                         (cond
+                           ((fx= (len rcwd) 0) (cons nil cwd-cache))
+                           ((equal rcwd want-ws-canon) (cons t cwd-cache))
+                           ((has cwd-cache rcwd)
+                            (cons (equal (get cwd-cache rcwd) t) cwd-cache))
+                           (t
+                            (let* ((ok (equal (sb/canonicalize-path rcwd) want-ws-canon))
+                                   (nc (if (fx< (len cwd-cache) 512) (put cwd-cache rcwd ok) cwd-cache)))
+                              (cons ok nc)))))))
+                   (cwd-ok (car cpr))
+                   (next-cache (cdr cpr))
+                   (raw (if cwd-ok (read-fd-bounded-loop fd 0 2097152 (strbuf-new 4096)) nil))
+                   (_c (xa-try (lambda () -> i64 (fd-close fd)))))
+              (cond
+                ((not cwd-ok) (cons (res/Err 'foreign) next-cache))
+                ((null raw) (cons (res/Err 'body) next-cache))
+                (t
+                 (let* ((info (scan-jsonl-lines raw 0 (len raw) (sub nm 0 (fx- (len nm) 6)) "" 0 "" 0))
+                        (jts (at info 4))
+                        (ord-ms
+                          (cond
+                            ((fx> mt-ms 0) mt-ms)
+                            ((fx> jts 0) jts)
+                            (t sz))))
+                   (cons (res/Ok (make-sessionsummary (at info 0) (cat dir "/" nm) (at info 1) (at info 2) (at info 3) ord-ms))
+                     next-cache))))))))))
+
+  ;; Single-file wrapper for read-journal-summary-cached.
+  (def- read-journal-summary ((dfd i64) (dir str) (nm str) (want-ws-canon str))
+      -> (res/Result SessionSummary sym) (!io !fs !fs-ro !exec !try)
+    (car (read-journal-summary-cached dfd dir nm want-ws-canon (map))))
+
+  ;; Extract line-1 header id from a short 4 KiB preview before scanning up to 2 MiB.
+  (def- header-id-from-preview ((head str)) -> str
+    (let* ((nl (string-find head "\n" 0))
+           (line (if (fx< nl 0) head (sub head 0 nl)))
+           (pr (js/parse line)))
+      (if (and (car pr) (mapp (cdr pr)) (has (cdr pr) "id") (stringp (get (cdr pr) "id")))
+        (get (cdr pr) "id")
+        "")))
+
+  ;; Collect regular *.jsonl entries with their fstatat mtime-ms (up to cap-entries) and return
+  ;; (cands . truncated-p) so callers know when the directory cap was reached.
+  (def- stat-jsonl-candidates-ex ((dfd i64) (dir str) (names (list str)) (rem i64)
+                                  (acc (list (pair i64 str))))
+      -> (pair (list (pair i64 str)) bool) (!fs-ro !try)
+    (cond
+      ((null names) (cons acc nil))
+      ((fx<= rem 0) (cons acc t))
+      (t
+       (let ((nm (car names)))
+         (if (and (fx> (len nm) 6) (ends-with-p nm ".jsonl") (not (starts-with-p nm ".")))
+           (if (osfd/windows-p)
+             (stat-jsonl-candidates-ex dfd dir (cdr names) (fx- rem 1) (cons (cons 0 nm) acc))
+             (let ((st (if (fx>= dfd 0)
+                         (osfd/os-fstatat dfd nm 1)
+                         (osfd/os-fstatat -100 (cat dir "/" nm) 1))))
+               (if (and (vecp st) (fx= (fxand (at st 3) 61440) 32768))
+                 (stat-jsonl-candidates-ex dfd dir (cdr names) (fx- rem 1)
+                   (cons (cons (stat-mtime-ms-safe st) nm) acc))
+                 (stat-jsonl-candidates-ex dfd dir (cdr names) (fx- rem 1) acc))))
+           (stat-jsonl-candidates-ex dfd dir (cdr names) rem acc))))))
+
+  ;; Backwards-compatible wrapper returning candidate list only.
+  (def- stat-jsonl-candidates ((dfd i64) (dir str) (names (list str)) (rem i64)
+                               (acc (list (pair i64 str))))
+      -> (list (pair i64 str)) (!fs-ro !try)
+    (car (stat-jsonl-candidates-ex dfd dir names rem acc)))
+
+  ;; Split a list into two halves for O(N log N) merge sort.
+  (def- (split-half a) ((xs (list a)) (l (list a)) (r (list a))) -> (pair (list a) (list a))
+    (if (null xs)
+      (cons l r)
+      (split-half (cdr xs) r (cons (car xs) l))))
+
+  ;; Merge two descending (mtime . name) lists in O(N).
+  (def- merge-cand-desc ((a (list (pair i64 str))) (b (list (pair i64 str))) (acc (list (pair i64 str))))
+      -> (list (pair i64 str))
+    (cond
+      ((null a) (append (reverse acc) b))
+      ((null b) (append (reverse acc) a))
+      ((fx>= (car (car a)) (car (car b)))
+       (merge-cand-desc (cdr a) b (cons (car a) acc)))
+      (t (merge-cand-desc a (cdr b) (cons (car b) acc)))))
+
+  ;; O(N log N) merge sort of (mtime-ms . filename) candidates newest-first.
+  (def- msort-cand-desc ((xs (list (pair i64 str)))) -> (list (pair i64 str))
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((halves (split-half xs nil nil)))
+        (merge-cand-desc (msort-cand-desc (car halves)) (msort-cand-desc (cdr halves)) nil))))
+
+  ;; Return t iff summary s matches query q (empty q matches all; non-empty checks ID prefix or fuzzy match).
+  (def- session-matches-query-p ((q str) (s SessionSummary)) -> bool
+    (let ((qt (trim-ws q)))
+      (if (fx= (len qt) 0)
+        t
+        (or (starts-with-p (sessionsummary-id s) qt)
+            (fx> (fuzzy-score qt (cat (sessionsummary-id s) " " (sessionsummary-cwd s) " "
+                                   (sessionsummary-last-prompt s))) 0)))))
+
+  ;; Scan sorted (mtime . name) candidates newest-first, checking abort between files and filtering
+  ;; by query q BEFORE counting toward rem-matches (128). Returns (summaries . truncated-p).
+  (def- (scan-cands-loop !e) ((dfd i64) (dir str) (cands (list (pair i64 str))) (want-ws-canon str)
+                              (q str) (rem-matches i64) (rem-bodies i64) (rem-probes i64)
+                              (cwd-cache (map str bool)) (check-abort (fn () bool !e))
+                              (acc (list SessionSummary)))
+      -> (pair (list SessionSummary) bool) (!io !fs !fs-ro !exec !try !e)
+    (cond
+      ((check-abort) (cons nil t))
+      ((null cands) (cons (reverse acc) nil))
+      ((or (fx<= rem-matches 0) (fx<= rem-bodies 0) (fx<= rem-probes 0))
+       (cons (reverse acc) t))
+      (t
+       (let* ((pr (read-journal-summary-cached dfd dir (cdr (car cands)) want-ws-canon cwd-cache))
+              (res (car pr))
+              (nc (cdr pr)))
+         (match res
+           ((res/Ok s)
+            (if (session-matches-query-p q s)
+              (scan-cands-loop dfd dir (cdr cands) want-ws-canon q
+                (fx- rem-matches 1) (fx- rem-bodies 1) (fx- rem-probes 1) nc check-abort (cons s acc))
+              (scan-cands-loop dfd dir (cdr cands) want-ws-canon q
+                rem-matches (fx- rem-bodies 1) (fx- rem-probes 1) nc check-abort acc)))
+           ((res/Err kind)
+            (let ((nb (if (eq kind 'foreign) rem-bodies (fx- rem-bodies 1))))
+              (scan-cands-loop dfd dir (cdr cands) want-ws-canon q
+                rem-matches nb (fx- rem-probes 1) nc check-abort acc))))))))
+
+  ;; Read only the 4 KiB header of nm to check exact id + workspace cwd before scanning up to 2 MiB.
+  ;; Pre-checks AT_SYMLINK_NOFOLLOW S_ISREG and opens nonblocking/no-follow/regular-only
+  ;; (Alien fd-openat flags 448 = O_NOFOLLOW(64)|O_NONBLOCK(128)|O_REGULAR(256)) so FIFOs never block!
+  (def- read-journal-if-exact-id ((dfd i64) (dir str) (nm str) (want-id str) (want-ws-canon str))
+      -> (? SessionSummary) (!io !fs !fs-ro !exec !try)
+    (let ((pre-ok (if (osfd/windows-p)
+                    t
+                    (let ((pst (if (fx>= dfd 0)
+                                 (osfd/os-fstatat dfd nm 1)
+                                 (osfd/os-fstatat -100 (cat dir "/" nm) 1))))
+                      (and (vecp pst) (fx= (fxand (at pst 3) 61440) 32768))))))
+      (if (not pre-ok)
+        nil
+        (let* ((flags (if (osfd/windows-p) 0 448))
+               (fd (if (fx>= dfd 0)
+                     (osfd/os-openat dfd nm flags 0)
+                     (osfd/os-openat -100 (cat dir "/" nm) flags 0))))
+          (if (fx< fd 0)
+            nil
+            (let* ((st (osfd/os-fstat fd))
+                   (is-reg (and (vecp st) (fx= (fxand (at st 3) 61440) 32768)))
+                   (hdr-r (if is-reg (xa-try (lambda () -> str (fd-pread fd 4096 0))) (vec 'err "")))
+                   (_c (xa-try (lambda () -> i64 (fd-close fd)))))
+              (if (or (not is-reg) (not (eq (at hdr-r 0) 'ok)))
+                nil
+                (let* ((h (at hdr-r 1))
+                       (hid (header-id-from-preview h)))
+                  (if (not (equal hid want-id))
+                    nil
+                    (let* ((hcwd (header-cwd-from-preview h))
+                           (cwd-ok (or (fx= (len want-ws-canon) 0)
+                                       (equal hcwd want-ws-canon)
+                                       (and (fx> (len hcwd) 0)
+                                            (equal (sb/canonicalize-path hcwd) want-ws-canon)))))
+                      (if cwd-ok
+                        (match (read-journal-summary dfd dir nm want-ws-canon)
+                          ((res/Ok s) s)
+                          ((res/Err _) nil))
+                        nil)))))))))))
+
+  ;; Search sorted candidates for an exact header id match in want-ws-canon, honoring abort.
+  (def- (find-exact-in-cands !e) ((dfd i64) (dir str) (cands (list (pair i64 str)))
+                                  (want-id str) (want-ws-canon str) (check-abort (fn () bool !e)))
+      -> (? SessionSummary) (!io !fs !fs-ro !exec !try !e)
+    (if (or (null cands) (check-abort))
+      nil
+      (let ((hit (read-journal-if-exact-id dfd dir (cdr (car cands)) want-id want-ws-canon)))
+        (if (not (null hit))
+          hit
+          (find-exact-in-cands dfd dir (cdr cands) want-id want-ws-canon check-abort)))))
+
+  ;; Return t iff s is a safe single-segment filename component (no '/', '\', '..', or NUL).
+  (def- safe-id-token-p ((s str)) -> bool
+    (and (fx> (len s) 0)
+         (fx< (string-find s "/" 0) 0)
+         (fx< (string-find s "\\" 0) 0)
+         (fx< (string-find s ".." 0) 0)))
+
+  ;; Direct exact-ID lookup for `/resume <id>` honoring cooperative abort.
+  (def (find-session-journal-exact-abort !e) ((dir str) (want-id str) (want-ws str)
+                                              (check-abort (fn () bool !e)))
+      -> (? SessionSummary) (!io !fs !fs-ro !exec !try !e)
+    (if (or (check-abort) (fx= (len dir) 0) (not (safe-id-token-p want-id)))
+      nil
+      (let* ((w-canon (if (fx> (len want-ws) 0) (sb/canonicalize-path want-ws) ""))
+             (dfd (if (osfd/windows-p) -1 (osfd/os-openat -100 dir 576 0)))
+             (h1 (if (check-abort) nil (read-journal-if-exact-id dfd dir (cat want-id ".jsonl") want-id w-canon)))
+             (h2 (cond ((not (null h1)) h1)
+                       ((check-abort) nil)
+                       (t (read-journal-if-exact-id dfd dir (cat "acp-" want-id ".jsonl") want-id w-canon))))
+             (ans
+               (cond
+                 ((not (null h2)) h2)
+                 ((check-abort) nil)
+                 (t
+                  (let* ((es
+                           (cond
+                             ((osfd/windows-p)
+                              (let ((lr (xa-try (lambda () -> (list str) (sys-readdir dir)))))
+                                (if (eq (at lr 0) 'ok) (at lr 1) nil)))
+                             ((fx< dfd 0) nil)
+                             (t
+                              (match (res/from-try (xa-try (lambda () -> (or i64 (list str)) (osfd/os-readdir dfd))))
+                                ((res/Ok v) (if (numberp v) nil v))
+                                ((res/Err _) nil)))))
+                         (cands (msort-cand-desc (stat-jsonl-candidates dfd dir es 65536 nil))))
+                    (find-exact-in-cands dfd dir cands want-id w-canon check-abort)))))
+             (_c (if (fx>= dfd 0) (xa-try (lambda () -> i64 (fd-close dfd))) (vec 'ok 0))))
+        ans)))
+
+  ;; Direct exact-ID lookup for `/resume <id>` without abort check.
+  (def find-session-journal-exact ((dir str) (want-id str) (want-ws str)) -> (? SessionSummary) (!io !fs !fs-ro !exec !try)
+    (find-session-journal-exact-abort dir want-id want-ws (lambda () -> bool nil)))
+
+  ;; Merge two descending SessionSummary lists by mtime-ms in O(N).
+  (def- merge-sums-desc ((a (list SessionSummary)) (b (list SessionSummary)) (acc (list SessionSummary)))
+      -> (list SessionSummary)
+    (cond
+      ((null a) (append (reverse acc) b))
+      ((null b) (append (reverse acc) a))
+      ((fx>= (sessionsummary-mtime-ms (car a)) (sessionsummary-mtime-ms (car b)))
+       (merge-sums-desc (cdr a) b (cons (car a) acc)))
+      (t (merge-sums-desc a (cdr b) (cons (car b) acc)))))
+
+  ;; Sort summaries newest-first by mtime-ms in O(N log N).
+  (def- sort-sums-desc ((xs (list SessionSummary))) -> (list SessionSummary)
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((halves (split-half xs nil nil)))
+        (merge-sums-desc (sort-sums-desc (car halves)) (sort-sums-desc (cdr halves)) nil))))
+
+  ;; Scan session journal directory (*.jsonl) honoring cooperative abort, applying query q BEFORE
+  ;; the 128-result cap and returning (summaries . truncated-p).
+  (def (scan-session-journals-query-abort !e) ((dir str) (want-ws str) (q str)
+                                               (check-abort (fn () bool !e)))
+      -> (pair (list SessionSummary) bool) (!io !fs !fs-ro !exec !try !e)
+    (if (or (check-abort) (fx= (len dir) 0))
+      (cons nil nil)
+      (let ((w-canon (if (fx> (len want-ws) 0) (sb/canonicalize-path want-ws) "")))
+        (cond
+          ((osfd/windows-p)
+           (let ((lr (xa-try (lambda () -> (list str) (sys-readdir dir)))))
+             (if (eq (at lr 0) 'ok)
+               (let* ((cp (stat-jsonl-candidates-ex -1 dir (at lr 1) 65536 nil))
+                      (cands (msort-cand-desc (car cp)))
+                      (sp (scan-cands-loop -1 dir cands w-canon q 128 2048 32768 (map) check-abort nil)))
+                 (cons (sort-sums-desc (car sp)) (or (cdr cp) (cdr sp))))
+               (cons nil nil))))
+          (t
+           (let ((dfd (osfd/os-openat -100 dir 576 0)))
+             (if (fx< dfd 0)
+               (cons nil nil)
+               (let* ((rd (res/from-try (xa-try (lambda () -> (or i64 (list str)) (osfd/os-readdir dfd)))))
+                      (es (match rd ((res/Ok v) (if (numberp v) nil v)) ((res/Err _) nil)))
+                      (cp (stat-jsonl-candidates-ex dfd dir es 65536 nil))
+                      (cands (msort-cand-desc (car cp)))
+                      (sp (scan-cands-loop dfd dir cands w-canon q 128 2048 32768 (map) check-abort nil))
+                      (_c (xa-try (lambda () -> i64 (fd-close dfd)))))
+                 (cons (sort-sums-desc (car sp)) (or (cdr cp) (cdr sp)))))))))))
+
+  ;; Scan session journal directory (*.jsonl) applying query q BEFORE the 128-result cap.
+  (def scan-session-journals-query ((dir str) (want-ws str) (q str))
+      -> (pair (list SessionSummary) bool) (!io !fs !fs-ro !exec !try)
+    (scan-session-journals-query-abort dir want-ws q (lambda () -> bool nil)))
+
+  ;; Scan session journal directory (*.jsonl) for want-ws without query filter.
+  (def scan-session-journals-ws ((dir str) (want-ws str)) -> (list SessionSummary) (!io !fs !fs-ro !exec !try)
+    (car (scan-session-journals-query dir want-ws "")))
+
+  ;; Scan session journal directory (*.jsonl) without workspace filter (bounded to 128 files).
+  (def scan-session-journals ((dir str)) -> (list SessionSummary) (!io !fs !fs-ro !exec !try)
+    (car (scan-session-journals-query dir "" "")))
+
+  ;; Case-insensitive subsequence fuzzy match score (returns >0 on match, 0 on mismatch).
+  (def- subseq-score-loop ((ql str) (qi i64) (qn i64) (hl str) (hi i64) (hn i64)
+                          (streak i64) (score i64)) -> i64
+    (cond
+      ((fx>= qi qn) score)
+      ((fx>= hi hn) 0)
+      ((fx= (byte ql qi) (byte hl hi))
+       (let ((bonus (fx+ (fx+ 2 (fx* streak 2))
+                      (if (or (fx= hi 0) (fx= (byte hl (fx- hi 1)) 32)
+                              (fx= (byte hl (fx- hi 1)) 47)
+                              (fx= (byte hl (fx- hi 1)) 45))
+                        3
+                        0))))
+         (subseq-score-loop ql (fx+ qi 1) qn hl (fx+ hi 1) hn (fx+ streak 1) (fx+ score bonus))))
+      (t (subseq-score-loop ql qi qn hl (fx+ hi 1) hn 0 score))))
+
+  ;; Compute fuzzy match score for query q against haystack h (exact substring gets +100 bonus).
+  (def fuzzy-score ((q str) (h str)) -> i64
+    (let* ((ql (string-downcase (trim-ws q)))
+           (hl (string-downcase h))
+           (qn (len ql))
+           (hn (len hl)))
+      (cond
+        ((fx= qn 0) 1)
+        ((fx= hn 0) 0)
+        ((fx>= (string-find hl ql 0) 0) (fx+ 100 (fx* qn 4)))
+        (t (subseq-score-loop ql 0 qn hl 0 hn 0 0)))))
+
+  ;; Insert (score . summary) descending by score then mtime-ms.
+  (def- insert-scored-desc ((x (pair i64 SessionSummary)) (xs (list (pair i64 SessionSummary))))
+      -> (list (pair i64 SessionSummary))
+    (cond
+      ((null xs) (list x))
+      ((or (fx> (car x) (car (car xs)))
+           (and (fx= (car x) (car (car xs)))
+                (fx>= (sessionsummary-mtime-ms (cdr x)) (sessionsummary-mtime-ms (cdr (car xs))))))
+       (cons x xs))
+      (t (cons (car xs) (insert-scored-desc x (cdr xs))))))
+
+  ;; Filter and rank session summaries matching query q across id, cwd, and last-prompt.
+  (def- rank-loop ((q str) (xs (list SessionSummary)) (acc (list (pair i64 SessionSummary))))
+      -> (list (pair i64 SessionSummary))
+    (if (null xs)
+      acc
+      (let* ((s (car xs))
+             (hay (cat (sessionsummary-id s) " " (sessionsummary-cwd s) " " (sessionsummary-last-prompt s)))
+             (sc (fuzzy-score q hay)))
+        (rank-loop q (cdr xs) (if (fx> sc 0) (insert-scored-desc (cons sc s) acc) acc)))))
+
+  ;; Extract SessionSummary list from scored pairs.
+  (def- strip-scores ((xs (list (pair i64 SessionSummary))) (acc (list SessionSummary))) -> (list SessionSummary)
+    (if (null xs) (reverse acc) (strip-scores (cdr xs) (cons (cdr (car xs)) acc))))
+
+  ;; Filter and rank session journals by fuzzy query (empty query keeps newest-first order).
+  (def filter-rank-sessions ((q str) (xs (list SessionSummary))) -> (list SessionSummary)
+    (if (fx= (len (trim-ws q)) 0)
+      xs
+      (strip-scores (rank-loop q xs nil) nil)))
+
+  ;; Find exact ID match (or unique prefix match if len >= 4) for `/resume <id>`.
+  (def- find-exact-id ((id str) (xs (list SessionSummary))) -> (? SessionSummary)
+    (cond
+      ((null xs) nil)
+      ((equal (sessionsummary-id (car xs)) id) (car xs))
+      (t (find-exact-id id (cdr xs)))))
+
+  ;; Collect summaries whose ID starts with prefix pre.
+  (def- find-prefix-ids ((pre str) (xs (list SessionSummary)) (acc (list SessionSummary))) -> (list SessionSummary)
+    (if (null xs)
+      (reverse acc)
+      (find-prefix-ids pre (cdr xs)
+        (if (starts-with-p (sessionsummary-id (car xs)) pre) (cons (car xs) acc) acc))))
+
+  ;; Resolve `/resume <target>` to a concrete SessionSummary iff target matches an exact ID
+  ;; or a unique ID prefix (len >= 4); otherwise returns nil so caller displays ranked choices.
+  (def find-resume-match ((q str) (xs (list SessionSummary))) -> (? SessionSummary)
+    (let ((qt (trim-ws q)))
+      (if (fx= (len qt) 0)
+        nil
+        (let ((ex (find-exact-id qt xs)))
+          (cond
+            ((not (null ex)) ex)
+            ((fx>= (len qt) 4)
+             (let ((ps (find-prefix-ids qt xs nil)))
+               (if (and (not (null ps)) (null (cdr ps))) (car ps) nil)))
+            (t nil))))))
+
+  ;; Format ranked session list for /resume output.
+  (def- fmt-resume-loop ((xs (list SessionSummary)) (idx i64) (sb !strbuf)) -> str
+    (if (or (null xs) (fx> idx 20))
+      (strbuf-to-str sb)
+      (let* ((s (car xs))
+             (lp (sessionsummary-last-prompt s))
+             (ln (cat (str idx) ". " (sessionsummary-id s)
+                   " [turns=" (str (sessionsummary-turns s)) "]"
+                   (if (fx> (len (sessionsummary-cwd s)) 0) (cat " cwd=" (sessionsummary-cwd s)) "")
+                   (if (fx> (len lp) 0) (cat " -- \"" lp "\"") "")
+                   "\n")))
+        (fmt-resume-loop (cdr xs) (fx+ idx 1) (strbuf-push-str! sb ln)))))
+
+  ;; Render human-readable /resume browser table.
+  (def format-resume-list ((xs (list SessionSummary))) -> str
+    (if (null xs)
+      "(no matching sessions found)"
+      (cat "Matching sessions (use /resume <id> to load):\n" (fmt-resume-loop xs 1 (strbuf-new 256)))))
+
+  ;; ================================================================
+  ;; Session-Scoped /allow Approval Rules (Keyed by Session ID)
+  ;; ================================================================
+
+  ;; Return true iff string s contains shell command chaining or substitution metacharacters.
+  (def- has-shell-meta-p ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((c (byte s i)))
+        (if (or (fx= c 59) (fx= c 124) (fx= c 38) (fx= c 96) (fx= c 36)
+                (fx= c 60) (fx= c 62) (fx= c 10) (fx= c 13) (fx= c 0))
+          t
+          (has-shell-meta-p s (fx+ i 1) n)))))
+
+  ;; Return true iff path string contains '..' path traversal segment, NUL, or control bytes.
+  (def- has-path-traversal-p ((p str)) -> bool
+    (or (equal p "..")
+        (starts-with-p p "../")
+        (ends-with-p p "/..")
+        (fx>= (string-find p "/../" 0) 0)
+        (fx>= (string-find p "\\" 0) 0)
+        (fx>= (string-find p "\n" 0) 0)))
+
+  ;; Split relative path into POSIX segments matching tools.aln split-segs-loop (preserving
+  ;; exact per-segment whitespace; skipping empty and "." segments).
+  (def- norm-rel-segs-loop ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n)
+      (reverse acc)
+      (let* ((sl (string-find s "/" i))
+             (e (if (fx< sl 0) n sl))
+             (seg (sub s i e))
+             (nxt (if (fx< sl 0) n (fx+ sl 1))))
+        (if (or (fx= (len seg) 0) (equal seg "."))
+          (norm-rel-segs-loop s nxt n acc)
+          (norm-rel-segs-loop s nxt n (cons seg acc))))))
+
+  ;; Join normalized POSIX path segments with '/'.
+  (def- join-slash-segs ((xs (list str)) (sb !strbuf) (first bool)) -> str
+    (if (null xs)
+      (strbuf-to-str sb)
+      (join-slash-segs (cdr xs)
+        (strbuf-push-str! (if first sb (strbuf-push-byte! sb 47)) (car xs))
+        nil)))
+
+  ;; Normalize relative path using exact POSIX segments (preserving whitespace in filenames
+  ;; so "foo " and "foo" stay distinct, matching tools.aln path confinement).
+  (def- norm-rel-path ((p str)) -> str
+    (join-slash-segs (norm-rel-segs-loop p 0 (len p) nil) (strbuf-new 64) t))
+
+  ;; Parse one `/allow add <tool>:<prefix>` rule strictly (bash, write, edit only).
+  (def parse-allow-rule ((spec str)) -> (res/Result AllowRule str)
+    (let ((col (string-find spec ":" 0)))
+      (if (fx<= col 0)
+        (res/Err "invalid allow rule: expected <tool>:<prefix> (e.g. bash:git status or write:src/)")
+        (let* ((tl (trim-ws (sub spec 0 col)))
+               (raw-pf (sub spec (fx+ col 1) (len spec)))
+               (pf0 (if (equal tl "bash") (trim-ws raw-pf) raw-pf)))
+          (cond
+            ((not (or (equal tl "bash") (equal tl "write") (equal tl "edit")))
+             (res/Err (cat "unsupported tool for /allow (supported: bash, write, edit): " tl)))
+            ((fx= (len pf0) 0)
+             (res/Err "allow rule prefix must not be empty"))
+            ((and (equal tl "bash") (has-shell-meta-p pf0 0 (len pf0)))
+             (res/Err "bash allow prefix must not contain shell metacharacters (;, |, &, $, `, <, >)"))
+            ((and (or (equal tl "write") (equal tl "edit"))
+                  (or (has-path-traversal-p pf0) (fx= (byte pf0 0) 47)))
+             (res/Err "write/edit allow prefix must be a relative path without '..' traversal or backslashes"))
+            (t
+             (let ((pf (if (or (equal tl "write") (equal tl "edit")) (norm-rel-path pf0) pf0)))
+               (if (fx= (len pf) 0)
+                 (res/Err "allow rule prefix must not be empty")
+                 (res/Ok (make-allowrule tl pf))))))))))
+
+  ;; Check whether a single rule matches (tool, target):
+  ;; - bash: rejects shell metacharacters in target; requires exact match OR space boundary.
+  ;; - write/edit: rejects '..' traversal/absolute paths and compares exact whitespace-preserving
+  ;;   POSIX segments (matching tools.aln) with exact match OR '/' path boundary.
+  (def allow-rule-matches-p ((r AllowRule) (tool str) (target str)) -> bool
+    (if (not (equal (allowrule-tool r) tool))
+      nil
+      (let ((pf (allowrule-prefix r)))
+        (cond
+          ((equal tool "bash")
+           (let ((tg (trim-ws target)))
+             (and (not (has-shell-meta-p tg 0 (len tg)))
+                  (or (equal tg pf) (starts-with-p tg (cat pf " "))))))
+          ((or (equal tool "write") (equal tool "edit"))
+           (if (or (fx= (len target) 0) (fx= (byte target 0) 47) (has-path-traversal-p target))
+             nil
+             (let ((ntg (norm-rel-path target))
+                   (npf (norm-rel-path pf)))
+               (and (fx> (len ntg) 0)
+                    (or (equal ntg npf)
+                        (starts-with-p ntg (cat npf "/")))))))
+          (t nil)))))
+
+  ;; Check whether any rule in list matches (tool, target).
+  (def- rules-match-any ((rs (list AllowRule)) (tool str) (target str)) -> bool
+    (cond
+      ((null rs) nil)
+      ((allow-rule-matches-p (car rs) tool target) t)
+      (t (rules-match-any (cdr rs) tool target))))
+
+  ;; Normalize session key (empty -> "default").
+  (def- norm-sid ((sid str)) -> str
+    (if (fx= (len sid) 0) "default" sid))
+
+  ;; Actor loop storing per-session allow rules in (map str (list AllowRule)) with req-id correlation.
+  (def- allow-hub-loop ((by-sid (map str (list AllowRule)))) -> bool !actors
+    (recv-match
+      ((AllowAdd rid reply sid r)
+       (let* ((k (norm-sid sid))
+              (cur (get-or by-sid k nil)))
+         (if (fx>= (len cur) 64)
+           (progn (send reply (vec 'allow-reply rid nil)) (allow-hub-loop by-sid))
+           (progn (send reply (vec 'allow-reply rid t)) (allow-hub-loop (put by-sid k (append cur (list r))))))))
+      ((AllowList rid reply sid)
+       (let ((cur (get-or by-sid (norm-sid sid) nil)))
+         (send reply (vec 'allow-reply rid cur))
+         (allow-hub-loop by-sid)))
+      ((AllowClear rid reply sid)
+       (let ((by2 (put by-sid (norm-sid sid) nil)))
+         (send reply (vec 'allow-reply rid t))
+         (allow-hub-loop by2)))
+      ((AllowCheck rid reply sid tool target)
+       (let ((cur (get-or by-sid (norm-sid sid) nil)))
+         (send reply (vec 'allow-reply rid (rules-match-any cur tool target)))
+         (allow-hub-loop by-sid)))
+      ((AllowStop rid reply)
+       (send reply (vec 'allow-reply rid t))
+       t)))
+
+  ;; Start session-scoped allow-rule actor hub.
+  (def allow-hub-start () -> AllowHubPid !actors
+    (spawn (lambda () -> bool (allow-hub-loop (map))) nil))
+
+  ;; Stop session-scoped allow-rule actor hub.
+  (def allow-hub-stop ((hub AllowHubPid)) -> bool (!fs-ro !actors)
+    (let ((rid (sh/rand-hex 6)))
+      (send hub (AllowStop rid (self)))
+      (recv-match ((vec 'allow-reply r _) :when (equal r rid) t) ((:after 1000) nil))))
+
+  ;; Add one rule to hub for session sid (returns nil if 64-rule session cap reached).
+  (def allow-hub-add ((hub AllowHubPid) (sid str) (r AllowRule)) -> bool (!fs-ro !actors)
+    (let ((rid (sh/rand-hex 6)))
+      (send hub (AllowAdd rid (self) sid r))
+      (recv-match ((vec 'allow-reply rr ok) :when (equal rr rid) ok) ((:after 1000) nil))))
+
+  ;; List all active rules on hub for session sid.
+  (def allow-hub-list ((hub AllowHubPid) (sid str)) -> (list AllowRule) (!fs-ro !actors)
+    (let ((rid (sh/rand-hex 6)))
+      (send hub (AllowList rid (self) sid))
+      (recv-match ((vec 'allow-reply rr xs) :when (equal rr rid) xs) ((:after 1000) nil))))
+
+  ;; Clear all rules on hub for session sid.
+  (def allow-hub-clear ((hub AllowHubPid) (sid str)) -> bool (!fs-ro !actors)
+    (let ((rid (sh/rand-hex 6)))
+      (send hub (AllowClear rid (self) sid))
+      (recv-match ((vec 'allow-reply rr ok) :when (equal rr rid) ok) ((:after 1000) nil))))
+
+  ;; Check if any active rule for session sid matches (tool, target).
+  (def allow-hub-matches-p ((hub AllowHubPid) (sid str) (tool str) (target str)) -> bool (!fs-ro !actors)
+    (let ((rid (sh/rand-hex 6)))
+      (send hub (AllowCheck rid (self) sid tool target))
+      (recv-match ((vec 'allow-reply rr ok) :when (equal rr rid) ok) ((:after 1000) nil))))
+
+  ;; Format active allow rules for `/allow list`.
+  (def- fmt-allow-loop ((rs (list AllowRule)) (idx i64) (sb !strbuf)) -> str
+    (if (null rs)
+      (strbuf-to-str sb)
+      (let* ((r (car rs))
+             (ln (cat (str idx) ". " (allowrule-tool r) ":" (allowrule-prefix r) "\n")))
+        (fmt-allow-loop (cdr rs) (fx+ idx 1) (strbuf-push-str! sb ln)))))
+
+  ;; Render human-readable `/allow list` output.
+  (def format-allow-rules ((rs (list AllowRule))) -> str
+    (if (null rs)
+      "(no session allow rules; add with /allow add <tool>:<prefix>)"
+      (cat "Session allow rules (within startup policy ceiling):\n" (fmt-allow-loop rs 1 (strbuf-new 128)))))
+
+  ;; ================================================================
+  ;; Structured Compaction Checkpoints & Cache Hit-Rate Telemetry
+  ;; ================================================================
+
+  ;; Build a deterministic structured Markdown compaction checkpoint (shared with automatic compaction
+  ;; in alien_harness.llm; raw untrusted tool output is never promoted into user-role instructions).
+  (def build-structured-checkpoint ((dropped (list llm/ChatMsg)) (focus str)) -> str
+    (llm/build-structured-checkpoint dropped focus))
+
+  ;; Format prompt-cache hit rate percentage from cumulative uncached input, cache-read, and
+  ;; cache-write tokens: cache_read / (uncached_in + cache_read + cache_write).
+  (def format-cache-hit-rate ((uncached-in i64) (cache-read i64) (cache-write i64)) -> str
+    (let ((tot (fx+ (fx+ uncached-in cache-read) cache-write)))
+      (if (fx<= tot 0)
+        "0.0% (0/0)"
+        (let* ((permille (fx/ (fx* cache-read 1000) tot))
+               (whole (fx/ permille 10))
+               (tenth (fxmod permille 10)))
+          (cat (str whole) "." (str tenth) "% (" (str cache-read) "/" (str tot) ")")))))
+
+  ;; Public wrapper for trim-ws.
+  (def trim-ws-pub ((s str)) -> str
+    (trim-ws s))
+
+  ;; Skip leading horizontal whitespace (spaces and tabs) starting at index i in raw.
+  (def- skip-hws ((raw str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (let ((c (byte raw i))) (or (fx= c 32) (fx= c 9))))
+      (skip-hws raw (fx+ i 1) n)
+      i))
+
+  ;; Extract raw remainder after leading slash command prefix without collapsing internal whitespace.
+  (def extract-slash-rest ((raw str) (cmd str)) -> str
+    (let* ((n (len raw))
+           (cn (len cmd))
+           (lo (skip-hws raw 0 n)))
+      (if (and (fx<= (fx+ lo cn) n) (equal (sub raw lo (fx+ lo cn)) cmd))
+        (let ((after (skip-hws raw (fx+ lo cn) n)))
+          (if (fx>= after n) "" (sub raw after n)))
+        "")))
+
+  ;; Format MCP resources list for `/mcp resources`.
+  (def fmt-mcp-resources ((xs (list mcpa/McpResource)) (sb !strbuf)) -> str
+    (if (null xs)
+      (let ((s (strbuf-to-str sb))) (if (fx= (len s) 0) "(no MCP resources)" s))
+      (let* ((r (car xs))
+             (ln (cat "- " (mcpa/mcpresource-uri r) " (" (mcpa/mcpresource-name r) ")"
+                   (if (fx> (len (mcpa/mcpresource-description r)) 0)
+                     (cat " -- " (mcpa/mcpresource-description r))
+                     "")
+                   "\n")))
+        (fmt-mcp-resources (cdr xs) (strbuf-push-str! sb ln)))))
+
+  ;; Format MCP prompts list for `/mcp prompts`.
+  (def fmt-mcp-prompts ((xs (list mcpa/McpPrompt)) (sb !strbuf)) -> str
+    (if (null xs)
+      (let ((s (strbuf-to-str sb))) (if (fx= (len s) 0) "(no MCP prompts)" s))
+      (let* ((p (car xs))
+             (ln (cat "- " (mcpa/mcpprompt-name p)
+                   (if (fx> (len (mcpa/mcpprompt-description p)) 0)
+                     (cat " -- " (mcpa/mcpprompt-description p))
+                     "")
+                   "\n")))
+        (fmt-mcp-prompts (cdr xs) (strbuf-push-str! sb ln)))))
+
+  ;; Split string on ASCII spaces/tabs into non-empty tokens (no turn_ctl import cycle).
+  (def- split-hws-tokens ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (let ((lo (skip-hws s i n)))
+      (if (fx>= lo n)
+        (reverse acc)
+        (let ((hi (find-hws-end s lo n)))
+          (split-hws-tokens s hi n (cons (sub s lo hi) acc))))))
+
+  ;; Find end of non-whitespace token starting at i.
+  (def- find-hws-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (let ((c (byte s i))) (and (not (fx= c 32)) (not (fx= c 9)))))
+      (find-hws-end s (fx+ i 1) n)
+      i))
+
+  ;; Parse `/mcp prompt [server] <name> [json_args]` extracting server, prompt name, and optional JSON object.
+  (def parse-mcp-prompt-args ((raw-msg str)) -> (res/Result (vec str) str)
+    (let* ((rest (extract-slash-rest raw-msg "/mcp"))
+           (after-p (if (and (fx>= (len rest) 6) (equal (sub rest 0 6) "prompt"))
+                      (trim-ws (sub rest 6 (len rest)))
+                      "")))
+      (if (fx= (len after-p) 0)
+        (res/Err "mcp error: usage: /mcp prompt [server] <name> [json_args]")
+        (let* ((bpos (string-find after-p "{" 0))
+               (head-s (trim-ws (if (fx>= bpos 0) (sub after-p 0 bpos) after-p)))
+               (json-s (if (fx>= bpos 0) (trim-ws (sub after-p bpos (len after-p))) ""))
+               (htoks (split-hws-tokens head-s 0 (len head-s) nil))
+               (hn (len htoks)))
+            (cond
+              ((or (fx< hn 1) (fx> hn 2))
+               (res/Err "mcp error: usage: /mcp prompt [server] <name> [json_args]"))
+              ((fx> (len json-s) 0)
+               (let ((pr (js/parse json-s)))
+                 (if (and (car pr) (mapp (cdr pr)))
+                   (res/Ok (vec (if (fx= hn 2) (car htoks) "")
+                             (if (fx= hn 2) (car (cdr htoks)) (car htoks))
+                             json-s))
+                   (res/Err "mcp prompt error: arguments must be a valid JSON object"))))
+              (t
+               (res/Ok (vec (if (fx= hn 2) (car htoks) "")
+                         (if (fx= hn 2) (car (cdr htoks)) (car htoks))
+                         ""))))))))
+
+  ;; Return t iff lane id lid is already present in worktree results list rs.
+  (def- wt-result-has-id-p ((rs (list (tuple str bool str))) (lid str)) -> bool
+    (cond
+      ((null rs) nil)
+      ((equal (at (car rs) 0) lid) t)
+      (t (wt-result-has-id-p (cdr rs) lid))))
+
+  ;; Append explicit failure records for any worktree lanes missing from rs after abort or timeout.
+  (def fill-missing-wt-lanes ((lanes (list (pair str str))) (rs (list (tuple str bool str)))
+                              (reason str)) -> (list (tuple str bool str))
+    (if (null lanes)
+      rs
+      (let ((lid (car (car lanes))))
+        (if (wt-result-has-id-p rs lid)
+          (fill-missing-wt-lanes (cdr lanes) rs reason)
+          (fill-missing-wt-lanes (cdr lanes) (append rs (list (vec lid nil reason))) reason)))))
+
+  ;; Format per-lane worktree batch outcomes and collect successful lane IDs.
+  (def fmt-wt-results ((rs (list (tuple str bool str))) (sb !strbuf) (ok-ids (list str)) (all-ok bool))
+      -> (tuple str (list str) bool)
+    (if (null rs)
+      (vec (strbuf-to-str sb) (reverse ok-ids) all-ok)
+      (let* ((it (car rs))
+             (lid (at it 0))
+             (ok (at it 1))
+             (det (at it 2))
+             (ln (cat "- " lid " [" (if ok "ok" "error") "]: " det "\n")))
+        (fmt-wt-results (cdr rs) (strbuf-push-str! sb ln)
+          (if ok (cons lid ok-ids) ok-ids) (and all-ok ok))))))

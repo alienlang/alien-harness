@@ -1,0 +1,271 @@
+;;; src/alien_harness/worktree_patch.aln -- Git diff header parsing for worktree rollback,
+;;; including quoted paths, explicit new modes, and directories a patch can empty.
+
+(module alien_harness.worktree_patch
+  (export parse-patch-new-modes-loop parse-patch-risky-loop split-rel-segs list->str-set
+    collect-all-parent-dirs check-empty-type-transitions dedupe-errs format-rollback-err)
+  (import result :as res)
+
+  ;; Decode 3-digit octal escape in a C-quoted git diff path.
+  (def- decode-git-octal ((s str) (i i64)) -> i64
+    (fx+ (fx* (fx- (byte s i) 48) 64)
+      (fx+ (fx* (fx- (byte s (fx+ i 1)) 48) 8)
+           (fx- (byte s (fx+ i 2)) 48))))
+
+  ;; Build a 1-byte string from a raw byte value (0..255).
+  (def- single-byte-str ((b i64)) -> str
+    (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) b)))
+
+  ;; Unescape inner bytes of a C-quoted git diff path into raw bytes (full git quote.c escape set:
+  ;; \a \b \t \n \v \f \r \" \\ and \NNN octal).
+  (def- unescape-git-cquote ((s str) (i i64) (n i64) (acc (list str))) -> str
+    (if (fx>= i n)
+      (string-join (reverse acc) "")
+      (let ((c (byte s i)))
+        (if (and (fx= c 92) (fx< (fx+ i 1) n))
+          (let ((c1 (byte s (fx+ i 1))))
+            (cond
+              ((fx= c1 97) (unescape-git-cquote s (fx+ i 2) n (cons (single-byte-str 7) acc)))
+              ((fx= c1 98) (unescape-git-cquote s (fx+ i 2) n (cons (single-byte-str 8) acc)))
+              ((fx= c1 116) (unescape-git-cquote s (fx+ i 2) n (cons "\t" acc)))
+              ((fx= c1 110) (unescape-git-cquote s (fx+ i 2) n (cons "\n" acc)))
+              ((fx= c1 118) (unescape-git-cquote s (fx+ i 2) n (cons (single-byte-str 11) acc)))
+              ((fx= c1 102) (unescape-git-cquote s (fx+ i 2) n (cons (single-byte-str 12) acc)))
+              ((fx= c1 114) (unescape-git-cquote s (fx+ i 2) n (cons "\r" acc)))
+              ((fx= c1 92) (unescape-git-cquote s (fx+ i 2) n (cons "\\" acc)))
+              ((fx= c1 34) (unescape-git-cquote s (fx+ i 2) n (cons "\"" acc)))
+              ((and (fx>= c1 48) (fx<= c1 55) (fx<= (fx+ i 4) n))
+               (unescape-git-cquote s (fx+ i 4) n
+                 (cons (single-byte-str (decode-git-octal s (fx+ i 1))) acc)))
+              (t (unescape-git-cquote s (fx+ i 2) n (cons (sub s (fx+ i 1) (fx+ i 2)) acc)))))
+          (unescape-git-cquote s (fx+ i 1) n (cons (sub s i (fx+ i 1)) acc))))))
+
+  ;; Strip one optional trailing tab that Git appends to `+++` / `---` paths containing spaces.
+  (def- strip-trailing-tab ((s str)) -> str
+    (let ((n (len s)))
+      (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 9))
+        (sub s 0 (fx- n 1))
+        s)))
+
+  ;; Extract relative path from a `+++ b/<rel>` or `+++ "b/<rel>"` header line in unified git diff
+  ;; (stripping Git's trailing tab delimiter on space-containing filenames).
+  (def- parse-diff-b-path ((ln0 str)) -> str
+    (let* ((ln (strip-trailing-tab ln0))
+           (n (len ln)))
+      (cond
+        ((and (fx>= n 6) (equal (sub ln 0 6) "+++ b/")) (sub ln 6 n))
+        ((and (fx>= n 8) (equal (sub ln 0 7) "+++ \"b/") (fx= (byte ln (fx- n 1)) 34))
+         (unescape-git-cquote ln 7 (fx- n 1) nil))
+        (t ""))))
+
+  ;; Extract relative path from a `rename to <rel>` or `rename to "<rel>"` git diff header line.
+  (def- parse-rename-to-path ((ln str)) -> str
+    (let ((n (len ln)))
+      (cond
+        ((and (fx>= n 12) (equal (sub ln 0 11) "rename to \"") (fx= (byte ln (fx- n 1)) 34))
+         (unescape-git-cquote ln 11 (fx- n 1) nil))
+        ((and (fx> n 10) (equal (sub ln 0 10) "rename to "))
+         (sub ln 10 n))
+        (t ""))))
+
+  ;; Extract relative path from a `diff --git a/<p> b/<p>` header line (handles symmetric unquoted/quoted paths).
+  (def- parse-diff-git-path ((ln str)) -> str
+    (let ((n (len ln)))
+      (cond
+        ((and (fx>= n 14) (equal (sub ln 0 11) "diff --git "))
+         (let ((rest (sub ln 11 n)))
+           (if (and (fx> (len rest) 0) (fx= (byte rest 0) 34))
+             (let ((sp (string-find rest "\" \"b/" 0)))
+               (if (and (fx>= sp 0) (fx= (byte rest (fx- (len rest) 1)) 34))
+                 (unescape-git-cquote rest (fx+ sp 5) (fx- (len rest) 1) nil)
+                 ""))
+             (let* ((rn (len rest))
+                    (half (fx/ (fx- rn 1) 2)))
+               (if (and (fx>= half 3)
+                        (equal (sub rest 0 2) "a/")
+                        (equal (sub rest half (fx+ half 3)) " b/")
+                        (equal (sub rest 2 half) (sub rest (fx+ half 3) rn)))
+                 (sub rest 2 half)
+                 "")))))
+        (t ""))))
+
+  ;; Parse explicit `new mode 100644/100755` and `new file mode 100644/100755` headers ONLY inside
+  ;; diff headers (before `@@ ` / `Binary files `) into (map rel -> 420|493) so mode ownership uses
+  ;; the EXACT mode Git writes (content-only patches have no entry and preserve destination exec bit!).
+  (def parse-patch-new-modes-loop ((patch str) (pos i64) (n i64) (cur-rel str) (pend-mode i64)
+                                    (in-hdr bool) (acc (map str i64))) -> (map str i64)
+    (if (fx>= pos n)
+      (if (and (fx> (len cur-rel) 0) (fx> pend-mode 0)) (put acc cur-rel pend-mode) acc)
+      (let* ((nl (string-find patch "\n" pos))
+             (end (if (fx< nl 0) n nl))
+             (nxt (if (fx< nl 0) n (fx+ nl 1)))
+             (ln (sub patch pos end)))
+        (cond
+          ((and (fx>= (len ln) 11) (equal (sub ln 0 11) "diff --git "))
+           (let ((acc1 (if (and (fx> (len cur-rel) 0) (fx> pend-mode 0)) (put acc cur-rel pend-mode) acc)))
+             (parse-patch-new-modes-loop patch nxt n (parse-diff-git-path ln) 0 t acc1)))
+          ((not in-hdr)
+           (parse-patch-new-modes-loop patch nxt n cur-rel pend-mode nil acc))
+          ((or (and (fx>= (len ln) 3) (equal (sub ln 0 3) "@@ "))
+               (and (fx>= (len ln) 13) (equal (sub ln 0 13) "Binary files ")))
+           (let ((acc1 (if (and (fx> (len cur-rel) 0) (fx> pend-mode 0)) (put acc cur-rel pend-mode) acc)))
+             (parse-patch-new-modes-loop patch nxt n cur-rel 0 nil acc1)))
+          ((equal ln "new mode 100755")
+           (parse-patch-new-modes-loop patch nxt n cur-rel 493 t acc))
+          ((equal ln "new mode 100644")
+           (parse-patch-new-modes-loop patch nxt n cur-rel 420 t acc))
+          ((equal ln "new file mode 100755")
+           (parse-patch-new-modes-loop patch nxt n cur-rel 493 t acc))
+          ((equal ln "new file mode 100644")
+           (parse-patch-new-modes-loop patch nxt n cur-rel 420 t acc))
+          ((and (fx> (len ln) 10) (equal (sub ln 0 10) "rename to "))
+           (let* ((rp (parse-rename-to-path ln))
+                  (rel1 (if (fx> (len rp) 0) rp cur-rel)))
+             (parse-patch-new-modes-loop patch nxt n rel1 pend-mode t acc)))
+          ((and (fx>= (len ln) 6) (equal (sub ln 0 4) "+++ "))
+           (let* ((bp (parse-diff-b-path ln))
+                  (rel1 (if (fx> (len bp) 0) bp cur-rel))
+                  (acc1 (if (and (fx> (len rel1) 0) (fx> pend-mode 0)) (put acc rel1 pend-mode) acc)))
+             (parse-patch-new-modes-loop patch nxt n rel1 0 t acc1)))
+          (t (parse-patch-new-modes-loop patch nxt n cur-rel pend-mode t acc))))))
+
+  ;; Collect patch paths that can empty or replace a directory: deletions, rename sources, and
+  ;; type changes, read from diff headers with the same quoted-path parser mode capture uses.
+  ;; Lane disk state can't decide this, because git rm --cached leaves the file in place.
+  (def parse-patch-risky-loop ((patch str) (pos i64) (n i64) (cur str) (old-mode str)
+                                (in-hdr bool) (acc (map str bool))) -> (map str bool)
+    (if (fx>= pos n)
+      acc
+      (let* ((nl (string-find patch "\n" pos))
+             (end (if (fx< nl 0) n nl))
+             (nxt (if (fx< nl 0) n (fx+ nl 1)))
+             (ln (sub patch pos end)))
+        (cond
+          ((and (fx>= (len ln) 11) (equal (sub ln 0 11) "diff --git "))
+           (parse-patch-risky-loop patch nxt n (parse-diff-git-path ln) "" t acc))
+          ((not in-hdr) (parse-patch-risky-loop patch nxt n cur old-mode nil acc))
+          ((or (and (fx>= (len ln) 3) (equal (sub ln 0 3) "@@ "))
+               (and (fx>= (len ln) 13) (equal (sub ln 0 13) "Binary files ")))
+           (parse-patch-risky-loop patch nxt n cur old-mode nil acc))
+          ((and (fx>= (len ln) 17) (equal (sub ln 0 17) "deleted file mode"))
+           (parse-patch-risky-loop patch nxt n cur old-mode t
+             (if (fx> (len cur) 0) (put acc cur t) acc)))
+          ((and (fx> (len ln) 12) (equal (sub ln 0 12) "rename from "))
+           (let ((rp (parse-rename-to-path (cat "rename to " (sub ln 12 (len ln))))))
+             (parse-patch-risky-loop patch nxt n cur old-mode t
+               (if (fx> (len rp) 0) (put acc rp t) acc))))
+          ((and (fx>= (len ln) 15) (equal (sub ln 0 9) "old mode "))
+           (parse-patch-risky-loop patch nxt n cur (sub ln 9 (len ln)) t acc))
+          ((and (fx>= (len ln) 15) (equal (sub ln 0 9) "new mode "))
+           (parse-patch-risky-loop patch nxt n cur old-mode t
+             (if (and (fx> (len cur) 0) (fx>= (len old-mode) 3)
+                      (not (equal (sub old-mode 0 3) (sub ln 9 12))))
+               (put acc cur t) acc)))
+          (t (parse-patch-risky-loop patch nxt n cur old-mode t acc))))))
+
+  ;; Split a relative path on '/' into non-empty components.
+  (def split-rel-segs ((rel str) (pos i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= pos n)
+      (reverse acc)
+      (let ((sl (string-find rel "/" pos)))
+        (if (fx< sl 0)
+          (reverse (cons (sub rel pos n) acc))
+          (split-rel-segs rel (fx+ sl 1) n (cons (sub rel pos sl) acc))))))
+
+  ;; Build an O(1)-lookup set of strings from xs in O(N).
+  (def list->str-set ((xs (list str)) (m (map str bool))) -> (map str bool)
+    (if (null xs) m (list->str-set (cdr xs) (put m (car xs) t))))
+
+  ;; Collect every unique ancestor directory prefix for relative path segs (shallowest-first).
+  (def- collect-dir-prefixes ((segs (list str)) (cur str) (seen (map str bool)) (acc (list str)))
+      -> (pair (map str bool) (list str))
+    (if (or (null segs) (null (cdr segs)))
+      (cons seen acc)
+      (let* ((seg (car segs))
+             (nxt (if (fx= (len cur) 0) seg (cat cur "/" seg))))
+        (if (has seen nxt)
+          (collect-dir-prefixes (cdr segs) nxt seen acc)
+          (collect-dir-prefixes (cdr segs) nxt (put seen nxt t) (cons nxt acc))))))
+
+  ;; Collect unique ancestor directories across all patch-touched relative paths.
+  (def collect-all-parent-dirs ((rels (list str)) (seen (map str bool)) (acc (list str))) -> (list str)
+    (if (null rels)
+      (reverse acc)
+      (let* ((segs (split-rel-segs (car rels) 0 (len (car rels)) nil))
+             (pr (collect-dir-prefixes segs "" seen acc)))
+        (collect-all-parent-dirs (cdr rels) (car pr) (cdr pr)))))
+
+  ;; Collect every ancestor of a patch-added empty regular file. An empty file proves nothing by
+  ;; its bytes, so rollback can't unlink it, and it'll block any directory that has to go away.
+  (def- empty-added-ancestors ((pre (list (tuple str sym str i64)))
+                               (exp-map (map str (tuple sym str i64))) (acc (map str bool)))
+      -> (map str bool)
+    (if (null pre)
+      acc
+      (let* ((it (car pre))
+             (rel (at it 0))
+             (wopt (if (has exp-map rel) (get exp-map rel) nil))
+             (empty (and (eq (at it 1) 'absent) (not (null wopt))
+                         (eq (at wopt 0) 'reg) (fx= (len (at wopt 1)) 0))))
+        (empty-added-ancestors (cdr pre) exp-map
+          (if empty
+            (list->str-set (collect-all-parent-dirs (list rel) (map) nil) acc)
+            acc)))))
+
+  ;; Walk preimages looking for a type transition that an empty file would make unrollbackable.
+  (def- check-empty-transitions-loop ((pre (list (tuple str sym str i64)))
+                                      (exp-map (map str (tuple sym str i64)))
+                                      (empty-anc (map str bool)))
+      -> (res/Result bool str)
+    (if (null pre)
+      (res/Ok t)
+      (let* ((it (car pre))
+             (rel (at it 0))
+             (kind (at it 1))
+             (wopt (if (has exp-map rel) (get exp-map rel) nil)))
+        (cond
+          ((and (or (eq kind 'reg) (eq kind 'lnk)) (not (null wopt))
+                (eq (at wopt 0) 'dir) (has empty-anc rel))
+           (res/Err (cat "refusing worktree merge: '" rel
+                      "' changes from a file or link to a directory containing an empty tracked file, "
+                      "which rollback can't attribute, so the original path couldn't be restored")))
+          ((and (eq kind 'dir) (not (null wopt))
+                (eq (at wopt 0) 'reg) (fx= (len (at wopt 1)) 0))
+           (res/Err (cat "refusing worktree merge: '" rel
+                      "' changes from a directory to an empty file, which rollback can't attribute, "
+                      "so the original directory couldn't be restored")))
+          (t (check-empty-transitions-loop (cdr pre) exp-map empty-anc))))))
+
+  ;; Refuse empty-file type transitions before any workspace mutation. Ordinary empty added files
+  ;; stay allowed, because they only become a problem when one blocks a directory or file that
+  ;; rollback has to put back.
+  (def check-empty-type-transitions ((pre (list (tuple str sym str i64)))
+                                     (exp-map (map str (tuple sym str i64))))
+      -> (res/Result bool str)
+    (check-empty-transitions-loop pre exp-map (empty-added-ancestors pre exp-map (map))))
+
+  ;; Deduplicate rollback errors while keeping their first order.
+  (def dedupe-errs ((xs (list str)) (seen (map str bool)) (acc (list str))) -> (list str)
+    (cond
+      ((null xs) (reverse acc))
+      ((has seen (car xs)) (dedupe-errs (cdr xs) seen acc))
+      (t (dedupe-errs (cdr xs) (put seen (car xs) t) (cons (car xs) acc)))))
+
+  ;; Cap formatted rollback error list to at most 20 items so large-lane failures never produce megabyte errors.
+  (def- format-err-cap ((xs (list str)) (n i64) (acc (list str))) -> str
+    (cond
+      ((null xs) (string-join (reverse acc) "; "))
+      ((fx<= n 0)
+       (cat (string-join (reverse acc) "; ") "; ... (+" (str (len xs)) " more)"))
+      (t (format-err-cap (cdr xs) (fx- n 1) (cons (car xs) acc)))))
+
+  ;; Format an honest merge rollback error reporting whether rollback succeeded or was incomplete
+  ;; (and printing the preserved backup directory + MANIFEST.txt path whenever incomplete).
+  (def format-rollback-err ((cause str) (ferrs (list str)) (derrs (list str)) (bkp-path str)) -> str
+    (let ((all (append ferrs derrs)))
+      (if (null all)
+        (cat "worktree merge rolled back cleanly after merge error: " cause)
+        (cat "worktree merge failed and rollback was INCOMPLETE (" (format-err-cap all 20 nil)
+             (if (fx> (len bkp-path) 0) (cat "; preimage backups + MANIFEST.txt kept at " bkp-path) "")
+             "): " cause))))
+)
