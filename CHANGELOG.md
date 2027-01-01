@@ -2,6 +2,10 @@
 
 All notable changes to `alien-harness` are grouped by calendar date (`America/Los_Angeles`).
 
+## 2027-01-01
+
+- `v0.10.0`: Moved worker width, merge locking, retry backoff, restart budgets, provider rates, and boot reconstruction into pure control-plane transitions that the single-writer store actor journals transactionally in AlienDB, with typed exit reasons, an ordered supervision rebuild, and a Boot Survival Report that says what actually came back. The daemon restores its sessions at startup and quarantines a deleted workspace or corrupt journal instead of failing the whole start, subprocess teardown snapshots descendants and refuses a reused pid, and old journals keep working while duplicate control rows fail closed. Evidence is deterministic only: 47/47 self-tests at both GC sizes, Gate 3 fault injection at 8/8, Gate 4 resume recovery at 4/4, 12 recorded-frame RPC fixtures under two wire configurations, and 6/6 scripted evaluation tasks. No live stock Pi or OpenCode comparison was run, because credentials and network weren't available, and the runner's new model-identity check will reject any future trial that sends another model. See [docs/v0.10.0-release.md](docs/v0.10.0-release.md).
+
 ## 2026-12-31
 
 - `v0.9.2`: Closed the cancellation window between a worktree merge's restorability probe and `git apply`, so a late cancel or a nearly spent deadline stops the merge before Git runs and removes what the merge had staged. The probe also checks fresh files whenever a parent directory sits on another device, ordinary CI now links and self-tests the macOS binary, and T33 runs honestly under root and uncommon umasks.

@@ -54,6 +54,8 @@
   (peak-rss-kib i64)
   (median-rss-kib i64)
   (rss-samples i64)
+  (side-requests i64)
+  (model-mismatches i64)
   (transcript-path str))
 
 ;; Fleet memory probe result across N concurrent RPC sessions.
@@ -513,6 +515,120 @@
       ((evalcfg-live-mode cfg) (cat prov "/" mod))
       (t (cat prov "/" mod "," prov "/eval-slot-2," prov "/eval-slot-3," prov "/eval-slot-4")))))
 
+;; True when sent appears in xs.
+(def- model-in-p ((sent str) (xs (list str))) -> bool
+  (cond ((null xs) nil) ((equal sent (car xs)) t) (t (model-in-p sent (cdr xs)))))
+
+;; Models a provider/model ladder names, keeping slashes inside model names.
+(def- ladder-models ((slots (list str)) (acc (list str))) -> (list str)
+  (if (null slots)
+    (reverse acc)
+    (let* ((slot (car slots))
+           (sl (string-find slot "/" 0)))
+      (ladder-models (cdr slots)
+        (if (fx> sl 0) (cons (sub slot (fx+ sl 1) (len slot)) acc) acc)))))
+
+;; Failover models alien-harness may legitimately send in this run. The
+;; deterministic ladder is part of the script, and a live multi-slot
+;; ladder is what the operator asked to measure, so neither is a
+;; mismatch. Baselines get no such allowance.
+(def- allowed-failover-models ((cfg EvalCfg) (sys-name str)) -> (list str)
+  (if (equal sys-name "alien-harness")
+    (ladder-models (split-csv (effective-alien-ladder cfg) 0
+                     (len (effective-alien-ladder cfg)) nil) nil)
+    nil))
+
+;; True when some POST in recs sent the configured model.
+(def- has-main-model-p ((recs (list fp/ProxyRecord)) (configured str)) -> bool
+  (cond
+    ((null recs) nil)
+    ((and (equal (fp/proxyrecord-method (car recs)) "POST")
+          (equal (fp/proxyrecord-sent-model (car recs)) configured)) t)
+    (t (has-main-model-p (cdr recs) configured))))
+
+;; Label one proxied request against the model this trial configured.
+;; OpenCode runs helper calls, such as titles, on its own small model
+;; and without tools; those are side requests only when the configured
+;; model carried the trial too, since a tool-free wrong model on its
+;; own isn't evidence the task ever ran on the model being compared.
+(def- model-label ((r fp/ProxyRecord) (sys-name str) (configured str)
+                   (failover (list str)) (has-main bool)) -> str
+  (let ((sent (fp/proxyrecord-sent-model r)))
+    (cond
+      ((not (equal (fp/proxyrecord-method r) "POST")) "non_inference")
+      ((fx= (len sent) 0) "model_missing")
+      ((equal sent configured) "main")
+      ((model-in-p sent failover) "failover")
+      ((and (equal sys-name "opencode") has-main
+            (not (fp/proxyrecord-has-tools r))) "opencode_side")
+      (t "model_mismatch"))))
+
+;; Audit every record, returning #(labels mismatches side main). A POST
+;; whose model can't be read counts with the mismatches rather than
+;; passing quietly, and GETs aren't inference so they can't supply the
+;; main request a trial needs.
+(def- audit-models ((recs (list fp/ProxyRecord)) (sys-name str) (configured str)
+                    (failover (list str))) -> (tuple (list str) i64 i64 i64)
+  (audit-models-loop recs sys-name configured failover
+    (has-main-model-p recs configured) nil 0 0 0))
+
+;; Tail loop for audit-models, collecting labels in request order.
+(def- audit-models-loop ((recs (list fp/ProxyRecord)) (sys-name str) (configured str)
+                         (failover (list str)) (has-main bool) (labels (list str))
+                         (bad i64) (side i64) (main i64))
+    -> (tuple (list str) i64 i64 i64)
+  (if (null recs)
+    (vec (reverse labels) bad side main)
+    (let ((label (model-label (car recs) sys-name configured failover has-main)))
+      (audit-models-loop (cdr recs) sys-name configured failover has-main
+        (cons label labels)
+        (if (or (equal label "model_mismatch") (equal label "model_missing"))
+          (fx+ bad 1) bad)
+        (if (equal label "opencode_side") (fx+ side 1) side)
+        (if (equal label "main") (fx+ main 1) main)))))
+
+;; One synthetic proxy record for the model identity self-test.
+(def- fake-req ((method str) (sent str) (tools bool)) -> fp/ProxyRecord
+  (fp/make-proxyrecord 1 0 0 method "/v1/chat/completions" 0 0 200 "" "initial"
+    0 0 0 0 1 sent tools "" ""))
+
+;; Checks the identity audit itself before any trial runs, so a runner
+;; that can't tell a side request from a swapped model doesn't get to
+;; publish deterministic or live evidence.
+(def- model-identity-selftest-p () -> bool
+  (let* ((oa (fp/request-model-and-tools "/v1/chat/completions"
+               "{\"model\":\"m-main\",\"tools\":[{\"type\":\"function\"}]}"))
+         (gem (fp/request-model-and-tools "/v1beta/models/m-main:generateContent?alt=sse"
+                "{\"contents\":[],\"tools\":[]}"))
+         (junk (fp/request-model-and-tools "/v1/messages" "not json"))
+         (pi-bad (audit-models (list (fake-req "POST" "m-main" t)
+                                     (fake-req "POST" "m-other" t))
+                   "stock-pi" "m-main" nil))
+         (oc-side (audit-models (list (fake-req "POST" "m-main" t)
+                                      (fake-req "POST" "m-small" nil))
+                    "opencode" "m-main" nil))
+         (oc-tools (audit-models (list (fake-req "POST" "m-main" t)
+                                       (fake-req "POST" "m-other" t))
+                     "opencode" "m-main" nil))
+         (oc-alone (audit-models (list (fake-req "POST" "m-small" nil))
+                     "opencode" "m-main" nil))
+         (ah (audit-models (list (fake-req "POST" "m-main" t)
+                                 (fake-req "POST" "slot/2" t)
+                                 (fake-req "GET" "m-main" nil))
+               "alien-harness" "m-main"
+               (ladder-models (list "p/m-main" "p/slot/2") nil)))
+         (missing (audit-models (list (fake-req "POST" "" t)) "stock-pi" "m-main" nil)))
+    (and (equal (car oa) "m-main") (cdr oa)
+         (equal (car gem) "m-main") (not (cdr gem))
+         (fx= (len (car junk)) 0)
+         (fx= (at pi-bad 1) 1)
+         (fx= (at oc-side 1) 0) (fx= (at oc-side 2) 1)
+         (equal (car (cdr (at oc-side 0))) "opencode_side")
+         (fx= (at oc-tools 1) 1) (fx= (at oc-alone 1) 1) (fx= (at oc-alone 3) 0)
+         (fx= (at ah 1) 0) (fx= (at ah 3) 1)
+         (equal (car (cdr (at ah 0))) "failover")
+         (fx= (at missing 1) 1))))
+
 ;; Build alien-harness RPC argv pointing at loopback proxy port.
 (def- build-alien-argv ((cfg EvalCfg) (ws str) (db-dir str) (sess-file str) (port i64)) -> (list str)
   (let* ((prov (evalcfg-provider cfg))
@@ -884,7 +1000,7 @@
     ;; so fair mid-task SIGKILL + persistent-RPC resume is labelled unsupported (pre_verify_failed=false).
     (if (and (equal sys-name "opencode") (tc/corpustask-sigkill-mid-task task))
       (make-trialresult mode-s sys-name sys-ver tid trial-num nil "unsupported" nil
-        0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 "")
+        0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 "")
       (let* ((root (cat "/tmp/alien-eval-" tid "-" sys-name "-t" (str trial-num) "-" (sh/rand-hex 4)))
              (ws (cat root "/ws"))
              (db-dir (cat root "/db"))
@@ -898,7 +1014,7 @@
           ((res/Err _)
            (sh/rm-rf root)
            (make-trialresult mode-s sys-name sys-ver tid trial-num nil "spawn_failed" nil
-             0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 tr-path))
+             0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 tr-path))
           ((res/Ok _)
            (let* ((pre-v (tc/verify-task-repo-trusted tid ws (cat root "/pre-v")))
                   (pre-failed (not (at pre-v 0)))
@@ -916,7 +1032,7 @@
                ((res/Err _)
                 (sh/rm-rf root)
                 (make-trialresult mode-s sys-name sys-ver tid trial-num nil "spawn_failed" pre-failed
-                  0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 tr-path))
+                  0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 tr-path))
                ((res/Ok phandle)
                 (let* ((t0 (now-ms))
                        (dl (fx+ t0 (fx* (evalcfg-timeout-s cfg) 1000)))
@@ -932,6 +1048,10 @@
                        (mem-st (rss-sampler-stop sp))
                        (pstats (fp/proxy-snapshot phandle))
                        (_st (fp/proxy-stop phandle))
+                       (maudit (audit-models (fp/proxystats-records pstats) sys-name
+                                 (evalcfg-model cfg) (allowed-failover-models cfg sys-name)))
+                       (_tr (fp/proxy-write-transcript tr-path
+                              (fp/proxystats-records pstats) (at maudit 0)))
                        ;; Score strictly with tamper-proof runner-owned verifier outside workspace.
                        (post-v (tc/verify-task-repo-trusted tid ws (cat root "/post-v")))
                        (settled-ok (at run-out 0))
@@ -949,6 +1069,12 @@
                        (cp-cnt0 (count-zero-llm-cp out-txt))
                        (tax (cond
                               ((not pre-failed) "fixture_pre_passed")
+                              ;; A trial that sent another model, or never sent the
+                              ;; configured one, isn't evidence about this comparison,
+                              ;; however well the workspace happened to verify.
+                              ((and (fx> preqs 0)
+                                    (or (fx> (at maudit 1) 0) (fx= (at maudit 3) 0)))
+                               "model_identity_mismatch")
                               ((fx> (len early-err) 0) early-err)
                               ((not kill-valid) "kill_not_mid_task")
                               (timed-out "timeout")
@@ -998,7 +1124,8 @@
                     cp-cnt got-faults
                     (fp/proxystats-http-429-count pstats)
                     (fp/proxystats-reset-count pstats)
-                    (at mem-st 0) (at mem-st 1) (at mem-st 2) tr-path)))))))))))
+                    (at mem-st 0) (at mem-st 1) (at mem-st 2)
+                    (at maudit 2) (at maudit 1) tr-path)))))))))))
 
 ;; Spawn n concurrent alien-harness RPC sessions and return (handles . pid-files).
 (def- spawn-fleet-sessions ((bin str) (root str) (i i64) (n i64)
@@ -1113,6 +1240,8 @@
        ",\"peak_rss_kib\":" (str (trialresult-peak-rss-kib r))
        ",\"median_rss_kib\":" (str (trialresult-median-rss-kib r))
        ",\"rss_samples\":" (str (trialresult-rss-samples r))
+       ",\"side_requests\":" (str (trialresult-side-requests r))
+       ",\"model_mismatches\":" (str (trialresult-model-mismatches r))
        ",\"transcript_path\":" (js/json-quote-str (trialresult-transcript-path r))
        "}\n"))
 
@@ -1206,6 +1335,10 @@
                                               (trialresult-zero-llm-cp-transitions r)) nil) 0))
             (pr-tot (sum-i64 (map-metric rs (lambda ((r TrialResult))
                                               (trialresult-proxy-requests r)) nil) 0))
+            (side-tot (sum-i64 (map-metric rs (lambda ((r TrialResult))
+                                                (trialresult-side-requests r)) nil) 0))
+            (bad-tot (sum-i64 (map-metric rs (lambda ((r TrialResult))
+                                               (trialresult-model-mismatches r)) nil) 0))
             (c-lbl (if (equal sys-name "opencode") "first_event_ms" "cold_start_ms")))
        (cat "  - " sys-name ": pass=" (str p) "/" (str n)
             " | proxy_reqs=" (str pr-tot)
@@ -1216,6 +1349,8 @@
             " | prod_tokens median=" (str (at pt-st 1))
             " | coord_tokens median=" (str (at ct-st 1))
             " | store_zero_llm_cp=" (str cp-tot)
+            " | opencode_side_reqs=" (str side-tot)
+            " | model_mismatches=" (str bad-tot)
             " | peak_rss_mib " (fmt-rss-summary rs) "\n")))))
 
 ;; Format per-task bullet sections for all executed tasks.
@@ -1270,7 +1405,8 @@
 
 ;; True when taxonomy indicates an invalid fault/kill trial that invalidates sign-off evidence.
 (def- invalid-evidence-tax-p ((tax str)) -> bool
-  (or (equal tax "faults_not_triggered") (equal tax "kill_not_mid_task")))
+  (or (equal tax "faults_not_triggered") (equal tax "kill_not_mid_task")
+      (equal tax "model_identity_mismatch")))
 
 ;; Count trials in rs whose fault or mid-task kill condition failed to trigger properly.
 (def- count-invalid-evidence ((rs (list TrialResult)) (acc i64)) -> i64
@@ -1321,9 +1457,9 @@
     (cat
       (cond
         ((not (evalcfg-live-mode cfg))
-         (cat "- Pending for v0.10.0 release sign-off: run on a network-enabled host with clean upstream stock Pi binary and runtime provider credentials:\n"
+         (cat "- Not run in deterministic mode: the live paired comparison needs a network-enabled host, a clean upstream stock Pi binary, and runtime provider credentials, and deterministic evidence doesn't stand in for it:\n"
               "- Command: ./build/eval-runner --live --baseline-cmd /path/to/pi --trials 3 --provider <provider> --model <model> --api-base <upstream-url> --out /tmp/v0.10-evidence\n"
-              "- Optional extra baseline: pass --opencode-cmd /path/to/opencode to also record OpenCode across T1-T5 (T6 is labelled unsupported; not required for v0.10.0 sign-off).\n"
+              "- Optional extra baseline: pass --opencode-cmd /path/to/opencode to also record OpenCode across T1-T5 (T6 is labelled unsupported in the one-shot adapter).\n"
               "- Note (live 429 failover): pass --failover-ladder <p1/m1,p2/m2,...> if testing multi-slot HTTP 429 failover; a single-model ladder waits out the journaled cooldown (bounded at 60s per wait) and retries the same model.\n"))
         ((not has-base)
          "- INCOMPLETE: --live ran without a --baseline-cmd stock Pi binary.\n")
@@ -1342,9 +1478,9 @@
          (cat "- INCOMPLETE: harness infrastructure failures detected (alien-harness infra_failures="
               (str inf-a) ", stock-pi infra_failures=" (str inf-b) ").\n"))
         ((or (fx> inv-a 0) (fx> inv-b 0))
-         (cat "- INCOMPLETE: untriggered fault or non-mid-task kill trials invalidate sign-off evidence (alien-harness invalid_trials="
+         (cat "- INCOMPLETE: untriggered fault, non-mid-task kill, or wrong-model trials invalidate sign-off evidence (alien-harness invalid_trials="
               (str inv-a) ", stock-pi invalid_trials=" (str inv-b)
-              "; faults_not_triggered / kill_not_mid_task).\n"))
+              "; faults_not_triggered / kill_not_mid_task / model_identity_mismatch).\n"))
         ((or (fx<= pa 0) (fx<= pb 0))
          (cat "- INCOMPLETE: live sign-off requires at least 1 passing task on BOTH systems to rule out misrouted endpoints or broken credentials (alien-harness pass="
               (str pa) ", stock-pi pass=" (str pb) ").\n"))
@@ -1373,7 +1509,7 @@
 (def- fmt-opencode-overview ((has-oc bool) (oc-ver str) (ra (list TrialResult))
                              (rc (list TrialResult))) -> str
   (if (not has-oc)
-    "- OpenCode optional baseline: not run (no --opencode-cmd binary provided on this host; optional baseline, not required for v0.10.0 sign-off)\n"
+    "- OpenCode optional baseline: not run (no --opencode-cmd binary provided on this host; optional baseline)\n"
     (let* ((sup (filter-supported rc nil))
            (unsup (count-unsupported rc 0))
            (shared-tids (collect-task-ids sup nil))
@@ -1399,7 +1535,7 @@
            (inv-c (count-invalid-evidence sup 0))
            (ratios-ok (and (fx> pc 0) (fx> pa-sh 0))))
       (cat "- OpenCode optional baseline: present (" (if (fx> (len oc-ver) 0) oc-ver "unknown-version")
-           "; T1-T5 via one-shot `opencode run --format json`, T6 unsupported in this runner's one-shot adapter)\n"
+           "; T1-T5 via one-shot `opencode run --format json`, T6 unsupported in this runner's one-shot adapter; tool-free helper calls on another model are labelled opencode_side in transcripts and their tokens stay in the totals, while a tool-carrying wrong model rejects the trial)\n"
            "- Relative comparison (opencode / alien-harness on " (str (len shared-tids)) " shared tasks): "
            (if ratios-ok
              (cat "wall=" (fmt-ratio-x (at wc 1) (at wa-sh 1))
@@ -1495,6 +1631,35 @@
          (fmt-tasks-summary tasks rs has-base has-oc (strbuf-new 1024))
          "\n## Live Paired A/B Sign-Off Status\n\n"
          (build-live-signoff-text cfg has-base pi-ver ra rb pa pb req-a req-b))))
+
+;; One synthetic finished trial for the summary self-test, with real
+;; enough traffic, timing, and memory for every formatter branch.
+(def- fake-trial ((sys-name str) (tid str) (passed bool) (tax str)
+                  (reqs i64) (side i64) (bad i64)) -> TrialResult
+  (make-trialresult "live" sys-name "v-test" tid 1 passed tax t
+    1000 40 0 reqs 100 50 0 0 100 50 10 5 0 0 0 0 10240 10240 3 side bad ""))
+
+;; Renders a full summary with OpenCode present before any trial runs.
+;; A dropped quote once turned that overview sentence into a comment,
+;; and deterministic mode never reaches the branch, so only a test
+;; that reads the rendered text can keep it honest.
+(def- summary-selftest-p () -> bool
+  (let* ((cfg (make-evalcfg "ah" "" "oc" t 3 "/tmp/out" "openai" "m-main"
+                "http://127.0.0.1" "KEY" "" nil 60 0))
+         (rs (list (fake-trial "alien-harness" "T1_single_bugfix" t "passed" 3 0 0)
+                   (fake-trial "opencode" "T1_single_bugfix" t "passed" 5 2 0)
+                   (fake-trial "opencode" "T6_sigkill_and_resume" nil "unsupported" 0 0 0)))
+         (txt (build-eval-summary cfg "ah v-test" "" nil "oc v-test" t
+                (tc/all-corpus-tasks) rs (make-fleetmemstats 0 0 0 0 0 0))))
+    (and (has-sub-p txt "OpenCode optional baseline: present (oc v-test; T1-T5 via one-shot")
+         (has-sub-p txt "labelled opencode_side in transcripts")
+         (has-sub-p txt "their tokens stay in the totals")
+         (has-sub-p txt "a tool-carrying wrong model rejects the trial)")
+         (has-sub-p txt "opencode completion: 1/1 supported trials (1 unsupported: T6_sigkill_and_resume)")
+         (has-sub-p txt "Relative comparison (opencode / alien-harness on 1 shared tasks): wall=1.0x")
+         (has-sub-p txt "opencode_side_reqs=2 | model_mismatches=0")
+         (has-sub-p txt "opencode: unsupported (this runner's one-shot opencode adapter")
+         (has-sub-p txt "Stock Pi baseline: not run"))))
 
 ;; Rotate a list left by k positions so multi-system trial order interleaves fairly across trials 1..N.
 (def- rotate-sys-list ((xs (list (pair str str))) (k i64)) -> (list (pair str str))
@@ -1711,6 +1876,9 @@
                 (evalcfg-fleet-mem-sessions cfg0)))
          (bad-task (find-unknown-task (evalcfg-task-filter cfg) (tc/all-corpus-tasks))))
     (cond
+      ((or (not (model-identity-selftest-p)) (not (summary-selftest-p)))
+       (print-err "eval-runner: model identity or summary self-test failed; no evidence was run")
+       2)
       ((not (sh/exec-p hcmd))
        (print-err (cat "eval-runner: missing or non-executable harness binary: " hcmd))
        2)

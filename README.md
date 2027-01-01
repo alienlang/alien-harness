@@ -116,6 +116,22 @@ MCP client support, and a live SSE web inspector (`--ui web`).
   the retained history across process restarts. On Windows (`win64`), durable
   session journals are currently disabled fail-closed until native OS locking
   and file identity are supported (pass `--no-session` for ephemeral sessions).
+- **Durable control plane, boot survival reports, and deterministic recovery gates (v0.10.0):**
+  Worker width, merge locking, retry backoff, restart budgets, provider
+  rates, and boot reconstruction run as pure transitions that the
+  single-writer store actor journals transactionally in AlienDB, so leases
+  and cooldowns survive a crash with their fencing intact. Startup rebuilds
+  supervision in start order and prints a Boot Survival Report, an unclean
+  subprocess stays `stopping_unconfirmed` until `/reset`, and the daemon
+  restores its sessions while quarantining a deleted workspace or corrupt
+  journal in health and `/v1/control-plane` output instead of failing the
+  whole start. The gates behind this are deterministic: Gate 3 fault
+  injection, Gate 4 interruption and resume, recorded-frame RPC conformance
+  under default and overridden wire keys, and a six-task scripted evaluation
+  whose runner rejects any trial that sends another model. No live stock Pi
+  or OpenCode comparison has been run yet, and
+  [docs/v0.10.0-release.md](docs/v0.10.0-release.md) says exactly where the
+  evidence stops.
 - **Streaming `bash` output, background `/jobs`, parallel `/spawn-worktree`, fuzzy `/resume`, `/allow` rules & MCP resources/prompts (v0.9.0):**
   Live UTF-8-safe incremental stdout/stderr delta streaming during foreground
   `bash` (`tool_execution_update` / ACP `tool_call_update` with full post-EOF
@@ -248,7 +264,8 @@ make ALIEN_DIR=/path/to/alien install-hooks
 # 2. Build native binaries (strict-types pure checks + -O2 ACR ELF64)
 make ALIEN_DIR=/path/to/alien build
 
-# 3. Run full test suite (25/25 live self-tests on -O2 & 64 KiB GC + live RPC/TUI/ACP/daemon E2E)
+# 3. Run the full suite (47 self-tests at both GC sizes, control runtime, RPC E2E,
+#    recorded-frame conformance, Gate 3/4 fault and resume, deterministic eval)
 make ALIEN_DIR=/path/to/alien test
 
 # 4. Run microbenchmarks
@@ -502,8 +519,10 @@ workspace config can only tighten -- never relax -- `write-policy`,
 
 See [docs/architecture.md](docs/architecture.md) for module boundaries,
 durability invariants, streaming wire codecs, and test coverage (`T1` through
-`T20`), and [docs/v0.10.0-design.md](docs/v0.10.0-design.md) for the
-`v0.10.0` control-plane, RPC conformance, and evaluation design.
+`T47` plus the conformance, fault, resume, and deterministic evaluation
+gates), [docs/v0.10.0-design.md](docs/v0.10.0-design.md) for the control-plane
+design, and [docs/v0.10.0-release.md](docs/v0.10.0-release.md) for what
+shipped and where the evidence stops.
 
 ## License
 

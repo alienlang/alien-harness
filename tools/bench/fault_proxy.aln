@@ -13,7 +13,8 @@
     proxyrecord-resp-bytes proxyrecord-http-status proxyrecord-fault-injected
     proxyrecord-category proxyrecord-input-tokens proxyrecord-output-tokens
     proxyrecord-cache-read-tokens proxyrecord-cache-write-tokens
-    proxyrecord-in-flight proxyrecord-req-preview proxyrecord-resp-preview
+    proxyrecord-in-flight proxyrecord-sent-model proxyrecord-has-tools
+    proxyrecord-req-preview proxyrecord-resp-preview
     ProxyStats make-proxystats proxystats-total-requests proxystats-peak-in-flight
     proxystats-faults-injected proxystats-http-429-count proxystats-reset-count
     proxystats-total-in-tokens proxystats-total-out-tokens
@@ -27,7 +28,7 @@
     ProxyHandle make-proxyhandle proxyhandle-port proxyhandle-state-pid
     proxyhandle-listen-fd
     proxy-start proxy-snapshot proxy-append-scripts proxy-replace-scripts proxy-set-phase
-    proxy-stop proxy-stats-from-records
+    proxy-stop proxy-stats-from-records proxy-write-transcript request-model-and-tools
     make-sse-tool-call make-sse-text make-http-sse-body make-http-429-resp
     extract-usage-from-body)
 
@@ -76,6 +77,8 @@
     (cache-read-tokens i64)
     (cache-write-tokens i64)
     (in-flight i64)
+    (sent-model str)
+    (has-tools bool)
     (req-preview str)
     (resp-preview str))
 
@@ -490,6 +493,39 @@
                   (scan-sse-usage (cdr lines) best)
                   (scan-sse-usage (cdr lines) (merge-usage best (usage-from-json-obj (cdr pr))))))))))))
 
+  ;; Model named by a Gemini-style /models/<model>:<verb> path, or "".
+  ;; The path is the only place that dialect puts it, and a query string
+  ;; or a trailing segment must not become part of the name.
+  (def- model-from-path ((path str)) -> str
+    (let ((p (string-find path "/models/" 0)))
+      (if (fx< p 0)
+        ""
+        (model-path-end path (fx+ p 8) (fx+ p 8) (len path)))))
+
+  ;; Model name starting at i0, stopping at the verb, segment, or query.
+  (def- model-path-end ((path str) (i0 i64) (i i64) (n i64)) -> str
+    (if (fx>= i n)
+      (sub path i0 n)
+      (let ((b (byte path i)))
+        (if (or (fx= b 58) (fx= b 47) (fx= b 63))
+          (sub path i0 i)
+          (model-path-end path i0 (fx+ i 1) n)))))
+
+  ;; The model one request actually sent and whether it carried tools,
+  ;; read from the full body and path before any preview is clipped.
+  ;; OpenAI and Anthropic name the model at the top level; Gemini puts
+  ;; it in the path. A body that doesn't parse yields no model, which
+  ;; the caller has to treat as unknown rather than as a match.
+  (def request-model-and-tools ((path str) (body str)) -> (pair str bool)
+    (let ((pr (js/parse (trim-ws body))))
+      (if (or (not (car pr)) (not (mapp (cdr pr))))
+        (cons (model-from-path path) nil)
+        (let* ((m (cdr pr))
+               (sent (js/json-get-str m "model" ""))
+               (tools (if (jhas m "tools") (jget m "tools") (jnode nil))))
+          (cons (if (fx> (len sent) 0) sent (model-from-path path))
+                (and (vecp tools) (fx> (len tools) 0)))))))
+
   ;; Extract usage token counts #(in out cache-read cache-write) from an SSE or JSON HTTP body.
   (def extract-usage-from-body ((body str)) -> (tuple i64 i64 i64 i64)
     (if (has-sub-p body "data:")
@@ -800,7 +836,7 @@
         (proxystats-first-fault-ms st) (proxystats-recovery-ok-ms st) recs)))
 
   ;; Format one ProxyRecord as a single RFC 8259 JSONL transcript line.
-  (def- record->jsonl ((r ProxyRecord)) -> str
+  (def- record->jsonl ((r ProxyRecord) (model-label str)) -> str
     (cat "{\"ordinal\":" (str (proxyrecord-ordinal r))
          ",\"ts_ms\":" (str (proxyrecord-ts-ms r))
          ",\"elapsed_ms\":" (str (proxyrecord-elapsed-ms r))
@@ -816,23 +852,36 @@
          ",\"cache_read_tokens\":" (str (proxyrecord-cache-read-tokens r))
          ",\"cache_write_tokens\":" (str (proxyrecord-cache-write-tokens r))
          ",\"in_flight\":" (str (proxyrecord-in-flight r))
+         ",\"sent_model\":" (js/json-quote-str (proxyrecord-sent-model r))
+         ",\"has_tools\":" (if (proxyrecord-has-tools r) "true" "false")
+         ",\"model_label\":" (js/json-quote-str model-label)
          ",\"req_preview\":" (js/json-quote-str (proxyrecord-req-preview r))
          ",\"resp_preview\":" (js/json-quote-str (proxyrecord-resp-preview r))
          "}\n"))
 
-  ;; Write all recorded proxy transcripts to path as JSONL when transcript-path is configured.
-  (def- flush-transcript-jsonl ((path str) (recs (list ProxyRecord))) -> bool (!fs !try)
+  ;; Write recorded transcripts as JSONL, taking one model label per
+  ;; record when the caller audited them and leaving the label empty
+  ;; for records nobody has audited yet.
+  (def proxy-write-transcript ((path str) (recs (list ProxyRecord))
+                                (labels (list str))) -> bool (!fs !try)
     (if (fx= (len path) 0)
       t
-      (let* ((txt (strbuf-to-str (flush-transcript-loop recs (strbuf-new 512))))
+      (let* ((txt (flush-transcript-loop recs labels (strbuf-new 512)))
              (r (xa-try (lambda () -> bool (write-file path txt) t))))
         (eq (at r 0) 'ok))))
 
-  ;; Append formatted JSONL records into sb.
-  (def- flush-transcript-loop ((recs (list ProxyRecord)) (sb !strbuf)) -> !strbuf
+  ;; Write transcripts before any model audit, so every label is empty.
+  (def- flush-transcript-jsonl ((path str) (recs (list ProxyRecord))) -> bool (!fs !try)
+    (proxy-write-transcript path recs nil))
+
+  ;; Append formatted JSONL records and their labels into sb.
+  (def- flush-transcript-loop ((recs (list ProxyRecord)) (labels (list str))
+                                (sb !strbuf)) -> str
     (if (null recs)
-      sb
-      (flush-transcript-loop (cdr recs) (strbuf-push-str! sb (record->jsonl (car recs))))))
+      (strbuf-to-str sb)
+      (flush-transcript-loop (cdr recs) (if (null labels) nil (cdr labels))
+        (strbuf-push-str! sb
+          (record->jsonl (car recs) (if (null labels) "" (car labels)))))))
 
   ;; Single-owner actor managing fault matching, script consumption, in-flight count, and telemetry.
   (def- proxy-state-loop ((st ProxyActorState)) -> bool (!fs !actors !try)
@@ -972,10 +1021,11 @@
                (resp-body (at out 2))
                (resp-bytes (at out 3))
                (us (extract-usage-from-body resp-body))
+               (mt (request-model-and-tools (parsedreq-path req) (parsedreq-body req)))
                (rec (make-proxyrecord ord t0 (fx- (now-ms) t0)
                       (parsedreq-method req) (parsedreq-path req)
                       (parsedreq-raw-bytes req) resp-bytes st-code fault-tag cat0
-                      (at us 0) (at us 1) (at us 2) (at us 3) inf
+                      (at us 0) (at us 1) (at us 2) (at us 3) inf (car mt) (cdr mt)
                       (clip-str (parsedreq-body req) 32768)
                       (clip-str resp-body 32768)))
                (fref (sys-time-ns))

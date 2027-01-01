@@ -1,21 +1,33 @@
 # Architecture
 
-`alien-harness` is structured into twelve Pure-Alien (`.aln`) modules under
-`src/` plus a standalone live RPC and TUI end-to-end test in
-`tests/rpc_e2e_test.aln`.
+`alien-harness` is `src/main.aln` plus 43 Pure-Alien (`.aln`) modules under
+`src/alien_harness/`, with standalone test drivers under `tests/` and the
+evaluation runner, fault proxy, and task corpus under `tools/bench/`. The
+boundaries below cover the load-bearing modules; session, worktree,
+sandbox, multimodal, web-fetch, ACP, agentview, and self-test modules sit
+beside them under the same rules.
 
 ## Module Boundaries
 
 - `src/alien_harness/schema.aln` (`--caps none --strict-types`):
-  - Eight AlienDB table definitions (`workers`, `tasks`, `mailbox`,
-    `blackboard`, `locks`, `events`, `branch_revs`, `branch_meta`) and strict
-    row codecs.
+  - Nine AlienDB table definitions (`workers`, `tasks`, `mailbox`,
+    `locks`, `blackboard`, `events`, `branch_revs`, `branch_meta`, and table 9
+    `control_state` for durable control-plane rows), strict row codecs, typed
+    `ExitReason` values with their journal codec, and the v0.9.x tags older
+    journals still carry.
   - Configurable provider failover ladder parser with `(provider, model)`
     deduplication, reserved internal lock-namespace predicates (`aimd:*`,
-    `provider:*`), and persisted AIMD streak codecs.
+    `provider:*`, `cp:merge:*`, `cp:width:*`), and persisted AIMD streak codecs.
+- `src/alien_harness/control_plane.aln` and `control_rt.aln`:
+  - Pure, deterministic transitions for worker width, fenced merge locks,
+    retry backoff, restart budgets, provider AIMD rates, and boot
+    reconstruction, checked with `--strict-types --caps none` so the state
+    machines can't reach for IO. `control_rt.aln` is the runtime adapter
+    that sends those requests to the store, waits out journaled cooldowns,
+    and renders the Boot Survival Report.
 - `src/alien_harness/rpc_wire.aln` (`--caps none --strict-types`):
   - Open Pi-compatible JSONL RPC parser and serializer covering `get_state`
-    (including optional `sessionFile`), `get_commands` (22 built-in slash
+    (including optional `sessionFile`), `get_commands` (28 built-in slash
     commands plus dynamic `"source":"skill"` entries), `switch_session`,
     `prompt`, `steer`, `follow_up`, `abort` (deferred until after
     `agent_settled`), `compact` (with `compaction_start`/`compaction_end`
@@ -57,16 +69,24 @@
     `MAX-RETAINED-LOCKS = 2000` with deduplicated O(1) released-lock pruning,
     persisted monotonic epoch floor `aimd:meta:lock-epoch`, and O(1) amortized
     expired-lock sweeps seeded at `max(256, N / 2)` on hydrate, renewal, and
-    sweep).
+    sweep). Table 9 transactions in `store_control.aln` run inside this
+    same actor, which is what lets a commit-time expiry sweep fence a stale
+    merge epoch atomically; the strict, versioned control-row codec in
+    `store_codec.aln` fails closed on duplicate or malformed rows, while
+    renewals stay in an in-memory liveness overlay so plain heartbeats don't
+    grow the WAL.
 - `src/alien_harness/fleet.aln` (`--acr`):
   - Supervision tree implementing `one-for-one`, `rest-for-one`, and
     `one-for-all` strategies with non-blocking timer-actor exponential backoff,
     rolling restart budget enforcement, interactive `ask_user` escalation,
     immediate AIMD fault persistence, order-preserving `set_model` rebinding,
-    bounded streaming OS subprocess wrapper (`64 KiB` output cap, direct-child
-    termination/reaping on `exit-actor 'kill` -- use `exec` in wrapper scripts
-    so grandchildren are not orphaned -- fail-closed boot reconciliation
-    marking uncleanly killed subprocesses `stopping_unconfirmed`), and durable
+    bounded streaming OS subprocess wrapper (`64 KiB` output cap, inherited
+    descriptors closed before spawn, the child registered with its pid and
+    start token before the supervisor sends GO, teardown from one process
+    snapshot across parent, group, and session that refuses the whole kill
+    when the start token shows a reused pid, and fail-closed boot
+    reconciliation marking uncleanly killed subprocesses
+    `stopping_unconfirmed`), and durable
     peer mailbox with explicit positive-ack outbox deletion.
 - `src/alien_harness/tools.aln` (`--strict-types`):
   - FD-confined coding toolset (`read`, `write`, `edit`, `bash`, `grep`, `find`)
@@ -78,16 +98,17 @@
     and edits (`0600` for new files, overlap-safe unique check), polynomial
     O(P * S) DP `*`/`**` globs, `bash` execution under an explicit
     `/usr/bin/env -i` allowlist with native `proc-spawn-pgrp` / `proc-kill-pgrp` process-group timeout/abort
-    reaping and bounded temp-file capture (not an OS kernel container/namespace;
-    same-UID `/proc` isolation requires an outer container/VM), strict required
+    reaping and bounded temp-file capture, with kernel confinement layered
+    on by `sandbox.aln` when `--sandbox` asks for it (Seatbelt on macOS,
+    Landlock, seccomp, and namespaces on Linux), strict required
     JSON argument validation, and policy gating (`allow` / `ask` / `deny`)
-    plus JSON schemas for all 11 built-in coding, subagent, and hybrid memory
+    plus JSON schemas for all 13 built-in coding, subagent, and hybrid memory
     tools.
 - `src/alien_harness/llm.aln` (`--acr`):
   - Native DNS-resolved (`acr-dns-resolve`) IPv4/IPv6 streaming HTTP/1.1 +
     verified TLS 1.3 (`acr-tls-connect-opts` with SNI + system CA verification
     and latest-state connection close on every exit path) + chunked/`Content-Length`
-    SSE client speaking Anthropic Messages, OpenAI Chat Completions (plus
+    SSE client speaking Anthropic Messages, OpenAI Responses, OpenAI Chat Completions (plus
     Groq/Ollama/vLLM with exact per-provider key/base isolation and endpoint-aware
     `max_tokens`/`max_completion_tokens`), and Google Gemini dialects with
     per-read idle deadlines + generous total ceilings, 50 ms cooperative abort
@@ -137,15 +158,31 @@
     (`fleet-run-branch-subagent` with 3-way merge or fault rollback),
     incremental workspace code indexing (`/index`), Anthropic prompt caching,
     OpenAI Responses `/v1/responses`, exact micro-USD cost ledger (`/cost`),
-    and 20 live adversarial integration suites (`T1`..`T20`).
+    and, across the `selftest_*.aln` modules, 47 suites (`T1`..`T47`) that
+    `make test` runs at the default GC size and again under a 64 KiB GC. The
+    same target also runs control-runtime regressions, RPC end-to-end,
+    recorded-frame conformance over 12 fixtures in two wire configurations,
+    Gate 3 fault injection, Gate 4 interruption and resume, and six
+    deterministic evaluation tasks through a scripted fault proxy. No live
+    baseline comparison is part of that evidence yet.
+
+- `src/alien_harness/daemon.aln` and `daemon_aimd.aln` (`--acr`):
+  - Persistent multi-session daemon with its own control-plane store for
+    provider rates and workspace merge locks. Startup binds first, then
+    restores sessions in identifier order and reconciles the daemon store
+    before each session store, so a crash between those commits finishes
+    idempotently on the next start. A deleted workspace or corrupt journal
+    quarantines that one session in health and `/v1/control-plane` output
+    instead of failing the whole daemon.
 
 ## Design Docs
 
-- [v0.10.0-design.md](v0.10.0-design.md): Planned `v0.10.0` design for a
-  pure journal-backed control plane, typed exit reasons, Boot Survival Report,
-  recorded-frame RPC conformance suite, head-to-head evaluation harness, and
-  acceptance gates (Lane 0 landed at `52a3a86`; Lanes A-F in progress or
-  planned).
+- [v0.10.0-design.md](v0.10.0-design.md): The `v0.10.0` design for a pure
+  journal-backed control plane, typed exit reasons, Boot Survival Report,
+  recorded-frame RPC conformance suite, evaluation harness, and acceptance
+  gates. The control plane and deterministic gates shipped in `v0.10.0`; the
+  live paired comparison the design asked for hasn't run, which
+  [v0.10.0-release.md](v0.10.0-release.md) records rather than glossing over.
 
 ## Verification
 
