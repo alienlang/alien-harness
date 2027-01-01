@@ -21,6 +21,7 @@
   (import alien_harness.rpc_wire :as wire)
   (import alien_harness.store :as store)
   (import alien_harness.fleet :as fl)
+  (import alien_harness.control_rt :as rt)
   (import alien_harness.tools :as tools)
   (import alien_harness.llm :as llm)
   (import alien_harness.llm_http :as lh)
@@ -576,7 +577,145 @@
            (not (str-has r0 "max_completion_tokens"))
            (equal (llm/resolve-provider-env-key "groq") "GROQ_API_KEY")
            (equal (llm/resolve-provider-env-key "ollama") "OLLAMA_API_KEY")
+           (t12-linear-http-bodies)
            (t12-slow-upload-backpressure))))
+
+  ;; Write one response in fixed-size pieces, pausing between them when
+  ;; asked, so tests can split terminators across real socket reads.
+  (def- t12-write-pieces ((fd i64) (resp str) (i i64) (piece i64) (dly i64)) -> bool (!io !actors)
+    (if (fx>= i (len resp))
+      t
+      (let ((end (if (fx< (fx+ i piece) (len resp)) (fx+ i piece) (len resp))))
+        (net/acr-tcp-write-opt fd (sub resp i end) 5000)
+        (if (fx> dly 0) (recv-match ((:after dly) t)) t)
+        (t12-write-pieces fd resp end piece dly))))
+
+  ;; Serve one response and optionally hold the socket open afterward,
+  ;; which catches any reader that waits for a read it does not need.
+  (def- t12-serve-one ((resp str) (piece i64) (dly i64) (hold i64)) -> i64 (!io !actors)
+    (let ((lp (net/acr-tcp-listen-opt 0)))
+      (if (null lp)
+        -1
+        (let ((lfd (car lp)) (port (cdr lp)))
+          (spawn
+            (lambda () -> bool
+              (let ((cfd (net/acr-tcp-accept-opt lfd 5000)))
+                (if (null cfd)
+                  (net/acr-tcp-close lfd)
+                  (progn
+                    (read-client-req cfd "")
+                    (t12-write-pieces cfd resp 0 piece dly)
+                    (if (fx> hold 0) (recv-match ((:after hold) t)) t)
+                    (net/acr-tcp-close cfd)
+                    (net/acr-tcp-close lfd)))))
+            nil)
+          port))))
+
+  ;; Read a head and then a body through the sync, abortable, or bounded
+  ;; loop, returning a short outcome tag beside the body or error text.
+  (def- t12-direct-body ((port i64) (mode str) (cap i64)) -> (pair str str) (!io !fs-ro !actors !try)
+    (let ((dl (fx+ (sys-time-ns) 10000000000))
+          (no-abort (lambda () -> bool nil)))
+      (match (lh/conn-open-abort nil "127.0.0.1" port dl no-abort)
+        ((res/Err e) (cons "ERR" (lh/llm-error-msg e)))
+        ((res/Ok c0)
+         (match (lh/conn-write-all-abort c0 "GET / HTTP/1.1\r\nHost: x\r\n\r\n" dl no-abort)
+           ((res/Err ce) (lh/conn-close (car ce)) (cons "ERR" (lh/llm-error-msg (cdr ce))))
+           ((res/Ok c1)
+            (match (lh/read-http-head-abort c1 "" dl 4 no-abort)
+              ((res/Err ce) (lh/conn-close (car ce)) (cons "ERR" (lh/llm-error-msg (cdr ce))))
+              ((res/Ok hd)
+               (cond
+                 ((equal mode "sync")
+                  (match (lh/read-http-body-all (at hd 0) (at hd 3) (at hd 4) (at hd 5) "" cap dl)
+                    ((res/Err ce) (lh/conn-close (car ce)) (cons "ERR" (lh/llm-error-msg (cdr ce))))
+                    ((res/Ok v) (lh/conn-close (car v)) (cons "OK" (cdr v)))))
+                 ((equal mode "bounded")
+                  (match (lh/read-http-body-bounded-abort (at hd 0) (at hd 3) (at hd 4) (at hd 5) "" cap dl no-abort)
+                    ((res/Err ce) (lh/conn-close (car ce)) (cons "ERR" (lh/llm-error-msg (cdr ce))))
+                    ((res/Ok v) (lh/conn-close (at v 0))
+                     (cons (if (at v 2) "TRUNC" "OK") (at v 1)))))
+                 (t
+                  (match (lh/read-http-body-all-abort (at hd 0) (at hd 3) (at hd 4) (at hd 5) "" cap dl no-abort)
+                    ((res/Err ce) (lh/conn-close (car ce)) (cons "ERR" (lh/llm-error-msg (cdr ce))))
+                    ((res/Ok v) (lh/conn-close (car v)) (cons "OK" (cdr v))))))))))))))
+
+  ;; Large and awkwardly split responses through every body loop. These
+  ;; are the shapes that used to cost a copy of everything read so far:
+  ;; one huge chunk, many small chunks, a long trailer, a long SSE line,
+  ;; and thousands of SSE events arriving in a single chunk.
+  (def- t12-linear-http-bodies () -> bool (!io !fs-ro !actors !try)
+    (let* ((body (repeat-str "0123456789abcdef" 8192 (strbuf-new 131072)))
+           (ch "Transfer-Encoding: chunked\r\n")
+           (head (lambda ((hdrs str) (b str)) -> str
+                   (cat "HTTP/1.1 200 OK\r\n" hdrs "Connection: close\r\n\r\n" b)))
+           (big-chunk (head ch (cat (http-chunk body) "0\r\n"
+                                 (repeat-str "X-T: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n" 2000 (strbuf-new 90000))
+                                 "\r\n")))
+           (r-sync (t12-direct-body (t12-serve-one big-chunk 16384 0 0) "sync" 500000))
+           (r-abort (t12-direct-body (t12-serve-one (head (cat "Content-Length: " (str (len body)) "\r\n") body) 16384 0 0)
+                      "abort" 500000))
+           (small (head ch (cat (repeat-str (http-chunk "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+                                  1000 (strbuf-new 70000)) "0\r\n\r\n")))
+           (r-small (t12-direct-body (t12-serve-one small 16384 0 0) "abort" 500000))
+           (r-trunc (t12-direct-body (t12-serve-one big-chunk 16384 0 0) "bounded" 100000))
+           (r-bounded (t12-direct-body (t12-serve-one big-chunk 16384 0 0) "bounded" 500000))
+           ;; Complete bodies on sockets the server keeps open for 1.5 s
+           ;; must return well before it closes. The chunk arrives three
+           ;; bytes at a time so the reader really waits for the rest of a
+           ;; frame, and the bad frame ends exactly where its CRLF should
+           ;; be, so asking for one byte too many changes both answers.
+           (t-hold0 (sys-time-ns))
+           (r-hold (t12-direct-body (t12-serve-one (head ch "5\r\nhello\r\n0\r\nX: 1\r\n\r\n") 3 1 1500)
+                     "abort" 100))
+           (hold-ms (fx/ (fx- (sys-time-ns) t-hold0) 1000000))
+           (t-bad0 (sys-time-ns))
+           (r-bad (t12-direct-body (t12-serve-one (head ch "5\r\nhelloXX") 3 1 1500) "abort" 100))
+           (bad-ms (fx/ (fx- (sys-time-ns) t-bad0) 1000000))
+           ;; A long chunk extension arriving four bytes at a time, many
+           ;; repeats of one response field, and caller-seeded fields.
+           (r-ext (t12-direct-body
+                    (t12-serve-one (head ch (cat "5;" (repeat-str "a" 800 (strbuf-new 832))
+                                              "\r\nhello\r\n0\r\n\r\n")) 4 1 0)
+                    "abort" 100))
+           (hdrs (lh/parse-resp-headers (repeat-str "X-A: v\r\n" 1000 (strbuf-new 8192)) 0 8000 (map)))
+           (hdrs-seed (lh/parse-resp-headers "x-a: two\r\nX-B: b\r\n" 0 18 (put (map) "x-a" "one")))
+           ;; One byte at a time splits every terminator in the response.
+           (r-drip (lh/http-post-json-ex
+                     (cat "http://127.0.0.1:" (str (t12-serve-one (head ch "5\r\nhello\r\n0\r\nX: 1\r\n\r\n") 1 1 0)) "/")
+                     nil "{}" 10000))
+           (r-cap (t12-direct-body (t12-serve-one (head ch "6\r\n012345\r\n5\r\n6789a\r\n0\r\n\r\n") 3 1 0) "sync" 10))
+           (r-eof (t12-direct-body (t12-serve-one (head ch "5\r\nhello\r\n0\r\nX: 1\r\n") 3 1 0) "abort" 100))
+           (sse-many (cat (repeat-str "data: x\n\n" 4000 (strbuf-new 40000)) "data: HIT\n\n"))
+           (r-sse (lh/http-post-sse-until
+                    (cat "http://127.0.0.1:"
+                      (str (t12-serve-one (head (cat "Content-Type: text/event-stream\r\n" ch)
+                                            (cat (http-chunk sse-many) "0\r\n\r\n")) 16384 0 0)) "/")
+                    nil "{}" 10000
+                    (lambda ((ev str)) -> (? str) (if (equal ev "HIT") ev nil))))
+           (sse-long (cat "data: " body "HIT\n\n"))
+           (r-long (lh/http-post-sse-until
+                     (cat "http://127.0.0.1:"
+                       (str (t12-serve-one (head (cat "Content-Type: text/event-stream\r\nContent-Length: "
+                                                   (str (len sse-long)) "\r\n") sse-long) 16384 0 0)) "/")
+                     nil "{}" 10000
+                     (lambda ((ev str)) -> (? str) (if (fx> (len ev) 1000) ev nil)))))
+      (and (equal (car r-sync) "OK") (equal (cdr r-sync) body)
+           (equal (car r-abort) "OK") (equal (cdr r-abort) body)
+           (equal (car r-small) "OK") (fx= (len (cdr r-small)) 64000)
+           (equal (car r-trunc) "TRUNC") (equal (cdr r-trunc) (sub body 0 100000))
+           (equal (car r-bounded) "OK") (equal (cdr r-bounded) body)
+           (equal (car r-hold) "OK") (equal (cdr r-hold) "hello") (fx< hold-ms 1000)
+           (equal (car r-bad) "ERR") (str-has (cdr r-bad) "missing CRLF") (fx< bad-ms 1000)
+           (equal (car r-ext) "OK") (equal (cdr r-ext) "hello")
+           (fx= (len (get-or hdrs "x-a" "")) 2998)
+           (equal (get-or hdrs-seed "x-a" "") "one, two")
+           (equal (get-or hdrs-seed "x-b" "") "b")
+           (match r-drip ((res/Ok v) (equal (at v 2) "hello")) (_ nil))
+           (equal (car r-cap) "ERR") (str-has (cdr r-cap) "exceeded size limit")
+           (equal (car r-eof) "ERR") (str-has (cdr r-eof) "premature EOF in chunked")
+           (match r-sse ((res/Ok v) (equal (at v 2) "HIT")) (_ nil))
+           (match r-long ((res/Ok v) (equal (at v 2) (cat body "HIT"))) (_ nil)))))
 
   ;; Drain all bytes from cfd until EOF or idle timeout for slow-reader backpressure probe.
   (def- drain-slow-upload ((cfd i64) (need i64) (got i64)) -> bool !io
@@ -1547,7 +1686,7 @@
   ;; T19: Parallel read-only execute-tool-batch (order + aborted-call balance), in-process CoW branch
   ;; subagent (true ReqBranchActive + auto-drop on merge + rollback + strict merge-fork ancestry),
   ;; and secret-excluding workspace code scanner (.env & *.pem excluded).
-  (def- t19-parallel-batch-branch-subagent-and-index ((root str) (st-pid store/StorePid) (clk i64)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (def- t19-parallel-batch-branch-subagent-and-index ((root str) (ctl rt/ControlHandle) (st-pid store/StorePid) (clk i64)) -> bool (!io !fs !fs-ro !exec !actors !try)
     (let* ((ws (cat root "/t19-ws"))
            (_mk (sh/mkdir-p (cat ws "/config")))
            (_w0 (write-file (cat ws "/.gitignore") "**/local*.json\n"))
@@ -1585,10 +1724,10 @@
                      (_ "")))
            (em (fl/emitter-start nil))
            (wcfg (wire/default-wire-config))
-           (oc-ok (fl/fleet-run-branch-subagent st-pid em wcfg clk "ok-lane" "" t
+           (oc-ok (fl/fleet-run-branch-subagent ctl em wcfg "ok-lane" "" t
                     (lambda ((bn str)) -> (pair bool str) (cons t (cat "merged-finding-" bn)))
                     (lambda () -> bool nil)))
-           (oc-bad (fl/fleet-run-branch-subagent st-pid em wcfg clk "bad-lane" "" t
+           (oc-bad (fl/fleet-run-branch-subagent ctl em wcfg "bad-lane" "" t
                      (lambda ((_bn str)) -> (pair bool str) (cons nil "simulated_fault"))
                      (lambda () -> bool nil)))
            ;; Verify fail-closed ReqBranchMergeFork on mismatched parent target!
@@ -1763,7 +1902,7 @@
            (str-has gs "\"sessionFile\":\"/tmp/s.jsonl\""))))
 
   ;; Run all 10 extended live integration suites (T11..T20) returning count passed (10 = all pass).
-  (def run-ext-self-tests ((root str) (fp fl/FleetPid) (st-pid store/StorePid) (clk i64))
+  (def run-ext-self-tests ((root str) (fp fl/FleetPid) (ctl rt/ControlHandle) (st-pid store/StorePid) (clk i64))
       -> i64 (!io !fs !fs-ro !exec !actors !try)
     (let* ((p0 0)
            (p1 (report-ext "T11: Core coding tools (ELOOP/mode/pgrp-bash/globs/strict-args/policy)"
@@ -1783,7 +1922,7 @@
            (p8 (report-ext "T18: Prompt caching + OpenAI /v1/responses + micro-USD ledger + dense embeddings"
                  (t18-cache-responses-cost-and-dense st-pid clk) p7))
            (p9 (report-ext "T19: Parallel read-only batch + CoW branch subagent (merge/rollback) + code index"
-                 (t19-parallel-batch-branch-subagent-and-index root st-pid clk) p8))
+                 (t19-parallel-batch-branch-subagent-and-index root ctl st-pid clk) p8))
            (p10 (report-ext "T20: Live --ui web v0.6 (EventBus/DAG/metrics/403) + switch_session/compaction wire"
                   (t20-web-v06-and-rpc-conformance fp st-pid clk) p9)))
       p10)))

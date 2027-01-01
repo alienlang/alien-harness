@@ -1,0 +1,912 @@
+;;; tests/fault_injection_test.aln -- Reviewer-runnable Gate 3 fault-injection
+;;; test driver covering multi-lane worktree batches, 3x HTTP 429 burst + AIMD
+;;; cwnd halving + cooldown persistence across reopen, supervised green-actor
+;;; crash escalation + exit-137 (OOM) subprocess restart, and concurrent
+;;; worktree merges + fenced lock monotonic epochs.
+
+(import result :as res)
+(import json :as js)
+(import sh :as sh)
+(import bench.fault_proxy :as fp)
+(import alien_harness.schema :as sch)
+(import alien_harness.control_plane :as cp)
+(import alien_harness.store :as store)
+(import alien_harness.fleet :as fl)
+
+;; Tagged replies from bounded reader/waiter/merge helper actors.
+(data ProcMsg
+  (ProcLine (ref i64) (line (? str)))
+  (ProcExit (ref i64) (rc i64))
+  (MergeDone (ref i64) (rc i64)))
+
+;; Monotonic clock in milliseconds.
+(def- now-ms () -> i64 !io
+  (fx/ (sys-time-ns) 1000000))
+
+;; True when haystack contains needle.
+(def- has-sub-p ((haystack str) (needle str)) -> bool
+  (and (fx> (len needle) 0) (fx>= (string-find haystack needle 0) 0)))
+
+;; Parse non-negative base-10 integer following prefix needle in text, or -1 if missing.
+(def- extract-int-after ((text str) (prefix str)) -> i64
+  (let ((idx (string-find text prefix 0)))
+    (if (fx< idx 0)
+      -1
+      (scan-dec text (fx+ idx (len prefix)) (len text) 0 nil))))
+
+;; Tail-recursive decimal integer scanner.
+(def- scan-dec ((s0 str) (i i64) (n i64) (acc i64) (seen bool)) -> i64
+  (if (fx>= i n)
+    (if seen acc -1)
+    (let ((b (byte s0 i)))
+      (cond
+        ((and (fx>= b 48) (fx<= b 57) (fx< acc 1000000000))
+         (scan-dec s0 (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)) t))
+        ((and (not seen) (or (fx= b 32) (fx= b 9)))
+         (scan-dec s0 (fx+ i 1) n acc seen))
+        (seen acc)
+        (t -1)))))
+
+;; Count non-empty lines in file path (0 if unreadable).
+(def- count-file-lines ((path str)) -> i64 (!fs-ro !try)
+  (let ((r (xa-try (lambda () -> str (read-file path)))))
+    (if (not (eq (at r 0) 'ok))
+      0
+      (count-nl (at r 1) 0 (len (at r 1)) 0))))
+
+;; Count LF characters in s0.
+(def- count-nl ((s0 str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (count-nl s0 (fx+ i 1) n (if (fx= (byte s0 i) 10) (fx+ acc 1) acc))))
+
+;; Wait for matching ProcLine reply before dl-ms, dropping stale refs.
+(def- recv-proc-line ((want-ref i64) (dl-ms i64)) -> (tuple sym (? str)) (!io !actors)
+  (let ((rem (fx- dl-ms (now-ms))))
+    (if (fx<= rem 0)
+      (vec 'timeout nil)
+      (recv-match
+        ((ProcLine r ln) (if (fx= r want-ref) (vec 'ok ln) (recv-proc-line want-ref dl-ms)))
+        ((:after rem) (vec 'timeout nil))))))
+
+;; Wait for matching ProcExit reply before dl-ms, dropping stale refs.
+(def- recv-proc-exit ((want-ref i64) (dl-ms i64)) -> (? i64) (!io !actors)
+  (let ((rem (fx- dl-ms (now-ms))))
+    (if (fx<= rem 0)
+      nil
+      (recv-match
+        ((ProcExit r rc) (if (fx= r want-ref) rc (recv-proc-exit want-ref dl-ms)))
+        ((:after rem) nil)))))
+
+;; Write to child stdin safely, returning nil on broken pipe.
+(def- safe-proc-write ((ph i64) (data (? str))) -> bool (!exec !try)
+  (eq (at (xa-try (lambda () -> bool (proc-write ph data) t)) 0) 'ok))
+
+;; Read one line from process handle ph within rem-ms wall-clock milliseconds.
+(def- read-line-bounded ((ph i64) (rem-ms i64)) -> (tuple sym (? str)) (!io !exec !actors !try)
+  (if (fx<= rem-ms 0)
+    (vec 'timeout nil)
+    (let ((me (self)) (ref (sys-time-ns)))
+      (spawn (lambda () -> bool
+               (let* ((r (xa-try (lambda () -> (? str) (proc-read-line ph))))
+                      (ln (if (eq (at r 0) 'ok) (at r 1) nil)))
+                 (send me (ProcLine ref ln))
+                 t))
+        nil)
+      (recv-proc-line ref (fx+ (now-ms) rem-ms)))))
+
+;; Read lines from ph until needle appears, EOF, or dl-ms expires.
+(def- read-until-needle ((ph i64) (needle str) (dl-ms i64) (sb !strbuf))
+    -> (pair bool str) (!io !exec !actors !try)
+  (let ((rem (fx- dl-ms (now-ms))))
+    (if (fx<= rem 0)
+      (cons nil (strbuf-to-str sb))
+      (let ((rr (read-line-bounded ph rem)))
+        (if (not (eq (at rr 0) 'ok))
+          (cons nil (strbuf-to-str sb))
+          (let ((ln (at rr 1)))
+            (cond
+              ((null ln) (cons nil (strbuf-to-str sb)))
+              ((has-sub-p ln needle)
+               (cons t (strbuf-to-str (strbuf-push-str! (strbuf-push-str! sb ln) "\n"))))
+              (t
+               (read-until-needle ph needle dl-ms
+                 (strbuf-push-str! (strbuf-push-str! sb ln) "\n"))))))))))
+
+;; Drain all lines from ph until EOF or dl-ms expires.
+(def- drain-lines-until ((ph i64) (dl-ms i64) (sb !strbuf)) -> (pair bool str) (!io !exec !actors !try)
+  (let ((rem (fx- dl-ms (now-ms))))
+    (if (fx<= rem 0)
+      (cons nil (strbuf-to-str sb))
+      (let ((rr (read-line-bounded ph rem)))
+        (if (not (eq (at rr 0) 'ok))
+          (cons nil (strbuf-to-str sb))
+          (let ((ln (at rr 1)))
+            (if (null ln)
+              (cons t (strbuf-to-str sb))
+              (drain-lines-until ph dl-ms (strbuf-push-str! (strbuf-push-str! sb ln) "\n")))))))))
+
+;; Wait for process ph to exit within ms, killing its process group on timeout.
+(def- wait-proc-bounded ((ph i64) (ms i64)) -> i64 (!io !exec !actors !try)
+  (let ((me (self)) (ref (sys-time-ns)))
+    (spawn (lambda () -> bool
+             (let* ((r (xa-try (lambda () -> i64 (proc-wait ph))))
+                    (rc (if (eq (at r 0) 'ok) (at r 1) -1)))
+               (send me (ProcExit ref rc))
+               t))
+      nil)
+    (let ((rc (recv-proc-exit ref (fx+ (now-ms) ms))))
+      (if (not (null rc))
+        rc
+        (let ((_k (xa-try (lambda () -> bool (proc-kill-pgrp ph))))
+              (_w (xa-try (lambda () -> i64 (proc-wait ph)))))
+          -1)))))
+
+;; Run command with env overrides, stdin, and strict wall-clock bound (kills pgrp on timeout).
+(def- run-cmd-bounded ((env-kv (list str)) (argv (list str)) (stdin-s str) (timeout-ms i64))
+    -> (tuple i64 str bool) (!io !exec !actors !try)
+  (let* ((full-argv (if (null env-kv) argv (append (cons "/usr/bin/env" env-kv) argv)))
+         (hr (xa-try (lambda () -> i64 (proc-spawn-pgrp full-argv)))))
+    (if (not (eq (at hr 0) 'ok))
+      (vec -1 "" nil)
+      (let* ((h (at hr 1))
+             (dl (fx+ (now-ms) timeout-ms))
+             (_w1 (if (fx> (len stdin-s) 0) (safe-proc-write h stdin-s) t))
+             (_w2 (safe-proc-write h nil))
+             (dr (drain-lines-until h dl (strbuf-new 512)))
+             (eof-ok (car dr))
+             (out (cdr dr))
+             (rc (if eof-ok
+                   (wait-proc-bounded h 3000)
+                   (progn
+                     (xa-try (lambda () -> bool (proc-kill-pgrp h)))
+                     (wait-proc-bounded h 2000)
+                     -1))))
+        (vec rc out (not eof-ok))))))
+
+;; Poll until file path exists or dl-ms expires.
+(def- wait-file-until ((path str) (dl-ms i64)) -> bool (!io !fs-ro !actors)
+  (cond
+    ((sh/exists-p path) t)
+    ((fx>= (now-ms) dl-ms) nil)
+    (t (progn (recv-match ((:after 40) t)) (wait-file-until path dl-ms)))))
+
+;; Poll until file path has at least want-lines lines or dl-ms expires.
+(def- wait-file-lines-until ((path str) (want-lines i64) (dl-ms i64)) -> i64 (!io !fs-ro !actors !try)
+  (let ((c (count-file-lines path)))
+    (cond
+      ((fx>= c want-lines) c)
+      ((fx>= (now-ms) dl-ms) c)
+      (t (progn (recv-match ((:after 50) t)) (wait-file-lines-until path want-lines dl-ms))))))
+
+;; Isolated git environment immune to host ~/.gitconfig, hooks, signing, and templates.
+(def- git-iso-env () -> (list (pair str str))
+  (list (cons "GIT_CONFIG_GLOBAL" "/dev/null")
+        (cons "GIT_CONFIG_SYSTEM" "/dev/null")
+        (cons "GIT_CONFIG_NOSYSTEM" "1")
+        (cons "GIT_TERMINAL_PROMPT" "0")))
+
+;; Initialize a clean git repository at dir for worktree tests.
+(def- init-test-repo ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (sh/mkdir-p dir)
+  (write-file (cat dir "/README.md") "Gate 3 fault injection test repo\n")
+  (let* ((genv (git-iso-env))
+         (r1 (sh/exec-in-dir dir genv
+               (list "git" "-c" "init.defaultBranch=main" "-c" "core.hooksPath=/dev/null" "init" "-q") ""))
+         (r2 (if (fx= (at r1 0) 0)
+               (sh/exec-in-dir dir genv (list "git" "config" "user.name" "Fault Test") "") r1))
+         (r3 (if (fx= (at r2 0) 0)
+               (sh/exec-in-dir dir genv (list "git" "config" "user.email" "fault@example.invalid") "") r2))
+         (r4 (if (fx= (at r3 0) 0)
+               (sh/exec-in-dir dir genv (list "git" "config" "commit.gpgsign" "false") "") r3))
+         (r5 (if (fx= (at r4 0) 0)
+               (sh/exec-in-dir dir genv (list "git" "config" "core.hooksPath" "/dev/null") "") r4))
+         (r6 (if (fx= (at r5 0) 0) (sh/exec-in-dir dir genv (list "git" "add" "-A") "") r5))
+         (r7 (if (fx= (at r6 0) 0)
+               (sh/exec-in-dir dir genv
+                 (list "git" "-c" "core.hooksPath=/dev/null" "-c" "commit.gpgsign=false"
+                       "commit" "-q" "-m" "seed") "") r6)))
+    (fx= (at r7 0) 0)))
+
+;; Build scripted write-file SSE step with configurable delay-ms.
+(def- lane-write-step ((match-sub str) (delay-ms i64) (cid str) (rel-p str) (body str)) -> fp/ScriptStep
+  (fp/make-scriptstep match-sub "productive" delay-ms 200 ""
+    (fp/make-sse-tool-call cid "write"
+      (cat "{\"path\":" (js/json-quote-str rel-p) ",\"content\":" (js/json-quote-str body) "}")
+      60 28)))
+
+;; Build scripted final assistant text SSE step.
+(def- lane-done-step ((match-sub str) (msg str)) -> fp/ScriptStep
+  (fp/make-scriptstep match-sub "productive" 0 200 "" (fp/make-sse-text msg 45 16)))
+
+;; Count occurrences of needle in s from position i.
+(def- count-sub ((s str) (needle str) (i i64) (acc i64)) -> i64
+  (let ((p (string-find s needle i)))
+    (if (fx< p 0) acc (count-sub s needle (fx+ p (len needle)) (fx+ acc 1)))))
+
+;; Read the published lane snapshots: (most lanes running at once . saw two running with two queued).
+;; Snapshots show admission itself, where request concurrency only shows a side effect of it.
+(def- lane-width-seen ((out str) (i i64) (peak i64) (split bool)) -> (pair i64 bool)
+  (if (fx>= i (len out))
+    (cons peak split)
+    (let* ((nl (string-find out "\n" i))
+           (end (if (fx< nl 0) (len out) nl))
+           (ln (sub out i end))
+           (lanes (has-sub-p ln "worktree:lane-"))
+           (r (if lanes (count-sub ln "\\\"running\\\"" 0 0) 0))
+           (q (if lanes (count-sub ln "\\\"queued\\\"" 0 0) 0)))
+      (lane-width-seen out (fx+ end 1) (if (fx> r peak) r peak) (or split (and (fx= r 2) (fx= q 2)))))))
+
+;; Case 1: 4-lane /spawn-worktree batch with --max-workers 2. Strict mode checks lane snapshots for two
+;; running beside two queued and never more, plus a 3x429 burst lane 1 has to get through.
+(def- test-multilane-worktree-width ((bin str) (strict-v10 bool)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((root (cat "/tmp/alien-fault-g3-wl-" (sh/rand-hex 6)))
+         (ws (cat root "/ws"))
+         (db (cat root "/db"))
+         (repo-ok (init-test-repo ws))
+         (faults (if strict-v10
+                   (list
+                     (fp/make-faultrule "lane-1" 1 (fp/FaultHttp429 1 "{\"error\":\"lane1_429_1\"}"))
+                     (fp/make-faultrule "lane-1" 2 (fp/FaultHttp429 1 "{\"error\":\"lane1_429_2\"}"))
+                     (fp/make-faultrule "lane-1" 3 (fp/FaultHttp429 1 "{\"error\":\"lane1_429_3\"}")))
+                   nil))
+         (scripts (list
+                    (lane-write-step "lane-1" 250 "c-l1" "lane1.txt" "done-1\n")
+                    (lane-done-step "lane-1" "lane-1 complete")
+                    (lane-write-step "lane-2" 250 "c-l2" "lane2.txt" "done-2\n")
+                    (lane-done-step "lane-2" "lane-2 complete")
+                    (lane-write-step "lane-3" 250 "c-l3" "lane3.txt" "done-3\n")
+                    (lane-done-step "lane-3" "lane-3 complete")
+                    (lane-write-step "lane-4" 250 "c-l4" "lane4.txt" "done-4\n")
+                    (lane-done-step "lane-4" "lane-4 complete"))))
+    (match (fp/proxy-start (fp/make-proxyconfig "" faults scripts "" 25000))
+      ((res/Err e) (print-err (cat "FAIL G3-1 proxy: " e)) (sh/rm-rf root) nil)
+      ((res/Ok ph)
+       (let* ((port (fp/proxyhandle-port ph))
+              (base-argv (list bin "--mode" "rpc" "--live-llm" "--allow-write" "--allow-bash"
+                               "--workspace" ws "--db" db
+                               "--provider" "openai" "--model" "slot-1"
+                               "--failover-ladder" "openai/slot-1,openai/slot-2,openai/slot-3,openai/slot-4"
+                               "--api-base" (cat "http://127.0.0.1:" (str port))))
+              (argv (if strict-v10 (append base-argv (list "--max-workers" "2")) base-argv))
+              (cmd "{\"id\":\"wt\",\"type\":\"prompt\",\"message\":\"/spawn-worktree lane-1:write lane1.txt ; lane-2:write lane2.txt ; lane-3:write lane3.txt ; lane-4:write lane4.txt\"}\n")
+              (r (run-cmd-bounded (list "OPENAI_API_KEY=fault-test-key") argv cmd 25000))
+              (st (fp/proxy-snapshot ph))
+              (_sp (fp/proxy-stop ph))
+              (pk (fp/proxystats-peak-in-flight st))
+              (f1 (sh/exists-p (cat ws "/lane1.txt")))
+              (f2 (sh/exists-p (cat ws "/lane2.txt")))
+              (f3 (sh/exists-p (cat ws "/lane3.txt")))
+              (f4 (sh/exists-p (cat ws "/lane4.txt")))
+              (seen (lane-width-seen (at r 1) 0 0 nil))
+              (width-ok (if strict-v10 (and (fx>= pk 1) (fx<= pk 2) (fx= (car seen) 2) (cdr seen)) (fx>= pk 1)))
+              (f429-ok (if strict-v10 (fx>= (fp/proxystats-http-429-count st) 3) t))
+              (ok (and repo-ok (fx= (at r 0) 0) (not (at r 2)) f1 f2 f3 f4 width-ok f429-ok)))
+         (print (cat "  [G3-1] 4-lane worktree batch: ok=" (if ok "true" "false")
+                     " peak_in_flight=" (str pk) " peak_lanes=" (str (car seen))
+                     " two_running_two_queued=" (if (cdr seen) "true" "false") " strict_v10=" (if strict-v10 "true" "false")
+                     " http_429s=" (str (fp/proxystats-http-429-count st))
+                     " merged_4_files=" (if (and f1 f2 f3 f4) "true" "false")))
+         (sh/rm-rf root)
+         ok)))))
+
+;; Case 2: 3-request HTTP 429 burst + AIMD cwnd halving + provider cooldown persistence across DB reopen.
+(def- test-aimd-429-burst-and-reopen ((bin str) (strict-v10 bool)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((root (cat "/tmp/alien-fault-g3-429-" (sh/rand-hex 6)))
+         (ws (cat root "/ws"))
+         (db (cat root "/db"))
+         (dfile (cat root "/daemon.json"))
+         (_mk (sh/mkdir-p ws))
+         (faults (list
+                   (fp/make-faultrule "" 1 (fp/FaultHttp429 10 "{\"error\":\"burst_1\"}"))
+                   (fp/make-faultrule "" 2 (fp/FaultHttp429 10 "{\"error\":\"burst_2\"}"))
+                   (fp/make-faultrule "" 3 (fp/FaultHttp429 10 "{\"error\":\"burst_3\"}"))))
+         (scripts (list (lane-done-step "" "recovered-after-3x-429"))))
+    (match (fp/proxy-start (fp/make-proxyconfig "" faults scripts "" 20000))
+      ((res/Err e) (print-err (cat "FAIL G3-2 proxy: " e)) (sh/rm-rf root) nil)
+      ((res/Ok ph)
+       (let* ((port (fp/proxyhandle-port ph))
+              (argv (list bin "--mode" "rpc" "--live-llm" "--workspace" ws "--db" db
+                          "--provider" "openai" "--model" "slot-1"
+                          "--failover-ladder" "openai/slot-1,openai/slot-2,openai/slot-3,openai/slot-4"
+                          "--api-base" (cat "http://127.0.0.1:" (str port))))
+              (r1 (run-cmd-bounded (list "OPENAI_API_KEY=fault-test-key") argv
+                    "{\"id\":\"p429\",\"type\":\"prompt\",\"message\":\"handle burst\"}\n" 20000))
+              (out1 (at r1 1))
+              (st1 (fp/proxy-snapshot ph))
+              ;; Part B: reopen SAME DB directory in a second process and verify slot-1..3 cooldown persisted.
+              (_rep (fp/proxy-replace-scripts ph (list (lane-done-step "" "reopen-verified"))))
+              (r2 (run-cmd-bounded (list "OPENAI_API_KEY=fault-test-key") argv
+                    "{\"id\":\"fl\",\"type\":\"prompt\",\"message\":\"/fleet\"}\n" 15000))
+              (out2 (at r2 1))
+              (_sp (fp/proxy-stop ph))
+              ;; Part C: verify live daemon AIMD cwnd halving on 429 via bounded curl calls.
+              (has-proc (sh/dir-p "/proc/self/fd"))
+              (dm-argv (if has-proc
+                         (list bin "daemon" "start" "--daemon-port" "0" "--daemon-file" dfile)
+                         (list bin "daemon" "start" "--daemon-port" "0" "--volatile-sessions" "--daemon-file" dfile)))
+              (dm-h (proc-spawn-pgrp dm-argv))
+              (dm-up (wait-file-until dfile (fx+ (now-ms) 5000)))
+              (dm-ok (if (not dm-up)
+                       nil
+                       (let* ((dj (read-file dfile))
+                              (dport (extract-int-after dj "\"port\":"))
+                              (tok-i (string-find dj "\"token\":\"" 0))
+                              (tok-e (if (fx>= tok-i 0) (string-find dj "\"" (fx+ tok-i 9)) -1))
+                              (tok (if (and (fx>= tok-i 0) (fx> tok-e (fx+ tok-i 9)))
+                                     (sub dj (fx+ tok-i 9) tok-e) ""))
+                              (burl (cat "http://127.0.0.1:" (str dport)))
+                              (c-pre (sh/exec-cmd (list "curl" "-sS" "--connect-timeout" "2" "--max-time" "5"
+                                                    "-H" (cat "Authorization: Bearer " tok)
+                                                    (cat burl "/v1/aimd")) ""))
+                              (c-hit (sh/exec-cmd (list "curl" "-sS" "--connect-timeout" "2" "--max-time" "5"
+                                                    "-X" "POST"
+                                                    "-H" (cat "Authorization: Bearer " tok)
+                                                    "-H" "Content-Type: application/json"
+                                                    "-d" "{\"provider\":\"openai\",\"model\":\"slot-1\",\"kind\":\"429\",\"retry_ms\":3000}"
+                                                    (cat burl "/v1/aimd/report")) ""))
+                              (c-post (sh/exec-cmd (list "curl" "-sS" "--connect-timeout" "2" "--max-time" "5"
+                                                     "-H" (cat "Authorization: Bearer " tok)
+                                                     (cat burl "/v1/aimd")) ""))
+                              (_stp (run-cmd-bounded nil (list bin "daemon" "stop" "--daemon-file" dfile) "" 5000))
+                              (post-s (at c-post 1))
+                              (cwnd-after (extract-int-after post-s "\"cwnd\":"))
+                              (hits-after (extract-int-after post-s "\"hits_429\":")))
+                         (and (fx= (at c-pre 0) 0) (fx= (at c-hit 0) 0) (fx= (at c-post 0) 0)
+                              (fx> hits-after 0) (fx>= cwnd-after 1) (fx<= cwnd-after 2)))))
+              (_dmw (wait-proc-bounded dm-h 4000))
+              (active-locks (extract-int-after out2 "active_locks="))
+              ;; v0.10 keeps cooldowns in the rate book, and a second process has to find all three there
+              ;; by provider and model. The v0.9 lock rows they used to live in must be gone.
+              (cooldowns (extract-int-after out2 "provider_cooldowns="))
+              (slots-ok (and (has-sub-p out2 "cooling openai/slot-1 for ") (has-sub-p out2 "cooling openai/slot-2 for ")
+                             (has-sub-p out2 "cooling openai/slot-3 for ") (not (has-sub-p out2 "cooling openai/slot-4 for "))))
+              (kept-ok (if strict-v10
+                         (and (fx= cooldowns 3) slots-ok (fx= active-locks 0))
+                         (fx>= active-locks 1)))
+              (reopen-ok (and (fx= (at r2 0) 0) (not (at r2 2)) kept-ok))
+              (ok (and (fx= (at r1 0) 0) (not (at r1 2))
+                       (fx= (fp/proxystats-http-429-count st1) 3)
+                       (has-sub-p out1 "recovered-after-3x-429")
+                       (has-sub-p out1 "\"model\":\"slot-4\"")
+                       reopen-ok dm-ok)))
+         (print (cat "  [G3-2] 3x HTTP 429 burst + AIMD cwnd halving + reopen: ok="
+                     (if ok "true" "false")
+                     " http_429s=" (str (fp/proxystats-http-429-count st1))
+                     " persisted_cooldowns=" (str (if strict-v10 cooldowns active-locks))
+                     " daemon_aimd_halved=" (if dm-ok "true" "false")))
+         (sh/rm-rf root)
+         ok)))))
+
+;; Drive 4 real crashes on w-act separated by backoff recovery windows so restart budget (max=3) truly trips.
+(def- drive-budget-exhaustion ((h i64) (i i64) (max-i i64) (wait-ms i64) (sb !strbuf))
+    -> str (!io !exec !actors !try)
+  (if (fx> i max-i)
+    (strbuf-to-str sb)
+    (let* ((cid (cat "cr-" (str i)))
+           (_w (safe-proc-write h (cat "{\"id\":" (js/json-quote-str cid)
+                                       ",\"type\":\"prompt\",\"message\":\"/crash w-act worker_crash\"}\n")))
+           (r (read-until-needle h "\"type\":\"agent_settled\"" (fx+ (now-ms) 5000) (strbuf-new 256))))
+      (if (fx< i max-i) (recv-match ((:after wait-ms) t)) t)
+      (drive-budget-exhaustion h (fx+ i 1) max-i (fx* wait-ms 2)
+        (strbuf-push-str! sb (cdr r))))))
+
+;; Case 3: Supervised green-actor restart-budget escalation + exit-137 (OOM) subprocess restart proof.
+(def- test-actor-crash-and-oom-subproc ((bin str) (strict-v10 bool)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((root (cat "/tmp/alien-fault-g3-sup-" (sh/rand-hex 6)))
+         (ws (cat root "/ws"))
+         (db (cat root "/db"))
+         (alog (cat root "/oom_attempts.log"))
+         (hflag (cat root "/oom_healed.flag"))
+         (sfile (cat ws "/memcap_worker.sh"))
+         (_mk (sh/mkdir-p ws))
+         ;; Append one line per attempt to alog, exit 137 (SIGKILL/OOM) on attempt 1, succeed on attempt 2.
+         (_ws (write-file sfile
+                (cat "#!/bin/sh\n"
+                     "printf 'attempt\\n' >> \"" alog "\"\n"
+                     "cnt=\"$(wc -l < \"" alog "\" | tr -d ' ')\"\n"
+                     "if [ \"$cnt\" -eq 1 ]; then\n"
+                     "  exit 137\n"
+                     "fi\n"
+                     "printf 'healed-run-2\\n' > \"" hflag "\"\n"
+                     "echo memcap-restarted-cleanly\n"
+                     "exit 0\n")))
+         (h (proc-spawn-pgrp (list bin "--mode" "rpc" "--allow-bash" "--workspace" ws "--db" db)))
+         ;; Worker name w-memcap intentionally omits "oom" so strict exit-tag checks cannot false-pass on name.
+         (_w1 (safe-proc-write h
+                (cat "{\"id\":\"s1\",\"type\":\"prompt\",\"message\":\"/spawn w-act one-for-one\"}\n"
+                     "{\"id\":\"s2\",\"type\":\"prompt\",\"message\":"
+                     (js/json-quote-str (cat "/spawn w-memcap one-for-one /bin/sh " sfile)) "}\n")))
+         (r1 (read-until-needle h "\"id\":\"s2\"" (fx+ (now-ms) 8000) (strbuf-new 512)))
+         ;; Poll disk attempt counter up to 5s (zero fixed sleep; impossible to pass if restarts are disabled).
+         (attempts (wait-file-lines-until alog 2 (fx+ (now-ms) 5000)))
+         ;; Drive 4 spaced crashes on w-act (default max_restarts=3) so restart budget truly escalates.
+         (cr-out (drive-budget-exhaustion h 1 4 220 (strbuf-new 512)))
+         (_w2 (safe-proc-write h "{\"id\":\"fl2\",\"type\":\"prompt\",\"message\":\"/fleet\"}\n"))
+         (r2 (read-until-needle h "\"id\":\"fl2\"" (fx+ (now-ms) 8000) (strbuf-new 1024)))
+         (r3 (read-until-needle h "\"type\":\"agent_settled\"" (fx+ (now-ms) 5000) (strbuf-new 512)))
+         (_cl (safe-proc-write h nil))
+         (rc (wait-proc-bounded h 5000))
+         (out (cat (cdr r1) (cat cr-out (cat (cdr r2) (cdr r3)))))
+         (oom-restarted (and (fx>= attempts 2) (sh/exists-p hflag)))
+         (oom-tag-seen (or (has-sub-p out "last_exit=oom") (has-sub-p out "exit=oom")
+                           (has-sub-p out "ExitOom")))
+         ;; v0.9 wrote a crash's bare reason; only a typed exit names the kind of crash as well.
+         (typed-crash (has-sub-p out "last_exit=actor_crash:worker_crash"))
+         (oom-tag-ok (if strict-v10 (and oom-tag-seen typed-crash) t))
+         ;; Require genuine escalation count >= 1 or ESCALATE event (never matches escalated=0!).
+         (escalated (or (has-sub-p out "escalated=1")
+                        (has-sub-p out "state=escalated")
+                        (has-sub-p out "ESCALATE")))
+         (ok (and (fx= rc 0) oom-restarted oom-tag-ok escalated)))
+    (print (cat "  [G3-3] actor crash + exit-137 OOM subproc + budget escalation: ok="
+                (if ok "true" "false")
+                " attempts=" (str attempts)
+                " oom_restarted=" (if oom-restarted "true" "false")
+                " oom_tag_ok=" (if strict-v10 (if oom-tag-seen "true" "false") "skipped-compat")
+                " typed_crash=" (if strict-v10 (if typed-crash "true" "false") "skipped-compat")
+                " budget_escalated=" (if escalated "true" "false")))
+    (sh/rm-rf root)
+    ok))
+
+;; Collect two concurrent MergeDone replies in either completion order before dl-ms.
+(def- recv-two-merges ((r1 i64) (r2 i64) (g1 bool) (g2 bool) (rc1 i64) (rc2 i64) (dl-ms i64))
+    -> (pair i64 i64) (!io !actors)
+  (if (and g1 g2)
+    (cons rc1 rc2)
+    (let ((rem (fx- dl-ms (now-ms))))
+      (if (fx<= rem 0)
+        (cons (if g1 rc1 -1) (if g2 rc2 -1))
+        (recv-match
+          ((MergeDone r rc)
+           (cond
+             ((fx= r r1) (recv-two-merges r1 r2 t g2 rc rc2 dl-ms))
+             ((fx= r r2) (recv-two-merges r1 r2 g1 t rc1 rc dl-ms))
+             (t (recv-two-merges r1 r2 g1 g2 rc1 rc2 dl-ms))))
+          ((:after rem) (cons (if g1 rc1 -1) (if g2 rc2 -1))))))))
+
+;; Drain stdout of process handle h concurrently until EOF or dl-ms, killing pgrp on timeout, then send MergeDone.
+(def- drain-and-wait-merge ((h i64) (dl-ms i64) (ref i64) (reply (pid ProcMsg))) -> bool (!io !exec !actors !try)
+  (let* ((d (drain-lines-until h dl-ms (strbuf-new 256)))
+         (rc (if (car d)
+               (wait-proc-bounded h 3000)
+               (progn
+                 (xa-try (lambda () -> bool (proc-kill-pgrp h)))
+                 (wait-proc-bounded h 2000)
+                 -1))))
+    (send reply (MergeDone ref rc))
+    t))
+
+;; Case 4: Two concurrent merge requests racing on the same repo root + fenced lock monotonic epochs.
+(def- test-concurrent-merge-and-fenced-locks ((bin str) (strict-v10 bool)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((root (cat "/tmp/alien-fault-g3-mrg-" (sh/rand-hex 6)))
+         (ws (cat root "/ws"))
+         (db (cat root "/db"))
+         (repo-ok (init-test-repo ws))
+         ;; Part A: Fenced lock acquire -> busy contention -> stale epoch rejection -> takeover with higher epoch.
+         (lk-cmds (cat "{\"id\":\"l1\",\"type\":\"prompt\",\"message\":\"/lock acquire git:repo-merge lane-a\"}\n"
+                       "{\"id\":\"l2\",\"type\":\"prompt\",\"message\":\"/lock acquire git:repo-merge lane-b\"}\n"
+                       "{\"id\":\"l3\",\"type\":\"prompt\",\"message\":\"/lock release git:repo-merge lane-a 999\"}\n"
+                       "{\"id\":\"l4\",\"type\":\"prompt\",\"message\":\"/lock release git:repo-merge lane-a 1\"}\n"
+                       "{\"id\":\"l5\",\"type\":\"prompt\",\"message\":\"/lock acquire git:repo-merge lane-b\"}\n"))
+         (r-lk (run-cmd-bounded nil (list bin "--mode" "rpc" "--workspace" ws "--db" db) lk-cmds 10000))
+         (lk-out (at r-lk 1))
+         (ep1 (extract-int-after lk-out "Granted lock git:repo-merge to lane-a (epoch="))
+         (busy-ok (has-sub-p lk-out "Lock busy: git:repo-merge held by lane-a"))
+         (ep2 (extract-int-after lk-out "Granted lock git:repo-merge to lane-b (epoch="))
+         (mono-ok (and (fx>= ep1 1) (fx> ep2 ep1) busy-ok))
+         ;; Part B: Create two disjoint worktrees, modify both, and launch two concurrent bounded merge processes.
+         (r-mk (run-cmd-bounded nil
+                 (list bin "--mode" "rpc" "--allow-write" "--allow-bash" "--workspace" ws "--db" db)
+                 "{\"id\":\"mk\",\"type\":\"prompt\",\"message\":\"/spawn-worktree m-a:prep a ; m-b:prep b\"}\n"
+                 15000))
+         (wt-a (cat ws "/.alien-worktrees/m-a"))
+         (wt-b (cat ws "/.alien-worktrees/m-b"))
+         (_wa (if (sh/dir-p wt-a) (progn (write-file (cat wt-a "/ma.txt") "merge-a\n") t) nil))
+         (_wb (if (sh/dir-p wt-b) (progn (write-file (cat wt-b "/mb.txt") "merge-b\n") t) nil))
+         (h1 (proc-spawn-pgrp (list bin "--mode" "rpc" "--allow-write" "--allow-bash"
+                                    "--workspace" ws "--db" (cat root "/db-m1"))))
+         (h2 (proc-spawn-pgrp (list bin "--mode" "rpc" "--allow-write" "--allow-bash"
+                                    "--workspace" ws "--db" (cat root "/db-m2"))))
+         (_wm1 (safe-proc-write h1 "{\"id\":\"mg1\",\"type\":\"prompt\",\"message\":\"/spawn-worktree merge m-a\"}\n"))
+         (_wm2 (safe-proc-write h2 "{\"id\":\"mg2\",\"type\":\"prompt\",\"message\":\"/spawn-worktree merge m-b\"}\n"))
+         (_cm1 (safe-proc-write h1 nil))
+         (_cm2 (safe-proc-write h2 nil))
+         (dl-m (fx+ (now-ms) 15000))
+         (me (self))
+         (ref1 (sys-time-ns))
+         (ref2 (fx+ ref1 1))
+         ;; Drain BOTH merge stdout pipes concurrently so neither process can block on a full pipe.
+         (_dr1 (spawn (lambda () -> bool (drain-and-wait-merge h1 dl-m ref1 me)) nil))
+         (_dr2 (spawn (lambda () -> bool (drain-and-wait-merge h2 dl-m ref2 me)) nil))
+         (rcs (recv-two-merges ref1 ref2 nil nil -1 -1 (fx+ dl-m 5000)))
+         (rc1 (car rcs))
+         (rc2 (cdr rcs))
+         ;; Retry any merge that failed closed with busy contention after BOTH racing processes have exited.
+         (_rta (if (not (sh/exists-p (cat ws "/ma.txt")))
+                 (run-cmd-bounded nil (list bin "--mode" "rpc" "--allow-write" "--allow-bash"
+                                            "--workspace" ws "--db" (cat root "/db-m1"))
+                   "{\"id\":\"mg1r\",\"type\":\"prompt\",\"message\":\"/spawn-worktree merge m-a\"}\n" 15000)
+                 (vec 0 "" nil)))
+         (_rtb (if (not (sh/exists-p (cat ws "/mb.txt")))
+                 (run-cmd-bounded nil (list bin "--mode" "rpc" "--allow-write" "--allow-bash"
+                                            "--workspace" ws "--db" (cat root "/db-m2"))
+                   "{\"id\":\"mg2r\",\"type\":\"prompt\",\"message\":\"/spawn-worktree merge m-b\"}\n" 15000)
+                 (vec 0 "" nil)))
+         (gf (sh/exec-in-dir ws (git-iso-env) (list "git" "fsck" "--no-dangling") ""))
+         (ma-ok (and (sh/exists-p (cat ws "/ma.txt")) (equal (read-file (cat ws "/ma.txt")) "merge-a\n")))
+         (mb-ok (and (sh/exists-p (cat ws "/mb.txt")) (equal (read-file (cat ws "/mb.txt")) "merge-b\n")))
+         ;; Verify reserved cp:merge:* lock rejection from user /lock when strict v0.10 schema is enforced.
+         (r-res (run-cmd-bounded nil (list bin "--mode" "rpc" "--workspace" ws "--db" db)
+                  "{\"id\":\"lr\",\"type\":\"prompt\",\"message\":\"/lock acquire cp:merge:repo-1 rogue\"}\n"
+                  10000))
+         (res-ok (if strict-v10 (has-sub-p (at r-res 1) "reserved") (fx= (at r-res 0) 0)))
+         (ok (and repo-ok (fx= (at r-lk 0) 0) mono-ok (fx= (at r-mk 0) 0)
+                  (fx= rc1 0) (fx= rc2 0) (fx= (at gf 0) 0) ma-ok mb-ok res-ok)))
+    (print (cat "  [G3-4] concurrent merge + fenced lock monotonic epochs: ok="
+                (if ok "true" "false")
+                " epoch1=" (str ep1) " epoch2=" (str ep2)
+                " git_fsck_ok=" (if (fx= (at gf 0) 0) "true" "false")))
+    (sh/rm-rf root)
+    ok))
+
+;; Send one control request with the gate's 3,000 ms store timeout.
+(def- ctl ((st store/StorePid) (r cp/ControlReq)) -> cp/ControlResp (!io !actors)
+  (match (store/store-call st (store/ReqControl r) 3000)
+    ((store/RespControl x) x)
+    ((store/RespErr e) (cp/CpRejected e))
+    (_ (cp/CpRejected "store timeout"))))
+
+;; Open a direct test store.
+(def- open-store ((dir str)) -> store/StorePid (!io !fs !fs-ro !exec !actors !try)
+  (match (store/store-start dir (list (sch/make-providerentry "p" "m")))
+    ((res/Ok st) st)
+    ((res/Err e) (error e))))
+
+;; Merge lock in a snapshot by name, or nil.
+(def- find-lock ((xs (list cp/MergeLockState)) (name str)) -> (? cp/MergeLockState)
+  (cond
+    ((null xs) nil)
+    ((equal (cp/mergelockstate-name (car xs)) name) (car xs))
+    (t (find-lock (cdr xs) name))))
+
+;; Session snapshot, failing loudly on rejection.
+(def- session-snap ((st store/StorePid) (now i64)) -> cp/ControlSnapshot (!io !actors)
+  (match (ctl st (cp/CpSnapshot "session" now))
+    ((cp/CpSnapshotDone s) s)
+    (_ (error "snapshot failed"))))
+
+;; Scenario B, stale half: an uncontended TTL lapse fences at merge commit
+;; time, takeover lands exactly two epochs later, and stale merges and
+;; releases fail closed for both branch request shapes.
+(def- test-stale-branch-merge () -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((root (cat "/tmp/alien-fault-g3-stale-" (sh/rand-hex 6)))
+         (st (open-store (cat root "/db")))
+         (_n (store/store-call st (store/ReqPutNote "br" "r" "note" "base" "c" 0) 3000))
+         (_fa (store/store-call st (store/ReqBranchFork "main" "a") 3000))
+         (_na (store/store-call st (store/ReqPutNote "br" "a" "note" "ka" "alpha" 10) 3000))
+         (_ca (store/store-call st (store/ReqBranchCheckpoint "a" 20) 3000))
+         (_sw (store/store-call st (store/ReqBranchSwitch "main" 25) 3000))
+         (_fb (store/store-call st (store/ReqBranchFork "main" "b") 3000))
+         (_nb (store/store-call st (store/ReqPutNote "br" "b" "note" "kb" "beta" 30) 3000))
+         (_cb (store/store-call st (store/ReqBranchCheckpoint "b" 40) 3000))
+         (_sw2 (store/store-call st (store/ReqBranchSwitch "main" 45) 3000))
+         (before (store/store-call st (store/ReqBranchList) 3000))
+         (acq (ctl st (cp/CpMerge "session" "cp:merge:branch:main"
+                        (cp/MergeAcquire "i" "" "h1" "l" 10) 100)))
+         (e1 (match acq ((cp/CpMergeDone _ s _) (cp/mergelockstate-epoch-floor s)) (_ -1)))
+         (stale (store/store-call st (store/ReqBranchMergeFenced "main" "a" "b" "main" "h1" e1 110) 5000))
+         (fenced (find-lock (cp/controlsnapshot-merge-locks (session-snap st 110)) "cp:merge:branch:main"))
+         (acq2 (ctl st (cp/CpMerge "session" "cp:merge:branch:main"
+                         (cp/MergeAcquire "i" "" "h2" "l" 90000) 111)))
+         (e2 (match acq2 ((cp/CpMergeDone _ s _) (cp/mergelockstate-epoch-floor s)) (_ -1)))
+         (stale2 (store/store-call st (store/ReqBranchMergeFenced "main" "a" "b" "main" "h1" e1 112) 5000))
+         (rel (ctl st (cp/CpMerge "session" "cp:merge:branch:main" (cp/MergeRelease "h1" e1) 112)))
+         (untouched (equal before (store/store-call st (store/ReqBranchList) 3000)))
+         (good (store/store-call st (store/ReqBranchMergeFenced "main" "a" "b" "main" "h2" e2 113) 5000))
+         (_rel2 (ctl st (cp/CpMerge "session" "cp:merge:branch:main" (cp/MergeRelease "h2" e2) 114)))
+         ;; The fork request gets the same commit-time sweep, not a free pass.
+         (_fd (store/store-call st (store/ReqBranchForkDetached "main" "sub") 3000))
+         (_wn (store/store-call st (store/ReqBranchWriteNote "sub" "br" "s" "note" "ks" "v" 120) 3000))
+         (fa (ctl st (cp/CpMerge "session" "cp:merge:branch:main"
+                       (cp/MergeAcquire "i" "" "h3" "l" 10) 200)))
+         (e3 (match fa ((cp/CpMergeDone _ s _) (cp/mergelockstate-epoch-floor s)) (_ -1)))
+         (fstale (store/store-call st (store/ReqBranchMergeForkFenced "sub" "main" "h3" e3 210) 5000))
+         (fa2 (ctl st (cp/CpMerge "session" "cp:merge:branch:main"
+                        (cp/MergeAcquire "i" "" "h4" "l" 90000) 211)))
+         (e4 (match fa2 ((cp/CpMergeDone _ s _) (cp/mergelockstate-epoch-floor s)) (_ -1)))
+         (fgood (store/store-call st (store/ReqBranchMergeForkFenced "sub" "main" "h4" e4 212) 5000))
+         (ok (and (match stale ((store/RespErr _) t) (_ nil))
+                  (not (null fenced))
+                  (fx= (cp/mergelockstate-epoch-floor fenced) (fx+ e1 1))
+                  (fx= e2 (fx+ e1 2))
+                  (match stale2 ((store/RespErr _) t) (_ nil))
+                  (match rel ((cp/CpMergeDone _ _ es)
+                              (match es ((cons (cp/MergeStaleEpoch _ _) _) t) (_ nil))) (_ nil))
+                  untouched
+                  (match good ((store/RespMerge t _ _) t) (_ nil))
+                  (match fstale ((store/RespErr _) t) (_ nil))
+                  (fx= e4 (fx+ e3 2))
+                  (match fgood ((store/RespMerge t _ _) t) (_ nil))))
+         (_stop (store/store-stop st)))
+    (print (cat "  [G3-5] stale branch merge fencing: ok=" (if ok "true" "false")
+                " epochs=" (str e1) "->" (str e2) " fork=" (str e3) "->" (str e4)
+                " untouched=" (if untouched "true" "false")))
+    (sh/rm-rf root)
+    ok))
+
+;; One contention lane's result.
+(data LaneMsg (LaneDone (ok bool)))
+
+;; Run sustained width and rate transitions for one lane.
+(def- contention-lane ((st store/StorePid) (n i64) (i i64) (epoch i64)
+                       (reply (pid LaneMsg))) -> bool (!io !actors)
+  (if (fx>= i 40)
+    (let ((r (ctl st (cp/CpWidth "daemon" (cp/WidthRelease (cat "w" (str n)) epoch) 200000))))
+      (send reply (LaneDone (match r ((cp/CpWidthDone _ _ _) t) (_ nil)))) t)
+    (let* ((id (cat "l" (str n) "-" (str i))) (now (fx+ 100000 i))
+           (a (ctl st (cp/CpWidth "daemon" (cp/WidthRenew (cat "w" (str n)) epoch 120000) now)))
+           (b (ctl st (cp/CpRate "daemon"
+                        (cp/RateAcquire id id "daemon-x" (cat "s" (str n))
+                          (list (sch/make-providerentry (cat "p" (str n)) "m")) 120000) now)))
+           (c (ctl st (cp/CpRate "daemon" (cp/RateHeartbeat id 120000) now)))
+           (d (ctl st (cp/CpRate "daemon" (cp/RateCompleteOk id) now)))
+           (ok (and (match a ((cp/CpWidthDone _ _ _) t) (_ nil))
+                    (match b ((cp/CpRateDone _ _ _) t) (_ nil))
+                    (match c ((cp/CpRateDone _ _ _) t) (_ nil))
+                    (match d ((cp/CpRateDone _ _ _) t) (_ nil)))))
+      (if ok
+        (contention-lane st n (fx+ i 1) epoch reply)
+        (progn (send reply (LaneDone nil)) nil)))))
+
+;; Acquire width for lanes lo..15, then spawn them all.
+(def- spawn-contention ((st store/StorePid) (n i64) (parent (pid LaneMsg))) -> bool (!io !actors)
+  (if (fx>= n 16)
+    t
+    (let* ((r (ctl st (cp/CpWidth "daemon"
+                        (cp/WidthRequest (cat "w" (str n)) "daemon-x" (cat "s" (str n)) "o" "actor" 120000)
+                        100000)))
+           (epoch (match r
+                    ((cp/CpWidthDone _ _ es)
+                     (match es ((cons (cp/WidthGranted l) _) (cp/widthlease-epoch l)) (_ -1)))
+                    (_ -1))))
+      (and (fx> epoch 0)
+           (progn (spawn (lambda () -> bool (contention-lane st n 0 epoch parent)) nil)
+                  (spawn-contention st (fx+ n 1) parent))))))
+
+;; Collect contention lane results.
+(def- collect-contention ((n i64) (ok bool)) -> bool !actors
+  (if (fx<= n 0)
+    ok
+    (recv-match
+      ((LaneDone b) (collect-contention (fx- n 1) (and ok b)))
+      ((:after 60000) nil))))
+
+;; WAL bytes reported by the store.
+(def- wal-bytes ((st store/StorePid)) -> i64 (!io !actors)
+  (match (store/store-call st (store/ReqStats 0) 3000)
+    ((store/RespStats s) (sch/fleetstats-db-wal-bytes s))
+    (_ -1)))
+
+;; Renew one width lease n times, always inside the overlay.
+(def- renew-many ((st store/StorePid) (epoch i64) (n i64)) -> bool (!io !actors)
+  (if (fx<= n 0)
+    t
+    (and (match (ctl st (cp/CpWidth "session" (cp/WidthRenew "a" epoch 60000) 50000))
+           ((cp/CpWidthDone _ _ _) t) (_ nil))
+         (renew-many st epoch (fx- n 1)))))
+
+;; Scenario C: sixteen lanes of sustained width and rate transitions against
+;; one durable store, plus the overlay rule that renewals alone don't write.
+(def- test-contention () -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((root (cat "/tmp/alien-fault-g3-cont-" (sh/rand-hex 6)))
+         (st (open-store (cat root "/db")))
+         (_c (ctl st (cp/CpWidth "session" (cp/WidthConfigure 1) 0)))
+         (a (ctl st (cp/CpWidth "session" (cp/WidthRequest "a" "i" "" "o" "actor" 60000) 0)))
+         (epoch (match a ((cp/CpWidthDone _ s _) (cp/widthlease-epoch (car (cp/widthstate-leases s)))) (_ -1)))
+         (wal0 (wal-bytes st))
+         (ren (renew-many st epoch 100))
+         (wal1 (wal-bytes st))
+         (exp (ctl st (cp/CpWidth "session" (cp/WidthExpire) 80000)))
+         (overlay-ok (and ren (fx= wal0 wal1)
+                          (match exp ((cp/CpWidthDone _ s _) (fx= (len (cp/widthstate-leases s)) 1)) (_ nil))))
+         (_cfg (ctl st (cp/CpWidth "daemon" (cp/WidthConfigure 16) 100000)))
+         (t0 (now-ms))
+         (spawned (spawn-contention st 0 (self)))
+         (done (collect-contention 16 t))
+         (ms (fx- (now-ms) t0))
+         (sn (match (ctl st (cp/CpSnapshot "daemon" 200001))
+               ((cp/CpSnapshotDone s) s) (_ (error "snapshot failed"))))
+         (ok (and overlay-ok spawned done
+                  (null (cp/widthstate-leases (cp/controlsnapshot-width sn)))
+                  (null (cp/ratebook-leases (cp/controlsnapshot-rates sn)))
+                  (fx>= (cp/controlsnapshot-transitions sn) 2560)))
+         (_stop (store/store-stop st)))
+    (print (cat "  [G3-6] contention, 16 lanes x 40 width+rate cycles: ok=" (if ok "true" "false")
+                " ms=" (str ms) " transitions=" (str (cp/controlsnapshot-transitions sn))
+                " overlay_no_wal=" (if overlay-ok "true" "false")))
+    (sh/rm-rf root)
+    ok))
+
+;; A PATH whose first awk call stalls, so the wrapper header arrives late
+;; without any test hook in shipped code. Later calls run at full speed.
+(def- slow-awk-dir ((root str) (delay i64)) -> str (!io !fs !exec)
+  (let ((dir (cat root "/slow-bin")))
+    (sh/mkdir-p dir)
+    (write-file (cat dir "/awk")
+      (cat "#!/bin/sh\nif [ ! -e \"" root "/awk-seen\" ]; then\n  touch \"" root "/awk-seen\"\n  sleep "
+           (str delay) "\nfi\nexec /usr/bin/awk \"$@\"\n"))
+    (sh/chmod "755" (cat dir "/awk"))
+    dir))
+
+;; Start the harness with a stalled first awk, spawn a marker command, and
+;; either let it run or stop it while its header is still pending.
+(def- slow-header-case ((bin str) (root str) (delay i64) (stop-early bool)) -> (tuple bool bool i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((ws (cat root "/ws"))
+         (_mk (sh/mkdir-p ws))
+         (slow (slow-awk-dir root delay))
+         (_script (write-file (cat ws "/mark.sh")
+                    (cat "#!/bin/sh\ntouch \"" root "/ran\"\nexec sleep 30\n")))
+         (h (proc-spawn-pgrp
+              (list "/usr/bin/env" (cat "PATH=" slow ":/usr/bin:/bin") bin "--mode" "rpc"
+                    "--allow-bash" "--workspace" ws "--db" (cat root "/db"))))
+         (_w (safe-proc-write h
+               (cat "{\"id\":\"s\",\"type\":\"prompt\",\"message\":"
+                    (js/json-quote-str (cat "/spawn w-slow one-for-one /bin/sh " ws "/mark.sh")) "}\n")))
+         (r1 (read-until-needle h "\"type\":\"agent_settled\"" (fx+ (now-ms) 10000) (strbuf-new 512)))
+         (_wait (recv-match ((:after (if stop-early 2000 (fx+ (fx* delay 1000) 1000))) t)))
+         (_f (if stop-early
+               (safe-proc-write h "{\"id\":\"st\",\"type\":\"prompt\",\"message\":\"/stop w-slow\"}\n")
+               (safe-proc-write h "{\"id\":\"fl\",\"type\":\"prompt\",\"message\":\"/fleet\"}\n")))
+         (r2 (read-until-needle h "\"type\":\"agent_settled\"" (fx+ (now-ms) 15000) (strbuf-new 1024)))
+         (_s (if stop-early
+               ;; Give the delayed header every chance to arrive and run.
+               (recv-match ((:after 6000) t))
+               (progn
+                 (safe-proc-write h "{\"id\":\"st\",\"type\":\"prompt\",\"message\":\"/stop w-slow\"}\n")
+                 (read-until-needle h "\"type\":\"agent_settled\"" (fx+ (now-ms) 10000) (strbuf-new 512)))))
+         (_cl (safe-proc-write h nil))
+         (rc (wait-proc-bounded h 8000))
+         (out (vec (and (car r1) (car r2) (has-sub-p (cdr r2) "w-slow")
+                        (or stop-early (and (has-sub-p (cdr r2) "running")
+                                            (not (has-sub-p (cdr r2) "escalated=1")))))
+                   (sh/exists-p (cat root "/ran")) rc)))
+    (sh/rm-rf root)
+    out))
+
+;; A subprocess whose header takes twelve seconds still starts and runs, and
+;; one stopped while its header is pending never runs at all. The old
+;; two-second deadline escalated the first; an early GO orphaned the second.
+(def- test-slow-subproc-header ((bin str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((a (slow-header-case bin (cat "/tmp/alien-fault-g3-slow-" (sh/rand-hex 6)) 12 nil))
+         (b (slow-header-case bin (cat "/tmp/alien-fault-g3-pending-" (sh/rand-hex 6)) 6 t))
+         (ok (and (at a 0) (at a 1) (fx= (at a 2) 0)
+                  (at b 0) (not (at b 1)) (fx= (at b 2) 0))))
+    (print (cat "  [G3-7] slow subprocess header and pending stop: ok=" (if ok "true" "false")
+                " ran=" (if (at a 1) "true" "false")
+                " orphan=" (if (at b 1) "true" "false")))
+    ok))
+
+;; A reused leader pid names strangers, not the old tree. Linux doesn't
+;; reuse a pid while its group or session has members, so a wrong start
+;; token must refuse the whole kill.
+(def- test-reused-leader () -> bool (!io !fs !fs-ro !exec !actors !try)
+  (if (not (sh/dir-p "/proc/self/fd"))
+    (progn (print "  [G3-8] reused leader pid: linux-only, skipped elsewhere") t)
+    (let* ((root (cat "/tmp/alien-fault-g3-reuse-" (sh/rand-hex 6)))
+           (_mk (sh/mkdir-p root))
+           (pf (cat root "/leader.pid"))
+           (h (proc-spawn-pgrp
+                (list "/bin/sh" "-c"
+                      (cat "printf '%s\n' \"$$\" > \"" pf "\"; sleep 30 & sleep 30 & wait"))))
+           (_up (wait-file-until pf (fx+ (now-ms) 5000)))
+           (leader (parse-pos (read-file pf)))
+           (_wait (recv-match ((:after 200) t)))
+           (kids (child-pids leader))
+           (_wrong (fl/kill-os-group (vec leader "1" h)))
+           (alive (and (fx= (len kids) 2) (all-alive-p (cons leader kids))))
+           (token (start-token leader))
+           (_right (fl/kill-os-group (vec leader token h)))
+           (_wait2 (recv-match ((:after 300) t)))
+           (dead (not (all-alive-p (cons leader kids))))
+           (_rc (wait-proc-bounded h 5000))
+           (ok (and alive dead (fx> (len token) 0))))
+      (print (cat "  [G3-8] reused leader pid refuses strangers: ok=" (if ok "true" "false")
+                  " children=" (str (len kids)) " survived=" (if alive "true" "false")))
+      (sh/rm-rf root)
+      ok)))
+
+;; Positive integer from a pid file.
+(def- parse-pos ((s str)) -> i64
+  (scan-dec s 0 (len s) 0 nil))
+
+;; Direct children of one pid, from one ps snapshot.
+(def- child-pids ((leader i64)) -> (list i64) (!exec !try)
+  (let ((r (sh/exec-cmd (list "ps" "-eo" "pid=,ppid=") "")))
+    (child-pids-loop (at r 1) 0 leader nil)))
+
+;; Collect children from ps lines. Ps right-aligns small pids, so fields
+;; are read by skipping whitespace rather than trusting column positions.
+(def- child-pids-loop ((s str) (i i64) (leader i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i (len s))
+    (reverse acc)
+    (let* ((nl (string-find s "\n" i)) (end (if (fx< nl 0) (len s) nl))
+           (ln (sub s i end))
+           (a (ps-field ln 0))
+           (b (ps-field ln (cdr a))))
+      (child-pids-loop s (fx+ end 1) leader
+        (if (and (fx> (car a) 0) (fx= (car b) leader)) (cons (car a) acc) acc)))))
+
+;; One whitespace-separated integer field and where it ends.
+(def- ps-field ((s str) (i i64)) -> (pair i64 i64)
+  (ps-digits s (skip-ws s i) 0 nil))
+
+;; Skip spaces and tabs.
+(def- skip-ws ((s str) (i i64)) -> i64
+  (if (and (fx< i (len s)) (or (fx= (byte s i) 32) (fx= (byte s i) 9)))
+    (skip-ws s (fx+ i 1))
+    i))
+
+;; Digits from i, with the index just past them.
+(def- ps-digits ((s str) (i i64) (acc i64) (seen bool)) -> (pair i64 i64)
+  (let ((b (if (fx< i (len s)) (byte s i) 0)))
+    (if (and (fx>= b 48) (fx<= b 57))
+      (ps-digits s (fx+ i 1) (fx+ (fx* acc 10) (fx- b 48)) t)
+      (cons (if seen acc 0) i))))
+
+;; True when every pid still answers kill -0.
+(def- all-alive-p ((xs (list i64))) -> bool (!exec !try)
+  (or (null xs)
+      (and (fx= (at (sh/exec-cmd (list "kill" "-0" (str (car xs))) "") 0) 0)
+           (all-alive-p (cdr xs)))))
+
+;; Start token from /proc, past a command name that may contain spaces.
+(def- start-token ((pid i64)) -> str (!exec !try)
+  (let ((r (sh/exec-cmd (list "awk" "{sub(/^.*\\) /,x); print $20}" (cat "/proc/" (str pid) "/stat")) "")))
+    (if (fx= (at r 0) 0)
+      (let ((o (at r 1))) (if (and (fx> (len o) 0) (fx= (byte o (fx- (len o) 1)) 10)) (sub o 0 (fx- (len o) 1)) o))
+      "")))
+
+;; Parse optional --bin PATH and --pre-v10-compat / --strict-v10 CLI args.
+;; Strict v0.10 mode is the DEFAULT and never silently disables itself.
+(def- parse-args ((args (list str)) (bin str) (strict bool)) -> (pair str bool)
+  (if (null args)
+    (cons bin strict)
+    (let ((a (car args)) (rest (cdr args)))
+      (cond
+        ((equal a "--pre-v10-compat") (parse-args rest bin nil))
+        ((equal a "--strict-v10") (parse-args rest bin t))
+        ((and (equal a "--bin") (not (null rest))) (parse-args (cdr rest) (car rest) strict))
+        (t (parse-args rest bin strict))))))
+
+;; Entry point for Gate 3 standalone fault-injection test executable.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((ca (cli-args))
+         (sa (sys-argv))
+         (via-run (and (not (null sa)) (fx>= (string-find (car sa) "alien-run" 0) 0)))
+         (raw-args (cond ((and via-run (not (null ca))) ca) ((null sa) nil) (t (cdr sa))))
+         (pr (parse-args raw-args "./build/alien-harness" t))
+         (bin (car pr))
+         (strict (cdr pr)))
+    (if (not (sh/exec-p bin))
+      (progn
+        (print-err (cat "fault-injection-test: missing binary " bin))
+        2)
+      (progn
+        (print (cat "Gate 3: Fault Injection During Multi-Lane Work (bin=" bin
+                    ", v10_cp_strict=" (if strict "true" "false") ")"))
+        (if (not strict)
+          (print "  [compat] explicit --pre-v10-compat mode enabled for pre-v0.10 binary.")
+          t)
+        (let* ((c1 (test-multilane-worktree-width bin strict))
+               (c2 (test-aimd-429-burst-and-reopen bin strict))
+               (c3 (test-actor-crash-and-oom-subproc bin strict))
+               (c4 (test-concurrent-merge-and-fenced-locks bin strict))
+               (c5 (test-stale-branch-merge))
+               (c6 (test-contention))
+               (c7 (test-slow-subproc-header bin))
+               (c8 (test-reused-leader))
+               (passed (fx+ (if c1 1 0) (fx+ (if c2 1 0) (fx+ (if c3 1 0)
+                         (fx+ (if c4 1 0) (fx+ (if c5 1 0) (fx+ (if c6 1 0) (fx+ (if c7 1 0) (if c8 1 0))))))))))
+          (print (cat "Gate 3 summary: " (str passed) "/8 passed"))
+          (if (fx= passed 8) 0 1))))))

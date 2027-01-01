@@ -502,7 +502,8 @@ workspace config can only tighten -- never relax -- `write-policy`,
 
 See [docs/architecture.md](docs/architecture.md) for module boundaries,
 durability invariants, streaming wire codecs, and test coverage (`T1` through
-`T20`).
+`T20`), and [docs/v0.10.0-design.md](docs/v0.10.0-design.md) for the
+`v0.10.0` control-plane, RPC conformance, and evaluation design.
 
 ## License
 

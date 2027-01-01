@@ -1,5 +1,5 @@
 ;;; src/alien_harness/control_plane.aln -- Pure deterministic control-plane
-;;; types for worker width, merge locking, retry backoff, restart budgets,
+;;; types and transitions for worker width, merge locking, retry backoff, restart budgets,
 ;;; provider rate limiting, and boot reconstruction. Verifies cleanly with
 ;;; --strict-types --caps none.
 
@@ -33,7 +33,7 @@
     workerbudget-restart-policy workerbudget-max-restarts workerbudget-win-ms
     workerbudget-backoff-enabled workerbudget-backoff-ms workerbudget-lifecycle
     workerbudget-generation workerbudget-fault-ms workerbudget-restarts
-    workerbudget-next-eligible-ms BudgetState make-budgetstate budgetstate-group-id
+    workerbudget-next-eligible-ms workerbudget-clean-exit-ms BudgetState make-budgetstate budgetstate-group-id
     budgetstate-workers BudgetVictim make-budgetvictim budgetvictim-name
     budgetvictim-generation BudgetEvent BudgetAddWorker BudgetExit BudgetRestartDue
     BudgetSpawned BudgetSetLifecycle BudgetReset BudgetForget BudgetEffect BudgetAdded
@@ -58,30 +58,41 @@
     BootReport make-bootreport bootreport-clean-prior-shutdown bootreport-rebuilt-actors
     bootreport-deferred-backoff-actors bootreport-halted-workers bootreport-requeued-tasks
     bootreport-failed-tasks bootreport-reclaimed-width-leases bootreport-fenced-merge-locks
-    bootreport-active-provider-cooldowns bootreport-replayed-remote-mail BootSnapshot
+    bootreport-active-provider-cooldowns bootreport-replayed-remote-mail
+    bootreport-queued-actors BootSnapshot
     make-bootsnapshot bootsnapshot-marker bootsnapshot-workers bootsnapshot-topology
     bootsnapshot-budgets bootsnapshot-tasks bootsnapshot-remote-mail bootsnapshot-width
-    bootsnapshot-rates bootsnapshot-merge-locks bootsnapshot-lock-epoch-floor BootInput
+    bootsnapshot-rates bootsnapshot-merge-locks bootsnapshot-lock-epoch-floor bootsnapshot-backoffs BootInput
     make-bootinput bootinput-instance-id bootinput-configured-max
     bootinput-verified-dead-subprocs BootPlan make-bootplan bootplan-instance-id
     bootplan-marker bootplan-report bootplan-workers bootplan-topology bootplan-budgets
     bootplan-tasks bootplan-remote-mail bootplan-width bootplan-rates bootplan-merge-locks
     bootplan-lock-epoch-floor BootStepFn ControlReq CpWidth CpMerge CpBackoff CpBudget CpRate
-    CpSnapshot CpReconcileBoot CpMarkCleanShutdown ControlSnapshot make-controlsnapshot
+    CpSnapshot CpReconcileBoot CpMarkCleanShutdown CpRecoverDaemon CpRecoverDaemonSession
+    CpClaimDaemonInstance CpReconcileDaemonSession CpPruneRecovery CpFinishDaemonRecovery DaemonRecovery
+    make-daemonrecovery daemonrecovery-identity daemonrecovery-fenced-locks
+    daemonrecovery-active-cooldowns ControlSnapshot make-controlsnapshot
     controlsnapshot-width controlsnapshot-rates controlsnapshot-budgets
-    controlsnapshot-merge-locks controlsnapshot-boot-report ControlResp CpWidthDone CpMergeDone
+    controlsnapshot-merge-locks controlsnapshot-boot-report controlsnapshot-backoffs
+    controlsnapshot-transitions ControlResp CpWidthDone CpMergeDone
     CpBackoffDone CpBudgetDone CpRateDone CpSnapshotDone CpBootDone CpCleanShutdownDone
-    CpRejected)
+    CpRecoveryDone CpInstanceClaimed CpRecoveryPruned CpRecoveryFinished CpRejected
+    WIDTH-DEFAULT WIDTH-HARD-MAX DEFAULT-GROUP-ID
+    initial-width-state initial-merge-lock initial-backoff-state initial-budget-state
+    initial-rate-book width-step merge-step backoff-step budget-step rate-step boot-step
+    backoff-delay-ms rate-in-flight format-supervision-strategy parse-supervision-strategy
+    format-restart-policy parse-restart-policy format-worker-lifecycle parse-worker-lifecycle
+    workerrec->budget budget->workerrec)
 
   ;; ================================================================
-  ;; Frozen v0.10.0 control-plane interface (Lane 0, types only)
+  ;; Frozen v0.10.0 control-plane interface
   ;; ================================================================
   ;;
-  ;; This module deliberately contains no transition implementations
-  ;; and no runtime callers yet, so Lane 0 changes no behavior. Lane A
-  ;; implements the pure steps named below, Lane B runs them inside
-  ;; the single-writer store actor and persists the result, and Lane
-  ;; C acts on the returned effects only after that commit succeeds.
+  ;; Lane 0 froze the types below, and Lane A implements the pure
+  ;; steps named here after them. Nothing calls a step at runtime yet:
+  ;; Lane B runs them inside the single-writer store actor and
+  ;; persists the result, and Lane C acts on the returned effects only
+  ;; after that commit succeeds.
   ;;
   ;;   width-step   : WidthStepFn
   ;;   merge-step   : MergeStepFn
@@ -386,9 +397,15 @@
   ;; record shouldn't pretend otherwise. Provider and model are the ones
   ;; the worker last ran on, which BudgetSpawned updates.
   ;;
-  ;; The generation is the one the supervisor last spawned. It only
-  ;; advances when a spawn actually succeeds, which is why the event
-  ;; set below separates scheduling a restart from recording one.
+  ;; Clean exits of a permanent worker get their own exact window, held
+  ;; to the same limit. A clean exit isn't a fault and never spends the
+  ;; fault budget, but a command that finishes at once would otherwise
+  ;; restart forever, taking its siblings down with it each time.
+  ;;
+  ;; The generation is the one the supervisor last spawned, or a higher
+  ;; one BudgetAddWorker assigned. It never goes back, and only a
+  ;; recorded spawn makes a worker running, which is why the event set
+  ;; below separates scheduling a restart from recording one.
   (struct WorkerBudget
     (name str)
     (role str)
@@ -405,7 +422,8 @@
     (generation i64)
     (fault-ms (list i64))
     (restarts i64)
-    (next-eligible-ms i64))
+    (next-eligible-ms i64)
+    (clean-exit-ms (list i64)))
 
   ;; One fleet's restart-budget state, with its workers in start order.
   ;;
@@ -432,17 +450,24 @@
 
   ;; Inputs to the restart-budget machine.
   ;;
-  ;; Adding a worker appends it, or moves an inactive worker of the
+  ;; Adding a worker appends it, or moves a halted worker of the
   ;; same name to the end with the new configuration while keeping its
   ;; fault history, restart count, and previous backoff, which is what
-  ;; handle-start-worker preserves from the journal today. An active or
-  ;; unconfirmed worker of that name refuses the add.
+  ;; handle-start-worker preserves from the journal today. A worker of
+  ;; that name that's running, restarting, recovering, queued, or
+  ;; unconfirmed refuses the add, and refuses to be forgotten, because
+  ;; a second copy could start beside the one on its way. A replacement
+  ;; always gets a generation above the old one, and BudgetAdded names
+  ;; it, because the next event has to present it.
   ;;
   ;; An exit carries its generation so a late monitor signal from a
   ;; previous incarnation can't spend the current one's budget.
   ;; BudgetRestartDue is the timer firing, and it's the authoritative
   ;; victim decision, because siblings can start, stop, or escalate
-  ;; while the dead worker sits in backoff.
+  ;; while the dead worker sits in backoff. Executing it moves the
+  ;; worker to recovering, so a repeated timer is stale and a caller
+  ;; that waits for a width slot can't be told to restart twice. A
+  ;; reset lands in recovering too: it relaunches that worker alone.
   ;;
   ;; A spawn carries the provider and model the caller actually chose,
   ;; along with the operational tag the journal writes into last-exit
@@ -649,7 +674,9 @@
 
   ;; The structured Boot Survival Report: exactly what survived, what
   ;; was relaunched, and what stayed halted. Lists of workers are in
-  ;; start order.
+  ;; start order, and every worker is in exactly one of them. Queued
+  ;; actors survived but don't have a width slot yet, so calling them
+  ;; rebuilt or halted would both be wrong.
   (struct BootReport
     (clean-prior-shutdown bool)
     (rebuilt-actors (list BootWorker))
@@ -660,10 +687,15 @@
     (reclaimed-width-leases i64)
     (fenced-merge-locks (list BootFencedLock))
     (active-provider-cooldowns (list BootCooldown))
-    (replayed-remote-mail i64))
+    (replayed-remote-mail i64)
+    (queued-actors (list BootWorker)))
 
   ;; Everything reconciliation reads, gathered by the store in one
   ;; transaction so the plan can't be computed from a torn view.
+  ;;
+  ;; Backoffs rides along for discovery and validation in the same read;
+  ;; boot-step leaves every deadline exactly where the row put it, and the
+  ;; store doesn't rewrite those rows during reconciliation.
   ;;
   ;; The lock epoch floor is the store's global sentinel at read time.
   ;; Merge locks arrive already seeded from it, and the plan returns the
@@ -679,7 +711,8 @@
     (width WidthState)
     (rates RateBook)
     (merge-locks (list MergeLockState))
-    (lock-epoch-floor i64))
+    (lock-epoch-floor i64)
+    (backoffs (list BackoffState)))
 
   ;; What the booting process brings to reconciliation.
   ;;
@@ -722,6 +755,19 @@
 
   ;; Pure boot reconciliation: snapshot, input, now-ms.
   (type BootStepFn (fn (BootSnapshot BootInput i64) BootPlan))
+
+  ;; Facts one daemon recovery step reports to a session reconciliation.
+  ;;
+  ;; Only fenced workspace locks are persisted in the recovery fragment.
+  ;; Cooldown remaining times aren't: the daemon store recomputes them from
+  ;; its current RateBook at the caller's now-ms on the first step and on
+  ;; every replay, so a crash between the two commits can't revive a stale
+  ;; remaining time. Identity is the dead daemon instance for a daemon
+  ;; restart and the crashed session for a single-session recovery.
+  (struct DaemonRecovery
+    (identity str)
+    (fenced-locks (list BootFencedLock))
+    (active-cooldowns (list BootCooldown)))
 
   ;; ---- The store seam ----
 
@@ -775,6 +821,26 @@
   ;; TBL-WORKERS in the same transaction. The budget row is the source
   ;; of truth for faults and lifecycle, and the worker row follows it,
   ;; because two rows that can disagree eventually will.
+  ;;
+  ;; Daemon boot isn't cross-database atomic, so its requests make the
+  ;; order explicit. CpRecoverDaemon (or CpRecoverDaemonSession for one
+  ;; crashed session inside a live daemon) commits step 1 in the daemon
+  ;; store: it reclaims only that identity's rate leases, fences only its
+  ;; workspace locks, preserves cooldowns, and persists the fenced-lock
+  ;; fragment. It doesn't claim the new daemon instance. Each session then
+  ;; commits CpReconcileDaemonSession over session-owned state alone,
+  ;; merging the reported facts into its BootReport as data rather than as
+  ;; boot-step input. Instance fragments stay pending across claims and
+  ;; further crashes: each recovery carries every unconsumed fragment
+  ;; forward, so a daemon killed before step 2, or a startup that fails
+  ;; after claiming, can't erase an earlier crash. Only
+  ;; CpFinishDaemonRecovery, after the session commits, consumes them.
+  ;; CpClaimDaemonInstance therefore names the serving process without
+  ;; pretending its sessions have reconciled, and a caller shouldn't claim
+  ;; until startup itself has succeeded.
+  ;;
+  ;; CpReconcileBoot remains the standalone request, where one store owns
+  ;; rates and workspace locks as well and one transaction does everything.
   (data ControlReq
     (CpWidth (scope str) (event WidthEvent) (now-ms i64))
     (CpMerge (scope str) (name str) (event MergeEvent) (now-ms i64))
@@ -783,16 +849,29 @@
     (CpRate (scope str) (event RateEvent) (now-ms i64))
     (CpSnapshot (scope str) (now-ms i64))
     (CpReconcileBoot (scope str) (input BootInput) (now-ms i64))
-    (CpMarkCleanShutdown (scope str) (instance-id str) (now-ms i64)))
+    (CpMarkCleanShutdown (scope str) (instance-id str) (now-ms i64))
+    (CpRecoverDaemon (scope str) (now-ms i64))
+    (CpRecoverDaemonSession (scope str) (session-id str) (now-ms i64))
+    (CpClaimDaemonInstance (scope str) (instance-id str) (now-ms i64))
+    (CpReconcileDaemonSession (scope str) (input BootInput) (recovery DaemonRecovery) (now-ms i64))
+    (CpPruneRecovery (scope str) (identity str) (now-ms i64))
+    (CpFinishDaemonRecovery (scope str) (identity str) (now-ms i64)))
 
   ;; The control-plane state a caller can inspect without changing it,
-  ;; for /fleet, the daemon health endpoints, and lane widgets.
+  ;; for /fleet, the daemon health endpoints, and lane widgets. Backoffs
+  ;; enumerates every persisted retry entity, since a restarted MCP caller
+  ;; can't know which server names a previous process left waiting.
+  ;; Transitions counts pure control-plane steps this scope executed; the
+  ;; actor keeps it exact in memory and flushes it with the next durable
+  ;; control transaction, so counting a heartbeat never forces a WAL sync.
   (struct ControlSnapshot
     (width WidthState)
     (rates RateBook)
     (budgets (list BudgetState))
     (merge-locks (list MergeLockState))
-    (boot-report (? BootReport)))
+    (boot-report (? BootReport))
+    (backoffs (list BackoffState))
+    (transitions i64))
 
   ;; One control-plane reply from the store, carrying the committed
   ;; state, the effects the caller may now act on, and the row epoch the
@@ -809,5 +888,1561 @@
     (CpSnapshotDone (snapshot ControlSnapshot))
     (CpBootDone (plan BootPlan))
     (CpCleanShutdownDone (recorded bool))
+    (CpRecoveryDone (recovery DaemonRecovery))
+    (CpInstanceClaimed (recorded bool))
+    (CpRecoveryPruned (recorded bool))
+    (CpRecoveryFinished (recorded bool))
     (CpRejected (reason str)))
-)
+
+  ;; ================================================================
+  ;; Lane A transitions: shared pure helpers
+  ;; ================================================================
+
+  ;; Longest span any caller-supplied delay or TTL may cover (ten years), so deadline math can't overflow.
+  (def- MAX-SPAN-MS () -> i64 315360000000)
+
+  ;; Lease TTL used when a caller supplies none, matching the store's own lock default.
+  (def- DEFAULT-LEASE-TTL-MS () -> i64 30000)
+
+  ;; Larger of two integers.
+  (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Smaller of two integers.
+  (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; A usable positive span: the caller's when it supplied one, otherwise the given default.
+  (def- span-or ((ms i64) (dflt i64)) -> i64
+    (if (fx<= ms 0) dflt (imin ms (MAX-SPAN-MS))))
+
+  ;; Renewed deadline that never lands earlier than the one the holder already had.
+  (def- extend-deadline ((cur i64) (ttl-ms i64) (dflt i64) (now-ms i64)) -> i64
+    (imax cur (fx+ now-ms (span-or ttl-ms dflt))))
+
+  ;; Keep the elements a pure predicate accepts, in order.
+  (def- (keep-if a) ((xs (list a)) (f (fn (a) bool !pure)) (acc (list a))) -> (list a)
+    (cond
+      ((null xs) (reverse acc))
+      ((f (car xs)) (keep-if (cdr xs) f (cons (car xs) acc)))
+      (t (keep-if (cdr xs) f acc))))
+
+  ;; Apply a pure function to every element, in order.
+  (def- (map-list a b) ((xs (list a)) (f (fn (a) b !pure)) (acc (list b))) -> (list b)
+    (if (null xs)
+      (reverse acc)
+      (map-list (cdr xs) f (cons (f (car xs)) acc))))
+
+  ;; First element a pure predicate accepts, or nil.
+  (def- (find-first a) ((xs (list a)) (f (fn (a) bool !pure))) -> (? a)
+    (cond
+      ((null xs) nil)
+      ((f (car xs)) (car xs))
+      (t (find-first (cdr xs) f))))
+
+  ;; True when an identity is really present; "" always means the caller has none, never a match.
+  (def- same-id-p ((have str) (want str)) -> bool
+    (and (fx> (len want) 0) (equal have want)))
+
+  ;; ================================================================
+  ;; Worker width
+  ;; ================================================================
+
+  ;; Worker width used when no --max-workers value is supplied.
+  (def WIDTH-DEFAULT () -> i64 4)
+
+  ;; Hard ceiling on configured worker width, whatever the caller asks for.
+  (def WIDTH-HARD-MAX () -> i64 32)
+
+  ;; Outstanding throttles that count as sustained and cost half the effective width.
+  (def- WIDTH-THROTTLE-RUN () -> i64 3)
+
+  ;; Clamp a requested width into the supported range.
+  (def- clamp-width ((n i64)) -> i64
+    (imax 1 (imin n (WIDTH-HARD-MAX))))
+
+  ;; Fresh worker-width state for a scope with no journal row yet.
+  (def initial-width-state ((configured-max i64)) -> WidthState
+    (let ((m (clamp-width configured-max)))
+      (make-widthstate m m 0 1 nil nil)))
+
+  ;; Rebuild a width state around new leases and a new queue.
+  (def- width-with ((s WidthState) (leases (list WidthLease)) (queue (list WidthWaiter))) -> WidthState
+    (make-widthstate (widthstate-configured-max s) (widthstate-effective-width s)
+      (widthstate-throttle-streak s) (widthstate-next-epoch s) leases queue))
+
+  ;; Rebuild a width state around new limits, holding the 1..configured invariant.
+  (def- width-limits ((s WidthState) (configured i64) (effective i64) (streak i64)) -> WidthState
+    (let ((cfg (clamp-width configured)))
+      (make-widthstate cfg (imax 1 (imin effective cfg)) streak (widthstate-next-epoch s)
+        (widthstate-leases s) (widthstate-queue s))))
+
+  ;; Smallest positive slot number no live lease holds.
+  (def- free-slot ((leases (list WidthLease)) (slot i64)) -> i64
+    (if (null (find-first leases (lambda ((l WidthLease)) (fx= (widthlease-slot-id l) slot))))
+      slot
+      (free-slot leases (fx+ slot 1))))
+
+  ;; Drop every lease whose effective deadline has passed. A lease the overlay renewed isn't one.
+  (def- width-sweep ((s WidthState) (now-ms i64)) -> (pair WidthState (list WidthEffect))
+    (let ((dead (keep-if (widthstate-leases s)
+                  (lambda ((l WidthLease)) (fx<= (widthlease-expires-ms l) now-ms)) nil)))
+      (if (null dead)
+        (cons s nil)
+        (cons (width-with s
+                (keep-if (widthstate-leases s)
+                  (lambda ((l WidthLease)) (fx> (widthlease-expires-ms l) now-ms)) nil)
+                (widthstate-queue s))
+              (map-list dead
+                (lambda ((l WidthLease)) (WidthExpired (widthlease-request-id l) (widthlease-epoch l))) nil)))))
+
+  ;; Grant queued requests in arrival order while the effective width has room.
+  (def- width-promote ((s WidthState) (now-ms i64) (acc (list WidthEffect)))
+      -> (pair WidthState (list WidthEffect))
+    (let ((leases (widthstate-leases s))
+          (queue (widthstate-queue s)))
+      (if (or (null queue) (fx>= (len leases) (widthstate-effective-width s)))
+        (cons s (reverse acc))
+        (let* ((w (car queue))
+               (ep (imax 1 (widthstate-next-epoch s)))
+               (lease (make-widthlease (free-slot leases 1) (widthwaiter-request-id w)
+                        (widthwaiter-instance-id w) (widthwaiter-session-id w)
+                        (widthwaiter-owner-id w) (widthwaiter-kind w) ep
+                        (fx+ now-ms (span-or (widthwaiter-ttl-ms w) (DEFAULT-LEASE-TTL-MS)))))
+               (s2 (make-widthstate (widthstate-configured-max s) (widthstate-effective-width s)
+                     (widthstate-throttle-streak s) (fx+ ep 1)
+                     (append leases (list lease)) (cdr queue))))
+          (width-promote s2 now-ms (cons (WidthGranted lease) acc))))))
+
+  ;; One-based place of a request in the queue, or 0 when it isn't waiting.
+  (def- queue-position ((queue (list WidthWaiter)) (rid str) (pos i64)) -> i64
+    (cond
+      ((null queue) 0)
+      ((equal (widthwaiter-request-id (car queue)) rid) pos)
+      (t (queue-position (cdr queue) rid (fx+ pos 1)))))
+
+  ;; Lease granted to a request, or nil.
+  (def- lease-for ((s WidthState) (rid str)) -> (? WidthLease)
+    (find-first (widthstate-leases s) (lambda ((l WidthLease)) (equal (widthlease-request-id l) rid))))
+
+  ;; Remove one request's lease, leaving every other lease alone.
+  (def- without-lease ((s WidthState) (rid str)) -> WidthState
+    (width-with s
+      (keep-if (widthstate-leases s)
+        (lambda ((l WidthLease)) (not (equal (widthlease-request-id l) rid))) nil)
+      (widthstate-queue s)))
+
+  ;; Admit a request: replay its own lease, keep its queue place, or join the back of the queue.
+  (def- width-request ((s WidthState) (w WidthWaiter)) -> (pair WidthState (list WidthEffect))
+    (let* ((rid (widthwaiter-request-id w))
+           (held (lease-for s rid)))
+      (cond
+        ((or (equal rid "") (equal (widthwaiter-instance-id w) ""))
+         (cons s (list (WidthRejected rid "a width request needs a request id and an instance id"))))
+        ((not (null held)) (cons s (list (WidthGranted held))))
+        ((fx> (queue-position (widthstate-queue s) rid 1) 0) (cons s nil))
+        (t (cons (width-with s (widthstate-leases s) (append (widthstate-queue s) (list w))) nil)))))
+
+  ;; Extend a live lease that presents its own epoch.
+  (def- width-renew ((s WidthState) (rid str) (epoch i64) (ttl-ms i64) (now-ms i64))
+      -> (pair WidthState (list WidthEffect))
+    (let ((held (lease-for s rid)))
+      (if (or (null held) (not (fx= (widthlease-epoch held) epoch)))
+        (cons s (list (WidthStaleLease rid epoch)))
+        (let* ((exp (extend-deadline (widthlease-expires-ms held) ttl-ms (DEFAULT-LEASE-TTL-MS) now-ms))
+               (leases (map-list (widthstate-leases s)
+                         (lambda ((l WidthLease))
+                           (if (equal (widthlease-request-id l) rid) (widthlease-with-expires-ms l exp) l))
+                         nil)))
+          (cons (width-with s leases (widthstate-queue s)) (list (WidthRenewed rid exp)))))))
+
+  ;; Release a live lease that presents its own epoch.
+  (def- width-release ((s WidthState) (rid str) (epoch i64)) -> (pair WidthState (list WidthEffect))
+    (let ((held (lease-for s rid)))
+      (if (or (null held) (not (fx= (widthlease-epoch held) epoch)))
+        (cons s (list (WidthStaleLease rid epoch)))
+        (cons (without-lease s rid) (list (WidthReleased rid epoch))))))
+
+  ;; Withdraw a request. A grant that raced the cancel is handed straight back, because a cancelled
+  ;; lane never learned its epoch and would otherwise sit on the slot for a whole TTL.
+  (def- width-cancel ((s WidthState) (rid str)) -> (pair WidthState (list WidthEffect))
+    (let ((held (lease-for s rid)))
+      (cond
+        ((not (null held))
+         (cons (without-lease s rid) (list (WidthReleased rid (widthlease-epoch held)))))
+        ((fx> (queue-position (widthstate-queue s) rid 1) 0)
+         (cons (width-with s (widthstate-leases s)
+                 (keep-if (widthstate-queue s)
+                   (lambda ((w WidthWaiter)) (not (equal (widthwaiter-request-id w) rid))) nil))
+               (list (WidthDequeued rid))))
+        (t (cons s nil)))))
+
+  ;; Drop every lease and queue place whose owner matches, given one predicate for each kind.
+  (def- width-reclaim ((s WidthState) (lease-gone (fn (WidthLease) bool !pure))
+                       (waiter-gone (fn (WidthWaiter) bool !pure))) -> (pair WidthState (list WidthEffect))
+    (cons (width-with s
+            (keep-if (widthstate-leases s) (lambda ((l WidthLease)) (not (lease-gone l))) nil)
+            (keep-if (widthstate-queue s) (lambda ((w WidthWaiter)) (not (waiter-gone w))) nil))
+          (append
+            (map-list (keep-if (widthstate-leases s) lease-gone nil)
+              (lambda ((l WidthLease)) (WidthReleased (widthlease-request-id l) (widthlease-epoch l))) nil)
+            (map-list (keep-if (widthstate-queue s) waiter-gone nil)
+              (lambda ((w WidthWaiter)) (WidthDequeued (widthwaiter-request-id w))) nil))))
+
+  ;; Adopt a new configured maximum. Width that throttling had cut stays cut and has to recover.
+  (def- width-configure ((s WidthState) (configured i64)) -> WidthState
+    (let* ((cfg (clamp-width configured))
+           (eff (widthstate-effective-width s))
+           (uncut (fx>= eff (widthstate-configured-max s))))
+      (width-limits s cfg (if uncut cfg eff) (widthstate-throttle-streak s))))
+
+  ;; Count one throttle, halving the effective width each time enough of them are outstanding.
+  (def- width-throttled ((s WidthState)) -> WidthState
+    (let ((streak (fx+ (widthstate-throttle-streak s) 1))
+          (eff (widthstate-effective-width s)))
+      (if (fx>= streak (WIDTH-THROTTLE-RUN))
+        (width-limits s (widthstate-configured-max s) (fx/ eff 2) 0)
+        (width-limits s (widthstate-configured-max s) eff streak))))
+
+  ;; Count one clean completion. It pays off one outstanding throttle, and only a scope with none left
+  ;; widens, so successes interleaved from other lanes can't hide a provider that keeps throttling.
+  (def- width-completed ((s WidthState)) -> WidthState
+    (let ((streak (widthstate-throttle-streak s))
+          (cfg (widthstate-configured-max s))
+          (eff (widthstate-effective-width s)))
+      (if (fx> streak 0)
+        (width-limits s cfg eff (fx- streak 1))
+        (width-limits s cfg (fx+ eff 1) 0))))
+
+  ;; Apply one event to a state whose expired leases are already gone.
+  (def- width-apply ((s WidthState) (ev WidthEvent) (now-ms i64)) -> (pair WidthState (list WidthEffect))
+    (match ev
+      ((WidthRequest rid inst sess owner kind ttl)
+       (width-request s (make-widthwaiter rid inst sess owner kind now-ms ttl)))
+      ((WidthRenew rid epoch ttl) (width-renew s rid epoch ttl now-ms))
+      ((WidthRelease rid epoch) (width-release s rid epoch))
+      ((WidthCancel rid) (width-cancel s rid))
+      ((WidthExpire) (cons s nil))
+      ((WidthReclaimInstance inst)
+       (width-reclaim s (lambda ((l WidthLease)) (same-id-p (widthlease-instance-id l) inst))
+         (lambda ((w WidthWaiter)) (same-id-p (widthwaiter-instance-id w) inst))))
+      ((WidthReclaimSession sess)
+       (width-reclaim s (lambda ((l WidthLease)) (same-id-p (widthlease-session-id l) sess))
+         (lambda ((w WidthWaiter)) (same-id-p (widthwaiter-session-id w) sess))))
+      ((WidthConfigure configured) (cons (width-configure s configured) nil))
+      ((WidthThrottled) (cons (width-throttled s) nil))
+      ((WidthCompletedClean) (cons (width-completed s) nil))))
+
+  ;; Pure worker-width step. Expiry runs first and promotion last on every event, so whatever frees
+  ;; a slot also hands it on. A shrinking width never revokes a lease; it only stops new grants.
+  (def width-step ((s WidthState) (ev WidthEvent) (now-ms i64)) -> (pair WidthState (list WidthEffect))
+    (let* ((s0 (width-limits s (widthstate-configured-max s) (widthstate-effective-width s)
+                 (widthstate-throttle-streak s)))
+           (swept (width-sweep s0 now-ms))
+           (applied (width-apply (car swept) ev now-ms))
+           (promoted (width-promote (car applied) now-ms nil))
+           (pos (match ev
+                  ((WidthRequest rid _ _ _ _ _) (queue-position (widthstate-queue (car promoted)) rid 1))
+                  (_ 0)))
+           (tail (match ev
+                   ;; A request that already got an answer, a refusal included, gets no second one.
+                   ((WidthRequest rid _ _ _ _ _)
+                    (if (and (fx> pos 0) (null (cdr applied))) (list (WidthQueued rid pos)) nil))
+                   (_ nil))))
+      (cons (car promoted)
+        (append (cdr swept) (append (cdr applied) (append (cdr promoted) tail))))))
+
+  ;; ================================================================
+  ;; Merge locking
+  ;; ================================================================
+
+  ;; Unlocked merge-lock state for a name with no row, seeded from the store's global epoch floor.
+  (def initial-merge-lock ((name str) (epoch-floor i64)) -> MergeLockState
+    (make-mergelockstate name (imax 0 epoch-floor) (MergeUnlocked)))
+
+  ;; Next epoch for a lock, strictly above its floor and any epoch it's still holding.
+  (def- next-merge-epoch ((s MergeLockState)) -> i64
+    (fx+ 1 (imax 0 (imax (mergelockstate-epoch-floor s)
+                     (match (mergelockstate-phase s)
+                       ((MergeHeld _ _ _ _ epoch _) epoch)
+                       ((MergeFenced _ epoch _) epoch)
+                       ((MergeUnlocked) 0))))))
+
+  ;; Fence a held lock: burn an epoch so nothing the old holder presents can ever match again.
+  (def- merge-fence ((s MergeLockState) (reason str)) -> (pair MergeLockState (list MergeEffect))
+    (match (mergelockstate-phase s)
+      ((MergeHeld _ _ holder _ epoch _)
+       (let ((next (next-merge-epoch s)))
+         (cons (make-mergelockstate (mergelockstate-name s) next (MergeFenced holder epoch reason))
+               (list (MergeFencedLock (mergelockstate-name s) holder next reason)))))
+      ((MergeUnlocked) (cons s nil))
+      ((MergeFenced _ _ _) (cons s nil))))
+
+  ;; Fence a lock whose holder let its effective deadline pass.
+  (def- merge-sweep ((s MergeLockState) (now-ms i64)) -> (pair MergeLockState (list MergeEffect))
+    (match (mergelockstate-phase s)
+      ((MergeHeld _ _ _ _ _ expires)
+       (if (fx<= expires now-ms) (merge-fence s "expired") (cons s nil)))
+      ((MergeUnlocked) (cons s nil))
+      ((MergeFenced _ _ _) (cons s nil))))
+
+  ;; Grant a free lock, or report who has it. The current holder's own second attempt is contention
+  ;; too: two merges sharing one name would race on the tree exactly like two strangers would. A
+  ;; holder or instance with no name is refused, since nothing could ever fence it.
+  (def- merge-acquire ((s MergeLockState) (inst str) (sess str) (holder str) (lane str)
+                       (ttl-ms i64) (now-ms i64)) -> (pair MergeLockState (list MergeEffect))
+    (match (mergelockstate-phase s)
+      ((MergeHeld _ _ cur _ epoch expires)
+       (cons s (list (MergeBusy cur epoch (imax 1 (fx- expires now-ms))))))
+      (phase
+       (if (or (equal holder "") (equal inst ""))
+         (cons s (list (MergeStaleEpoch holder 0)))
+         (let ((epoch (next-merge-epoch s))
+               (expires (fx+ now-ms (span-or ttl-ms (DEFAULT-LEASE-TTL-MS))))
+               (recovered (match phase ((MergeFenced _ _ _) t) (_ nil))))
+           (cons (make-mergelockstate (mergelockstate-name s) epoch
+                   (MergeHeld inst sess holder lane epoch expires))
+                 (list (MergeGranted epoch expires recovered))))))))
+
+  ;; Extend a lock for the holder that presents its own epoch.
+  (def- merge-renew ((s MergeLockState) (who str) (ep i64) (ttl-ms i64) (now-ms i64))
+      -> (pair MergeLockState (list MergeEffect))
+    (match (mergelockstate-phase s)
+      ((MergeHeld inst sess holder lane epoch expires)
+       (if (and (equal holder who) (fx= epoch ep))
+         (let ((exp (extend-deadline expires ttl-ms (DEFAULT-LEASE-TTL-MS) now-ms)))
+           (cons (make-mergelockstate (mergelockstate-name s) (mergelockstate-epoch-floor s)
+                   (MergeHeld inst sess holder lane epoch exp))
+                 (list (MergeRenewed epoch exp))))
+         (cons s (list (MergeStaleEpoch who ep)))))
+      (_ (cons s (list (MergeStaleEpoch who ep))))))
+
+  ;; Release a lock for the holder that presents its own epoch, keeping the epoch floor.
+  (def- merge-release ((s MergeLockState) (who str) (ep i64)) -> (pair MergeLockState (list MergeEffect))
+    (match (mergelockstate-phase s)
+      ((MergeHeld _ _ holder _ epoch _)
+       (if (and (equal holder who) (fx= epoch ep))
+         (cons (make-mergelockstate (mergelockstate-name s)
+                 (imax epoch (mergelockstate-epoch-floor s)) (MergeUnlocked))
+               (list (MergeReleased epoch)))
+         (cons s (list (MergeStaleEpoch who ep)))))
+      (_ (cons s (list (MergeStaleEpoch who ep))))))
+
+  ;; Pure merge-lock step. An overdue holder is fenced before the event is looked at, so takeover,
+  ;; late renewal, and late release all see the same answer about who holds the lock.
+  (def merge-step ((s MergeLockState) (ev MergeEvent) (now-ms i64)) -> (pair MergeLockState (list MergeEffect))
+    (let* ((swept (merge-sweep s now-ms))
+           (s1 (car swept))
+           (applied
+             (match ev
+               ((MergeAcquire inst sess holder lane ttl) (merge-acquire s1 inst sess holder lane ttl now-ms))
+               ((MergeRenew holder epoch ttl) (merge-renew s1 holder epoch ttl now-ms))
+               ((MergeRelease holder epoch) (merge-release s1 holder epoch))
+               ((MergeExpire) (cons s1 nil))
+               ((MergeFenceInstance want reason)
+                (match (mergelockstate-phase s1)
+                  ((MergeHeld inst _ _ _ _ _) (if (same-id-p inst want) (merge-fence s1 reason) (cons s1 nil)))
+                  (_ (cons s1 nil))))
+               ((MergeFenceSession want reason)
+                (match (mergelockstate-phase s1)
+                  ((MergeHeld _ sess _ _ _ _) (if (same-id-p sess want) (merge-fence s1 reason) (cons s1 nil)))
+                  (_ (cons s1 nil)))))))
+      (cons (car applied) (append (cdr swept) (cdr applied)))))
+
+  ;; ================================================================
+  ;; Retry backoff
+  ;; ================================================================
+
+  ;; Fresh backoff state carrying the policy its deadlines will be computed under.
+  (def initial-backoff-state ((entity-id str) (base-ms i64) (cap-ms i64) (max-attempts i64)) -> BackoffState
+    (make-backoffstate entity-id base-ms cap-ms max-attempts "" (BackoffIdle)))
+
+  ;; Fold one string into a 32-bit FNV-1a hash.
+  (def- fnv1a-loop ((s str) (i i64) (n i64) (h i64)) -> i64
+    (if (fx>= i n)
+      h
+      (fnv1a-loop s (fx+ i 1) n (fxand (fx* (fxxor h (byte s i)) 16777619) 4294967295))))
+
+  ;; Double a delay (attempt - 1) times, stopping at the cap long before the product could overflow.
+  (def- doubled-delay ((delay i64) (cap i64) (left i64)) -> i64
+    (cond
+      ((fx>= delay cap) cap)
+      ((fx<= left 0) delay)
+      (t (doubled-delay (fx* delay 2) cap (fx- left 1)))))
+
+  ;; Bounded exponential delay plus deterministic jitter of at most a quarter of it. The same entity,
+  ;; attempt, and epoch always produce the same delay, while different entities spread out.
+  (def backoff-delay-ms ((entity-id str) (base-ms i64) (cap-ms i64) (attempt i64) (epoch i64)) -> i64
+    (let* ((delay (doubled-delay (span-or base-ms 20) (span-or cap-ms 30000) (fx- attempt 1)))
+           (seed (cat entity-id "|" (str attempt) "|" (str epoch)))
+           (h (fnv1a-loop seed 0 (len seed) 2166136261)))
+      (fx+ delay (fxmod h (fx+ (fx/ delay 4) 1)))))
+
+  ;; Attempts an entity has already spent.
+  (def- backoff-attempt ((p BackoffPhase)) -> i64
+    (match p
+      ((BackoffIdle) 0)
+      ((BackoffWaiting attempt _ _) attempt)
+      ((BackoffExhausted attempt) attempt)))
+
+  ;; Rebuild a backoff state after applying one identified event.
+  (def- backoff-with ((s BackoffState) (event-id str) (phase BackoffPhase)) -> BackoffState
+    (backoffstate-with-phase (backoffstate-with-last-event-id s event-id) phase))
+
+  ;; Spend one attempt, giving up once the last permitted one has failed.
+  (def- backoff-failed ((s BackoffState) (event-id str) (attempt i64) (epoch i64) (floor-ms i64) (now-ms i64))
+      -> (pair BackoffState (list BackoffEffect))
+    (let* ((spent (backoff-attempt (backoffstate-phase s)))
+           (replay (and (fx> (len event-id) 0) (equal event-id (backoffstate-last-event-id s))))
+           (done (match (backoffstate-phase s) ((BackoffExhausted _) t) (_ nil))))
+      (cond
+        ((or replay (not (fx= attempt (fx+ spent 1))))
+         (cons s (list (BackoffDuplicate event-id attempt))))
+        (done (cons s (list (BackoffGaveUp spent))))
+        ((fx>= attempt (backoffstate-max-attempts s))
+         (cons (backoff-with s event-id (BackoffExhausted attempt)) (list (BackoffGaveUp attempt))))
+        (t
+         (let* ((own (backoff-delay-ms (backoffstate-entity-id s) (backoffstate-base-ms s)
+                       (backoffstate-cap-ms s) attempt epoch))
+                (delay (imax own (span-or floor-ms 0)))
+                (next (fx+ now-ms delay)))
+           (cons (backoff-with s event-id (BackoffWaiting attempt delay next))
+                 (list (BackoffScheduled attempt delay next))))))))
+
+  ;; Pure backoff step. A poll never changes state: it reports the standing decision, which is what
+  ;; lets a restarted caller re-arm the exact remaining wait.
+  (def backoff-step ((s BackoffState) (ev BackoffEvent) (now-ms i64)) -> (pair BackoffState (list BackoffEffect))
+    (match ev
+      ((BackoffFailed event-id attempt epoch floor-ms)
+       (backoff-failed s event-id attempt epoch floor-ms now-ms))
+      ((BackoffSucceeded event-id)
+       (if (and (fx> (len event-id) 0) (equal event-id (backoffstate-last-event-id s)))
+         (cons s (list (BackoffDuplicate event-id (backoff-attempt (backoffstate-phase s)))))
+         (cons (backoff-with s event-id (BackoffIdle)) (list (BackoffCleared)))))
+      ;; The last event identifier survives a reset, so a failure replayed across it still can't count.
+      ((BackoffReset) (cons (backoffstate-with-phase s (BackoffIdle)) (list (BackoffCleared))))
+      ((BackoffPoll)
+       (cons s
+         (list (match (backoffstate-phase s)
+                 ((BackoffIdle) (BackoffEligible 0))
+                 ((BackoffWaiting attempt delay next)
+                  (if (fx<= next now-ms) (BackoffEligible attempt) (BackoffScheduled attempt delay next)))
+                 ((BackoffExhausted attempt) (BackoffGaveUp attempt))))))))
+
+  ;; ================================================================
+  ;; Persisted spellings
+  ;; ================================================================
+
+  ;; Persisted spelling of a supervision strategy.
+  (def format-supervision-strategy ((s SupervisionStrategy)) -> str
+    (match s
+      ((StrategyOneForOne) "one-for-one")
+      ((StrategyRestForOne) "rest-for-one")
+      ((StrategyOneForAll) "one-for-all")))
+
+  ;; Total strategy parser. The supervisor has always treated an unknown spelling as one-for-one.
+  (def parse-supervision-strategy ((s str)) -> SupervisionStrategy
+    (cond
+      ((equal s "one-for-all") (StrategyOneForAll))
+      ((equal s "rest-for-one") (StrategyRestForOne))
+      (t (StrategyOneForOne))))
+
+  ;; Persisted spelling of a restart policy.
+  (def format-restart-policy ((p RestartPolicy)) -> str
+    (match p
+      ((PolicyPermanent) "permanent")
+      ((PolicyTransient) "transient")
+      ((PolicyTemporary) "temporary")))
+
+  ;; Total policy parser. The budget has always treated an unknown spelling as permanent.
+  (def parse-restart-policy ((s str)) -> RestartPolicy
+    (cond
+      ((equal s "temporary") (PolicyTemporary))
+      ((equal s "transient") (PolicyTransient))
+      (t (PolicyPermanent))))
+
+  ;; Persisted spelling of a worker lifecycle, matching WorkerRec.state.
+  (def format-worker-lifecycle ((l WorkerLifecycle)) -> str
+    (match l
+      ((LifeQueued) "queued")
+      ((LifeRunning) "running")
+      ((LifeRestarting) "restarting")
+      ((LifeRecovering) "recovering")
+      ((LifeStopped) "stopped")
+      ((LifeStoppingUnconfirmed) "stopping_unconfirmed")
+      ((LifeEscalated) "escalated")
+      ((LifeCompleted) "completed")
+      ((LifeFailed) "failed")))
+
+  ;; Total lifecycle parser. An unknown state reads as failed, which nothing ever restarts on its own.
+  (def parse-worker-lifecycle ((s str)) -> WorkerLifecycle
+    (cond
+      ((equal s "queued") (LifeQueued))
+      ((equal s "running") (LifeRunning))
+      ((equal s "restarting") (LifeRestarting))
+      ((equal s "recovering") (LifeRecovering))
+      ((equal s "stopped") (LifeStopped))
+      ((equal s "stopping_unconfirmed") (LifeStoppingUnconfirmed))
+      ((equal s "escalated") (LifeEscalated))
+      ((equal s "completed") (LifeCompleted))
+      (t (LifeFailed))))
+
+  ;; ================================================================
+  ;; Restart budget
+  ;; ================================================================
+
+  ;; What one exit means for the worker, before any budget arithmetic.
+  (data ExitVerdict
+    (VerdictStop (lifecycle WorkerLifecycle))
+    (VerdictCleanRestart)
+    (VerdictFault))
+
+  ;; Empty fleet, for a group with no journal row yet.
+  (def initial-budget-state ((group-id str)) -> BudgetState
+    (make-budgetstate group-id nil))
+
+  ;; Seed a worker's budget from its journal row, for rows written before budgets existed.
+  (def workerrec->budget ((w sch/WorkerRec) (generation i64) (next-eligible-ms i64)) -> WorkerBudget
+    (make-workerbudget (sch/workerrec-name w) (sch/workerrec-role w) (sch/workerrec-kind-tag w)
+      (sch/workerrec-provider w) (sch/workerrec-model w)
+      (parse-supervision-strategy (sch/workerrec-strategy w))
+      (parse-restart-policy (sch/workerrec-restart-policy w))
+      (sch/workerrec-max-restarts w) (sch/workerrec-win-ms w) t (sch/workerrec-backoff-ms w)
+      (parse-worker-lifecycle (sch/workerrec-state w)) generation
+      (sch/parse-fault-window (sch/workerrec-fail-window w)) (sch/workerrec-restarts w)
+      next-eligible-ms nil))
+
+  ;; Project a worker's budget onto the TBL-WORKERS row that mirrors it. The row keeps its key and
+  ;; its window text when the faults haven't moved; a missing row gets key 0 for the store to assign.
+  (def budget->workerrec ((b WorkerBudget) (prev (? sch/WorkerRec)) (last-exit str) (now-ms i64)) -> sch/WorkerRec
+    (let* ((csv (sch/format-fault-window (workerbudget-fault-ms b)))
+           (first (if (null (workerbudget-fault-ms b)) 0 (car (workerbudget-fault-ms b))))
+           (start (cond ((null prev) first)
+                        ((equal csv (sch/workerrec-fail-window prev)) (sch/workerrec-win-start-ms prev))
+                        (t first))))
+      (sch/make-workerrec (if (null prev) 0 (sch/workerrec-pk prev)) (workerbudget-name b)
+        (workerbudget-role b) (workerbudget-kind-tag b)
+        (format-supervision-strategy (workerbudget-strategy b))
+        (format-restart-policy (workerbudget-restart-policy b))
+        (workerbudget-provider b) (workerbudget-model b)
+        (format-worker-lifecycle (workerbudget-lifecycle b)) (workerbudget-restarts b) start
+        (workerbudget-max-restarts b) (workerbudget-win-ms b) (workerbudget-backoff-ms b)
+        last-exit csv now-ms)))
+
+  ;; True for the two lifecycles a cascade takes down.
+  (def- life-active-p ((l WorkerLifecycle)) -> bool
+    (match l
+      ((LifeRunning) t)
+      ((LifeRestarting) t)
+      (_ nil)))
+
+  ;; True when a worker is up or on its way up, including one waiting for a width slot or a relaunch.
+  ;; Wider than a cascade's view on purpose: there's nothing to take down yet, but there will be.
+  (def- life-in-flight-p ((l WorkerLifecycle)) -> bool
+    (match l
+      ((LifeQueued) t)
+      ((LifeRunning) t)
+      ((LifeRestarting) t)
+      ((LifeRecovering) t)
+      ((LifeStopped) nil)
+      ((LifeStoppingUnconfirmed) nil)
+      ((LifeEscalated) nil)
+      ((LifeCompleted) nil)
+      ((LifeFailed) nil)))
+
+  ;; True when nobody has confirmed the worker's old process is gone.
+  (def- life-unconfirmed-p ((l WorkerLifecycle)) -> bool
+    (match l
+      ((LifeStoppingUnconfirmed) t)
+      (_ nil)))
+
+  ;; Worker of the given name, or nil.
+  (def- find-worker ((ws (list WorkerBudget)) (name str)) -> (? WorkerBudget)
+    (find-first ws (lambda ((w WorkerBudget)) (equal (workerbudget-name w) name))))
+
+  ;; Every worker except the named one, in start order.
+  (def- workers-except ((ws (list WorkerBudget)) (name str)) -> (list WorkerBudget)
+    (keep-if ws (lambda ((w WorkerBudget)) (not (equal (workerbudget-name w) name))) nil))
+
+  ;; Workers started after the named one, in start order.
+  (def- workers-after ((ws (list WorkerBudget)) (name str)) -> (list WorkerBudget)
+    (cond
+      ((null ws) nil)
+      ((equal (workerbudget-name (car ws)) name) (cdr ws))
+      (t (workers-after (cdr ws) name))))
+
+  ;; Replace a worker where it stands.
+  (def- budget-put ((s BudgetState) (w WorkerBudget)) -> BudgetState
+    (budgetstate-with-workers s
+      (map-list (budgetstate-workers s)
+        (lambda ((x WorkerBudget)) (if (equal (workerbudget-name x) (workerbudget-name w)) w x)) nil)))
+
+  ;; Place a worker at the end of the start order, dropping any earlier place it had.
+  (def- budget-put-last ((s BudgetState) (w WorkerBudget)) -> BudgetState
+    (budgetstate-with-workers s
+      (append (workers-except (budgetstate-workers s) (workerbudget-name w)) (list w))))
+
+  ;; Siblings the worker's own strategy takes down right now: running or restarting, in start order.
+  ;; The strategy is always the exiting worker's, which is what keeps mixed fleets honest.
+  (def- cascade-victims ((s BudgetState) (w WorkerBudget)) -> (list BudgetVictim)
+    (let ((candidates (match (workerbudget-strategy w)
+                        ((StrategyOneForOne) nil)
+                        ((StrategyRestForOne) (workers-after (budgetstate-workers s) (workerbudget-name w)))
+                        ((StrategyOneForAll) (workers-except (budgetstate-workers s) (workerbudget-name w))))))
+      (map-list (keep-if candidates (lambda ((x WorkerBudget)) (life-active-p (workerbudget-lifecycle x))) nil)
+        (lambda ((x WorkerBudget)) (make-budgetvictim (workerbudget-name x) (workerbudget-generation x))) nil)))
+
+  ;; Decide an explicit shutdown. Somebody asked for it, so no policy brings the worker back.
+  (def- judge-shutdown ((p RestartPolicy)) -> ExitVerdict
+    (match p
+      ((PolicyPermanent) (VerdictStop (LifeStopped)))
+      ((PolicyTransient) (VerdictStop (LifeCompleted)))
+      ((PolicyTemporary) (VerdictStop (LifeCompleted)))))
+
+  ;; Decide a clean exit: only a permanent worker comes back, and it comes back without a fault.
+  (def- judge-clean-exit ((p RestartPolicy)) -> ExitVerdict
+    (match p
+      ((PolicyPermanent) (VerdictCleanRestart))
+      ((PolicyTransient) (VerdictStop (LifeCompleted)))
+      ((PolicyTemporary) (VerdictStop (LifeCompleted)))))
+
+  ;; Decide a faulted exit: a temporary worker stays down, anything else spends budget.
+  (def- judge-fault ((p RestartPolicy)) -> ExitVerdict
+    (match p
+      ((PolicyPermanent) (VerdictFault))
+      ((PolicyTransient) (VerdictFault))
+      ((PolicyTemporary) (VerdictStop (LifeFailed)))))
+
+  ;; Decide what an exit means under a policy. A policy denial would fail the same way every time,
+  ;; so it stops the worker without spending budget whatever the restart policy says.
+  (def- judge-exit ((p RestartPolicy) (reason sch/ExitReason)) -> ExitVerdict
+    (match (sch/normalize-exit-reason reason)
+      ((sch/ExitNormal) (judge-clean-exit p))
+      ((sch/ExitShutdown) (judge-shutdown p))
+      ((sch/ExitPolicyDenied) (VerdictStop (LifeFailed)))
+      ((sch/ExitProviderThrottle _) (judge-fault p))
+      ((sch/ExitProviderServer _) (judge-fault p))
+      ((sch/ExitSafetyBlock) (judge-fault p))
+      ((sch/ExitOom) (judge-fault p))
+      ((sch/ExitTimeout) (judge-fault p))
+      ((sch/ExitSpawnFailed) (judge-fault p))
+      ((sch/ExitSubprocCode _) (judge-fault p))
+      ((sch/ExitActorCrash _) (judge-fault p))))
+
+  ;; Park a worker in restarting until its deadline and announce the provisional cascade.
+  (def- schedule-restart ((s BudgetState) (w WorkerBudget) (delay-ms i64) (now-ms i64))
+      -> (pair BudgetState (list BudgetEffect))
+    (let* ((next (fx+ now-ms delay-ms))
+           (w2 (workerbudget-with-next-eligible-ms (workerbudget-with-lifecycle w (LifeRestarting)) next)))
+      (cons (budget-put s w2)
+            (list (BudgetSchedule (workerbudget-name w) (workerbudget-generation w) (workerbudget-restarts w)
+                    delay-ms next (cascade-victims s w))))))
+
+  ;; Exact rolling window after one more event: what's still inside it, oldest first, plus now.
+  (def- roll-window ((w WorkerBudget) (ts (list i64)) (now-ms i64)) -> (list i64)
+    (let ((cutoff (fx- now-ms (budget-window-ms w))))
+      (append (keep-if ts (lambda ((x i64)) (fx> x cutoff)) nil) (list now-ms))))
+
+  ;; A worker's window length, with the default the budget has always used.
+  (def- budget-window-ms ((w WorkerBudget)) -> i64
+    (if (fx<= (workerbudget-win-ms w) 0) 60000 (workerbudget-win-ms w)))
+
+  ;; Halt a worker whose window overflowed until an operator resets it.
+  (def- escalate ((s BudgetState) (w WorkerBudget) (cnt i64) (reason sch/ExitReason) (what str))
+      -> (pair BudgetState (list BudgetEffect))
+    (cons (budget-put s (workerbudget-with-next-eligible-ms
+                          (workerbudget-with-lifecycle w (LifeEscalated)) 0))
+          (list (BudgetEscalate (workerbudget-name w) (workerbudget-generation w) cnt reason
+                  (cat what " intensity exceeded (" (str cnt) "/" (str (workerbudget-max-restarts w)) " in "
+                       (str (budget-window-ms w)) "ms): last_exit=" (sch/format-exit-reason reason))))))
+
+  ;; Spend one fault from the worker's exact rolling window, then restart or escalate. The arithmetic
+  ;; is eval-restart-budget's, so a worker escalates on exactly the exit it always did.
+  (def- spend-fault ((s BudgetState) (w WorkerBudget) (reason sch/ExitReason) (now-ms i64))
+      -> (pair BudgetState (list BudgetEffect))
+    (let* ((faults (roll-window w (workerbudget-fault-ms w) now-ms))
+           (cnt (len faults))
+           (w1 (workerbudget-with-restarts (workerbudget-with-fault-ms w faults) cnt)))
+      (if (fx> cnt (workerbudget-max-restarts w))
+        (escalate s w1 cnt reason "restart")
+        (let ((bo (sch/next-backoff-ms (workerbudget-backoff-ms w) cnt)))
+          (schedule-restart s (workerbudget-with-backoff-ms w1 bo)
+            (if (workerbudget-backoff-enabled w) bo 0) now-ms)))))
+
+  ;; Restart a permanent worker that finished cleanly. Its own window bounds how often that can
+  ;; happen, while the fault window, the restart count, and the fault backoff all stay as they were.
+  (def- restart-clean ((s BudgetState) (w WorkerBudget) (reason sch/ExitReason) (now-ms i64))
+      -> (pair BudgetState (list BudgetEffect))
+    (let* ((exits (roll-window w (workerbudget-clean-exit-ms w) now-ms))
+           (cnt (len exits))
+           (w1 (workerbudget-with-clean-exit-ms w exits)))
+      (if (fx> cnt (workerbudget-max-restarts w))
+        (escalate s w1 cnt reason "clean restart")
+        (schedule-restart s w1
+          (if (workerbudget-backoff-enabled w) (doubled-delay 20 30000 (fx- cnt 1)) 0) now-ms))))
+
+  ;; Handle an exit of the running incarnation. Any other lifecycle means this exit was already
+  ;; accounted for, so a repeated monitor signal can't spend a second fault.
+  (def- budget-exit ((s BudgetState) (w WorkerBudget) (reason sch/ExitReason) (now-ms i64))
+      -> (pair BudgetState (list BudgetEffect))
+    (match (workerbudget-lifecycle w)
+      ((LifeRunning)
+       (match (judge-exit (workerbudget-restart-policy w) reason)
+         ((VerdictStop life)
+          (cons (budget-put s (workerbudget-with-next-eligible-ms (workerbudget-with-lifecycle w life) 0))
+                (list (BudgetTerminal (workerbudget-name w) (workerbudget-generation w) life reason))))
+         ((VerdictCleanRestart) (restart-clean s w reason now-ms))
+         ((VerdictFault) (spend-fault s w reason now-ms))))
+      (_ (cons s (list (BudgetStaleGeneration (workerbudget-name w) (workerbudget-generation w)))))))
+
+  ;; Handle a restart timer. Victims are recomputed here because siblings move during backoff. A timer
+  ;; left over from an earlier schedule fires early, so it re-announces the real deadline instead. An
+  ;; executed restart moves on to recovering, which boot would rebuild if the caller died right here.
+  (def- budget-restart-due ((s BudgetState) (w WorkerBudget) (now-ms i64)) -> (pair BudgetState (list BudgetEffect))
+    (let ((name (workerbudget-name w))
+          (gen (workerbudget-generation w))
+          (next (workerbudget-next-eligible-ms w)))
+      (match (workerbudget-lifecycle w)
+        ((LifeRestarting)
+         (if (fx> next now-ms)
+           (cons s (list (BudgetSchedule name gen (workerbudget-restarts w) (fx- next now-ms) next
+                           (cascade-victims s w))))
+           (cons (budget-put s (workerbudget-with-next-eligible-ms
+                                 (workerbudget-with-lifecycle w (LifeRecovering)) 0))
+                 (list (BudgetExecuteRestart name gen (cascade-victims s w))))))
+        (_ (cons s (list (BudgetStaleGeneration name gen)))))))
+
+  ;; Record a spawn that actually happened. Only the incarnation changes, so a cascade victim keeps
+  ;; its faults, its restart count, and its previous backoff.
+  (def- budget-spawned ((s BudgetState) (w WorkerBudget) (new-gen i64) (prov str) (model str))
+      -> (pair BudgetState (list BudgetEffect))
+    (let ((name (workerbudget-name w)))
+      (cond
+        ((fx<= new-gen (workerbudget-generation w))
+         (cons s (list (BudgetRejected name "a spawn must advance the worker's generation"))))
+        ((life-unconfirmed-p (workerbudget-lifecycle w))
+         (cons s (list (BudgetRejected name "worker has an unconfirmed subprocess shutdown"))))
+        (t
+         (let* ((w1 (workerbudget-with-generation w new-gen))
+                (w2 (workerbudget-with-model (workerbudget-with-provider w1 prov) model))
+                (w3 (workerbudget-with-next-eligible-ms (workerbudget-with-lifecycle w2 (LifeRunning)) 0)))
+           (cons (budget-put s w3) (list (BudgetLifecycleChanged name new-gen (LifeRunning)))))))))
+
+  ;; True when a lifecycle change is an operator stop, which moves the worker to the end of the start
+  ;; order. The supervisor tags those with the bare state name; every other stop keeps its place.
+  (def- operator-stop-p ((life WorkerLifecycle) (tag str)) -> bool
+    (match life
+      ((LifeStopped) (equal tag "stopped"))
+      ((LifeStoppingUnconfirmed) (equal tag "stopping_unconfirmed"))
+      (_ nil)))
+
+  ;; Record a lifecycle change the supervisor already carried out. Running isn't one of them: only a
+  ;; recorded spawn proves there's a new incarnation, and it's what advances the generation.
+  (def- budget-set-lifecycle ((s BudgetState) (w WorkerBudget) (life WorkerLifecycle) (tag str))
+      -> (pair BudgetState (list BudgetEffect))
+    (let* ((name (workerbudget-name w))
+           (next (match life ((LifeRestarting) (workerbudget-next-eligible-ms w)) (_ 0)))
+           (w2 (workerbudget-with-next-eligible-ms (workerbudget-with-lifecycle w life) next)))
+      (match life
+        ((LifeRunning) (cons s (list (BudgetRejected name "only a recorded spawn makes a worker running"))))
+        (_ (cons (if (operator-stop-p life tag) (budget-put-last s w2) (budget-put s w2))
+                 (list (BudgetLifecycleChanged name (workerbudget-generation w) life)))))))
+
+  ;; Handle an operator reset. An escalated worker gets clean windows and goes to recovering, which
+  ;; has no cascade, so the relaunch touches nobody else. An unconfirmed one is only cleared to
+  ;; stopped, keeping its windows, and is never relaunched here.
+  (def- budget-reset ((s BudgetState) (w WorkerBudget)) -> (pair BudgetState (list BudgetEffect))
+    (let* ((name (workerbudget-name w))
+           (done (list (BudgetResetDone name (workerbudget-generation w)))))
+      (match (workerbudget-lifecycle w)
+        ((LifeEscalated)
+         (let* ((w1 (workerbudget-with-restarts (workerbudget-with-fault-ms w nil) 0))
+                (w2 (workerbudget-with-backoff-ms (workerbudget-with-clean-exit-ms w1 nil) 0)))
+           (cons (budget-put-last s (workerbudget-with-next-eligible-ms
+                                      (workerbudget-with-lifecycle w2 (LifeRecovering)) 0))
+                 done)))
+        ((LifeStoppingUnconfirmed)
+         (cons (budget-put-last s (workerbudget-with-lifecycle w (LifeStopped))) done))
+        (life
+         (cons s (list (BudgetRejected name (cat "worker is not escalated: " (format-worker-lifecycle life)))))))))
+
+  ;; Carry what a halted worker already spent onto its replacement, one generation up at least, so
+  ;; a late signal from any earlier incarnation still names a generation nobody has.
+  (def- inherit-history ((w WorkerBudget) (prev WorkerBudget)) -> WorkerBudget
+    (let* ((w1 (workerbudget-with-fault-ms w (workerbudget-fault-ms prev)))
+           (w2 (workerbudget-with-clean-exit-ms w1 (workerbudget-clean-exit-ms prev)))
+           (w3 (workerbudget-with-restarts w2 (workerbudget-restarts prev))))
+      (workerbudget-with-generation (workerbudget-with-backoff-ms w3 (workerbudget-backoff-ms prev))
+        (imax (workerbudget-generation w) (fx+ (workerbudget-generation prev) 1)))))
+
+  ;; Append a worker, or replace a halted one of the same name while keeping what it already spent.
+  (def- budget-add ((s BudgetState) (w WorkerBudget)) -> (pair BudgetState (list BudgetEffect))
+    (let* ((name (workerbudget-name w))
+           (prev (find-worker (budgetstate-workers s) name)))
+      (cond
+        ((equal name "") (cons s (list (BudgetRejected name "worker name is required"))))
+        ((and (not (null prev)) (life-in-flight-p (workerbudget-lifecycle prev)))
+         (cons s (list (BudgetRejected name
+                         (cat "worker is already " (format-worker-lifecycle (workerbudget-lifecycle prev)))))))
+        ((and (not (null prev)) (life-unconfirmed-p (workerbudget-lifecycle prev)))
+         (cons s (list (BudgetRejected name "worker has an unconfirmed subprocess shutdown"))))
+        (t
+         (let ((w2 (if (null prev) w (inherit-history w prev))))
+           (cons (budget-put-last s w2) (list (BudgetAdded name (workerbudget-generation w2)))))))))
+
+  ;; Drop a worker's record. A worker in flight or unconfirmed refuses, since forgetting it would let a
+  ;; second copy start beside it. Success has no effect to report beyond the returned state.
+  (def- budget-forget ((s BudgetState) (w WorkerBudget)) -> (pair BudgetState (list BudgetEffect))
+    (let ((name (workerbudget-name w))
+          (life (workerbudget-lifecycle w)))
+      (if (or (life-in-flight-p life) (life-unconfirmed-p life))
+        (cons s (list (BudgetRejected name (cat "worker is still " (format-worker-lifecycle life)))))
+        (cons (budgetstate-with-workers s (workers-except (budgetstate-workers s) name)) nil))))
+
+  ;; Run a handler against the named worker, but only when the event names its current generation.
+  (def- with-current-worker ((s BudgetState) (name str) (gen i64)
+                             (f (fn (WorkerBudget) (pair BudgetState (list BudgetEffect)) !pure)))
+      -> (pair BudgetState (list BudgetEffect))
+    (let ((w (find-worker (budgetstate-workers s) name)))
+      (cond
+        ((null w) (cons s (list (BudgetUnknownWorker name))))
+        ((not (fx= (workerbudget-generation w) gen)) (cons s (list (BudgetStaleGeneration name gen))))
+        (t (f w)))))
+
+  ;; Pure restart-budget step over one fleet. Only the worker that exited ever spends budget; a
+  ;; victim appears in effects and nowhere else until the supervisor reports what happened to it.
+  (def budget-step ((s BudgetState) (ev BudgetEvent) (now-ms i64)) -> (pair BudgetState (list BudgetEffect))
+    (match ev
+      ((BudgetAddWorker w) (budget-add s w))
+      ((BudgetExit name gen reason)
+       (with-current-worker s name gen (lambda ((w WorkerBudget)) (budget-exit s w reason now-ms))))
+      ((BudgetRestartDue name gen)
+       (with-current-worker s name gen (lambda ((w WorkerBudget)) (budget-restart-due s w now-ms))))
+      ((BudgetSpawned name gen new-gen prov model _)
+       (with-current-worker s name gen (lambda ((w WorkerBudget)) (budget-spawned s w new-gen prov model))))
+      ((BudgetSetLifecycle name gen life tag)
+       (with-current-worker s name gen (lambda ((w WorkerBudget)) (budget-set-lifecycle s w life tag))))
+      ((BudgetReset name gen _)
+       (with-current-worker s name gen (lambda ((w WorkerBudget)) (budget-reset s w))))
+      ((BudgetForget name)
+       (let ((w (find-worker (budgetstate-workers s) name)))
+         (if (null w) (cons s (list (BudgetUnknownWorker name))) (budget-forget s w))))))
+
+  ;; ================================================================
+  ;; Provider rate limiting
+  ;; ================================================================
+
+  ;; Congestion window a provider starts with, matching the daemon's v0.9.x coordinator.
+  (def- RATE-INITIAL-CWND () -> i64 4)
+
+  ;; Widest a provider's congestion window can grow.
+  (def- RATE-MAX-CWND () -> i64 16)
+
+  ;; Most provider windows one book tracks before an idle one has to make room.
+  (def- RATE-MAX-ENTRIES () -> i64 64)
+
+  ;; Lease TTL when the caller supplies none, matching the daemon's zombie-lease reaper.
+  (def- RATE-DEFAULT-TTL-MS () -> i64 120000)
+
+  ;; Base cooldown for a fault whose caller supplied none.
+  (def- RATE-DEFAULT-COOLDOWN-MS () -> i64 5000)
+
+  ;; Empty rate book for a scope with no journal row yet.
+  (def initial-rate-book () -> RateBook
+    (make-ratebook nil nil))
+
+  ;; True when a window or lease belongs to exactly this provider and model.
+  (def- pair-match-p ((p str) (m str) (want-p str) (want-m str)) -> bool
+    (and (equal p want-p) (equal m want-m)))
+
+  ;; Tracked window for a pair, or nil.
+  (def- find-rate ((b RateBook) (p str) (m str)) -> (? RateState)
+    (find-first (ratebook-states b)
+      (lambda ((r RateState)) (pair-match-p (ratestate-provider r) (ratestate-model r) p m))))
+
+  ;; Window for a pair, or the untouched starting window when it isn't tracked yet.
+  (def- rate-or-new ((b RateBook) (p str) (m str)) -> RateState
+    (let ((found (find-rate b p m)))
+      (if (null found)
+        (make-ratestate p m (RATE-INITIAL-CWND) (RATE-MAX-CWND) 1 0 0 0)
+        found)))
+
+  ;; Requests in flight against a pair, counted from the leases that justify them.
+  (def rate-in-flight ((b RateBook) (p str) (m str)) -> i64
+    (len (keep-if (ratebook-leases b)
+           (lambda ((l RateLease)) (pair-match-p (ratelease-provider l) (ratelease-model l) p m)) nil)))
+
+  ;; Remove a pair's window from the book.
+  (def- drop-rate ((b RateBook) (r RateState)) -> RateBook
+    (ratebook-with-states b
+      (keep-if (ratebook-states b)
+        (lambda ((x RateState))
+          (not (pair-match-p (ratestate-provider x) (ratestate-model x) (ratestate-provider r) (ratestate-model r))))
+        nil)))
+
+  ;; Windows with no live request against them. A lease past its deadline doesn't count, because the
+  ;; lease-free events that ask this don't reap leases first.
+  (def- idle-rates ((b RateBook) (now-ms i64)) -> (list RateState)
+    (let ((live (keep-if (ratebook-leases b) (lambda ((l RateLease)) (fx> (ratelease-expires-ms l) now-ms)) nil)))
+      (keep-if (ratebook-states b)
+        (lambda ((r RateState))
+          (null (find-first live
+                  (lambda ((l RateLease))
+                    (pair-match-p (ratelease-provider l) (ratelease-model l) (ratestate-provider r) (ratestate-model r))))))
+        nil)))
+
+  ;; Window whose cooldown ends first, preferring the one tracked longest on a tie.
+  (def- soonest-cooled ((rs (list RateState)) (best (? RateState))) -> (? RateState)
+    (cond
+      ((null rs) best)
+      ((or (null best) (fx< (ratestate-cool-until-ms (car rs)) (ratestate-cool-until-ms best)))
+       (soonest-cooled (cdr rs) (car rs)))
+      (t (soonest-cooled (cdr rs) best))))
+
+  ;; Idle window that costs least to forget, or nil. Forgetting a running cooldown is only worth it
+  ;; to make room for a fresher fault, so every other caller asks for a healthy one.
+  (def- evictable-rate ((b RateBook) (for-fault bool) (now-ms i64)) -> (? RateState)
+    (let ((best (soonest-cooled (idle-rates b now-ms) nil)))
+      (cond
+        ((null best) nil)
+        ((or for-fault (fx<= (ratestate-cool-until-ms best) now-ms)) best)
+        (t nil))))
+
+  ;; True when a pair is tracked or could be without forgetting a busy or cooling window.
+  (def- rate-room-p ((b RateBook) (p str) (m str) (now-ms i64)) -> bool
+    (or (not (null (find-rate b p m)))
+        (fx< (len (ratebook-states b)) (RATE-MAX-ENTRIES))
+        (not (null (evictable-rate b nil now-ms)))))
+
+  ;; Store a window, evicting idle ones at the cap. A fault is always recorded, even when it takes a
+  ;; cooling window's place or every tracked window is busy; anything else gives way instead.
+  (def- put-rate ((b RateBook) (r RateState) (for-fault bool) (now-ms i64)) -> RateBook
+    (let ((p (ratestate-provider r))
+          (m (ratestate-model r))
+          (states (ratebook-states b)))
+      (cond
+        ((not (null (find-rate b p m)))
+         (ratebook-with-states b
+           (map-list states
+             (lambda ((x RateState)) (if (pair-match-p (ratestate-provider x) (ratestate-model x) p m) r x)) nil)))
+        ((fx< (len states) (RATE-MAX-ENTRIES)) (ratebook-with-states b (append states (list r))))
+        (t
+         (let ((old (evictable-rate b for-fault now-ms)))
+           (cond
+             ((not (null old)) (put-rate (drop-rate b old) r for-fault now-ms))
+             (for-fault (ratebook-with-states b (append states (list r))))
+             (t b)))))))
+
+  ;; Drop the leases a predicate condemns, reporting each. The window itself is never punished.
+  (def- reap-rates ((b RateBook) (gone (fn (RateLease) bool !pure))) -> (pair RateBook (list RateEffect))
+    (let ((dead (keep-if (ratebook-leases b) gone nil)))
+      (if (null dead)
+        (cons b nil)
+        (cons (ratebook-with-leases b
+                (keep-if (ratebook-leases b) (lambda ((l RateLease)) (not (gone l))) nil))
+              (map-list dead (lambda ((l RateLease)) (RateReaped (ratelease-lease-id l))) nil)))))
+
+  ;; Reap every lease whose effective deadline has passed.
+  (def- sweep-rates ((b RateBook) (now-ms i64)) -> (pair RateBook (list RateEffect))
+    (reap-rates b (lambda ((l RateLease)) (fx<= (ratelease-expires-ms l) now-ms))))
+
+  ;; First ladder entry that's healthy with room in its window, or how long until one might be.
+  (def- find-rate-slot ((b RateBook) (ladder (list sch/ProviderEntry)) (now-ms i64) (wait i64))
+      -> (pair (? RateState) i64)
+    (if (null ladder)
+      (cons nil (if (fx> wait 0) wait 250))
+      (let* ((p (sch/providerentry-provider (car ladder)))
+             (m (sch/providerentry-model (car ladder)))
+             (r (rate-or-new b p m))
+             (cooling (fx- (ratestate-cool-until-ms r) now-ms)))
+        (if (and (fx<= cooling 0) (fx< (rate-in-flight b p m) (ratestate-cwnd r)) (rate-room-p b p m now-ms))
+          (cons r 0)
+          (let ((w (if (fx> cooling 0) cooling 150)))
+            (find-rate-slot b (cdr ladder) now-ms (if (fx<= wait 0) w (imin w wait))))))))
+
+  ;; Lease one request slot, replaying the lease a repeated request already holds. A request without
+  ;; all three of its own identities is refused: a blank one would match somebody else's, and a lease
+  ;; with no instance could never be reclaimed.
+  (def- rate-acquire ((b RateBook) (rid str) (lid str) (inst str) (sess str)
+                      (ladder (list sch/ProviderEntry)) (ttl-ms i64) (now-ms i64)) -> (pair RateBook (list RateEffect))
+    (let ((held (find-first (ratebook-leases b) (lambda ((l RateLease)) (equal (ratelease-request-id l) rid))))
+          (clash (find-first (ratebook-leases b) (lambda ((l RateLease)) (equal (ratelease-lease-id l) lid)))))
+      (cond
+        ((or (equal rid "") (equal lid "") (equal inst ""))
+         (cons b (list (RateUnknownLease lid))))
+        ((not (null held)) (cons b (list (RateGranted held))))
+        ;; Another request already owns this lease id, so granting it would let either one free both.
+        ((not (null clash)) (cons b (list (RateUnknownLease lid))))
+        (t
+         (let* ((slot (find-rate-slot b ladder now-ms 0))
+                (r (car slot)))
+           (if (null r)
+             (cons b (list (RateWait (cdr slot))))
+             (let* ((lease (make-ratelease lid rid inst sess (ratestate-provider r) (ratestate-model r)
+                             (ratestate-gen r) (fx+ now-ms (span-or ttl-ms (RATE-DEFAULT-TTL-MS)))))
+                    (b2 (put-rate b r nil now-ms)))
+               (cons (ratebook-with-leases b2 (append (ratebook-leases b2) (list lease)))
+                     (list (RateGranted lease))))))))))
+
+  ;; Streak after one more fault: a fault during a cooldown deepens it, a later one lets it decay.
+  (def- next-streak ((r RateState) (now-ms i64)) -> i64
+    (let ((prev (ratestate-streak r)))
+      (cond
+        ((fx> (ratestate-cool-until-ms r) now-ms) (fx+ (imax 0 prev) 1))
+        ((fx> prev 1) (fx- prev 1))
+        (t 1))))
+
+  ;; Cooldown for a streak, doubling from the base up to one minute.
+  (def- streak-cooldown ((base-ms i64) (streak i64)) -> i64
+    (let ((shift (if (fx> streak 4) 4 (imax 0 (fx- streak 1)))))
+      (imin 60000 (fx* (span-or base-ms (RATE-DEFAULT-COOLDOWN-MS)) (fxshl 1 shift)))))
+
+  ;; Cooldown for a throttle that came with no base, growing with the throttles already seen.
+  (def- throttle-cooldown ((r RateState)) -> i64
+    (if (fx> (ratestate-hits-429 r) 4) 15000 (fx* 1000 (fx+ (ratestate-hits-429 r) 1))))
+
+  ;; Start or extend a cooldown. The later deadline always wins, so no fault can shorten one.
+  (def- cool-rate ((r RateState) (wait-ms i64) (now-ms i64)) -> RateState
+    (ratestate-with-streak
+      (ratestate-with-cool-until-ms r (imax (ratestate-cool-until-ms r) (fx+ now-ms wait-ms)))
+      (next-streak r now-ms)))
+
+  ;; Cut a throttled window in half and start a new generation, which strands every older success.
+  (def- throttle-rate ((r RateState) (retry-ms i64) (own-ms i64) (now-ms i64)) -> RateState
+    (let* ((c (cool-rate r (imax (span-or retry-ms 0) own-ms) now-ms))
+           (n (ratestate-with-cwnd c (imax 1 (fx/ (ratestate-cwnd r) 2)))))
+      (ratestate-with-hits-429 (ratestate-with-gen n (fx+ (ratestate-gen r) 1))
+        (fx+ (ratestate-hits-429 r) 1))))
+
+  ;; Widen a window by one after a success, clearing a cooldown that has already run out.
+  (def- widen-rate ((r RateState) (now-ms i64)) -> RateState
+    (ratestate-with-cool-until-ms
+      (ratestate-with-cwnd r (imin (imax 1 (ratestate-max-cwnd r)) (fx+ (ratestate-cwnd r) 1)))
+      (if (fx<= (ratestate-cool-until-ms r) now-ms) 0 (ratestate-cool-until-ms r))))
+
+  ;; Store a faulted window and announce its cooldown.
+  (def- commit-cooldown ((b RateBook) (r RateState) (now-ms i64)) -> (pair RateBook (list RateEffect))
+    (cons (put-rate b r t now-ms)
+          (list (RateCooled (ratestate-provider r) (ratestate-model r) (ratestate-cwnd r)
+                  (ratestate-gen r) (ratestate-cool-until-ms r)))))
+
+  ;; Finish a leased request, then let its outcome settle the window it ran in.
+  (def- finish-lease ((b RateBook) (lid str)
+                      (settle (fn (RateBook RateLease) (pair RateBook (list RateEffect)) !pure)))
+      -> (pair RateBook (list RateEffect))
+    (let ((held (find-first (ratebook-leases b) (lambda ((l RateLease)) (equal (ratelease-lease-id l) lid)))))
+      (if (null held)
+        (cons b (list (RateUnknownLease lid)))
+        (let* ((b1 (ratebook-with-leases b
+                     (keep-if (ratebook-leases b)
+                       (lambda ((l RateLease)) (not (equal (ratelease-lease-id l) lid))) nil)))
+               (settled (settle b1 held)))
+          (cons (car settled) (cons (RateReleased lid) (cdr settled)))))))
+
+  ;; Window a lease was granted from.
+  (def- lease-rate ((b RateBook) (l RateLease)) -> RateState
+    (rate-or-new b (ratelease-provider l) (ratelease-model l)))
+
+  ;; Cool a leased provider after a server fault or safety block. The window keeps its size and
+  ;; generation, because neither one says anything about how much concurrency the provider allows.
+  (def- finish-with-cooldown ((b RateBook) (lid str) (now-ms i64)) -> (pair RateBook (list RateEffect))
+    (finish-lease b lid
+      (lambda ((b1 RateBook) (l RateLease))
+        (let* ((r (lease-rate b1 l))
+               (wait (streak-cooldown 0 (next-streak r now-ms))))
+          (commit-cooldown b1 (cool-rate r wait now-ms) now-ms)))))
+
+  ;; Extend a live lease from the moment its heartbeat arrives.
+  (def- rate-heartbeat ((b RateBook) (lid str) (ttl-ms i64) (now-ms i64)) -> (pair RateBook (list RateEffect))
+    (let ((held (find-first (ratebook-leases b) (lambda ((l RateLease)) (equal (ratelease-lease-id l) lid)))))
+      (if (null held)
+        (cons b (list (RateUnknownLease lid)))
+        (let ((exp (extend-deadline (ratelease-expires-ms held) ttl-ms (RATE-DEFAULT-TTL-MS) now-ms)))
+          (cons (ratebook-with-leases b
+                  (map-list (ratebook-leases b)
+                    (lambda ((l RateLease))
+                      (if (equal (ratelease-lease-id l) lid) (ratelease-with-expires-ms l exp) l)) nil))
+                (list (RateRenewed lid exp)))))))
+
+  ;; Record a fault nobody held a lease for: a supervised worker's exit, a session turn, or a report
+  ;; from outside. A reason that isn't the provider's fault changes nothing.
+  (def- rate-provider-fault ((b RateBook) (p str) (m str) (reason sch/ExitReason) (base-ms i64) (now-ms i64))
+      -> (pair RateBook (list RateEffect))
+    (let* ((r (rate-or-new b p m))
+           (own (streak-cooldown base-ms (next-streak r now-ms))))
+      (match (sch/normalize-exit-reason reason)
+        ((sch/ExitProviderThrottle retry)
+         (commit-cooldown b
+           (throttle-rate r retry (if (fx> base-ms 0) own (throttle-cooldown r)) now-ms) now-ms))
+        (_ (if (sch/exit-provider-fault-p reason)
+             (commit-cooldown b (cool-rate r own now-ms) now-ms)
+             (cons b nil))))))
+
+  ;; Walk the cyclic ladder for the first entry that isn't cooling, or the one that cools soonest.
+  (def- pick-ladder-entry ((b RateBook) (ladder (list sch/ProviderEntry)) (cand sch/ProviderEntry)
+                           (left i64) (now-ms i64) (best sch/ProviderEntry) (best-until i64))
+      -> sch/ProviderEntry
+    (if (fx<= left 0)
+      best
+      (let* ((p (sch/providerentry-provider cand))
+             (m (sch/providerentry-model cand))
+             (until (ratestate-cool-until-ms (rate-or-new b p m)))
+             (next (sch/ladder-next-entry ladder p m))
+             (better (or (fx< best-until 0) (fx< until best-until))))
+        (if (fx<= until now-ms)
+          cand
+          (pick-ladder-entry b ladder next (fx- left 1) now-ms
+            (if better cand best) (if better until best-until))))))
+
+  ;; Choose a provider for a worker about to spawn. The exact preference wins while it's healthy, on
+  ;; the ladder or not; only a cooling one sends the search around the ladder from its own place.
+  (def- rate-pick ((b RateBook) (pref sch/ProviderEntry) (ladder (list sch/ProviderEntry)) (now-ms i64))
+      -> sch/ProviderEntry
+    (let* ((p (sch/providerentry-provider pref))
+           (m (sch/providerentry-model pref))
+           (named (and (fx> (len p) 0) (fx> (len m) 0))))
+      (if (and named (fx<= (ratestate-cool-until-ms (rate-or-new b p m)) now-ms))
+        pref
+        (let* ((exact (sch/ladder-find-entry ladder p m))
+               (near (if (null exact) (sch/ladder-find-by-provider ladder p) exact))
+               (start (cond ((not (null near)) near)
+                            ((not (null ladder)) (car ladder))
+                            (t pref))))
+          (pick-ladder-entry b ladder start (len ladder) now-ms start -1)))))
+
+  ;; Apply an event that names a lease or changes who holds one.
+  (def- rate-lease-event ((b RateBook) (ev RateEvent) (now-ms i64)) -> (pair RateBook (list RateEffect))
+    (match ev
+      ((RateAcquire rid lid inst sess ladder ttl) (rate-acquire b rid lid inst sess ladder ttl now-ms))
+      ((RateHeartbeat lid ttl) (rate-heartbeat b lid ttl now-ms))
+      ((RateCompleteOk lid)
+       (finish-lease b lid
+         (lambda ((b1 RateBook) (l RateLease))
+           (let ((r (lease-rate b1 l)))
+             (cons (if (fx= (ratelease-gen l) (ratestate-gen r)) (put-rate b1 (widen-rate r now-ms) nil now-ms) b1)
+                   nil)))))
+      ((RateThrottle lid retry)
+       (finish-lease b lid
+         (lambda ((b1 RateBook) (l RateLease))
+           (let ((r (lease-rate b1 l)))
+             (commit-cooldown b1 (throttle-rate r retry (throttle-cooldown r) now-ms) now-ms)))))
+      ((RateServerFault lid _) (finish-with-cooldown b lid now-ms))
+      ((RateSafetyBlock lid) (finish-with-cooldown b lid now-ms))
+      ((RateCancel lid) (finish-lease b lid (lambda ((b1 RateBook) (_l RateLease)) (cons b1 nil))))
+      ((RateReclaimInstance inst)
+       (reap-rates b (lambda ((l RateLease)) (same-id-p (ratelease-instance-id l) inst))))
+      ((RateReclaimSession sess)
+       (reap-rates b (lambda ((l RateLease)) (same-id-p (ratelease-session-id l) sess))))
+      (_ (cons b nil))))
+
+  ;; Settle a leased fault, then reap whatever else is overdue.
+  (def- rate-fault-first ((b RateBook) (ev RateEvent) (now-ms i64)) -> (pair RateBook (list RateEffect))
+    (let* ((applied (rate-lease-event b ev now-ms))
+           (swept (sweep-rates (car applied) now-ms)))
+      (cons (car swept) (append (cdr applied) (cdr swept)))))
+
+  ;; Pure provider-rate step. The lease-free events never depend on a lease, so a worker's 429 or a
+  ;; provider choice works the same whether or not anything is in flight. Overdue leases are reaped
+  ;; before anything else, except that a fault settles its own lease first: a 429 that arrives late is
+  ;; still true, and the lease is the only thing that says which provider sent it.
+  (def rate-step ((b RateBook) (ev RateEvent) (now-ms i64)) -> (pair RateBook (list RateEffect))
+    (match ev
+      ((RateProviderFault p m reason base) (rate-provider-fault b p m reason base now-ms))
+      ((RateProviderOk p m gen)
+       (let ((r (rate-or-new b p m)))
+         (cons (if (and (fx> gen 0) (not (fx= gen (ratestate-gen r)))) b (put-rate b (widen-rate r now-ms) nil now-ms))
+               nil)))
+      ((RateThrottle _ _) (rate-fault-first b ev now-ms))
+      ((RateServerFault _ _) (rate-fault-first b ev now-ms))
+      ((RateSafetyBlock _) (rate-fault-first b ev now-ms))
+      ((RatePick pref ladder)
+       (let ((e (rate-pick b pref ladder now-ms)))
+         (cons b (list (RatePicked (sch/providerentry-provider e) (sch/providerentry-model e))))))
+      (_
+       (let* ((swept (sweep-rates b now-ms))
+              (applied (rate-lease-event (car swept) ev now-ms)))
+         (cons (car applied) (append (cdr swept) (cdr applied)))))))
+
+  ;; ================================================================
+  ;; Boot reconstruction
+  ;; ================================================================
+
+  ;; Group a worker joins when nothing in the journal names one, as in every pre-v0.10.0 journal.
+  (def DEFAULT-GROUP-ID () -> str "fleet")
+
+  ;; What boot decided about one worker.
+  (data BootFate
+    (FateRebuilt)
+    (FateQueued)
+    (FateDeferred (remaining-ms i64))
+    (FateHalted))
+
+  ;; One worker while boot works on it: its row, its budget, its place, and what was decided.
+  (struct BootEntry
+    (row (? sch/WorkerRec))
+    (budget WorkerBudget)
+    (group-id str)
+    (start-order i64)
+    (budgeted bool)
+    (last-exit str)
+    (fate BootFate))
+
+  ;; Tasks reconciled so far, with the counts the report needs.
+  (struct BootTasks
+    (changed (list sch/TaskRec))
+    (requeued i64)
+    (failed i64))
+
+  ;; Name of the worker an entry describes.
+  (def- entry-name ((e BootEntry)) -> str
+    (workerbudget-name (bootentry-budget e)))
+
+  ;; Index topology rows by worker name.
+  (def- index-topology ((ts (list WorkerTopo)) (m (map str WorkerTopo))) -> (map str WorkerTopo)
+    (if (null ts) m (index-topology (cdr ts) (put m (workertopo-name (car ts)) (car ts)))))
+
+  ;; Index the group each budgeted worker belongs to. The first group to name a worker keeps it.
+  (def- index-group ((gid str) (ws (list WorkerBudget)) (m (map str str))) -> (map str str)
+    (if (null ws)
+      m
+      (let ((name (workerbudget-name (car ws))))
+        (index-group gid (cdr ws) (if (has m name) m (put m name gid))))))
+
+  ;; Index group membership across every persisted budget group.
+  (def- index-groups ((gs (list BudgetState)) (m (map str str))) -> (map str str)
+    (if (null gs)
+      m
+      (index-groups (cdr gs) (index-group (budgetstate-group-id (car gs)) (budgetstate-workers (car gs)) m))))
+
+  ;; Index the budgets of one group by worker name. The first group to name a worker keeps it.
+  (def- index-group-budgets ((ws (list WorkerBudget)) (m (map str WorkerBudget))) -> (map str WorkerBudget)
+    (if (null ws)
+      m
+      (let ((name (workerbudget-name (car ws))))
+        (index-group-budgets (cdr ws) (if (has m name) m (put m name (car ws)))))))
+
+  ;; Index every persisted budget by worker name, so boot stays linear in the size of the journal.
+  (def- index-budgets ((gs (list BudgetState)) (m (map str WorkerBudget))) -> (map str WorkerBudget)
+    (if (null gs) m (index-budgets (cdr gs) (index-group-budgets (budgetstate-workers (car gs)) m))))
+
+  ;; Gather one worker's row, budget, and place. Its budget outranks its topology row, which in turn
+  ;; outranks defaults; a pre-v0.10.0 row has neither and starts from generation zero.
+  (def- boot-entry ((w sch/WorkerRec) (budgets (map str WorkerBudget)) (groups (map str str))
+                    (topo (map str WorkerTopo))) -> BootEntry
+    (let* ((name (sch/workerrec-name w))
+           (tp (get topo name))
+           (own (get budgets name))
+           (budget (cond ((not (null own)) own)
+                         ((null tp) (workerrec->budget w 0 0))
+                         (t (workerrec->budget w (workertopo-generation tp) (workertopo-next-eligible-ms tp)))))
+           (gid (get-or groups name (if (null tp) (DEFAULT-GROUP-ID) (workertopo-group-id tp)))))
+      (make-bootentry w budget gid (if (null tp) 0 (workertopo-start-order tp)) (not (null own))
+        (sch/workerrec-last-exit w) (FateHalted))))
+
+  ;; Entries for budgeted workers whose row is missing, so the row can be written back from the budget.
+  (def- rowless-entries ((gs (list BudgetState)) (groups (map str str)) (rows (map str bool))
+                         (topo (map str WorkerTopo)) (acc (list BootEntry))) -> (list BootEntry)
+    (if (null gs)
+      (reverse acc)
+      (let* ((gid (budgetstate-group-id (car gs)))
+             (orphans (keep-if (budgetstate-workers (car gs))
+                        (lambda ((w WorkerBudget))
+                          (and (not (has rows (workerbudget-name w)))
+                               (equal (get-or groups (workerbudget-name w) "") gid))) nil))
+             (made (map-list orphans
+                     (lambda ((w WorkerBudget))
+                       (let ((tp (get topo (workerbudget-name w))))
+                         (make-bootentry nil w gid (if (null tp) 0 (workertopo-start-order tp)) t "" (FateHalted))))
+                     nil)))
+        (rowless-entries (cdr gs) groups rows topo (append (reverse made) acc)))))
+
+  ;; Index which workers have a row.
+  (def- index-rows ((ws (list sch/WorkerRec)) (m (map str bool))) -> (map str bool)
+    (if (null ws) m (index-rows (cdr ws) (put m (sch/workerrec-name (car ws)) t))))
+
+  ;; True when a belongs before b: persisted start order first, then journal order for the rest.
+  (def- placed-before-p ((a BootEntry) (b BootEntry)) -> bool
+    (let ((x (bootentry-start-order a)) (y (bootentry-start-order b)))
+      (and (fx> x 0) (or (fx<= y 0) (fx< x y)))))
+
+  ;; Merge two ordered runs, taking from the first on a tie so the sort stays stable.
+  (def- merge-placed ((xs (list BootEntry)) (ys (list BootEntry)) (acc (list BootEntry))) -> (list BootEntry)
+    (cond
+      ((null xs) (append (reverse acc) ys))
+      ((null ys) (append (reverse acc) xs))
+      ((placed-before-p (car ys) (car xs)) (merge-placed xs (cdr ys) (cons (car ys) acc)))
+      (t (merge-placed (cdr xs) ys (cons (car xs) acc)))))
+
+  ;; Merge neighboring runs in one pass, halving how many are left.
+  (def- merge-runs ((runs (list (list BootEntry))) (acc (list (list BootEntry)))) -> (list (list BootEntry))
+    (cond
+      ((null runs) (reverse acc))
+      ((null (cdr runs)) (reverse (cons (car runs) acc)))
+      (t (merge-runs (cdr (cdr runs)) (cons (merge-placed (car runs) (car (cdr runs)) nil) acc)))))
+
+  ;; Merge runs until one is left.
+  (def- merge-all ((runs (list (list BootEntry)))) -> (list BootEntry)
+    (cond
+      ((null runs) nil)
+      ((null (cdr runs)) (car runs))
+      (t (merge-all (merge-runs runs nil)))))
+
+  ;; Stable merge sort into start order, since a long-lived journal can hold any number of old rows.
+  (def- sort-placed ((es (list BootEntry))) -> (list BootEntry)
+    (merge-all (map-list es (lambda ((e BootEntry)) (list e)) nil)))
+
+  ;; Index entries by worker name.
+  (def- index-entries ((es (list BootEntry)) (m (map str BootEntry))) -> (map str BootEntry)
+    (if (null es) m (index-entries (cdr es) (put m (entry-name (car es)) (car es)))))
+
+  ;; Append each entry to its group's reversed queue.
+  (def- queue-entries ((es (list BootEntry)) (m (map str (list BootEntry)))) -> (map str (list BootEntry))
+    (if (null es)
+      m
+      (let ((gid (bootentry-group-id (car es))))
+        (queue-entries (cdr es) (put m gid (cons (car es) (get-or m gid nil)))))))
+
+  ;; Queue every group's budgeted workers in the order its budget holds them.
+  (def- queue-budgeted ((gs (list BudgetState)) (byname (map str BootEntry))
+                        (m (map str (list BootEntry)))) -> (map str (list BootEntry))
+    (if (null gs)
+      m
+      (let* ((gid (budgetstate-group-id (car gs)))
+             (mine (keep-if (budgetstate-workers (car gs))
+                     (lambda ((w WorkerBudget))
+                       (let ((e (get byname (workerbudget-name w))))
+                         (and (not (null e)) (equal (bootentry-group-id e) gid)))) nil))
+             (es (map-list mine
+                   (lambda ((w WorkerBudget))
+                     (let ((e (get byname (workerbudget-name w))))
+                       (if (null e) (make-bootentry nil w gid 0 t "" (FateHalted)) e))) nil)))
+        (queue-budgeted (cdr gs) byname (queue-entries es m)))))
+
+  ;; Put each group's queue back in forward order.
+  (def- forward-queues ((ks (list str)) (m (map str (list BootEntry)))) -> (map str (list BootEntry))
+    (if (null ks)
+      m
+      (forward-queues (cdr ks) (put m (car ks) (reverse (get-or m (car ks) nil))))))
+
+  ;; Fill every place in the fleet order from its group's queue. Groups keep the places they held in
+  ;; the fleet, while the order inside a group is the budget's, which is what cascades run on.
+  (def- fill-places ((places (list BootEntry)) (queues (map str (list BootEntry))) (prev i64)
+                     (acc (list BootEntry))) -> (list BootEntry)
+    (if (null places)
+      (reverse acc)
+      (let* ((gid (bootentry-group-id (car places)))
+             (q (get-or queues gid nil)))
+        (if (null q)
+          (fill-places (cdr places) queues prev acc)
+          (let* ((e (car q))
+                 (own (bootentry-start-order e))
+                 (order (if (fx> own prev) own (fx+ prev 1))))
+            (fill-places (cdr places) (put queues gid (cdr q)) order
+              (cons (bootentry-with-start-order e order) acc)))))))
+
+  ;; Every worker the journal knows, in the start order the supervisor will rebuild.
+  (def- boot-entries ((snap BootSnapshot)) -> (list BootEntry)
+    (let* ((gs (bootsnapshot-budgets snap))
+           (groups (index-groups gs (map)))
+           (budgets (index-budgets gs (map)))
+           (topo (index-topology (bootsnapshot-topology snap) (map)))
+           (rows (bootsnapshot-workers snap))
+           (rowed (map-list rows (lambda ((w sch/WorkerRec)) (boot-entry w budgets groups topo)) nil))
+           (placed (sort-placed (append rowed (rowless-entries gs groups (index-rows rows (map)) topo nil))))
+           (budgeted (queue-budgeted gs (index-entries placed (map)) (map)))
+           (all (queue-entries (keep-if placed (lambda ((e BootEntry)) (not (bootentry-budgeted e))) nil) budgeted)))
+      (fill-places placed (forward-queues (map-keys all) all) 0 nil)))
+
+  ;; True for a lifecycle whose process or actor the crash may have cut off.
+  (def- life-interrupted-p ((l WorkerLifecycle)) -> bool
+    (match l
+      ((LifeRunning) t)
+      ((LifeRestarting) t)
+      ((LifeRecovering) t)
+      (_ nil)))
+
+  ;; Record what boot decided about one worker.
+  (def- settle ((e BootEntry) (life WorkerLifecycle) (next i64) (tag str) (fate BootFate)) -> BootEntry
+    (let ((b (workerbudget-with-next-eligible-ms (workerbudget-with-lifecycle (bootentry-budget e) life) next)))
+      (bootentry-with-fate (bootentry-with-last-exit (bootentry-with-budget e b) tag) fate)))
+
+  ;; Decide one worker's fate. Losing the whole process isn't the worker's fault, so nothing here
+  ;; spends budget. Only actors come back: a subprocess may still be running, and a proven-dead one
+  ;; can't be relaunched either, because its command was never journaled. A queued subprocess is just
+  ;; stopped, since the supervisor has to move it out of queued before it launches anything.
+  (def- decide-fate ((e BootEntry) (dead (map str bool)) (now-ms i64)) -> BootEntry
+    (let* ((b (bootentry-budget e))
+           (life (workerbudget-lifecycle b))
+           (next (workerbudget-next-eligible-ms b))
+           (tag (bootentry-last-exit e))
+           (gone (has dead (workerbudget-name b)))
+           (actor (equal (workerbudget-kind-tag b) "actor")))
+      (match life
+        ((LifeQueued)
+         (if actor (settle e (LifeQueued) 0 tag (FateQueued)) (settle e (LifeStopped) 0 tag (FateHalted))))
+        (_
+         (cond
+           ((and (not actor) (life-interrupted-p life))
+            (settle e (if gone (LifeStopped) (LifeStoppingUnconfirmed)) 0 "unclean_shutdown_subproc" (FateHalted)))
+           ((and (not actor) gone (life-unconfirmed-p life)) (settle e (LifeStopped) 0 "late_down" (FateHalted)))
+           ((not (life-interrupted-p life)) e)
+           ((fx> next now-ms) (settle e (LifeRestarting) next tag (FateDeferred (fx- next now-ms))))
+           (t (settle e (LifeRecovering) 0 "root_crash_recover" (FateRebuilt))))))))
+
+  ;; Queue the rebuilt actors the width has no slot for. The earliest started keep their slots, so
+  ;; the report never claims more actors came back than are allowed to run.
+  (def- fit-width ((es (list BootEntry)) (slots i64) (acc (list BootEntry))) -> (list BootEntry)
+    (if (null es)
+      (reverse acc)
+      (match (bootentry-fate (car es))
+        ((FateRebuilt)
+         (if (fx> slots 0)
+           (fit-width (cdr es) (fx- slots 1) (cons (car es) acc))
+           (fit-width (cdr es) 0
+             (cons (settle (car es) (LifeQueued) 0 (bootentry-last-exit (car es)) (FateQueued)) acc))))
+        (_ (fit-width (cdr es) slots (cons (car es) acc))))))
+
+  ;; Row and topology for a decided worker. The row always follows the budget, and one that already
+  ;; agrees with it keeps its timestamp.
+  (def- entry->bootworker ((e BootEntry) (now-ms i64)) -> BootWorker
+    (let* ((b (bootentry-budget e))
+           (prev (bootentry-row e))
+           (at-ms (if (null prev) now-ms (sch/workerrec-updated-ms prev)))
+           (same (budget->workerrec b prev (bootentry-last-exit e) at-ms))
+           (row (if (or (null prev) (equal same prev)) same (budget->workerrec b prev (bootentry-last-exit e) now-ms))))
+      (make-bootworker row
+        (make-workertopo (workerbudget-name b) (bootentry-group-id e) (bootentry-start-order e)
+          (workerbudget-generation b) (workerbudget-next-eligible-ms b)))))
+
+  ;; One group's budgets, in start order, from entries already split by group.
+  (def- group-budgets ((bygroup (map str (list BootEntry))) (gid str)) -> BudgetState
+    (make-budgetstate gid
+      (map-list (get-or bygroup gid nil) (lambda ((e BootEntry)) (bootentry-budget e)) nil)))
+
+  ;; Group ids in persisted order, followed by any group only a topology row or a default names.
+  (def- group-ids ((es (list BootEntry)) (seen (map str bool)) (acc (list str))) -> (list str)
+    (cond
+      ((null es) (reverse acc))
+      ((has seen (bootentry-group-id (car es))) (group-ids (cdr es) seen acc))
+      (t (group-ids (cdr es) (put seen (bootentry-group-id (car es)) t) (cons (bootentry-group-id (car es)) acc)))))
+
+  ;; Mark group ids as already listed.
+  (def- mark-seen ((ids (list str)) (m (map str bool))) -> (map str bool)
+    (if (null ids) m (mark-seen (cdr ids) (put m (car ids) t))))
+
+  ;; Requeue every task the dead process was running, failing the ones out of attempts.
+  (def- reconcile-tasks ((ts (list sch/TaskRec)) (now-ms i64) (acc BootTasks)) -> BootTasks
+    (cond
+      ((null ts) (boottasks-with-changed acc (reverse (boottasks-changed acc))))
+      ((not (equal (sch/taskrec-status (car ts)) "running")) (reconcile-tasks (cdr ts) now-ms acc))
+      (t
+       (let* ((tk (car ts))
+              (retry (fx< (sch/taskrec-attempt tk) (sch/taskrec-max-attempts tk)))
+              (tk2 (sch/make-taskrec (sch/taskrec-pk tk) (sch/taskrec-title tk) (sch/taskrec-payload tk)
+                     (if retry "queued" "failed") "" (sch/taskrec-attempt tk) (sch/taskrec-max-attempts tk) 0
+                     (if retry (sch/taskrec-result tk) "orphaned_max_attempts")
+                     (sch/taskrec-created-ms tk) now-ms)))
+         (reconcile-tasks (cdr ts) now-ms
+           (make-boottasks (cons tk2 (boottasks-changed acc))
+             (fx+ (boottasks-requeued acc) (if retry 1 0))
+             (fx+ (boottasks-failed acc) (if retry 0 1))))))))
+
+  ;; True for unacknowledged mail addressed to a remote peer, which is all boot has to replay.
+  (def- pending-remote-p ((m sch/MailRec)) -> bool
+    (let ((to-a (sch/mailrec-to-actor m)))
+      (and (equal (sch/mailrec-status m) "pending")
+           (fx> (len to-a) 7) (equal (sub to-a 0 7) "remote:"))))
+
+  ;; Highest epoch anything in the journal has handed out: the store's floor, every lock's own floor,
+  ;; and every epoch still held or fenced, since a live epoch can sit above both floors.
+  (def- highest-epoch ((ls (list MergeLockState)) (top i64)) -> i64
+    (if (null ls)
+      top
+      (highest-epoch (cdr ls) (imax top (fx- (next-merge-epoch (car ls)) 1)))))
+
+  ;; Fence every merge lock another instance held. The floor starts at the highest epoch the journal
+  ;; knows and rises with each fence, so no fence can collide with a live epoch or another fence.
+  (def- fence-foreign-locks ((ls (list MergeLockState)) (inst str) (floor i64)
+                             (locks (list MergeLockState)) (fenced (list BootFencedLock)))
+      -> (tuple (list MergeLockState) (list BootFencedLock) i64)
+    (if (null ls)
+      (vec (map-list (reverse locks) (lambda ((l MergeLockState)) (mergelockstate-with-epoch-floor l floor)) nil)
+           (reverse fenced) floor)
+      (let* ((l (car ls))
+             (foreign (match (mergelockstate-phase l)
+                        ((MergeHeld owner _ _ _ _ _) (not (equal owner inst)))
+                        (_ nil))))
+        (if (not foreign)
+          (fence-foreign-locks (cdr ls) inst floor (cons l locks) fenced)
+          (let* ((l2 (car (merge-fence (mergelockstate-with-epoch-floor l floor) "instance_restart")))
+                 (epoch (mergelockstate-epoch-floor l2)))
+            (fence-foreign-locks (cdr ls) inst epoch (cons l2 locks)
+              (cons (make-bootfencedlock (mergelockstate-name l) epoch) fenced)))))))
+
+  ;; Cooldowns still running, in book order.
+  (def- live-cooldowns ((b RateBook) (now-ms i64)) -> (list BootCooldown)
+    (map-list (keep-if (ratebook-states b) (lambda ((r RateState)) (fx> (ratestate-cool-until-ms r) now-ms)) nil)
+      (lambda ((r RateState))
+        (make-bootcooldown (ratestate-provider r) (ratestate-model r) (fx- (ratestate-cool-until-ms r) now-ms)))
+      nil))
+
+  ;; Workers boot relaunches right away, in start order.
+  (def- rebuilt-workers ((es (list BootEntry)) (now-ms i64)) -> (list BootWorker)
+    (map-list (keep-if es (lambda ((e BootEntry)) (match (bootentry-fate e) ((FateRebuilt) t) (_ nil))) nil)
+      (lambda ((e BootEntry)) (entry->bootworker e now-ms)) nil))
+
+  ;; Actors that survived but still need a width slot, in start order.
+  (def- queued-workers ((es (list BootEntry)) (now-ms i64)) -> (list BootWorker)
+    (map-list (keep-if es (lambda ((e BootEntry)) (match (bootentry-fate e) ((FateQueued) t) (_ nil))) nil)
+      (lambda ((e BootEntry)) (entry->bootworker e now-ms)) nil))
+
+  ;; Workers still waiting out a backoff the last process started, in start order.
+  (def- deferred-workers ((es (list BootEntry)) (now-ms i64)) -> (list BootDeferred)
+    (map-list (keep-if es (lambda ((e BootEntry)) (match (bootentry-fate e) ((FateDeferred _) t) (_ nil))) nil)
+      (lambda ((e BootEntry))
+        (make-bootdeferred (entry->bootworker e now-ms)
+          (match (bootentry-fate e) ((FateDeferred remaining) remaining) (_ 0)))) nil))
+
+  ;; Workers boot leaves alone, in start order, each with its typed exit when the row really has one.
+  (def- halted-workers ((es (list BootEntry)) (now-ms i64)) -> (list BootHalted)
+    (map-list (keep-if es (lambda ((e BootEntry)) (match (bootentry-fate e) ((FateHalted) t) (_ nil))) nil)
+      (lambda ((e BootEntry))
+        (let ((bw (entry->bootworker e now-ms)))
+          (make-boothalted bw (sch/parse-exit-reason (sch/workerrec-last-exit (bootworker-worker bw)))))) nil))
+
+  ;; Pure boot reconciliation. The plan's worker, topology, budget, width, rate, and merge-lock
+  ;; values are complete replacements; its task list holds only the rows that changed. Leases are
+  ;; reclaimed by instance, never by deadline. None are granted here, because a plan has nowhere to
+  ;; announce a grant, but rebuilt actors never outnumber the slots left for them to ask for.
+  (def boot-step ((snap BootSnapshot) (input BootInput) (now-ms i64)) -> BootPlan
+    (let* ((inst (bootinput-instance-id input))
+           (marker (bootsnapshot-marker snap))
+           (width0 (width-configure (bootsnapshot-width snap) (bootinput-configured-max input)))
+           (width (car (width-reclaim width0
+                         (lambda ((l WidthLease)) (not (equal (widthlease-instance-id l) inst)))
+                         (lambda ((w WidthWaiter)) (not (equal (widthwaiter-instance-id w) inst))))))
+           (slots (fx- (widthstate-effective-width width) (len (widthstate-leases width))))
+           (dead (mark-seen (bootinput-verified-dead-subprocs input) (map)))
+           (es (fit-width (map-list (boot-entries snap) (lambda ((e BootEntry)) (decide-fate e dead now-ms)) nil)
+                 slots nil))
+           (settled (map-list es (lambda ((e BootEntry)) (entry->bootworker e now-ms)) nil))
+           (kept-ids (map-list (bootsnapshot-budgets snap) (lambda ((g BudgetState)) (budgetstate-group-id g)) nil))
+           (ids (append kept-ids (group-ids es (mark-seen kept-ids (map)) nil)))
+           (split (queue-entries es (map)))
+           (bygroup (forward-queues (map-keys split) split))
+           (tasks (reconcile-tasks (bootsnapshot-tasks snap) now-ms (make-boottasks nil 0 0)))
+           (mail (keep-if (bootsnapshot-remote-mail snap) (lambda ((m sch/MailRec)) (pending-remote-p m)) nil))
+           (rates (car (reap-rates (bootsnapshot-rates snap)
+                         (lambda ((l RateLease)) (not (equal (ratelease-instance-id l) inst))))))
+           (locks (fence-foreign-locks (bootsnapshot-merge-locks snap) inst
+                    (highest-epoch (bootsnapshot-merge-locks snap) (imax 0 (bootsnapshot-lock-epoch-floor snap)))
+                    nil nil))
+           (report (make-bootreport
+                     (and (not (null marker)) (bootmarker-clean-shutdown marker))
+                     (rebuilt-workers es now-ms) (deferred-workers es now-ms) (halted-workers es now-ms)
+                     (boottasks-requeued tasks) (boottasks-failed tasks)
+                     (fx- (len (widthstate-leases width0)) (len (widthstate-leases width)))
+                     (at locks 1) (live-cooldowns rates now-ms) (len mail) (queued-workers es now-ms))))
+      (make-bootplan inst (make-bootmarker inst nil now-ms) report
+        (map-list settled (lambda ((b BootWorker)) (bootworker-worker b)) nil)
+        (map-list settled (lambda ((b BootWorker)) (bootworker-topo b)) nil)
+        (map-list ids (lambda ((gid str)) (group-budgets bygroup gid)) nil)
+        (boottasks-changed tasks) mail width rates (at locks 0) (at locks 2)))))

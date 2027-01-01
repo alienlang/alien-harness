@@ -1,5 +1,5 @@
-;;; src/alien_harness/boot_ctl.aln -- Runtime session context, boot worker
-;;; relaunch, and slash-command orchestration extracted from src/main.aln.
+;;; src/alien_harness/boot_ctl.aln -- Runtime session context, boot reconciliation, width-gated
+;;; worktree batches, and slash-command orchestration.
 
 (module alien_harness.boot_ctl
   (import result :as res)
@@ -24,6 +24,9 @@
   (import alien_harness.worktree :as wt)
   (import alien_harness.bg_jobs :as bgj)
   (import alien_harness.session_ux :as sux)
+  (import alien_harness.control_plane :as cp)
+  (import alien_harness.control_rt :as rt)
+  (import alien_harness.turn_journal :as tj)
   (export
     ExtCtx make-extctx extctx-wcfg extctx-session-file extctx-system-prompt extctx-docs-count
     extctx-skills extctx-llm-opts extctx-cost-ledger extctx-embed-url extctx-embed-model
@@ -37,11 +40,13 @@
     rpcctx-leaf-id rpcctx-entries-rev rpcctx-steering-q rpcctx-followup-q rpcctx-live-llm
     rpcctx-primary-provider rpcctx-primary-api-base rpcctx-primary-api-key-env rpcctx-max-turns
     rpcctx-tool-pol rpcctx-chat-history rpcctx-mcp-hub rpcctx-inspector rpcctx-ext
+    rpcctx-control rpcctx-journal
     extctx-with-turn-ex extctx-with-turn extctx-with-session-ex extctx-with-session-full
     extctx-with-session extctx-with-tui-ev extctx-with-acp-mm extctx-with-acp
     extctx-with-images extctx-with-thinking ctx-with ctx-with-llm ctx-with-sid ctx-with-ext
     ctx-with-pol dispatch-default-prompt handle-branch-slash handle-v09-slash
-    handle-fleet-slash confirm-interactive-tool resolve-live-cfg relaunch-recovered-workers)
+    handle-fleet-slash confirm-interactive-tool resolve-live-cfg
+    retry-throttled-cfg reconcile-session-boot)
 
   ;; Extended v0.5..v0.7 runtime context grouped cleanly inside RpcCtx.
   (struct ExtCtx
@@ -173,42 +178,49 @@
     (chat-history (list llm/ChatMsg))
     (mcp-hub mcp/McpHubPid)
     (inspector (? insp/InspectorHandle))
-    (ext ExtCtx))
+    (ext ExtCtx)
+    (control rt/ControlHandle)
+    (journal tj/TurnJournalPid))
 
   ;; Rebuild RpcCtx updating dynamic session fields while keeping fixed handles intact.
   (def ctx-with ((ctx RpcCtx) (prov str) (mod str) (think str) (cnt i64)
                   (leaf str) (ents (list (pair str str))) (sq (list str)) (fq (list (pair str str)))) -> RpcCtx
     (make-rpcctx (rpcctx-session-id ctx) (rpcctx-db-dir ctx) (rpcctx-cleanup-db ctx) (rpcctx-clock-off ctx) (rpcctx-store ctx) (rpcctx-emitter ctx) (rpcctx-fleet ctx)
       prov mod think cnt leaf ents sq fq (rpcctx-live-llm ctx) (rpcctx-primary-provider ctx) (rpcctx-primary-api-base ctx) (rpcctx-primary-api-key-env ctx)
-      (rpcctx-max-turns ctx) (rpcctx-tool-pol ctx) (rpcctx-chat-history ctx) (rpcctx-mcp-hub ctx) (rpcctx-inspector ctx) (rpcctx-ext ctx)))
+      (rpcctx-max-turns ctx) (rpcctx-tool-pol ctx) (rpcctx-chat-history ctx) (rpcctx-mcp-hub ctx) (rpcctx-inspector ctx) (rpcctx-ext ctx)
+      (rpcctx-control ctx) (rpcctx-journal ctx)))
 
   ;; Rebuild RpcCtx also updating conversation history after a live LLM turn.
   (def ctx-with-llm ((ctx RpcCtx) (prov str) (mod str) (hist (list llm/ChatMsg))) -> RpcCtx
     (make-rpcctx (rpcctx-session-id ctx) (rpcctx-db-dir ctx) (rpcctx-cleanup-db ctx) (rpcctx-clock-off ctx) (rpcctx-store ctx) (rpcctx-emitter ctx) (rpcctx-fleet ctx)
       prov mod (rpcctx-thinking ctx) (rpcctx-msg-count ctx) (rpcctx-leaf-id ctx) (rpcctx-entries-rev ctx) (rpcctx-steering-q ctx) (rpcctx-followup-q ctx)
       (rpcctx-live-llm ctx) (rpcctx-primary-provider ctx) (rpcctx-primary-api-base ctx) (rpcctx-primary-api-key-env ctx) (rpcctx-max-turns ctx)
-      (rpcctx-tool-pol ctx) hist (rpcctx-mcp-hub ctx) (rpcctx-inspector ctx) (rpcctx-ext ctx)))
+      (rpcctx-tool-pol ctx) hist (rpcctx-mcp-hub ctx) (rpcctx-inspector ctx) (rpcctx-ext ctx)
+      (rpcctx-control ctx) (rpcctx-journal ctx)))
 
   ;; Rebuild RpcCtx updating session-id (used on `/resume` and `switch_session`).
   (def ctx-with-sid ((ctx RpcCtx) (new-sid str)) -> RpcCtx
     (make-rpcctx new-sid (rpcctx-db-dir ctx) (rpcctx-cleanup-db ctx) (rpcctx-clock-off ctx) (rpcctx-store ctx) (rpcctx-emitter ctx) (rpcctx-fleet ctx)
       (rpcctx-provider ctx) (rpcctx-model ctx) (rpcctx-thinking ctx) (rpcctx-msg-count ctx) (rpcctx-leaf-id ctx) (rpcctx-entries-rev ctx) (rpcctx-steering-q ctx) (rpcctx-followup-q ctx)
       (rpcctx-live-llm ctx) (rpcctx-primary-provider ctx) (rpcctx-primary-api-base ctx) (rpcctx-primary-api-key-env ctx) (rpcctx-max-turns ctx)
-      (rpcctx-tool-pol ctx) (rpcctx-chat-history ctx) (rpcctx-mcp-hub ctx) (rpcctx-inspector ctx) (rpcctx-ext ctx)))
+      (rpcctx-tool-pol ctx) (rpcctx-chat-history ctx) (rpcctx-mcp-hub ctx) (rpcctx-inspector ctx) (rpcctx-ext ctx)
+      (rpcctx-control ctx) (rpcctx-journal ctx)))
 
   ;; Rebuild RpcCtx updating ExtCtx cleanly.
   (def ctx-with-ext ((ctx RpcCtx) (e ExtCtx)) -> RpcCtx
     (make-rpcctx (rpcctx-session-id ctx) (rpcctx-db-dir ctx) (rpcctx-cleanup-db ctx) (rpcctx-clock-off ctx) (rpcctx-store ctx) (rpcctx-emitter ctx) (rpcctx-fleet ctx)
       (rpcctx-provider ctx) (rpcctx-model ctx) (rpcctx-thinking ctx) (rpcctx-msg-count ctx) (rpcctx-leaf-id ctx) (rpcctx-entries-rev ctx) (rpcctx-steering-q ctx) (rpcctx-followup-q ctx)
       (rpcctx-live-llm ctx) (rpcctx-primary-provider ctx) (rpcctx-primary-api-base ctx) (rpcctx-primary-api-key-env ctx) (rpcctx-max-turns ctx)
-      (rpcctx-tool-pol ctx) (rpcctx-chat-history ctx) (rpcctx-mcp-hub ctx) (rpcctx-inspector ctx) e))
+      (rpcctx-tool-pol ctx) (rpcctx-chat-history ctx) (rpcctx-mcp-hub ctx) (rpcctx-inspector ctx) e
+      (rpcctx-control ctx) (rpcctx-journal ctx)))
 
   ;; Rebuild RpcCtx updating ToolPolicy write/bash modes cleanly (for ACP session/set_mode).
   (def ctx-with-pol ((ctx RpcCtx) (pol tools/ToolPolicy)) -> RpcCtx
     (make-rpcctx (rpcctx-session-id ctx) (rpcctx-db-dir ctx) (rpcctx-cleanup-db ctx) (rpcctx-clock-off ctx) (rpcctx-store ctx) (rpcctx-emitter ctx) (rpcctx-fleet ctx)
       (rpcctx-provider ctx) (rpcctx-model ctx) (rpcctx-thinking ctx) (rpcctx-msg-count ctx) (rpcctx-leaf-id ctx) (rpcctx-entries-rev ctx) (rpcctx-steering-q ctx) (rpcctx-followup-q ctx)
       (rpcctx-live-llm ctx) (rpcctx-primary-provider ctx) (rpcctx-primary-api-base ctx) (rpcctx-primary-api-key-env ctx) (rpcctx-max-turns ctx)
-      pol (rpcctx-chat-history ctx) (rpcctx-mcp-hub ctx) (rpcctx-inspector ctx) (rpcctx-ext ctx)))
+      pol (rpcctx-chat-history ctx) (rpcctx-mcp-hub ctx) (rpcctx-inspector ctx) (rpcctx-ext ctx)
+      (rpcctx-control ctx) (rpcctx-journal ctx)))
   ;; Look up a LiveView by worker name.
   (def- view-by-name ((vs (list fl/LiveView)) (name str)) -> (? fl/LiveView)
     (cond
@@ -241,9 +253,20 @@
                     (tctl/fmt-workers-loop views (strbuf-new 256))))
            (e-txt (match ev-resp
                     ((store/RespEvents evs) (if (null evs) "(no events)\n" (tctl/fmt-events-loop evs (strbuf-new 256))))
-                    (_ ""))))
+                    (_ "")))
+           (snap (match (rt/cp-call (rpcctx-control ctx) (cp/CpSnapshot "session" ts))
+                   ((cp/CpSnapshotDone s) s)
+                   (_ nil)))
+           (cp-txt (if (null snap) "" (rt/format-control-line snap)))
+           (boot (if (null snap) nil (cp/controlsnapshot-boot-report snap)))
+           (b-txt (if (null boot) "" (rt/format-boot-report boot))))
       (cat "alien-harness Fleet (" (rpcctx-session-id ctx) ")\n"
-           stats-txt "Live Supervised Workers:\n" w-txt "Recent Events:\n" e-txt)))
+           stats-txt cp-txt "Live Supervised Workers:\n" w-txt "Recent Events:\n" e-txt b-txt)))
+
+  ;; State of a supervised worker, or "" when the fleet doesn't know it.
+  (def- worker-state ((ctx RpcCtx) (name str)) -> str (!io !actors)
+    (let ((v (view-by-name (fl/fleet-list-live (rpcctx-fleet ctx)) name)))
+      (if (null v) "" (fl/liveview-state v))))
 
   ;; Enqueue the durable task first so prompts are never lost during backoff; dispatch immediately
   ;; when green-actor builder-1 is running or startable, or leave queued for automatic recovery drain.
@@ -259,6 +282,9 @@
            ((equal b1-st "restarting")
             (cat "Queued durable task #" (str (sch/taskrec-pk tk))
                  " for builder-1 (in restart backoff; will drain automatically on recovery)."))
+           ((or (equal b1-st "queued") (equal b1-st "recovering"))
+            (cat "Queued durable task #" (str (sch/taskrec-pk tk))
+                 " for builder-1 (waiting for a worker slot; will drain automatically once it starts)."))
            (b1-sub
             (cat "Queued durable task #" (str (sch/taskrec-pk tk))
                  " (builder-1 is running a user subprocess)."))
@@ -271,6 +297,9 @@
               (match ens
                 ((fl/SupErr e)
                  (cat "Queued durable task #" (str (sch/taskrec-pk tk)) "; builder-1 unavailable: " e))
+                (_ :when (not (equal (worker-state ctx "builder-1") "running"))
+                 (cat "Queued durable task #" (str (sch/taskrec-pk tk))
+                      " for builder-1 (waiting for a worker slot; will drain automatically once it starts)."))
                 (_
                  (match (store/store-call (rpcctx-store ctx)
                           (store/ReqClaimSpecificTask (sch/taskrec-pk tk) "builder-1" 30000 ts) 3000)
@@ -298,7 +327,7 @@
   ;; Execute branch slash commands (/fork, /switch, /branches, /diff, /merge, /rewind, /checkpoint).
   ;; AlienDB branches isolate blackboard notes (including the workspace code index) while keeping
   ;; tasks, locks, mailbox, and the active conversation transcript session-wide.
-  (def handle-branch-slash ((ctx RpcCtx) (cmd str) (toks (list str)) (ts i64)) -> (? str) (!io !actors)
+  (def handle-branch-slash ((ctx RpcCtx) (cmd str) (toks (list str)) (ts i64)) -> (? str) (!io !actors !try)
     (cond
       ((equal cmd "/fork")
        (let ((nb (tctl/list-at-or toks 1 ""))
@@ -346,8 +375,8 @@
          (if (or (fx= (len base-b) 0) (fx= (len ours-b) 0) (fx= (len theirs-b) 0))
            "merge error: usage: /merge <base> <ours> <theirs> [target]"
            (let ((target-b (if (fx> (len tgt-raw) 0) tgt-raw ours-b)))
-             (match (store/store-call (rpcctx-store ctx)
-                      (store/ReqBranchMerge base-b ours-b theirs-b target-b ts) 3000)
+             (match (rt/branch-merge-locked (rpcctx-control ctx) base-b ours-b theirs-b target-b 3000
+                      (lambda () -> bool nil))
                ((store/RespMerge ok conflicts lsn)
                 (if ok
                   (cat "Merged branches (" ours-b " + " theirs-b " onto " target-b " via base " base-b ") at LSN=" (str lsn))
@@ -469,6 +498,21 @@
            (tools/make-toolresult cid ok-f
              (hooks/posthookoutcome-output po) (tools/toolresult-truncated tr0)))))))
 
+  ;; Wait out a throttled model's cooldown and hand back the same configuration to try again, or nil
+  ;; for a fault that waiting won't fix. Subagent lanes never switch models, so this is their only way
+  ;; through a burst of 429s, and each one counts toward narrowing the worker width.
+  (def (retry-throttled-cfg !e) ((h rt/ControlHandle) (cfg llm/LlmConfig) (why str) (check-abort (fn () bool !e)))
+      -> (? llm/LlmConfig) (!io !actors !e)
+    (let* ((reason (rt/llm-why->exit-reason why (fx/ (rt/control-now-ms h) 1000)))
+           (throttled (match reason ((sch/ExitProviderThrottle _) t) (_ nil)))
+           (until (rt/note-provider-fault h (llm/llmconfig-provider cfg) (llm/llmconfig-model cfg) reason
+                    (if throttled 0 5000))))
+      (if (not throttled)
+        nil
+        (progn
+          (rt/width-note-throttle h)
+          (if (rt/wait-cooldown h until check-abort) cfg nil)))))
+
   ;; Run one isolated worktree subagent lane on its pre-created worktree, running a live LLM turn
   ;; when enabled (routing every tool call through PreToolUse/PostToolUse hooks + shared cancellation).
   (def- run-one-worktree-lane ((ctx RpcCtx) (lid str) (task str)
@@ -515,7 +559,9 @@
                                                 (execute-wt-lane-tool ctx wt-pol sb-pol lid wpath tc cpid))
                                               (lambda () nil)
                                               (lambda () -> bool (wt/wt-cancel-is-tripped cpid))
-                                              (lambda ((_p str) (_m str) (_w str)) nil)
+                                              (lambda ((_p str) (_m str) (why str))
+                                                (retry-throttled-cfg (rpcctx-control ctx) sub-cfg why
+                                                  (lambda () -> bool (wt/wt-cancel-is-tripped cpid))))
                                               (extctx-llm-opts ex)))
                                        (_cl (tools/close-tool-policy wt-pol))
                                        (out (car mpr)))
@@ -526,10 +572,67 @@
                            (_rl (wt/worktree-release-lane-lease lease-fd)))
                       lane-res)))))))))))
 
-  ;; Spawn all pre-created worktree lanes concurrently via green actors and notify cpid when each exits.
+  ;; How long before the batch deadline a queued lane stops hoping for a slot. Giving up early lets
+  ;; it say why it never ran, instead of being reported as a lane that timed out.
+  (def- LANE-QUEUE-MARGIN-MS () -> i64 1500)
+
+  ;; Show a batch lane beside the supervised workers.
+  (def- show-lane ((ctx RpcCtx) (lid str) (state str)) -> bool !actors
+    (fl/fleet-set-lane (rpcctx-fleet ctx) (cat "worktree:" lid) (cat lid " (worktree)")
+      (cat (rpcctx-provider ctx) "/" (rpcctx-model ctx)) state))
+
+  ;; Width request id for one lane of one batch.
+  (def- lane-width-id ((ctx RpcCtx) (ref str) (lid str)) -> str
+    (cat (rt/controlhandle-instance-id (rpcctx-control ctx)) "/worktree/" ref "/" lid))
+
+  ;; True when a lane is going to run a provider turn, and so needs a worker slot. A lane that only
+  ;; reports an error or an offline worktree doesn't.
+  (def- lane-needs-slot-p ((ctx RpcCtx) (h-res (res/Result wt/WorktreeHandle str))) -> bool
+    (and (rpcctx-live-llm ctx) (res/ok-p h-res)))
+
+  ;; Run one lane once it has a slot, keeping its widget state honest along the way.
+  (def- run-lane-in-slot ((ctx RpcCtx) (ref str) (lid str) (task str) (h-res (res/Result wt/WorktreeHandle str))
+                          (sb-pol sb/SandboxPolicy) (dl i64) (line rt/ReservationPid) (cpid (pid wt/WtCancelMsg)))
+      -> (tuple str bool str) (!io !fs !fs-ro !exec !actors !try)
+    (let* ((h (rpcctx-control ctx))
+           (live (lane-needs-slot-p ctx h-res))
+           (_mine (if live (rt/claim-slot line (lane-width-id ctx ref lid)) t)))
+      (if (not live)
+        (run-one-worktree-lane ctx lid task h-res sb-pol cpid)
+        (match (rt/with-width-slot h (lane-width-id ctx ref lid) (rpcctx-session-id ctx) "worktree"
+                 (fx- dl (LANE-QUEUE-MARGIN-MS))
+                 (lambda () -> bool (wt/wt-cancel-is-tripped cpid))
+                 (lambda () -> (tuple str bool str)
+                   (show-lane ctx lid "running")
+                   (run-one-worktree-lane ctx lid task h-res sb-pol cpid)))
+          ((res/Err e)
+           (show-lane ctx lid "stopped")
+           (vec lid nil e))
+          ((res/Ok out)
+           (if (at out 1) (rt/width-note-clean h) t)
+           (show-lane ctx lid
+             (cond ((at out 1) "completed") ((wt/wt-cancel-is-tripped cpid) "stopped") (t "failed")))
+           out)))))
+
+  ;; Width requests of the lanes that need a slot, in the order the user wrote them, showing each as
+  ;; queued on the way.
+  (def- queued-lane-ids ((ctx RpcCtx) (ref str) (prepped (list (tuple str str (res/Result wt/WorktreeHandle str))))
+                         (acc (list str))) -> (list str) !actors
+    (if (null prepped)
+      (reverse acc)
+      (let* ((it (car prepped))
+             (lid (at it 0)))
+        (if (lane-needs-slot-p ctx (at it 2))
+          (progn
+            (show-lane ctx lid "queued")
+            (queued-lane-ids ctx ref (cdr prepped) (cons (lane-width-id ctx ref lid) acc)))
+          (queued-lane-ids ctx ref (cdr prepped) acc)))))
+
+  ;; Spawn all pre-created worktree lanes as green actors and notify cpid when each exits. All of them
+  ;; exist at once, but only as many run a turn as the worker width allows.
   (def- spawn-worktree-lanes-concurrent ((ctx RpcCtx)
                                          (prepped (list (tuple str str (res/Result wt/WorktreeHandle str))))
-                                         (sb-pol sb/SandboxPolicy) (ref str)
+                                         (sb-pol sb/SandboxPolicy) (ref str) (dl i64) (line rt/ReservationPid)
                                          (parent (pid (tuple sym str (tuple str bool str))))
                                          (cpid (pid wt/WtCancelMsg)))
       -> i64 (!io !fs !fs-ro !exec !actors !try)
@@ -539,15 +642,51 @@
              (lid (at it 0))
              (_p (spawn (lambda () -> bool
                           (let ((r (xa-try (lambda () -> (tuple str bool str)
-                                             (run-one-worktree-lane ctx lid (at it 1) (at it 2) sb-pol cpid)))))
+                                             (run-lane-in-slot ctx ref lid (at it 1) (at it 2) sb-pol dl line cpid)))))
                             (wt/wt-cancel-clear-pg cpid lid)
                             (send cpid (wt/WtCancelLaneDone))
                             (if (eq (at r 0) 'ok)
                               (send parent (vec 'wt-lane-done ref (at r 1)))
-                              (send parent (vec 'wt-lane-done ref (vec lid nil (cat "crash: " (str (at r 1)))))))
+                              (progn
+                                (show-lane ctx lid "failed")
+                                (send parent (vec 'wt-lane-done ref (vec lid nil (cat "crash: " (str (at r 1))))))))
                             t))
                    nil)))
-        (fx+ 1 (spawn-worktree-lanes-concurrent ctx (cdr prepped) sb-pol ref parent cpid)))))
+        (fx+ 1 (spawn-worktree-lanes-concurrent ctx (cdr prepped) sb-pol ref dl line parent cpid)))))
+
+  ;; Run one worktree batch from preparation through its automatic merge, and report every lane. One
+  ;; 120 s deadline covers all of it, time spent waiting for a slot included.
+  (def- (run-worktree-batch !e) ((ctx RpcCtx) (ws str) (lanes (list (pair str str))) (sb-pol sb/SandboxPolicy)
+                                 (check-abort (fn () bool !e)))
+      -> str (!io !fs !fs-ro !exec !actors !try !e)
+    (let* ((ref (sh/rand-hex 6))
+           (dl (fx+ (fx/ (sys-time-ns) 1000000) 120000))
+           (cpid (wt/wt-cancel-start (len lanes)))
+           (prepped (wt/prepare-worktree-lanes ws lanes sb-pol dl cpid check-abort nil))
+           (_old (fl/fleet-clear-lanes (rpcctx-fleet ctx)))
+           ;; Lanes ask for themselves once they run, but racing actors would decide who goes first.
+           (line (rt/reserve-slots (rpcctx-control ctx) (queued-lane-ids ctx ref prepped nil)
+                   (rpcctx-session-id ctx) "worktree"))
+           (cnt (spawn-worktree-lanes-concurrent ctx prepped sb-pol ref dl line (self) cpid))
+           (cpr (wt/collect-worktree-lanes-abort ref cnt nil dl cpid check-abort))
+           (_stp (send cpid (wt/WtCancelParentDone)))
+           (interrupted (or (cdr cpr) (check-abort) (fx>= (fx/ (sys-time-ns) 1000000) dl)))
+           (miss-why (if (check-abort) "aborted" "timed out after 120s"))
+           (done (if interrupted (sux/fill-missing-wt-lanes lanes (car cpr) miss-why) (car cpr)))
+           (fr (sux/fmt-wt-results done (strbuf-new 256) nil t))
+           (ok-ids (at fr 1))
+           (all-ok (and (not interrupted) (fx= (len done) cnt) (at fr 2)))
+           (m-note (cond
+                     (interrupted "\nBatch merge skipped: one or more lanes timed out or were aborted.")
+                     ((and all-ok (rpcctx-live-llm ctx) (not (null ok-ids)))
+                      (match (rt/with-merge-lock (rpcctx-control ctx) (tctl/workspace-lock-name ws) "batch" 10000 check-abort
+                               (lambda ((k rt/LeaseKeeperPid)) -> (res/Result str str)
+                                 (wt/worktree-merge-batch-prepped-abort-ex ws ok-ids prepped sb-pol dl
+                                   (lambda () -> bool (or (check-abort) (rt/lease-lost-p k))))))
+                        ((res/Ok mo) (cat "\nBatch merge (smallest-diff-first):\n" mo))
+                        ((res/Err me) (cat "\nBatch merge stopped:\n" me))))
+                     (t ""))))
+      (cat "Parallel worktree batch (" (str cnt) " lanes):\n" (at fr 0) m-note)))
 
   ;; Handle v0.9.0 slash commands (/bg, /jobs, /allow, /mcp, /spawn-worktree); returns nil if unhandled.
   (def (handle-v09-slash !e) ((ctx RpcCtx) (raw-msg str) (cmd str) (toks (list str))
@@ -578,35 +717,16 @@
               (let ((mids (tctl/list-drop toks 2)))
                 (if (null mids)
                   "spawn-worktree error: usage: /spawn-worktree merge <id1> [id2 ...]"
-                  (match (wt/worktree-merge-batch-abort-ex ws mids sb-pol check-abort)
+                  (match (rt/with-merge-lock (rpcctx-control ctx) (tctl/workspace-lock-name ws) "manual" 10000 check-abort
+                           (lambda ((k rt/LeaseKeeperPid)) -> (res/Result str str)
+                             (wt/worktree-merge-batch-abort-ex ws mids sb-pol
+                               (lambda () -> bool (or (check-abort) (rt/lease-lost-p k))))))
                     ((res/Err e) (cat "spawn-worktree merge error: " e))
                     ((res/Ok out) (cat "Smallest-diff-first batch merge:\n" out))))))
              (t
               (match (wt/parse-worktree-batch spec)
                 ((res/Err e) (cat "spawn-worktree error: " e))
-                ((res/Ok lanes)
-                 (let* ((ref (sh/rand-hex 6))
-                        (dl (fx+ (fx/ (sys-time-ns) 1000000) 120000))
-                        (cpid (wt/wt-cancel-start (len lanes)))
-                        (prepped (wt/prepare-worktree-lanes ws lanes sb-pol dl cpid check-abort nil))
-                        (cnt (spawn-worktree-lanes-concurrent ctx prepped sb-pol ref (self) cpid))
-                        (cpr (wt/collect-worktree-lanes-abort ref cnt nil dl cpid check-abort))
-                        (_stp (send cpid (wt/WtCancelParentDone)))
-                        (interrupted (or (cdr cpr) (check-abort) (fx>= (fx/ (sys-time-ns) 1000000) dl)))
-                        (miss-why (if (check-abort) "aborted" "timed out after 120s"))
-                        (done (if interrupted (sux/fill-missing-wt-lanes lanes (car cpr) miss-why) (car cpr)))
-                        (fr (sux/fmt-wt-results done (strbuf-new 256) nil t))
-                        (rep (at fr 0))
-                        (ok-ids (at fr 1))
-                        (all-ok (and (not interrupted) (fx= (len done) cnt) (at fr 2)))
-                        (m-note (cond
-                                  (interrupted "\nBatch merge skipped: one or more lanes timed out or were aborted.")
-                                  ((and all-ok (rpcctx-live-llm ctx) (not (null ok-ids)))
-                                   (match (wt/worktree-merge-batch-prepped-abort-ex ws ok-ids prepped sb-pol dl check-abort)
-                                     ((res/Ok mo) (cat "\nBatch merge (smallest-diff-first):\n" mo))
-                                     ((res/Err me) (cat "\nBatch merge stopped:\n" me))))
-                                  (t ""))))
-                   (cat "Parallel worktree batch (" (str cnt) " lanes):\n" rep m-note))))))))
+                ((res/Ok lanes) (run-worktree-batch ctx ws lanes sb-pol check-abort)))))))
         (t nil))))
 
   ;; Handle fleet/blackboard slash commands (/fleet, /spawn, /stop, /reset, /crash, /msg, /note, /recall, /lock).
@@ -766,15 +886,12 @@
         (llm/make-llmconfig prov mod key base 4096 60000
           (extctx-system-prompt ex)
           (rpcctx-max-turns ctx)))))
-  ;; Relaunch persisted green-actor workers recovered from an unclean supervisor shutdown.
-  (def relaunch-recovered-workers ((fp fl/FleetPid) (ws (list sch/WorkerRec))) -> bool (!io !actors)
-    (if (null ws)
-      t
-      (let ((w (car ws)))
-        (if (equal (sch/workerrec-kind-tag w) "actor")
-          (fl/fleet-start-worker fp
-            (fl/make-workerspec (sch/workerrec-name w) (sch/workerrec-role w) (sch/workerrec-strategy w)
-              (sch/workerrec-restart-policy w) (sch/workerrec-provider w) (sch/workerrec-model w)
-              (sch/workerrec-max-restarts w) (sch/workerrec-win-ms w) t (fl/KindActor)))
-          nil)
-        (relaunch-recovered-workers fp (cdr ws))))))
+  ;; Reconcile the journal a previous process left behind, before anything else uses the session. The
+  ;; whole decision is one committed step, and what comes back is exactly what the fleet rebuilds from.
+  (def reconcile-session-boot ((h rt/ControlHandle) (max-workers i64)) -> (res/Result cp/BootPlan str) (!io !actors)
+    (match (rt/cp-call h (cp/CpReconcileBoot "session"
+                           (cp/make-bootinput (rt/controlhandle-instance-id h) max-workers nil)
+                           (rt/control-now-ms h)))
+      ((cp/CpBootDone plan) (res/Ok plan))
+      ((cp/CpRejected why) (res/Err why))
+      (_ (res/Err "unexpected control-plane reply")))))

@@ -781,19 +781,90 @@
 
   ;; Parse HTTP response headers (after status line) into lowercase-key map.
   (def parse-resp-headers ((head str) (pos i64) (n i64) (acc (map str str))) -> (map str str)
+    (cond
+      ((fx>= pos n) acc)
+      ((fx= (len acc) 0) (parse-resp-headers-loop head pos n (map) (map)))
+      (t (parse-seeded-headers-loop head pos n acc (map)))))
+
+  ;; Put each field straight into the output map, and only start a value
+  ;; list once a field repeats. Both maps are affine, so their puts
+  ;; update in place: a head of distinct or twice-seen fields costs no
+  ;; more than the persistent version did, and a field repeated
+  ;; thousands of times does not rebuild its joined value per line.
+  (def- parse-resp-headers-loop ((head str) (pos i64) (n i64) (acc (!map str str))
+                                  (reps (!map str (list str))))
+      -> (map str str)
     (if (fx>= pos n)
-      acc
+      (join-repeated-headers acc reps)
       (let* ((eol0 (string-find head "\r\n" pos))
              (eol (if (fx< eol0 0) n eol0))
              (ln (sub head pos eol))
              (col (string-find ln ":" 0))
-             (acc2 (if (fx> col 0)
-                     (let* ((k (string-downcase (trim-ows (sub ln 0 col))))
-                            (v (trim-ows (sub ln (fx+ col 1) (len ln))))
-                            (prev (get acc k)))
-                       (put acc k (if (null prev) v (cat prev ", " v))))
-                     acc)))
-        (if (fx< eol0 0) acc2 (parse-resp-headers head (fx+ eol0 2) n acc2)))))
+             (pos2 (if (fx< eol0 0) n (fx+ eol0 2))))
+        (if (fx<= col 0)
+          (parse-resp-headers-loop head pos2 n acc reps)
+          (let* ((k (string-downcase (trim-ows (sub ln 0 col))))
+                 (v (trim-ows (sub ln (fx+ col 1) (len ln))))
+                 (seen (get reps k)))
+            (if (not (null seen))
+              (parse-resp-headers-loop head pos2 n acc (put reps k (cons v seen)))
+              (let ((prev (get acc k)))
+                (if (null prev)
+                  (parse-resp-headers-loop head pos2 n (put acc k v) reps)
+                  (parse-resp-headers-loop head pos2 n acc (put reps k (list v prev)))))))))))
+
+  ;; Seeded variant, which keeps the output map persistent so untouched
+  ;; caller entries stay shared and an all-invalid window writes
+  ;; nothing. Short repeats concatenate exactly as the original parser
+  ;; did, and only a value that has grown past 512 bytes moves to the
+  ;; affine repeat map, where thousands of repeats stay linear.
+  (def- parse-seeded-headers-loop ((head str) (pos i64) (n i64) (acc (map str str))
+                                    (reps (!map str (list str))))
+      -> (map str str)
+    (if (fx>= pos n)
+      (join-seeded-pairs (map-fold repeat-pair-step nil reps) acc)
+      (let* ((eol0 (string-find head "\r\n" pos))
+             (eol (if (fx< eol0 0) n eol0))
+             (ln (sub head pos eol))
+             (col (string-find ln ":" 0))
+             (pos2 (if (fx< eol0 0) n (fx+ eol0 2))))
+        (if (fx<= col 0)
+          (parse-seeded-headers-loop head pos2 n acc reps)
+          (let* ((k (string-downcase (trim-ows (sub ln 0 col))))
+                 (v (trim-ows (sub ln (fx+ col 1) (len ln))))
+                 (seen (get reps k)))
+            (if (not (null seen))
+              (parse-seeded-headers-loop head pos2 n acc (put reps k (cons v seen)))
+              (let ((prev (get acc k)))
+                (cond
+                  ((null prev) (parse-seeded-headers-loop head pos2 n (put acc k v) reps))
+                  ((fx< (len prev) 512)
+                   (parse-seeded-headers-loop head pos2 n (put acc k (cat prev ", " v)) reps))
+                  (t (parse-seeded-headers-loop head pos2 n acc (put reps k (list v prev))))))))))))
+
+  ;; Join collected repeats into a persistent seeded output map.
+  (def- join-seeded-pairs ((xs (list (pair str (list str)))) (out (map str str))) -> (map str str)
+    (if (null xs)
+      out
+      (join-seeded-pairs (cdr xs)
+        (put out (car (car xs)) (string-join (reverse (cdr (car xs))) ", ")))))
+
+  ;; Join each repeated field's values once, in the order they arrived,
+  ;; walking the small repeat map as it is rather than sorting its keys.
+  (def- join-repeated-headers ((acc (!map str str)) (reps (!map str (list str)))) -> (map str str)
+    (join-header-pairs (map-fold repeat-pair-step nil reps) acc))
+
+  ;; Collect one repeated field as a pair for the affine joining loop.
+  (def- repeat-pair-step ((out (list (pair str (list str)))) (k str) (vs (list str)))
+      -> (list (pair str (list str)))
+    (cons (cons k vs) out))
+
+  ;; Join collected repeats and put each result into the output map.
+  (def- join-header-pairs ((xs (list (pair str (list str)))) (out (!map str str))) -> (!map str str)
+    (if (null xs)
+      out
+      (join-header-pairs (cdr xs)
+        (put out (car (car xs)) (string-join (reverse (cdr (car xs))) ", ")))))
 
   ;; True when comma-separated Transfer-Encoding header contains token "chunked".
   (def te-has-chunked-p ((te-val str) (pos i64) (n i64)) -> bool
@@ -814,15 +885,89 @@
         -1
         (lcost/parse-uint-loop (sub head (fx+ sp1 1) (fx+ sp1 4)) 0 3 0))))
 
+  ;; ================================================================
+  ;; Linear-Time Response Buffering
+  ;; ================================================================
+  ;; Every response loop below keeps the body it has decoded and the
+  ;; wire bytes it has not consumed yet in affine !strbuf builders, so
+  ;; a 16 KiB read appends 16 KiB instead of copying everything that
+  ;; arrived before it. Unconsumed wire bytes also carry a need: the
+  ;; decoders say how many pending bytes they must see before they can
+  ;; make progress or fail, and the loops read until then without
+  ;; materializing or rescanning the pending buffer. Negative needs
+  ;; watch the arriving bytes instead: -1 waits for the blank line that
+  ;; ends chunked trailers and response heads, and -2-limit waits for
+  ;; the CRLF that ends a chunk header, giving up once the header passes
+  ;; its limit so the original error still fires on the same read. Both
+  ;; watches only look at the new bytes plus a three-byte overlap, which
+  ;; is what catches a terminator split across reads.
+
+  ;; Freeze a builder into a string. Keeping this in its own helper lets
+  ;; the compiler reuse the builder storage instead of copying it.
+  (def- sb-str ((sb !strbuf)) -> str (strbuf-to-str sb))
+
+  ;; Seed a builder with s, using a small fresh builder for the empty case.
+  (def- sb-of ((s str)) -> !strbuf
+    (if (fx= (len s) 0)
+      (strbuf-new 512)
+      (strbuf-push-str! (strbuf-new (len s)) s)))
+
+  ;; Append s to sb only when s holds bytes, so empty decode steps stay free.
+  (def- sb-push ((sb !strbuf) (s str)) -> !strbuf
+    (if (fx= (len s) 0) sb (strbuf-push-str! sb s)))
+
+  ;; Last three bytes of s, which is all a blank-line watch needs to keep
+  ;; so that a terminator split across reads still shows up whole.
+  (def- tail-of ((s str)) -> str
+    (sub s (if (fx> (len s) 3) (fx- (len s) 3) 0) (len s)))
+
+  ;; True when a pending buffer may hold something new for its decoder:
+  ;; enough bytes for a length need, or an over-limit chunk header.
+  (def- pend-ready-p ((need i64) (pend-len i64)) -> bool
+    (cond
+      ((fx>= need 0) (fx>= pend-len need))
+      ((fx= need -1) nil)
+      (t (fx> pend-len (fx- -2 need)))))
+
+  ;; Update a pending buffer's need and overlap after a read. A watch
+  ;; scans only the overlap plus the new bytes, and it hands back a
+  ;; need of 0 once its terminator may be complete.
+  (def- pend-after-read ((need i64) (tail str) (bytes str)) -> (pair i64 str)
+    (if (fx>= need 0)
+      (cons need tail)
+      (let ((s (cat tail bytes)))
+        (if (fx>= (string-find s (if (fx= need -1) "\r\n\r\n" "\r\n") 0) 0)
+          (cons 0 "")
+          (cons need (tail-of s))))))
+
   ;; Read HTTP response head (skipping 1xx interim responses), returning
   ;; (Ok (conn, status, headers, chunked?, content-length, body-prefix)) or (Err (conn . LlmError)).
   (def- read-http-head ((conn StreamConn) (buf str) (dl-ns i64) (interim-left i64))
       -> (res/Result (tuple StreamConn i64 (map str str) bool i64 str) (pair StreamConn LlmError)) !io
-    (let ((sep (string-find buf "\r\n\r\n" 0)))
+    (read-http-head-loop conn (sb-of buf) (len buf) 0 "" dl-ns interim-left))
+
+  ;; Head loop over a pending builder. It materializes the buffer only
+  ;; when a blank line may be complete, never once per read.
+  (def- read-http-head-loop ((conn StreamConn) (buf !strbuf) (buf-len i64) (need i64) (tail str)
+                              (dl-ns i64) (interim-left i64))
+      -> (res/Result (tuple StreamConn i64 (map str str) bool i64 str) (pair StreamConn LlmError)) !io
+    (if (fx< need 0)
+      (if (fx> buf-len 65536)
+        (res/Err (cons conn (LlmParseErr "HTTP response header exceeded 64 KiB")))
+        (read-http-head-read conn buf buf-len tail dl-ns interim-left))
+      (read-http-head-scan conn (sb-str buf) 0 dl-ns interim-left)))
+
+  ;; Walk interim and final heads by offset in one materialized buffer,
+  ;; so a run of 1xx responses never recopies the bytes behind it. The
+  ;; 64 KiB limit still measures what is left of the buffer, exactly as
+  ;; it did when each interim response sliced that remainder out.
+  (def- read-http-head-scan ((conn StreamConn) (s str) (pos i64) (dl-ns i64) (interim-left i64))
+      -> (res/Result (tuple StreamConn i64 (map str str) bool i64 str) (pair StreamConn LlmError)) !io
+    (let ((sep (string-find s "\r\n\r\n" pos))
+          (left (fx- (len s) pos)))
       (cond
         ((fx>= sep 0)
-         (let* ((head (sub buf 0 sep))
-                (rest (sub buf (fx+ sep 4) (len buf)))
+         (let* ((head (sub s pos sep))
                 (status (parse-http-status head)))
            (cond
              ((fx< status 100)
@@ -830,7 +975,7 @@
              ((and (fx>= status 100) (fx< status 200))
               (if (fx<= interim-left 0)
                 (res/Err (cons conn (LlmParseErr "too many HTTP 1xx interim responses")))
-                (read-http-head conn rest dl-ns (fx- interim-left 1))))
+                (read-http-head-scan conn s (fx+ sep 4) dl-ns (fx- interim-left 1))))
              (t
               (let* ((nl (string-find head "\r\n" 0))
                      (hdrs (if (fx>= nl 0)
@@ -844,100 +989,141 @@
                            -1)))
                 (if (and (not chunked) (fx> (len cl-raw) 0) (fx< cl 0))
                   (res/Err (cons conn (LlmParseErr "invalid Content-Length header")))
-                  (res/Ok (vec conn status hdrs chunked cl rest))))))))
-        ((fx> (len buf) 65536)
+                  (res/Ok (vec conn status hdrs chunked cl (sub s (fx+ sep 4) (len s))))))))))
+        ((fx> left 65536)
          (res/Err (cons conn (LlmParseErr "HTTP response header exceeded 64 KiB"))))
         (t
-         (match (conn-read-chunk conn dl-ns)
-           ((ReadAborted c2) (res/Err (cons c2 (LlmAborted "" ""))))
-           ((ReadErr c2 msg) (res/Err (cons c2 (LlmNetErr msg))))
-           ((ReadEof c2) (res/Err (cons c2 (LlmNetErr "EOF before HTTP response headers"))))
-           ((ReadData c2 bytes) (read-http-head c2 (cat buf bytes) dl-ns interim-left)))))))
+         (let ((rest (sub s pos (len s))))
+           (read-http-head-read conn (sb-of rest) left (tail-of rest) dl-ns interim-left))))))
 
-  ;; Decode complete HTTP/1.1 chunked frames strictly.
-  ;; Returns (Ok ChunkStep) or (Err msg) on malformed size or missing CRLF.
-  (def decode-chunked-buf ((raw str) (acc !strbuf) (cap i64))
-      -> (res/Result ChunkStep str)
-    (let ((crlf (string-find raw "\r\n" 0)))
+  ;; Read more head bytes into the pending builder, watching the new
+  ;; bytes for the blank line that ends the head.
+  (def- read-http-head-read ((conn StreamConn) (buf !strbuf) (buf-len i64) (tail str)
+                              (dl-ns i64) (interim-left i64))
+      -> (res/Result (tuple StreamConn i64 (map str str) bool i64 str) (pair StreamConn LlmError)) !io
+    (match (conn-read-chunk conn dl-ns)
+      ((ReadAborted c2) (res/Err (cons c2 (LlmAborted "" ""))))
+      ((ReadErr c2 msg) (res/Err (cons c2 (LlmNetErr msg))))
+      ((ReadEof c2) (res/Err (cons c2 (LlmNetErr "EOF before HTTP response headers"))))
+      ((ReadData c2 bytes)
+       (let ((w (pend-after-read -1 tail bytes)))
+         (read-http-head-loop c2 (strbuf-push-str! buf bytes) (fx+ buf-len (len bytes))
+           (car w) (cdr w) dl-ns interim-left)))))
+
+  ;; One chunked decode step plus the pending-byte need described above.
+  ;; A done step carries a need of 0 and an empty remainder.
+  (struct ChunkNeedStep (decoded str) (rem str) (done bool) (need i64))
+
+  ;; Decode complete HTTP/1.1 chunked frames strictly from pos, walking
+  ;; offsets so that many frames in one buffer cost one pass. The need
+  ;; it returns is the smallest remainder that could change its answer:
+  ;; a CRLF watch for a chunk header, the whole frame for a partial
+  ;; payload, and the blank-line watch for trailers.
+  (def- decode-chunked-at ((raw str) (pos i64) (acc !strbuf) (cap i64))
+      -> (res/Result ChunkNeedStep str)
+    (let ((crlf (string-find raw "\r\n" pos))
+          (n (len raw)))
       (cond
         ((fx< crlf 0)
-         (if (fx> (len raw) 1024)
+         (if (fx> (fx- n pos) 1024)
            (res/Err "HTTP chunk header exceeded 1 KiB")
-           (res/Ok (make-chunkstep (strbuf-to-str acc) raw nil))))
+           (res/Ok (make-chunkneedstep (sb-str acc) (sub raw pos n) nil (fx- -2 1024)))))
         (t
-         (let ((sz (lcost/parse-hex-loop (sub raw 0 crlf) 0 crlf 0 0)))
+         (let ((sz (lcost/parse-hex-loop (sub raw pos crlf) 0 (fx- crlf pos) 0 0)))
            (cond
              ((fx< sz 0) (res/Err "malformed HTTP chunk size"))
              ((fx= sz 0)
               (let ((trail-end (string-find raw "\r\n\r\n" crlf)))
-                (if (or (fx>= trail-end 0) (and (fx>= (len raw) (fx+ crlf 4)) (string-eq-at raw (fx+ crlf 2) "\r\n")))
-                  (res/Ok (make-chunkstep (strbuf-to-str acc) "" t))
-                  (res/Ok (make-chunkstep (strbuf-to-str acc) raw nil)))))
+                (if (or (fx>= trail-end 0) (and (fx>= n (fx+ crlf 4)) (string-eq-at raw (fx+ crlf 2) "\r\n")))
+                  (res/Ok (make-chunkneedstep (sb-str acc) "" t 0))
+                  (res/Ok (make-chunkneedstep (sb-str acc) (sub raw pos n) nil -1)))))
              ((fx> sz cap) (res/Err "HTTP chunk size exceeds body cap"))
              (t
               (let ((body-start (fx+ crlf 2))
                     (term-start (fx+ (fx+ crlf 2) sz))
                     (frame-end (fx+ (fx+ crlf 2) (fx+ sz 2))))
                 (cond
-                  ((fx> frame-end (len raw))
-                   (res/Ok (make-chunkstep (strbuf-to-str acc) raw nil)))
+                  ((fx> frame-end n)
+                   (res/Ok (make-chunkneedstep (sb-str acc) (sub raw pos n) nil (fx- frame-end pos))))
                   ((not (string-eq-at raw term-start "\r\n"))
                    (res/Err "missing CRLF after HTTP chunk payload"))
                   (t
-                   (decode-chunked-buf (sub raw frame-end (len raw))
-                     (strbuf-push-str! acc (sub raw body-start term-start)) cap)))))))))))
+                   (decode-chunked-at raw frame-end
+                     (strbuf-push-slice! acc raw body-start term-start) cap)))))))))))
+
+  ;; Decode complete HTTP/1.1 chunked frames strictly.
+  ;; Returns (Ok ChunkStep) or (Err msg) on malformed size or missing CRLF.
+  (def decode-chunked-buf ((raw str) (acc !strbuf) (cap i64))
+      -> (res/Result ChunkStep str)
+    (match (decode-chunked-at raw 0 acc cap)
+      ((res/Err msg) (res/Err msg))
+      ((res/Ok step)
+       (res/Ok (make-chunkstep (chunkneedstep-decoded step) (chunkneedstep-rem step)
+                 (chunkneedstep-done step))))))
 
   ;; Read remaining HTTP body bytes respecting chunked framing, Content-Length, cap-bytes, and deadline,
   ;; returning (Ok (latest-conn . body)) or (Err (latest-conn . LlmError)).
   (def read-http-body-all ((conn StreamConn) (chunked bool) (cl i64) (raw str) (out str)
                             (cap-bytes i64) (dl-ns i64))
       -> (res/Result (pair StreamConn str) (pair StreamConn LlmError)) !io
+    (body-all-loop conn chunked cl (sb-of raw) (len raw) 0 "" (sb-of out) (len out) cap-bytes dl-ns))
+
+  ;; Body loop that decodes the pending buffer only once it can make
+  ;; progress, and keeps the decoded body in one builder throughout.
+  (def- body-all-loop ((conn StreamConn) (chunked bool) (cl i64) (pend !strbuf) (pend-len i64)
+                        (need i64) (tail str) (acc !strbuf) (acc-len i64) (cap-bytes i64) (dl-ns i64))
+      -> (res/Result (pair StreamConn str) (pair StreamConn LlmError)) !io
     (cond
-      ((fx> (fx+ (len out) (len raw)) (fx+ cap-bytes 65536))
+      ((fx> (fx+ acc-len pend-len) (fx+ cap-bytes 65536))
        (res/Err (cons conn (LlmParseErr "HTTP response body exceeded size limit"))))
       (chunked
-       (match (decode-chunked-buf raw (strbuf-new 512) cap-bytes)
-         ((res/Err msg) (res/Err (cons conn (LlmParseErr msg))))
-         ((res/Ok step)
-          (let* ((dec (chunkstep-decoded step))
-                 (rem (chunkstep-rem step))
-                 (done (chunkstep-done step))
-                 (out2 (if (fx> (len dec) 0) (cat out dec) out)))
-            (cond
-              ((fx> (len out2) cap-bytes)
-               (res/Err (cons conn (LlmParseErr "HTTP response body exceeded size limit"))))
-              (done (res/Ok (cons conn out2)))
-              (t
-               (match (conn-read-chunk conn dl-ns)
-                 ((ReadAborted c2) (res/Err (cons c2 (LlmAborted "" ""))))
-                 ((ReadErr c2 msg) (res/Err (cons c2 (LlmNetErr msg))))
-                 ((ReadEof c2) (res/Err (cons c2 (LlmNetErr "premature EOF in chunked HTTP response"))))
-                 ((ReadData c2 bytes)
-                  (read-http-body-all c2 t -1 (cat rem bytes) out2 cap-bytes dl-ns)))))))))
-      ((fx>= cl 0)
-       (let ((tot (cat out raw)))
-         (cond
-           ((fx> cl cap-bytes)
-            (res/Err (cons conn (LlmParseErr "HTTP Content-Length exceeds size limit"))))
-           ((fx>= (len tot) cl)
-            (res/Ok (cons conn (sub tot 0 cl))))
-           (t
-            (match (conn-read-chunk conn dl-ns)
-              ((ReadAborted c2) (res/Err (cons c2 (LlmAborted "" ""))))
-              ((ReadErr c2 msg) (res/Err (cons c2 (LlmNetErr msg))))
-              ((ReadEof c2) (res/Err (cons c2 (LlmNetErr "premature EOF before Content-Length"))))
-              ((ReadData c2 bytes)
-               (read-http-body-all c2 nil cl "" (cat tot bytes) cap-bytes dl-ns)))))))
+       (if (not (pend-ready-p need pend-len))
+         (body-all-read conn t -1 pend pend-len need tail acc acc-len cap-bytes dl-ns)
+         (match (decode-chunked-at (sb-str pend) 0 (strbuf-new 512) cap-bytes)
+           ((res/Err msg) (res/Err (cons conn (LlmParseErr msg))))
+           ((res/Ok step)
+            (let* ((dec (chunkneedstep-decoded step))
+                   (rem (chunkneedstep-rem step))
+                   (acc-len2 (fx+ acc-len (len dec)))
+                   ((acc2 !strbuf) (sb-push acc dec)))
+              (cond
+                ((fx> acc-len2 cap-bytes)
+                 (res/Err (cons conn (LlmParseErr "HTTP response body exceeded size limit"))))
+                ((chunkneedstep-done step) (res/Ok (cons conn (sb-str acc2))))
+                (t
+                 (body-all-read conn t -1 (sb-of rem) (len rem) (chunkneedstep-need step)
+                   (if (fx< (chunkneedstep-need step) 0) (tail-of rem) "")
+                   acc2 acc-len2 cap-bytes dl-ns))))))))
       (t
-       (let ((tot (cat out raw)))
-         (if (fx> (len tot) cap-bytes)
-           (res/Err (cons conn (LlmParseErr "HTTP response body exceeded size limit")))
-           (match (conn-read-chunk conn dl-ns)
-             ((ReadAborted c2) (res/Err (cons c2 (LlmAborted "" ""))))
-             ((ReadErr c2 msg) (res/Err (cons c2 (LlmNetErr msg))))
-             ((ReadEof c2) (res/Ok (cons c2 tot)))
-             ((ReadData c2 bytes)
-              (read-http-body-all c2 nil -1 "" (cat tot bytes) cap-bytes dl-ns))))))))
+       (let* ((acc-len2 (fx+ acc-len pend-len))
+              ((acc2 !strbuf) (if (fx> pend-len 0) (strbuf-push-str! acc (sb-str pend)) acc)))
+         (cond
+           ((and (fx>= cl 0) (fx> cl cap-bytes))
+            (res/Err (cons conn (LlmParseErr "HTTP Content-Length exceeds size limit"))))
+           ((and (fx>= cl 0) (fx>= acc-len2 cl))
+            (res/Ok (cons conn (sub (sb-str acc2) 0 cl))))
+           ((and (fx< cl 0) (fx> acc-len2 cap-bytes))
+            (res/Err (cons conn (LlmParseErr "HTTP response body exceeded size limit"))))
+           (t
+            (body-all-read conn nil cl (strbuf-new 512) 0 0 "" acc2 acc-len2 cap-bytes dl-ns)))))))
+
+  ;; Read once for the body loop, appending the new bytes to the pending
+  ;; builder and refreshing its need before the loop checks its caps.
+  (def- body-all-read ((conn StreamConn) (chunked bool) (cl i64) (pend !strbuf) (pend-len i64)
+                        (need i64) (tail str) (acc !strbuf) (acc-len i64) (cap-bytes i64) (dl-ns i64))
+      -> (res/Result (pair StreamConn str) (pair StreamConn LlmError)) !io
+    (match (conn-read-chunk conn dl-ns)
+      ((ReadAborted c2) (res/Err (cons c2 (LlmAborted "" ""))))
+      ((ReadErr c2 msg) (res/Err (cons c2 (LlmNetErr msg))))
+      ((ReadEof c2)
+       (cond
+         (chunked (res/Err (cons c2 (LlmNetErr "premature EOF in chunked HTTP response"))))
+         ((fx>= cl 0) (res/Err (cons c2 (LlmNetErr "premature EOF before Content-Length"))))
+         (t (res/Ok (cons c2 (sb-str acc))))))
+      ((ReadData c2 bytes)
+       (let ((w (pend-after-read need tail bytes)))
+         (body-all-loop c2 chunked cl (strbuf-push-str! pend bytes) (fx+ pend-len (len bytes))
+           (car w) (cdr w) acc acc-len cap-bytes dl-ns)))))
 
   ;; Perform a synchronous HTTP/HTTPS POST JSON request returning (status, lowercase-headers-map, body).
   ;; Always closes the latest StreamConn state on every exit path.
@@ -979,48 +1165,66 @@
   (def- (drain-mcp-sse-events !e) ((lbuf str) (cur-data (list str))
                                    (match-event (fn (str) (? str) !e)))
       -> (tuple (? str) str (list str)) !e
-    (let ((nl (string-find lbuf "\n" 0)))
+    (drain-mcp-sse-at lbuf 0 cur-data match-event))
+
+  ;; Walk SSE lines by offset, so a buffer holding many events costs one
+  ;; pass instead of a fresh copy of the remainder for every line. Only
+  ;; the partial last line, or the text past a match, ever gets copied.
+  (def- (drain-mcp-sse-at !e) ((lbuf str) (pos i64) (cur-data (list str))
+                               (match-event (fn (str) (? str) !e)))
+      -> (tuple (? str) str (list str)) !e
+    (let ((nl (string-find lbuf "\n" pos)))
       (if (fx< nl 0)
-        (vec nil lbuf cur-data)
-        (let* ((ln0 (sub lbuf 0 nl))
+        (vec nil (sub lbuf pos (len lbuf)) cur-data)
+        (let* ((ln0 (sub lbuf pos nl))
                (ln (if (and (fx> (len ln0) 0) (fx= (byte ln0 (fx- (len ln0) 1)) 13))
                      (sub ln0 0 (fx- (len ln0) 1))
                      ln0))
-               (rest (sub lbuf (fx+ nl 1) (len lbuf))))
+               (rest (fx+ nl 1)))
           (cond
             ((fx= (len ln) 0)
              (if (null cur-data)
-               (drain-mcp-sse-events rest nil match-event)
+               (drain-mcp-sse-at lbuf rest nil match-event)
                (let* ((ev-text (string-join (reverse cur-data) "\n"))
                       (hit (match-event ev-text)))
                  (if (not (null hit))
-                   (vec hit rest nil)
-                   (drain-mcp-sse-events rest nil match-event)))))
+                   (vec hit (sub lbuf rest (len lbuf)) nil)
+                   (drain-mcp-sse-at lbuf rest nil match-event)))))
             ((and (fx>= (len ln) 5) (string-eq-at ln 0 "data:"))
              (let* ((p0 (sub ln 5 (len ln)))
                     (p (if (and (fx> (len p0) 0) (fx= (byte p0 0) 32)) (sub p0 1 (len p0)) p0)))
-               (drain-mcp-sse-events rest (cons p cur-data) match-event)))
+               (drain-mcp-sse-at lbuf rest (cons p cur-data) match-event)))
             (t
-             (drain-mcp-sse-events rest cur-data match-event)))))))
+             (drain-mcp-sse-at lbuf rest cur-data match-event)))))))
 
-  ;; Decoded chunked-prefix step for bounded streaming HTTP reads.
+  ;; Decoded chunked-prefix step for bounded streaming HTTP reads, with
+  ;; the same pending-byte need the other decoders return.
   (struct ChunkBoundStep
     (decoded str)
     (rem str)
     (done bool)
-    (truncated bool))
+    (truncated bool)
+    (need i64))
 
   ;; Decode HTTP chunked framing up to rem-need bytes, returning ChunkBoundStep so
   ;; even a single chunk larger than rem-need streams its prefix cleanly instead of erroring.
   (def- decode-chunked-bounded ((raw str) (acc !strbuf) (rem-need i64)) -> (res/Result ChunkBoundStep str)
+    (decode-chunked-bounded-at raw 0 acc rem-need))
+
+  ;; Offset walk behind decode-chunked-bounded. An oversized frame asks
+  ;; only for the bytes that fill the caller's bound, and a frame that
+  ;; fits asks for its whole frame, so neither gets rescanned per read.
+  (def- decode-chunked-bounded-at ((raw str) (pos i64) (acc !strbuf) (rem-need i64))
+      -> (res/Result ChunkBoundStep str)
     (if (fx<= rem-need 0)
-      (res/Ok (make-chunkboundstep (strbuf-to-str acc) "" t t))
-      (let ((crlf (string-find raw "\r\n" 0)))
+      (res/Ok (make-chunkboundstep (sb-str acc) "" t t 0))
+      (let ((crlf (string-find raw "\r\n" pos))
+            (n (len raw)))
         (if (fx< crlf 0)
-          (if (fx> (len raw) 64)
+          (if (fx> (fx- n pos) 64)
             (res/Err "malformed HTTP chunk size header")
-            (res/Ok (make-chunkboundstep (strbuf-to-str acc) raw nil nil)))
-          (let* ((hdr (sub raw 0 crlf))
+            (res/Ok (make-chunkboundstep (sb-str acc) (sub raw pos n) nil nil (fx- -2 64))))
+          (let* ((hdr (sub raw pos crlf))
                  (semi (string-find hdr ";" 0))
                  (hex-s (trim-ows (if (fx>= semi 0) (sub hdr 0 semi) hdr)))
                  (sz (lcost/parse-hex-loop hex-s 0 (len hex-s) 0 0)))
@@ -1028,29 +1232,30 @@
               ((fx< sz 0) (res/Err "invalid hex HTTP chunk size"))
               ((fx= sz 0)
                (let ((trail-end (string-find raw "\r\n\r\n" crlf)))
-                 (if (or (fx>= trail-end 0) (and (fx>= (len raw) (fx+ crlf 4)) (string-eq-at raw (fx+ crlf 2) "\r\n")))
-                   (res/Ok (make-chunkboundstep (strbuf-to-str acc) "" t nil))
-                   (res/Ok (make-chunkboundstep (strbuf-to-str acc) raw nil nil)))))
+                 (if (or (fx>= trail-end 0) (and (fx>= n (fx+ crlf 4)) (string-eq-at raw (fx+ crlf 2) "\r\n")))
+                   (res/Ok (make-chunkboundstep (sb-str acc) "" t nil 0))
+                   (res/Ok (make-chunkboundstep (sb-str acc) (sub raw pos n) nil nil -1)))))
               ((fx> sz rem-need)
                (let* ((body-start (fx+ crlf 2))
-                      (avail (fx- (len raw) body-start)))
+                      (avail (fx- n body-start)))
                  (if (fx>= avail rem-need)
                    (res/Ok (make-chunkboundstep
-                             (strbuf-to-str (strbuf-push-str! acc (sub raw body-start (fx+ body-start rem-need))))
-                             "" t t))
-                   (res/Ok (make-chunkboundstep (strbuf-to-str acc) raw nil nil)))))
+                             (sb-str (strbuf-push-slice! acc raw body-start (fx+ body-start rem-need)))
+                             "" t t 0))
+                   (res/Ok (make-chunkboundstep (sb-str acc) (sub raw pos n) nil nil
+                             (fx- (fx+ body-start rem-need) pos))))))
               (t
                (let ((body-start (fx+ crlf 2))
                      (term-start (fx+ (fx+ crlf 2) sz))
                      (frame-end (fx+ (fx+ crlf 2) (fx+ sz 2))))
                  (cond
-                   ((fx> frame-end (len raw))
-                    (res/Ok (make-chunkboundstep (strbuf-to-str acc) raw nil nil)))
+                   ((fx> frame-end n)
+                    (res/Ok (make-chunkboundstep (sb-str acc) (sub raw pos n) nil nil (fx- frame-end pos))))
                    ((not (string-eq-at raw term-start "\r\n"))
                     (res/Err "missing CRLF after HTTP chunk payload"))
                    (t
-                    (decode-chunked-bounded (sub raw frame-end (len raw))
-                      (strbuf-push-str! acc (sub raw body-start term-start)) (fx- rem-need sz))))))))))))
+                    (decode-chunked-bounded-at raw frame-end
+                      (strbuf-push-slice! acc raw body-start term-start) (fx- rem-need sz))))))))))))
 
   ;; Read HTTP body cooperatively up to max-b bytes, returning #(conn body truncated-bool) cleanly
   ;; even for oversized single HTTP chunks or Content-Length > max-b.
@@ -1058,48 +1263,86 @@
                                            (acc str) (max-b i64) (dl-ns i64)
                                            (check-abort (fn () bool !e)))
       -> (res/Result (tuple StreamConn str bool) (pair StreamConn LlmError)) (!io !actors !try !e)
+    (body-bounded-loop conn chunked cl (sb-of raw) (len raw) 0 "" (sb-of acc) (len acc)
+      max-b dl-ns check-abort))
+
+  ;; Bounded body loop. The abort check and the truncation check still
+  ;; run on every pass, including passes where the pending buffer is
+  ;; only waiting for the rest of a frame it has already measured.
+  (def- (body-bounded-loop !e) ((conn StreamConn) (chunked bool) (cl i64) (pend !strbuf) (pend-len i64)
+                                 (need i64) (tail str) (acc !strbuf) (acc-len i64) (max-b i64) (dl-ns i64)
+                                 (check-abort (fn () bool !e)))
+      -> (res/Result (tuple StreamConn str bool) (pair StreamConn LlmError)) (!io !actors !try !e)
     (match (try-check-abort check-abort)
       ((res/Err emsg)
        (res/Err (cons (conn-abort-idle! conn) (LlmNetErr (cat "abort check fault: " emsg)))))
       ((res/Ok ab)
        (cond
          (ab (res/Err (cons (conn-abort-idle! conn) (LlmAborted "" ""))))
-         ((fx> (len acc) max-b) (res/Ok (vec conn (sub acc 0 max-b) t)))
+         ((fx> acc-len max-b) (res/Ok (vec conn (sub (sb-str acc) 0 max-b) t)))
+         ((and chunked (not (pend-ready-p need pend-len)))
+          (body-bounded-read conn chunked cl pend pend-len need tail acc acc-len max-b dl-ns check-abort))
+         (chunked
+          (match (decode-chunked-bounded (sb-str pend) (strbuf-new 512) (fx+ (fx- max-b acc-len) 1))
+            ((res/Err msg) (res/Err (cons conn (LlmParseErr msg))))
+            ((res/Ok step)
+             (let* ((dec (chunkboundstep-decoded step))
+                    (rem (chunkboundstep-rem step))
+                    (acc-len2 (fx+ acc-len (len dec)))
+                    ((acc2 !strbuf) (sb-push acc dec)))
+               (cond
+                 ((or (chunkboundstep-truncated step) (fx> acc-len2 max-b))
+                  (res/Ok (vec conn (if (fx> acc-len2 max-b) (sub (sb-str acc2) 0 max-b) (sb-str acc2)) t)))
+                 ((chunkboundstep-done step) (res/Ok (vec conn (sb-str acc2) nil)))
+                 (t
+                  (body-bounded-read conn chunked cl (sb-of rem) (len rem) (chunkboundstep-need step)
+                    (if (fx< (chunkboundstep-need step) 0) (tail-of rem) "")
+                    acc2 acc-len2 max-b dl-ns check-abort)))))))
          (t
-          (let* ((rem-need (fx- max-b (len acc)))
-                 (step-res (if chunked
-                             (decode-chunked-bounded raw (strbuf-new 512) (fx+ rem-need 1))
-                             (res/Ok (make-chunkboundstep raw "" nil nil)))))
-            (match step-res
-              ((res/Err msg) (res/Err (cons conn (LlmParseErr msg))))
-              ((res/Ok step)
-               (let* ((acc2 (cat acc (chunkboundstep-decoded step)))
-                      (rem (chunkboundstep-rem step))
-                      (done (chunkboundstep-done step))
-                      (trunc-c (chunkboundstep-truncated step)))
-                 (cond
-                   ((or trunc-c (fx> (len acc2) max-b))
-                    (res/Ok (vec conn (if (fx> (len acc2) max-b) (sub acc2 0 max-b) acc2) t)))
-                   (done (res/Ok (vec conn acc2 nil)))
-                   ((and (not chunked) (fx>= cl 0) (fx>= (len acc2) cl))
-                    (res/Ok (vec conn (sub acc2 0 cl) nil)))
-                   (t
-                    (match (conn-read-chunk-abort conn dl-ns check-abort)
-                      ((ReadAborted c2) (res/Err (cons c2 (LlmAborted "" ""))))
-                      ((ReadErr c2 msg) (res/Err (cons c2 (LlmNetErr msg))))
-                      ((ReadEof c2)
-                       (cond
-                         (chunked (res/Err (cons c2 (LlmNetErr "premature EOF in chunked HTTP response"))))
-                         ((and (fx>= cl 0) (fx< (len acc2) cl))
-                          (res/Err (cons c2 (LlmNetErr "premature EOF before Content-Length"))))
-                         (t (res/Ok (vec conn acc2 nil)))))
-                      ((ReadData c2 bytes)
-                       (read-http-body-bounded-abort c2 chunked cl (cat rem bytes) acc2 max-b dl-ns check-abort))))))))))))))
+          (let* ((acc-len2 (fx+ acc-len pend-len))
+                 ((acc2 !strbuf) (if (fx> pend-len 0) (strbuf-push-str! acc (sb-str pend)) acc)))
+            (cond
+              ((fx> acc-len2 max-b) (res/Ok (vec conn (sub (sb-str acc2) 0 max-b) t)))
+              ((and (fx>= cl 0) (fx>= acc-len2 cl))
+               (res/Ok (vec conn (sub (sb-str acc2) 0 cl) nil)))
+              (t
+               (body-bounded-read conn chunked cl (strbuf-new 512) 0 0 "" acc2 acc-len2
+                 max-b dl-ns check-abort)))))))))
+
+  ;; Read once for the bounded loop. An unframed body that ends at EOF
+  ;; keeps the connection as it was before the read, as it always has.
+  (def- (body-bounded-read !e) ((conn StreamConn) (chunked bool) (cl i64) (pend !strbuf) (pend-len i64)
+                                 (need i64) (tail str) (acc !strbuf) (acc-len i64) (max-b i64) (dl-ns i64)
+                                 (check-abort (fn () bool !e)))
+      -> (res/Result (tuple StreamConn str bool) (pair StreamConn LlmError)) (!io !actors !try !e)
+    (match (conn-read-chunk-abort conn dl-ns check-abort)
+      ((ReadAborted c2) (res/Err (cons c2 (LlmAborted "" ""))))
+      ((ReadErr c2 msg) (res/Err (cons c2 (LlmNetErr msg))))
+      ((ReadEof c2)
+       (cond
+         (chunked (res/Err (cons c2 (LlmNetErr "premature EOF in chunked HTTP response"))))
+         ((and (fx>= cl 0) (fx< acc-len cl))
+          (res/Err (cons c2 (LlmNetErr "premature EOF before Content-Length"))))
+         (t (res/Ok (vec conn (sb-str acc) nil)))))
+      ((ReadData c2 bytes)
+       (let ((w (pend-after-read need tail bytes)))
+         (body-bounded-loop c2 chunked cl (strbuf-push-str! pend bytes) (fx+ pend-len (len bytes))
+           (car w) (cdr w) acc acc-len max-b dl-ns check-abort)))))
 
   ;; Read complete HTTP body cooperatively checking abort every 50 ms.
   (def (read-http-body-all-abort !e) ((conn StreamConn) (chunked bool) (cl i64) (raw str)
                                        (acc str) (max-b i64) (dl-ns i64)
                                        (check-abort (fn () bool !e)))
+      -> (res/Result (pair StreamConn str) (pair StreamConn LlmError)) (!io !actors !try !e)
+    (body-all-abort-loop conn chunked cl (sb-of raw) (len raw) 0 "" (sb-of acc) (len acc)
+      max-b dl-ns check-abort))
+
+  ;; Abortable body loop with the same builder and need discipline as
+  ;; the synchronous reader, and the same order of abort, cap, decode,
+  ;; and completion checks it had when it concatenated strings.
+  (def- (body-all-abort-loop !e) ((conn StreamConn) (chunked bool) (cl i64) (pend !strbuf) (pend-len i64)
+                                   (need i64) (tail str) (acc !strbuf) (acc-len i64) (max-b i64) (dl-ns i64)
+                                   (check-abort (fn () bool !e)))
       -> (res/Result (pair StreamConn str) (pair StreamConn LlmError)) (!io !actors !try !e)
     (match (try-check-abort check-abort)
       ((res/Err emsg)
@@ -1107,39 +1350,73 @@
       ((res/Ok ab)
        (cond
          (ab (res/Err (cons (conn-abort-idle! conn) (LlmAborted "" ""))))
-         ((fx> (len acc) max-b) (res/Err (cons conn (LlmParseErr "HTTP response body exceeded byte limit"))))
+         ((fx> acc-len max-b) (res/Err (cons conn (LlmParseErr "HTTP response body exceeded byte limit"))))
+         ((and chunked (not (pend-ready-p need pend-len)))
+          (body-all-abort-read conn chunked cl pend pend-len need tail acc acc-len max-b dl-ns check-abort))
+         (chunked
+          (match (decode-chunked-at (sb-str pend) 0 (strbuf-new 512) max-b)
+            ((res/Err msg) (res/Err (cons conn (LlmParseErr msg))))
+            ((res/Ok step)
+             (let* ((dec (chunkneedstep-decoded step))
+                    (rem (chunkneedstep-rem step))
+                    (acc-len2 (fx+ acc-len (len dec)))
+                    ((acc2 !strbuf) (sb-push acc dec)))
+               (cond
+                 ((fx> acc-len2 max-b) (res/Err (cons conn (LlmParseErr "HTTP response body exceeded byte limit"))))
+                 ((chunkneedstep-done step) (res/Ok (cons conn (sb-str acc2))))
+                 (t
+                  (body-all-abort-read conn chunked cl (sb-of rem) (len rem) (chunkneedstep-need step)
+                    (if (fx< (chunkneedstep-need step) 0) (tail-of rem) "")
+                    acc2 acc-len2 max-b dl-ns check-abort)))))))
          (t
-          (let ((step-res (if chunked
-                            (decode-chunked-buf raw (strbuf-new 512) max-b)
-                            (res/Ok (make-chunkstep raw "" nil)))))
-            (match step-res
-              ((res/Err msg) (res/Err (cons conn (LlmParseErr msg))))
-              ((res/Ok step)
-               (let* ((acc2 (cat acc (chunkstep-decoded step)))
-                      (rem (chunkstep-rem step)))
-                 (cond
-                   ((fx> (len acc2) max-b) (res/Err (cons conn (LlmParseErr "HTTP response body exceeded byte limit"))))
-                   ((chunkstep-done step) (res/Ok (cons conn acc2)))
-                   ((and (not chunked) (fx>= cl 0) (fx>= (len acc2) cl))
-                    (res/Ok (cons conn (sub acc2 0 cl))))
-                   (t
-                    (match (conn-read-chunk-abort conn dl-ns check-abort)
-                      ((ReadAborted c2) (res/Err (cons c2 (LlmAborted "" ""))))
-                      ((ReadErr c2 msg) (res/Err (cons c2 (LlmNetErr msg))))
-                      ((ReadEof c2)
-                       (cond
-                         (chunked (res/Err (cons c2 (LlmNetErr "premature EOF in chunked HTTP response"))))
-                         ((and (fx>= cl 0) (fx< (len acc2) cl))
-                          (res/Err (cons c2 (LlmNetErr "premature EOF before Content-Length"))))
-                         (t (res/Ok (cons c2 acc2)))))
-                      ((ReadData c2 bytes)
-                       (read-http-body-all-abort c2 chunked cl (cat rem bytes) acc2 max-b dl-ns check-abort))))))))))))))
+          (let* ((acc-len2 (fx+ acc-len pend-len))
+                 ((acc2 !strbuf) (if (fx> pend-len 0) (strbuf-push-str! acc (sb-str pend)) acc)))
+            (cond
+              ((fx> acc-len2 max-b) (res/Err (cons conn (LlmParseErr "HTTP response body exceeded byte limit"))))
+              ((and (fx>= cl 0) (fx>= acc-len2 cl))
+               (res/Ok (cons conn (sub (sb-str acc2) 0 cl))))
+              (t
+               (body-all-abort-read conn chunked cl (strbuf-new 512) 0 0 "" acc2 acc-len2
+                 max-b dl-ns check-abort)))))))))
+
+  ;; Read once for the abortable body loop, appending to the pending
+  ;; builder rather than copying what is already waiting in it.
+  (def- (body-all-abort-read !e) ((conn StreamConn) (chunked bool) (cl i64) (pend !strbuf) (pend-len i64)
+                                   (need i64) (tail str) (acc !strbuf) (acc-len i64) (max-b i64) (dl-ns i64)
+                                   (check-abort (fn () bool !e)))
+      -> (res/Result (pair StreamConn str) (pair StreamConn LlmError)) (!io !actors !try !e)
+    (match (conn-read-chunk-abort conn dl-ns check-abort)
+      ((ReadAborted c2) (res/Err (cons c2 (LlmAborted "" ""))))
+      ((ReadErr c2 msg) (res/Err (cons c2 (LlmNetErr msg))))
+      ((ReadEof c2)
+       (cond
+         (chunked (res/Err (cons c2 (LlmNetErr "premature EOF in chunked HTTP response"))))
+         ((and (fx>= cl 0) (fx< acc-len cl))
+          (res/Err (cons c2 (LlmNetErr "premature EOF before Content-Length"))))
+         (t (res/Ok (cons c2 (sb-str acc))))))
+      ((ReadData c2 bytes)
+       (let ((w (pend-after-read need tail bytes)))
+         (body-all-abort-loop c2 chunked cl (strbuf-push-str! pend bytes) (fx+ pend-len (len bytes))
+           (car w) (cdr w) acc acc-len max-b dl-ns check-abort)))))
 
   ;; Stream an HTTP SSE response incrementally until match-event returns a match, abort fires, or stream ends.
   (def- (stream-mcp-sse-loop !e1 !e2) ((conn StreamConn) (chunked bool) (cl i64) (raw str) (lbuf str)
                                        (cur-data (list str)) (seen i64) (dl-ns i64)
                                        (match-event (fn (str) (? str) !e1))
                                        (check-abort (fn () bool !e2)))
+      -> (res/Result (pair StreamConn str) (pair StreamConn LlmError)) (!io !actors !try !e1 !e2)
+    (sse-loop conn chunked cl (sb-of raw) (len raw) 0 "" (sb-of lbuf) (len lbuf)
+      cur-data seen dl-ns match-event check-abort))
+
+  ;; SSE loop over a pending wire buffer and a partial-line builder.
+  ;; A long line stays in its builder until a newline finally arrives,
+  ;; instead of being recopied and rescanned on every read, and the
+  ;; seen-bytes cap and abort check keep their original order.
+  (def- (sse-loop !e1 !e2) ((conn StreamConn) (chunked bool) (cl i64) (pend !strbuf) (pend-len i64)
+                             (need i64) (tail str) (lbuf !strbuf) (lbuf-len i64)
+                             (cur-data (list str)) (seen i64) (dl-ns i64)
+                             (match-event (fn (str) (? str) !e1))
+                             (check-abort (fn () bool !e2)))
       -> (res/Result (pair StreamConn str) (pair StreamConn LlmError)) (!io !actors !try !e1 !e2)
     (match (try-check-abort check-abort)
       ((res/Err emsg)
@@ -1149,41 +1426,82 @@
          (ab (res/Err (cons (conn-abort-idle! conn) (LlmAborted "" ""))))
          ((fx> seen 4194304)
           (res/Err (cons conn (LlmParseErr "HTTP SSE body exceeded 4 MiB limit"))))
+         ((and chunked (not (pend-ready-p need pend-len)))
+          (sse-read conn chunked cl pend pend-len need tail lbuf lbuf-len cur-data seen
+            dl-ns match-event check-abort))
+         (chunked
+          (match (decode-chunked-at (sb-str pend) 0 (strbuf-new 512) 4194304)
+            ((res/Err msg) (res/Err (cons conn (LlmParseErr msg))))
+            ((res/Ok step)
+             (let ((rem (chunkneedstep-rem step)))
+               (sse-after-decode conn chunked cl (sb-of rem) (len rem) (chunkneedstep-need step)
+                 (if (fx< (chunkneedstep-need step) 0) (tail-of rem) "")
+                 lbuf lbuf-len cur-data seen dl-ns match-event check-abort
+                 (chunkneedstep-decoded step) (chunkneedstep-done step))))))
          (t
-          (let ((step-res (if chunked
-                            (decode-chunked-buf raw (strbuf-new 512) 4194304)
-                            (res/Ok (make-chunkstep raw "" nil)))))
-            (match step-res
-              ((res/Err msg) (res/Err (cons conn (LlmParseErr msg))))
-              ((res/Ok step)
-               (let* ((dec (chunkstep-decoded step))
-                      (rem-raw (chunkstep-rem step))
-                      (eof-chunk (chunkstep-done step))
-                      (dr (drain-mcp-sse-events (if (fx> (len dec) 0) (cat lbuf dec) lbuf) cur-data match-event))
-                      (hit (at dr 0))
-                      (lbuf2 (at dr 1))
-                      (cur2 (at dr 2))
-                      (cl-done (and (not chunked) (fx>= cl 0) (fx>= seen cl))))
-                 (cond
-                   ((not (null hit)) (res/Ok (cons conn hit)))
-                   ((or eof-chunk cl-done)
-                    (let ((fin (if (null cur2) nil (match-event (string-join (reverse cur2) "\n")))))
-                      (if (not (null fin))
-                        (res/Ok (cons conn fin))
-                        (res/Err (cons conn (LlmParseErr "SSE stream ended without matching JSON-RPC reply"))))))
-                   (t
-                    (match (conn-read-chunk-abort conn dl-ns check-abort)
-                      ((ReadErr c2 msg) (res/Err (cons c2 (LlmNetErr msg))))
-                      ((ReadAborted c2) (res/Err (cons c2 (LlmAborted "" ""))))
-                      ((ReadEof c2)
-                       (let* ((dr2 (drain-mcp-sse-events (cat lbuf2 rem-raw "\n\n") cur2 match-event))
-                              (hit2 (at dr2 0)))
-                         (if (not (null hit2))
-                           (res/Ok (cons c2 hit2))
-                           (res/Err (cons c2 (LlmParseErr "SSE stream ended without matching JSON-RPC reply"))))))
-                      ((ReadData c2 bytes)
-                       (stream-mcp-sse-loop c2 chunked cl (cat rem-raw bytes) lbuf2 cur2
-                         (fx+ seen (len bytes)) dl-ns match-event check-abort))))))))))))))
+          (let ((dec (if (fx> pend-len 0) (sb-str pend) "")))
+            (sse-after-decode conn chunked cl (strbuf-new 512) 0 0 "" lbuf lbuf-len cur-data seen
+              dl-ns match-event check-abort dec nil)))))))
+
+  ;; Fold one decode step into the line buffer. The partial line never
+  ;; holds a newline, so decoded text without one cannot complete an
+  ;; event either, and it simply joins the builder until one arrives.
+  (def- (sse-after-decode !e1 !e2) ((conn StreamConn) (chunked bool) (cl i64) (pend !strbuf) (pend-len i64)
+                                     (need i64) (tail str) (lbuf !strbuf) (lbuf-len i64)
+                                     (cur-data (list str)) (seen i64) (dl-ns i64)
+                                     (match-event (fn (str) (? str) !e1))
+                                     (check-abort (fn () bool !e2)) (dec str) (done bool))
+      -> (res/Result (pair StreamConn str) (pair StreamConn LlmError)) (!io !actors !try !e1 !e2)
+    (if (fx< (string-find dec "\n" 0) 0)
+      (sse-after-drain conn chunked cl pend pend-len need tail (sb-push lbuf dec)
+        (fx+ lbuf-len (len dec)) cur-data seen dl-ns match-event check-abort nil done)
+      (let* ((dr (drain-mcp-sse-events (cat (sb-str lbuf) dec) cur-data match-event))
+             (rest (at dr 1)))
+        (sse-after-drain conn chunked cl pend pend-len need tail (sb-of rest) (len rest)
+          (at dr 2) seen dl-ns match-event check-abort (at dr 0) done))))
+
+  ;; Finish one SSE pass: a match wins, then a completed body gets one
+  ;; last chance to match its trailing event, and otherwise we read.
+  (def- (sse-after-drain !e1 !e2) ((conn StreamConn) (chunked bool) (cl i64) (pend !strbuf) (pend-len i64)
+                                    (need i64) (tail str) (lbuf !strbuf) (lbuf-len i64)
+                                    (cur-data (list str)) (seen i64) (dl-ns i64)
+                                    (match-event (fn (str) (? str) !e1))
+                                    (check-abort (fn () bool !e2)) (hit (? str)) (done bool))
+      -> (res/Result (pair StreamConn str) (pair StreamConn LlmError)) (!io !actors !try !e1 !e2)
+    (cond
+      ((not (null hit)) (res/Ok (cons conn hit)))
+      ((or done (and (not chunked) (fx>= cl 0) (fx>= seen cl)))
+       (let ((fin (if (null cur-data) nil (match-event (string-join (reverse cur-data) "\n")))))
+         (if (not (null fin))
+           (res/Ok (cons conn fin))
+           (res/Err (cons conn (LlmParseErr "SSE stream ended without matching JSON-RPC reply"))))))
+      (t
+       (sse-read conn chunked cl pend pend-len need tail lbuf lbuf-len cur-data seen
+         dl-ns match-event check-abort))))
+
+  ;; Read once for the SSE loop. At EOF the partial line and whatever
+  ;; wire bytes never decoded still get drained as one final event,
+  ;; exactly as they did when both lived in concatenated strings.
+  (def- (sse-read !e1 !e2) ((conn StreamConn) (chunked bool) (cl i64) (pend !strbuf) (pend-len i64)
+                             (need i64) (tail str) (lbuf !strbuf) (lbuf-len i64)
+                             (cur-data (list str)) (seen i64) (dl-ns i64)
+                             (match-event (fn (str) (? str) !e1))
+                             (check-abort (fn () bool !e2)))
+      -> (res/Result (pair StreamConn str) (pair StreamConn LlmError)) (!io !actors !try !e1 !e2)
+    (match (conn-read-chunk-abort conn dl-ns check-abort)
+      ((ReadErr c2 msg) (res/Err (cons c2 (LlmNetErr msg))))
+      ((ReadAborted c2) (res/Err (cons c2 (LlmAborted "" ""))))
+      ((ReadEof c2)
+       (let* ((dr2 (drain-mcp-sse-events (cat (sb-str lbuf) (sb-str pend) "\n\n") cur-data match-event))
+              (hit2 (at dr2 0)))
+         (if (not (null hit2))
+           (res/Ok (cons c2 hit2))
+           (res/Err (cons c2 (LlmParseErr "SSE stream ended without matching JSON-RPC reply"))))))
+      ((ReadData c2 bytes)
+       (let ((w (pend-after-read need tail bytes)))
+         (sse-loop c2 chunked cl (strbuf-push-str! pend bytes) (fx+ pend-len (len bytes))
+           (car w) (cdr w) lbuf lbuf-len cur-data (fx+ seen (len bytes)) dl-ns
+           match-event check-abort)))))
 
   ;; Perform abortable HTTP/HTTPS POST JSON with incremental multi-line SSE matching, carrying
   ;; dispatch state in the error. Parsing, connecting, and every pre-spawn write check are
@@ -1248,23 +1566,50 @@
   (def (read-http-head-abort !e) ((conn StreamConn) (buf str) (dl-ns i64) (skips-left i64)
                                    (check-abort (fn () bool !e)))
       -> (res/Result (tuple StreamConn i64 (map str str) bool i64 str) (pair StreamConn LlmError)) (!io !actors !try !e)
-    (let ((sep (string-find buf "\r\n\r\n" 0)))
+    (head-abort-loop conn (sb-of buf) (len buf) 0 "" dl-ns skips-left check-abort))
+
+  ;; Abortable head loop. Watching passes check abort here, and passes
+  ;; that can parse hand the buffer to the scan, which checks abort
+  ;; itself so every interim response keeps its original check.
+  (def- (head-abort-loop !e) ((conn StreamConn) (buf !strbuf) (buf-len i64) (need i64) (tail str)
+                               (dl-ns i64) (skips-left i64) (check-abort (fn () bool !e)))
+      -> (res/Result (tuple StreamConn i64 (map str str) bool i64 str) (pair StreamConn LlmError)) (!io !actors !try !e)
+    (if (fx>= need 0)
+      (head-abort-scan conn (sb-str buf) 0 dl-ns skips-left check-abort)
       (match (try-check-abort check-abort)
         ((res/Err emsg)
          (res/Err (cons (conn-abort-idle! conn) (LlmNetErr (cat "abort check fault: " emsg)))))
         ((res/Ok ab)
          (cond
            (ab (res/Err (cons (conn-abort-idle! conn) (LlmAborted "" ""))))
+           ((fx> buf-len 65536)
+            (res/Err (cons conn (LlmParseErr "HTTP response header exceeded 64 KiB"))))
+           (t
+            (head-abort-read conn buf buf-len tail dl-ns skips-left check-abort)))))))
+
+  ;; Walk interim and final heads by offset in one materialized buffer,
+  ;; checking abort on every response and measuring the 64 KiB limit
+  ;; against what is left, exactly as the slicing version did.
+  (def- (head-abort-scan !e) ((conn StreamConn) (s str) (pos i64) (dl-ns i64) (skips-left i64)
+                               (check-abort (fn () bool !e)))
+      -> (res/Result (tuple StreamConn i64 (map str str) bool i64 str) (pair StreamConn LlmError)) (!io !actors !try !e)
+    (match (try-check-abort check-abort)
+      ((res/Err emsg)
+       (res/Err (cons (conn-abort-idle! conn) (LlmNetErr (cat "abort check fault: " emsg)))))
+      ((res/Ok ab)
+       (let ((sep (string-find s "\r\n\r\n" pos))
+             (left (fx- (len s) pos)))
+         (cond
+           (ab (res/Err (cons (conn-abort-idle! conn) (LlmAborted "" ""))))
            ((fx>= sep 0)
-            (let* ((head-str (sub buf 0 sep))
-                   (rest (sub buf (fx+ sep 4) (len buf)))
+            (let* ((head-str (sub s pos sep))
                    (status (parse-http-status head-str)))
               (cond
                 ((fx< status 100) (res/Err (cons conn (LlmParseErr "malformed HTTP status line"))))
                 ((and (fx>= status 100) (fx< status 200))
                  (if (fx<= skips-left 0)
                    (res/Err (cons conn (LlmParseErr "too many HTTP 1xx interim responses")))
-                   (read-http-head-abort conn rest dl-ns (fx- skips-left 1) check-abort)))
+                   (head-abort-scan conn s (fx+ sep 4) dl-ns (fx- skips-left 1) check-abort)))
                 (t
                  (let* ((nl (string-find head-str "\r\n" 0))
                         (hdrs (if (fx>= nl 0)
@@ -1278,14 +1623,25 @@
                               -1)))
                    (if (and (not chunked) (fx> (len cl-raw) 0) (fx< cl 0))
                      (res/Err (cons conn (LlmParseErr "invalid Content-Length header")))
-                     (res/Ok (vec conn status hdrs chunked cl rest))))))))
-           ((fx> (len buf) 65536) (res/Err (cons conn (LlmParseErr "HTTP response header exceeded 64 KiB"))))
+                     (res/Ok (vec conn status hdrs chunked cl (sub s (fx+ sep 4) (len s))))))))))
+           ((fx> left 65536) (res/Err (cons conn (LlmParseErr "HTTP response header exceeded 64 KiB"))))
            (t
-            (match (conn-read-chunk-abort conn dl-ns check-abort)
-              ((ReadAborted c2) (res/Err (cons c2 (LlmAborted "" ""))))
-              ((ReadErr c2 msg) (res/Err (cons c2 (LlmNetErr msg))))
-              ((ReadEof c2) (res/Err (cons c2 (LlmNetErr "EOF before HTTP response headers"))))
-              ((ReadData c2 bytes) (read-http-head-abort c2 (cat buf bytes) dl-ns skips-left check-abort)))))))))
+            (let ((rest (sub s pos (len s))))
+              (head-abort-read conn (sb-of rest) left (tail-of rest) dl-ns skips-left check-abort))))))))
+
+  ;; Read more head bytes into the pending builder, watching only the
+  ;; new bytes and their overlap for the blank line that ends it.
+  (def- (head-abort-read !e) ((conn StreamConn) (buf !strbuf) (buf-len i64) (tail str)
+                               (dl-ns i64) (skips-left i64) (check-abort (fn () bool !e)))
+      -> (res/Result (tuple StreamConn i64 (map str str) bool i64 str) (pair StreamConn LlmError)) (!io !actors !try !e)
+    (match (conn-read-chunk-abort conn dl-ns check-abort)
+      ((ReadAborted c2) (res/Err (cons c2 (LlmAborted "" ""))))
+      ((ReadErr c2 msg) (res/Err (cons c2 (LlmNetErr msg))))
+      ((ReadEof c2) (res/Err (cons c2 (LlmNetErr "EOF before HTTP response headers"))))
+      ((ReadData c2 bytes)
+       (let ((w (pend-after-read -1 tail bytes)))
+         (head-abort-loop c2 (strbuf-push-str! buf bytes) (fx+ buf-len (len bytes))
+           (car w) (cdr w) dl-ns skips-left check-abort)))))
 
   ;; ================================================================
   ;; Hardened Dense Embeddings HTTP Client & Pure SIMD Vector Parser

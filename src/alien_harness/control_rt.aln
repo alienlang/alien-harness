@@ -1,0 +1,849 @@
+;;; src/alien_harness/control_rt.aln -- Runtime callers of the pure control plane: one typed call
+;;; into the store seam, worker-width leases, fenced merge locks, the MCP backoff gate, provider
+;;; cooldown waits, and the Boot Survival Report text.
+
+(module alien_harness.control_rt
+  (export
+    ControlHandle controlhandle-instance-id controlhandle-session-id controlhandle-clock-off
+    controlhandle-ladder controlhandle-store
+    control-start cp-call control-now-ms width-configure
+    LeaseKeeperPid lease-lost-p
+    WidthAnswer WidthGot WidthWait WidthNo
+    width-ask width-give-back width-cancel width-renew width-note-throttle width-note-clean
+    width-acquire-wait with-width-slot
+    ReservationPid reserve-slots claim-slot
+    WIDTH-LEASE-TTL-MS WIDTH-RENEW-EVERY-MS
+    workspace-merge-lock-name branch-merge-lock-name with-merge-lock
+    branch-merge-locked branch-merge-fork-locked
+    note-provider-fault pick-provider llm-why->exit-reason
+    FailoverChoice FailoverTo FailoverNone
+    choose-failover wait-cooldown
+    start-retry-gate
+    boot-report-acted-p format-boot-report-line format-boot-report format-control-line)
+
+  (import result :as res)
+  (import acr_ref :as aref)
+  (import alien_harness.schema :as sch)
+  (import alien_harness.control_plane :as cp)
+  (import alien_harness.memory_ext :as mext)
+  (import alien_harness.store :as store)
+  (import alien_harness.mcp_auth :as mcpa)
+
+  ;; ================================================================
+  ;; 1. The store seam
+  ;; ================================================================
+
+  ;; Everything a control-plane caller needs: where to send a ControlReq and which identities its
+  ;; leases carry. The instance is fresh per process, so a later boot can tell dead leases apart.
+  (struct ControlHandle
+    (store store/StorePid)
+    (instance-id str)
+    (session-id str)
+    (clock-off i64)
+    (ladder (list sch/ProviderEntry)))
+
+  ;; Process-wide unique reference for correlating replies and naming requests.
+  (def- fresh-ref () -> i64 (!io !actors)
+    (let ((r (aref/acr-make-ref)))
+      (if (null r) (sys-time-ns) r)))
+
+  ;; Monotonic milliseconds, for deadlines that never reach the journal.
+  (def- mono-ms () -> i64 !io
+    (fx/ (sys-time-ns) 1000000))
+
+  ;; Wall-clock milliseconds on the handle's clock, for every ControlReq.
+  (def control-now-ms ((h ControlHandle)) -> i64 !io
+    (fx+ (controlhandle-clock-off h) (mono-ms)))
+
+  ;; Send one ControlReq and return its reply. A lost or late reply comes back as CpRejected, so a
+  ;; caller never acts on effects it can't prove were committed. This is the only place that knows how
+  ;; a ControlReq travels.
+  (def cp-call ((h ControlHandle) (req cp/ControlReq)) -> cp/ControlResp (!io !actors)
+    (match (store/store-call (controlhandle-store h) (store/ReqControl req) 8000)
+      ((store/RespControl ans) ans)
+      ((store/RespErr why) (cp/CpRejected why))
+      ((store/RespTimeout why) (cp/CpRejected why))
+      (_ (cp/CpRejected "unexpected store reply"))))
+
+  ;; Name one process's control-plane identity over an already running store. Nothing is written here:
+  ;; a boot has to see the journal exactly as the last process left it, width included.
+  (def control-start ((st-pid store/StorePid) (instance-id str) (session-id str) (clock-off i64)
+                      (ladder (list sch/ProviderEntry))) -> ControlHandle (!io !actors)
+    (make-controlhandle st-pid instance-id session-id clock-off
+      (if (null ladder) (sch/default-provider-ladder) ladder)))
+
+  ;; ================================================================
+  ;; 2. Worker width
+  ;; ================================================================
+
+  ;; How long a width lease lives without a renewal.
+  (def WIDTH-LEASE-TTL-MS () -> i64 60000)
+
+  ;; How often a holder renews, well inside the lease TTL.
+  (def WIDTH-RENEW-EVERY-MS () -> i64 20000)
+
+  ;; Answer to one width request.
+  (data WidthAnswer
+    (WidthGot (lease cp/WidthLease))
+    (WidthWait (position i64))
+    (WidthNo (reason str)))
+
+  ;; Find this request's own answer among a step's effects. Other requests' grants aren't lost: they
+  ;; stay in the committed state, and asking again with the same id returns them.
+  (def- width-answer ((effs (list cp/WidthEffect)) (rid str)) -> WidthAnswer
+    (if (null effs)
+      (WidthNo "no answer to the width request")
+      (match (car effs)
+        ((cp/WidthGranted l)
+         (if (equal (cp/widthlease-request-id l) rid) (WidthGot l) (width-answer (cdr effs) rid)))
+        ((cp/WidthQueued r pos) (if (equal r rid) (WidthWait pos) (width-answer (cdr effs) rid)))
+        ((cp/WidthRejected r why) (if (equal r rid) (WidthNo why) (width-answer (cdr effs) rid)))
+        (_ (width-answer (cdr effs) rid)))))
+
+  ;; Ask for a slot, or ask again about a request already made: the id makes repeats idempotent.
+  (def width-ask ((h ControlHandle) (rid str) (owner str) (kind str)) -> WidthAnswer (!io !actors)
+    (match (cp-call h (cp/CpWidth "session"
+                        (cp/WidthRequest rid (controlhandle-instance-id h) (controlhandle-session-id h)
+                          owner kind (WIDTH-LEASE-TTL-MS))
+                        (control-now-ms h)))
+      ((cp/CpWidthDone _ _ effs) (width-answer effs rid))
+      ((cp/CpRejected why) (WidthNo why))
+      (_ (WidthNo "unexpected control-plane reply"))))
+
+  ;; Send a width event whose effects the caller doesn't need.
+  (def- width-tell ((h ControlHandle) (ev cp/WidthEvent)) -> bool (!io !actors)
+    (match (cp-call h (cp/CpWidth "session" ev (control-now-ms h)))
+      ((cp/CpWidthDone _ _ _) t)
+      (_ nil)))
+
+  ;; Give a granted slot back, which also hands it to the next request in line. Nil when it was no
+  ;; longer the caller's to give.
+  (def width-give-back ((h ControlHandle) (rid str) (epoch i64)) -> bool (!io !actors)
+    (match (cp-call h (cp/CpWidth "session" (cp/WidthRelease rid epoch) (control-now-ms h)))
+      ((cp/CpWidthDone _ _ effs) (width-confirmed-p effs rid))
+      (_ nil)))
+
+  ;; Withdraw a request wherever it stands, releasing a grant that raced the withdrawal.
+  (def width-cancel ((h ControlHandle) (rid str)) -> bool (!io !actors)
+    (width-tell h (cp/WidthCancel rid)))
+
+  ;; True when a step confirmed this request's renewal or release.
+  (def- width-confirmed-p ((effs (list cp/WidthEffect)) (rid str)) -> bool
+    (if (null effs)
+      nil
+      (match (car effs)
+        ((cp/WidthRenewed r _) (or (equal r rid) (width-confirmed-p (cdr effs) rid)))
+        ((cp/WidthReleased r _) (or (equal r rid) (width-confirmed-p (cdr effs) rid)))
+        (_ (width-confirmed-p (cdr effs) rid)))))
+
+  ;; Extend a slot and return the epoch it's held under. A lease that lapsed anyway, say because the
+  ;; machine slept, asks for a slot again rather than stopping work in progress: width limits load, it
+  ;; doesn't guard anything. The result is 0 while that request waits in line.
+  (def width-renew ((h ControlHandle) (rid str) (epoch i64) (owner str) (kind str)) -> i64 (!io !actors)
+    (match (if (fx> epoch 0)
+             (cp-call h (cp/CpWidth "session" (cp/WidthRenew rid epoch (WIDTH-LEASE-TTL-MS)) (control-now-ms h)))
+             (cp/CpWidthDone 0 (cp/initial-width-state 1) nil))
+      ((cp/CpWidthDone _ _ effs)
+       (if (width-confirmed-p effs rid)
+         epoch
+         (match (width-ask h rid owner kind)
+           ((WidthGot l) (cp/widthlease-epoch l))
+           (_ 0))))
+      ;; No answer isn't a refusal, and the lease's own deadline still stands.
+      (_ epoch)))
+
+  ;; Send a throttle or completion and report whether throttling still holds the width back. Callers
+  ;; use that to skip completion events, which cost a commit, while there's nothing to recover from.
+  (def- width-pressure ((h ControlHandle) (ev cp/WidthEvent)) -> bool (!io !actors)
+    (match (cp-call h (cp/CpWidth "session" ev (control-now-ms h)))
+      ((cp/CpWidthDone _ w _)
+       (or (fx> (cp/widthstate-throttle-streak w) 0)
+           (fx< (cp/widthstate-effective-width w) (cp/widthstate-configured-max w))))
+      (_ t)))
+
+  ;; Report that a provider throttled a lane, so sustained throttling narrows the width.
+  (def width-note-throttle ((h ControlHandle)) -> bool (!io !actors)
+    (width-pressure h (cp/WidthThrottled)))
+
+  ;; Report a lane that finished cleanly, which pays off throttles and then widens again.
+  (def width-note-clean ((h ControlHandle)) -> bool (!io !actors)
+    (width-pressure h (cp/WidthCompletedClean)))
+
+  ;; Set the configured worker width of a session that doesn't go through boot, which sets its own.
+  (def width-configure ((h ControlHandle) (max-workers i64)) -> bool (!io !actors)
+    (width-tell h (cp/WidthConfigure max-workers)))
+
+  ;; Milliseconds between two looks at a queued request.
+  (def- POLL-MS () -> i64 100)
+
+  ;; Wait for a slot until dl-ms (monotonic). Whoever releases a slot gets the grant effect, so a
+  ;; waiter learns of its own grant by asking again with the same id.
+  (def (width-acquire-wait !e) ((h ControlHandle) (rid str) (owner str) (kind str) (dl-ms i64)
+                                (check-abort (fn () bool !e))) -> (res/Result i64 str) (!io !actors !e)
+    (cond
+      ((check-abort)
+       (width-cancel h rid)
+       (res/Err "aborted while waiting for a worker slot"))
+      (t
+       (match (width-ask h rid owner kind)
+         ;; A grant that took too long to arrive is no use to a caller whose time is already up.
+         ((WidthGot l) :when (fx< (mono-ms) dl-ms) (res/Ok (cp/widthlease-epoch l)))
+         ((WidthGot _)
+          (width-cancel h rid)
+          (res/Err "no worker slot freed in time"))
+         ((WidthNo why)
+          (width-cancel h rid)
+          (res/Err (cat "no worker slot: " why)))
+         ((WidthWait pos)
+          (let ((left (fx- dl-ms (mono-ms))))
+            (if (fx<= left 0)
+              (progn
+                (width-cancel h rid)
+                (res/Err (cat "no worker slot freed in time (queue position " (str pos)
+                              "; raise --max-workers or stop idle workers)")))
+              (progn
+                (recv-match ((:after (if (fx< left (POLL-MS)) left (POLL-MS))) t))
+                (width-acquire-wait h rid owner kind dl-ms check-abort)))))))))
+
+  ;; ================================================================
+  ;; 3. Lease keepers
+  ;; ================================================================
+
+  ;; What a keeper keeps alive. A width lease at epoch 0 is a request still waiting in line.
+  (data LeaseRef
+    (LeaseWidth (rid str) (epoch i64) (owner str) (kind str))
+    (LeaseMerge (name str) (holder str) (epoch i64) (expires-ms i64)))
+
+  ;; Requests served by a lease keeper.
+  (data KeeperMsg
+    (KeeperGranted (epoch i64))
+    (KeeperLost (ref i64) (reply (pid (pair i64 bool))))
+    (KeeperRelease (ref i64) (reply (pid (pair i64 bool)))))
+
+  ;; Typed PID of a lease keeper.
+  (type LeaseKeeperPid (pid KeeperMsg))
+
+  ;; How long a merge lock lives without a renewal.
+  (def- MERGE-TTL-MS () -> i64 30000)
+
+  ;; How often a merge lock's keeper renews it.
+  (def- MERGE-RENEW-EVERY-MS () -> i64 8000)
+
+  ;; Renewal period of a lease.
+  (def- lease-period ((l LeaseRef)) -> i64
+    (match l
+      ((LeaseWidth _ _ _ _) (WIDTH-RENEW-EVERY-MS))
+      ((LeaseMerge _ _ _ _) (MERGE-RENEW-EVERY-MS))))
+
+  ;; Expiry announced by a merge renewal, or nil when the store says somebody else holds the lock.
+  (def- renewed-until ((effs (list cp/MergeEffect))) -> (? i64)
+    (if (null effs)
+      nil
+      (match (car effs)
+        ((cp/MergeRenewed _ exp) exp)
+        (_ (renewed-until (cdr effs))))))
+
+  ;; Renew once. A transport failure leaves the lease as it was, since its deadline still stands; a
+  ;; refusal turns the lease into nil.
+  (def- lease-renew ((h ControlHandle) (l LeaseRef)) -> (? LeaseRef) (!io !actors)
+    (match l
+      ((LeaseWidth rid epoch owner kind) (LeaseWidth rid (width-renew h rid epoch owner kind) owner kind))
+      ((LeaseMerge name holder epoch _)
+       (match (cp-call h (cp/CpMerge "session" name (cp/MergeRenew holder epoch (MERGE-TTL-MS)) (control-now-ms h)))
+         ((cp/CpMergeDone _ _ effs)
+          (let ((exp (renewed-until effs)))
+            (if (null exp) nil (LeaseMerge name holder epoch exp))))
+         (_ l)))))
+
+  ;; True when the store confirmed a release.
+  (def- merge-released-p ((effs (list cp/MergeEffect))) -> bool
+    (if (null effs)
+      nil
+      (match (car effs)
+        ((cp/MergeReleased _) t)
+        (_ (merge-released-p (cdr effs))))))
+
+  ;; Give a lease back, reporting whether the holder still had it.
+  (def- lease-release ((h ControlHandle) (l LeaseRef)) -> bool (!io !actors)
+    (match l
+      ((LeaseWidth rid epoch _ _) (if (fx> epoch 0) (width-give-back h rid epoch) (width-cancel h rid)))
+      ((LeaseMerge name holder epoch _)
+       (match (cp-call h (cp/CpMerge "session" name (cp/MergeRelease holder epoch) (control-now-ms h)))
+         ((cp/CpMergeDone _ _ effs) (merge-released-p effs))
+         (_ nil)))))
+
+  ;; True once a merge lease can no longer be trusted: refused, or past its own deadline.
+  (def- lease-gone-p ((h ControlHandle) (l (? LeaseRef))) -> bool !io
+    (if (null l)
+      t
+      (match l
+        ((LeaseWidth _ _ _ _) nil)
+        ((LeaseMerge _ _ _ exp) (fx>= (control-now-ms h) exp)))))
+
+  ;; Renew a lease until its owner releases it or dies. Watching the owner is what keeps a killed
+  ;; lane from leaving a slot renewed forever.
+  (def- keeper-loop ((h ControlHandle) (owner (pid sym)) (l (? LeaseRef)) (next-ms i64)) -> sym (!io !actors)
+    (let ((left (fx- next-ms (mono-ms))))
+      (recv-match
+        ((KeeperGranted epoch)
+         (keeper-loop h owner
+           (if (null l)
+             nil
+             (match l
+               ((LeaseWidth rid _ who kind) (LeaseWidth rid epoch who kind))
+               (other other)))
+           (fx+ (mono-ms) (WIDTH-RENEW-EVERY-MS))))
+        ((KeeperLost ref reply)
+         ;; Somebody is about to act on the answer, so a merge lock not checked for a second is renewed
+         ;; first; the store, not this copy, knows whether it's still held.
+         (let* ((merge (if (null l) nil (match l ((LeaseMerge _ _ _ _) t) (_ nil))))
+                (old (and merge (fx< (fx- next-ms (mono-ms)) (fx- (MERGE-RENEW-EVERY-MS) 1000))))
+                (l1 (if (or (null l) (not old)) l (lease-renew h l))))
+           (send reply (cons ref (lease-gone-p h l1)))
+           (keeper-loop h owner l1 (if old (fx+ (mono-ms) (MERGE-RENEW-EVERY-MS)) next-ms))))
+        ((KeeperRelease ref reply)
+         (send reply (cons ref (if (null l) nil (lease-release h l))))
+         'released)
+        ((list 'down from _) :when (equal from owner)
+         (if (null l) nil (lease-release h l))
+         'owner-gone)
+        ((:after (if (fx> left 0) left 0))
+         (if (null l)
+           (keeper-loop h owner nil (fx+ (mono-ms) 60000))
+           (keeper-loop h owner (lease-renew h l) (fx+ (mono-ms) (lease-period l))))))))
+
+  ;; Start keeping a lease on behalf of the calling actor.
+  (def- keeper-start ((h ControlHandle) (l LeaseRef)) -> LeaseKeeperPid (!io !actors)
+    (let (((owner (pid sym)) (self)))
+      (spawn (lambda ()
+               (monitor owner)
+               (keeper-loop h owner l (fx+ (mono-ms) (lease-period l))))
+             nil)))
+
+  ;; True when the keeper can't vouch for the lease any more, including when it doesn't answer.
+  (def lease-lost-p ((k LeaseKeeperPid)) -> bool (!io !actors)
+    (let (((me (pid (pair i64 bool))) (self)) (ref (fresh-ref)))
+      (send k (KeeperLost ref me))
+      (recv-match
+        ((cons r v) :when (and (numberp r) (fx= r ref)) v)
+        ((:after 10000) t))))
+
+  ;; Release through the keeper, returning whether the lease was still ours at that moment.
+  (def- keeper-release ((k LeaseKeeperPid)) -> bool (!io !actors)
+    (let (((me (pid (pair i64 bool))) (self)) (ref (fresh-ref)))
+      (send k (KeeperRelease ref me))
+      (recv-match
+        ((cons r v) :when (and (numberp r) (fx= r ref)) v)
+        ((:after 10000) nil))))
+
+  ;; Run body while holding one worker slot. The slot goes back whether body returns or throws. The
+  ;; keeper watches from before the request is made, so a caller killed in line leaves no place behind
+  ;; for a slot to be wasted on.
+  (def (with-width-slot a !e1 !e2) ((h ControlHandle) (rid str) (owner str) (kind str) (dl-ms i64)
+                                    (check-abort (fn () bool !e1)) (body (fn () a !e2)))
+      -> (res/Result a str) (!io !actors !try !e1 !e2)
+    (let* ((k (keeper-start h (LeaseWidth rid 0 owner kind)))
+           (r (xa-try (lambda () -> (res/Result a str)
+                        (match (width-acquire-wait h rid owner kind dl-ms check-abort)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok epoch)
+                           (send k (KeeperGranted epoch))
+                           (res/Ok (body)))))))
+           (_rel (keeper-release k)))
+      (if (eq (at r 0) 'ok)
+        (at r 1)
+        (error (str (at r 1))))))
+
+  ;; Requests served by a reservation.
+  (data ReserveMsg
+    (ReserveClaimed (ref i64) (rid str) (reply (pid (pair i64 sym)))))
+
+  ;; Typed PID of a reservation.
+  (type ReservationPid (pid ReserveMsg))
+
+  ;; Ask for a slot for each request, in order.
+  (def- ask-each ((h ControlHandle) (rids (list str)) (owner str) (kind str)) -> bool (!io !actors)
+    (if (null rids) t (progn (width-ask h (car rids) owner kind) (ask-each h (cdr rids) owner kind))))
+
+  ;; Withdraw each request.
+  (def- cancel-each ((h ControlHandle) (rids (list str))) -> bool (!io !actors)
+    (if (null rids) t (progn (width-cancel h (car rids)) (cancel-each h (cdr rids)))))
+
+  ;; Drop one request id from a list.
+  (def- without-rid ((rids (list str)) (rid str) (acc (list str))) -> (list str)
+    (cond
+      ((null rids) (reverse acc))
+      ((equal (car rids) rid) (append (reverse acc) (cdr rids)))
+      (t (without-rid (cdr rids) rid (cons (car rids) acc)))))
+
+  ;; Hold the requests nobody has claimed yet, and withdraw them if the caller dies first.
+  (def- reserve-loop ((h ControlHandle) (caller (pid sym)) (rids (list str))) -> sym (!io !actors)
+    (if (null rids)
+      'claimed
+      (recv-match
+        ((ReserveClaimed ref rid reply)
+         (send reply (cons ref 'yours))
+         (reserve-loop h caller (without-rid rids rid nil)))
+        ((list 'down from _) :when (equal from caller) (cancel-each h rids) 'withdrawn))))
+
+  ;; Put a batch of requests in line in a fixed order before the actors that will use them exist. Each
+  ;; of those claims its own; whatever is unclaimed when the caller dies leaves the line again.
+  (def reserve-slots ((h ControlHandle) (rids (list str)) (owner str) (kind str)) -> ReservationPid (!io !actors)
+    (let* (((caller (pid sym)) (self))
+           (ref (fresh-ref))
+           ((ready (pid (pair i64 sym))) (self))
+           (r (spawn (lambda ()
+                       (monitor caller)
+                       (ask-each h rids owner kind)
+                       (send ready (cons ref 'lined-up))
+                       (reserve-loop h caller rids))
+                     nil)))
+      (recv-match
+        ((cons n 'lined-up) :when (and (numberp n) (fx= n ref)) r)
+        ((:after 30000) r))))
+
+  ;; Take over one reserved request before using it. From here on the caller's own keeper answers for
+  ;; it. A reservation that's already gone withdrew the request, and asking again simply rejoins.
+  (def claim-slot ((r ReservationPid) (rid str)) -> bool (!io !actors)
+    (let (((me (pid (pair i64 sym))) (self)) (ref (fresh-ref)))
+      (monitor r)
+      (send r (ReserveClaimed ref rid me))
+      (recv-match
+        ((cons n 'yours) :when (and (numberp n) (fx= n ref)) t)
+        ((list 'down from _) :when (equal from r) nil)
+        ((:after 10000) nil))))
+
+  ;; ================================================================
+  ;; 4. Merge locks
+  ;; ================================================================
+
+  ;; Lock name for merges into one workspace, from its canonical root path.
+  (def workspace-merge-lock-name ((canonical-root str)) -> str
+    (cat "cp:merge:" (mext/fnv1a-64-hex canonical-root)))
+
+  ;; Lock name for merges into one AlienDB branch.
+  (def branch-merge-lock-name ((target str)) -> str
+    (cat "cp:merge:branch:" target))
+
+  ;; What one acquire attempt came back with.
+  (data MergeAnswer
+    (MergeGot (epoch i64) (expires-ms i64))
+    (MergeHeldBy (holder str) (retry-ms i64))
+    (MergeNo (reason str)))
+
+  ;; Find the acquire's answer among a step's effects, skipping any fence of an overdue holder.
+  (def- merge-answer ((effs (list cp/MergeEffect))) -> MergeAnswer
+    (if (null effs)
+      (MergeNo "no answer to the merge lock request")
+      (match (car effs)
+        ((cp/MergeGranted epoch exp _) (MergeGot epoch exp))
+        ((cp/MergeBusy holder _ retry) (MergeHeldBy holder retry))
+        ((cp/MergeStaleEpoch _ _) (MergeNo "merge lock request was refused"))
+        (_ (merge-answer (cdr effs))))))
+
+  ;; Wait for a merge lock until dl-ms (monotonic), returning its epoch and expiry.
+  (def- (merge-acquire-wait !e) ((h ControlHandle) (name str) (holder str) (lane str) (dl-ms i64)
+                                 (check-abort (fn () bool !e)))
+      -> (res/Result (pair i64 i64) str) (!io !actors !e)
+    (if (check-abort)
+      (res/Err "aborted while waiting for the merge lock")
+      (match (cp-call h (cp/CpMerge "session" name
+                          (cp/MergeAcquire (controlhandle-instance-id h) (controlhandle-session-id h)
+                            holder lane (MERGE-TTL-MS))
+                          (control-now-ms h)))
+        ((cp/CpMergeDone _ _ effs)
+         (match (merge-answer effs)
+           ((MergeGot epoch exp) (res/Ok (cons epoch exp)))
+           ((MergeNo why) (res/Err why))
+           ((MergeHeldBy who retry)
+            (let* ((left (fx- dl-ms (mono-ms)))
+                   (nap (if (fx< retry (POLL-MS)) retry (POLL-MS))))
+              (if (fx<= left 0)
+                (res/Err (cat "another merge is already in progress (held by " who ")"))
+                (progn
+                  (recv-match ((:after (if (fx< left nap) left nap)) t))
+                  (merge-acquire-wait h name holder lane dl-ms check-abort)))))))
+        ((cp/CpRejected why) (res/Err (cat "merge lock unavailable: " why)))
+        (_ (res/Err "merge lock unavailable: unexpected control-plane reply")))))
+
+  ;; Run body under a fenced merge lock. Body gets the keeper, so it can stop between lanes once the
+  ;; lock is lost. A lock lost by the end turns into a warning, because the changes are already in.
+  (def (with-merge-lock !e1 !e2) ((h ControlHandle) (name str) (lane str) (wait-ms i64)
+                                  (check-abort (fn () bool !e1))
+                                  (body (fn (LeaseKeeperPid) (res/Result str str) !e2)))
+      -> (res/Result str str) (!io !actors !try !e1 !e2)
+    (let ((holder (cat (controlhandle-session-id h) ":" (str (fresh-ref)))))
+      (match (merge-acquire-wait h name holder lane (fx+ (mono-ms) wait-ms) check-abort)
+        ((res/Err e) (res/Err e))
+        ((res/Ok got)
+         (let* ((k (keeper-start h (LeaseMerge name holder (car got) (cdr got))))
+                (r (xa-try (lambda () -> (res/Result str str) (body k))))
+                (held (keeper-release k)))
+           (if (not (eq (at r 0) 'ok))
+             (error (str (at r 1)))
+             (match (at r 1)
+               ((res/Err e) (res/Err e))
+               ((res/Ok msg)
+                (res/Ok (if held msg (cat msg "\nwarning: the merge lock was lost before release")))))))))))
+
+  ;; Run one store request under a branch merge lock. Body gets (holder, epoch), which the store
+  ;; checks inside the merge transaction once its requests carry them. A keeper holds the lock, so a
+  ;; caller that dies here doesn't leave the branch locked.
+  (def- (with-branch-lock !e1 !e2) ((h ControlHandle) (target str) (check-abort (fn () bool !e1))
+                                    (body (fn (str i64) store/StoreResp !e2)))
+      -> store/StoreResp (!io !actors !try !e1 !e2)
+    (let ((holder (cat (controlhandle-session-id h) ":" (str (fresh-ref))))
+          (name (branch-merge-lock-name target)))
+      (match (merge-acquire-wait h name holder target (fx+ (mono-ms) 5000) check-abort)
+        ((res/Err e) (store/RespErr e))
+        ((res/Ok got)
+         (let* ((k (keeper-start h (LeaseMerge name holder (car got) (cdr got))))
+                (r (xa-try (lambda () -> store/StoreResp (body holder (car got)))))
+                (_rel (keeper-release k)))
+           (if (eq (at r 0) 'ok) (at r 1) (error (str (at r 1)))))))))
+
+  ;; Three-way merge of two branches onto target, holding the target's merge lock.
+  (def (branch-merge-locked !e) ((h ControlHandle) (base-b str) (ours-b str) (theirs-b str) (target-b str)
+                                 (tmo-ms i64) (check-abort (fn () bool !e)))
+      -> store/StoreResp (!io !actors !try !e)
+    (with-branch-lock h target-b check-abort
+      (lambda ((holder str) (epoch i64)) -> store/StoreResp
+        (store/store-call (controlhandle-store h)
+          (store/ReqBranchMergeFenced base-b ours-b theirs-b target-b holder epoch (control-now-ms h)) tmo-ms))))
+
+  ;; Merge a subagent's branch back into its parent, holding the parent's merge lock.
+  (def (branch-merge-fork-locked !e) ((h ControlHandle) (sub-b str) (target-b str) (tmo-ms i64)
+                                      (check-abort (fn () bool !e))) -> store/StoreResp (!io !actors !try !e)
+    (with-branch-lock h target-b check-abort
+      (lambda ((holder str) (epoch i64)) -> store/StoreResp
+        (store/store-call (controlhandle-store h)
+          (store/ReqBranchMergeForkFenced sub-b target-b holder epoch (control-now-ms h)) tmo-ms))))
+
+  ;; ================================================================
+  ;; 5. Provider faults, failover, and same-model retry
+  ;; ================================================================
+
+  ;; Deadline a fault's cooldown runs to, or 0 when the step cooled nothing.
+  (def- cooled-until ((effs (list cp/RateEffect))) -> i64
+    (if (null effs)
+      0
+      (match (car effs)
+        ((cp/RateCooled _ _ _ _ until) until)
+        (_ (cooled-until (cdr effs))))))
+
+  ;; Record a provider fault and return the wall-clock deadline of the resulting cooldown.
+  (def note-provider-fault ((h ControlHandle) (prov str) (model str) (reason sch/ExitReason) (base-ms i64))
+      -> i64 (!io !actors)
+    (match (cp-call h (cp/CpRate "session" (cp/RateProviderFault prov model reason base-ms) (control-now-ms h)))
+      ((cp/CpRateDone _ _ effs) (cooled-until effs))
+      (_ 0)))
+
+  ;; The provider a pick settled on, or the preference when the step named none.
+  (def- picked-pair ((effs (list cp/RateEffect)) (prov str) (model str)) -> (pair str str)
+    (if (null effs)
+      (cons prov model)
+      (match (car effs)
+        ((cp/RatePicked p m) (cons p m))
+        (_ (picked-pair (cdr effs) prov model)))))
+
+  ;; Choose a provider for a worker about to spawn, keeping the preference while it's healthy.
+  (def pick-provider ((h ControlHandle) (prov str) (model str)) -> (pair str str) (!io !actors)
+    (match (cp-call h (cp/CpRate "session"
+                        (cp/RatePick (sch/make-providerentry prov model) (controlhandle-ladder h))
+                        (control-now-ms h)))
+      ((cp/CpRateDone _ _ effs) (picked-pair effs prov model))
+      (_ (cons prov model))))
+
+  ;; Parse decimal digits from i, returning -1 when there are none.
+  (def- digits-at ((s str) (i i64) (acc i64) (any bool)) -> i64
+    (let ((c (if (fx< i (len s)) (byte s i) 0)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57) (fx< acc 100000000))
+         (digits-at s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
+        (any acc)
+        (t -1))))
+
+  ;; Type a transport error message from the LLM client. Its first number is the HTTP status, and a
+  ;; throttle may carry the provider's own Retry-After value as "[retry-after=...]".
+  (def llm-why->exit-reason ((why str) (now-s i64)) -> sch/ExitReason
+    (let* ((status (if (string-eq-at why 0 "HTTP ") (digits-at why 5 0 nil) -1))
+           (mark "[retry-after=")
+           (p (string-find why mark 0))
+           (end (if (fx< p 0) -1 (string-find why "]" p)))
+           (wait (if (fx< end 0) 0 (mcpa/retry-after->ms (sub why (fx+ p (len mark)) end) now-s))))
+      (cond
+        ((or (fx= status 429) (fx= status 529))
+         (sch/ExitProviderThrottle wait))
+        ((fx> status 0) (sch/ExitProviderServer status))
+        (t (sch/ExitProviderServer 0)))))
+
+  ;; Cooldown deadline of a pair in a rate book, 0 when it isn't tracked.
+  (def- pair-cool-until ((rs (list cp/RateState)) (prov str) (model str)) -> i64
+    (cond
+      ((null rs) 0)
+      ((and (equal (cp/ratestate-provider (car rs)) prov) (equal (cp/ratestate-model (car rs)) model))
+       (cp/ratestate-cool-until-ms (car rs)))
+      (t (pair-cool-until (cdr rs) prov model))))
+
+  ;; What to do after a provider fault. The entry may be the one that just failed, and it may not be
+  ;; asked before the given wall-clock time.
+  (data FailoverChoice
+    (FailoverTo (entry sch/ProviderEntry) (until-ms i64))
+    (FailoverNone))
+
+  ;; Walk the ladder once from the failed pair for another usable entry: the first healthy one, else
+  ;; the one that cools soonest. Nil when no other entry is usable at all.
+  (def- (best-other-entry !e) ((ladder (list sch/ProviderEntry)) (rs (list cp/RateState)) (prov str) (model str)
+                               (cur sch/ProviderEntry) (left i64) (now-ms i64)
+                               (usable-p (fn (str str) bool !e))
+                               (best (? sch/ProviderEntry)) (best-until i64)) -> (? sch/ProviderEntry) !e
+    (if (fx<= left 0)
+      best
+      (let* ((e (sch/ladder-next-entry ladder (sch/providerentry-provider cur) (sch/providerentry-model cur)))
+             (p (sch/providerentry-provider e))
+             (m (sch/providerentry-model e))
+             (until (pair-cool-until rs p m))
+             (skip (or (and (equal p prov) (equal m model)) (not (usable-p p m)))))
+        (cond
+          (skip (best-other-entry ladder rs prov model e (fx- left 1) now-ms usable-p best best-until))
+          ((fx<= until now-ms) e)
+          ((or (null best) (fx< until best-until))
+           (best-other-entry ladder rs prov model e (fx- left 1) now-ms usable-p e until))
+          (t (best-other-entry ladder rs prov model e (fx- left 1) now-ms usable-p best best-until))))))
+
+  ;; Record a live-turn fault and decide what comes next. A healthy ladder entry always wins. When
+  ;; every usable one is cooling and this was a throttle, the one that's ready first is worth waiting
+  ;; for, because its provider said "later", not "never"; a lone model is just the shortest case of
+  ;; that. Any other fault tries a cooling alternative at once, and on a lone model it's final.
+  (def (choose-failover !e) ((h ControlHandle) (prov str) (model str) (why str)
+                             (usable-p (fn (str str) bool !e))) -> FailoverChoice (!io !actors !e)
+    (let* ((reason (llm-why->exit-reason why (fx/ (control-now-ms h) 1000)))
+           (throttled (match reason ((sch/ExitProviderThrottle _) t) (_ nil)))
+           (own-until (note-provider-fault h prov model reason (if throttled 0 5000)))
+           (rs (match (cp-call h (cp/CpSnapshot "session" (control-now-ms h)))
+                 ((cp/CpSnapshotDone s) (cp/ratebook-states (cp/controlsnapshot-rates s)))
+                 (_ nil)))
+           (lad (controlhandle-ladder h))
+           (me (sch/make-providerentry prov model))
+           (now-ms (control-now-ms h))
+           (other (best-other-entry lad rs prov model me (len lad) now-ms usable-p nil 0))
+           (other-until (if (null other)
+                          0
+                          (pair-cool-until rs (sch/providerentry-provider other) (sch/providerentry-model other)))))
+      (cond
+        ((and (not (null other)) (or (not throttled) (fx<= other-until now-ms))) (FailoverTo other 0))
+        ((or (not throttled) (fx<= own-until 0)) (FailoverNone))
+        ((and (not (null other)) (fx< other-until own-until)) (FailoverTo other other-until))
+        (t (FailoverTo me own-until)))))
+
+  ;; Longest a turn waits out one cooldown before giving the error to the user instead.
+  (def- MAX-COOLDOWN-WAIT-MS () -> i64 60000)
+
+  ;; Sleep to a monotonic deadline in short steps, so an abort is noticed promptly.
+  (def- (nap-until !e) ((dl-ms i64) (check-abort (fn () bool !e))) -> bool (!io !actors !e)
+    (let ((left (fx- dl-ms (mono-ms))))
+      (cond
+        ((check-abort) nil)
+        ((fx<= left 0) t)
+        (t
+         (recv-match ((:after (if (fx< left 50) left 50)) t))
+         (nap-until dl-ms check-abort)))))
+
+  ;; Wait out a cooldown, returning nil at once when it's longer than a turn should ever hang. An
+  ;; abort ends the wait early and still returns t, so the caller's next request reports the abort.
+  (def (wait-cooldown !e) ((h ControlHandle) (until-ms i64) (check-abort (fn () bool !e)))
+      -> bool (!io !actors !e)
+    (let ((left (fx- until-ms (control-now-ms h))))
+      (if (fx> left (MAX-COOLDOWN-WAIT-MS))
+        nil
+        (progn (nap-until (fx+ (mono-ms) left) check-abort) t))))
+
+  ;; ================================================================
+  ;; 6. MCP backoff gate
+  ;; ================================================================
+
+  ;; Backoff policy for one MCP server.
+  (def- mcp-backoff-initial ((server str)) -> cp/BackoffState
+    (cp/initial-backoff-state (cat "mcp:" server) 200 4000 5))
+
+  ;; Attempts an entity has spent, read from a returned state.
+  (def- spent-attempts ((b cp/BackoffState)) -> i64
+    (match (cp/backoffstate-phase b)
+      ((cp/BackoffIdle) 0)
+      ((cp/BackoffWaiting attempt _ _) attempt)
+      ((cp/BackoffExhausted attempt) attempt)))
+
+  ;; Remaining wait a state asks for: -1 once it has given up, 0 when the next try may go now.
+  (def- standing-wait ((b cp/BackoffState) (now-ms i64)) -> i64
+    (match (cp/backoffstate-phase b)
+      ((cp/BackoffIdle) 0)
+      ((cp/BackoffWaiting _ _ next) (if (fx> next now-ms) (fx- next now-ms) 0))
+      ((cp/BackoffExhausted _) -1)))
+
+  ;; Send one backoff event for a server, or nil when the control plane can't answer. Scope names whose
+  ;; row it is: a session's own servers, or the ones a daemon shares between its sessions.
+  (def- backoff-send ((h ControlHandle) (scope str) (server str) (ev cp/BackoffEvent)) -> (? cp/BackoffState) (!io !actors)
+    (match (cp-call h (cp/CpBackoff scope (mcp-backoff-initial server) ev (control-now-ms h)))
+      ((cp/CpBackoffDone _ b _) b)
+      (_ nil)))
+
+  ;; Longest a Retry-After can hold a server back before it's asked again. The wait is journaled, so
+  ;; without a limit one bad header would lock the server out across restarts.
+  (def- MAX-MCP-FLOOR-MS () -> i64 60000)
+
+  ;; Record one failure. Another request may have advanced the row first; the step then refuses this
+  ;; one as a duplicate and the standing deadline it returns applies to both.
+  (def- gate-fail ((h ControlHandle) (scope str) (server str) (tag str) (floor-ms i64)) -> i64 (!io !actors)
+    (let* ((cur (backoff-send h scope server (cp/BackoffPoll)))
+           (attempt (if (null cur) 1 (fx+ (spent-attempts cur) 1)))
+           (floor (if (fx> floor-ms (MAX-MCP-FLOOR-MS)) (MAX-MCP-FLOOR-MS) floor-ms))
+           (ev (cp/BackoffFailed (cat tag ":" (str attempt) ":fail") attempt (sys-time-ns) floor))
+           (b (if (null cur) nil (backoff-send h scope server ev))))
+      (if (null b) (mcpa/mcp-backoff-ms (fx- attempt 1)) (standing-wait b (control-now-ms h)))))
+
+  ;; Clear a server's backoff after a clean answer. An idle row has nothing to clear, so the common
+  ;; case costs one read and no journal write.
+  (def- gate-ok ((h ControlHandle) (scope str) (server str) (tag str)) -> i64 (!io !actors)
+    (let ((cur (backoff-send h scope server (cp/BackoffPoll))))
+      (if (or (null cur) (fx= (spent-attempts cur) 0))
+        0
+        (progn
+          (backoff-send h scope server (cp/BackoffSucceeded (cat tag ":" (str (spent-attempts cur)) ":ok")))
+          0))))
+
+  ;; Answer one backoff question. Event ids start with the process instance, because request ids
+  ;; restart from one on every connect and a repeat would read as a replayed event.
+  (def- gate-answer ((h ControlHandle) (scope str) (ref i64) (server str) (req-id i64) (op mcpa/RetryOp)) -> i64 (!io !actors)
+    (let ((tag (cat (controlhandle-instance-id h) "/" (str ref) "/" (str req-id))))
+      (match op
+        ((mcpa/RetryBefore)
+         (let ((b (backoff-send h scope server (cp/BackoffPoll))))
+           (if (null b) 0 (standing-wait b (control-now-ms h)))))
+        ((mcpa/RetryFail floor-ms) (gate-fail h scope server tag floor-ms))
+        ((mcpa/RetryOk) (gate-ok h scope server tag)))))
+
+  ;; Serve backoff questions from MCP clients, in the order they arrive.
+  (def- gate-loop ((h ControlHandle) (scope str)) -> sym (!io !actors)
+    (recv-match
+      ((mcpa/RetryAsk ref server req-id op reply)
+       (send reply (cons ref (gate-answer h scope ref server req-id op)))
+       (gate-loop h scope))
+      ((mcpa/RetryNote ref server req-id op)
+       (gate-answer h scope ref server req-id op)
+       (gate-loop h scope))
+      ((mcpa/RetryGateStop) 'stopped)))
+
+  ;; Start the gate MCP clients ask before and after every HTTP request, journaling in one scope.
+  (def start-retry-gate ((h ControlHandle) (scope str)) -> mcpa/RetryGatePid (!io !actors)
+    (spawn (lambda () (gate-loop h scope)) nil))
+
+  ;; ================================================================
+  ;; 7. Boot Survival Report text
+  ;; ================================================================
+
+  ;; Name of the worker a boot row describes.
+  (def- boot-name ((b cp/BootWorker)) -> str
+    (sch/workerrec-name (cp/bootworker-worker b)))
+
+  ;; True when boot found something worth telling the user about.
+  (def boot-report-acted-p ((r cp/BootReport)) -> bool
+    (or (not (null (cp/bootreport-rebuilt-actors r)))
+        (not (null (cp/bootreport-queued-actors r)))
+        (not (null (cp/bootreport-deferred-backoff-actors r)))
+        (not (null (cp/bootreport-fenced-merge-locks r)))
+        (not (null (cp/bootreport-active-provider-cooldowns r)))
+        (operator-needed-p (cp/bootreport-halted-workers r))
+        (fx> (cp/bootreport-requeued-tasks r) 0)
+        (fx> (cp/bootreport-failed-tasks r) 0)
+        (fx> (cp/bootreport-reclaimed-width-leases r) 0)
+        (fx> (cp/bootreport-replayed-remote-mail r) 0)))
+
+  ;; True when a halted worker needs an operator, as opposed to one that simply finished long ago.
+  (def- operator-needed-p ((hs (list cp/BootHalted))) -> bool
+    (if (null hs)
+      nil
+      (let ((state (sch/workerrec-state (cp/bootworker-worker (cp/boothalted-worker (car hs))))))
+        (or (equal state "stopping_unconfirmed") (equal state "escalated") (operator-needed-p (cdr hs))))))
+
+  ;; One-line summary for the startup line, the host status call, and the BOOT_REPORT event.
+  (def format-boot-report-line ((r cp/BootReport)) -> str
+    (cat "prior_shutdown=" (if (cp/bootreport-clean-prior-shutdown r) "clean" "unclean")
+      " rebuilt=" (str (len (cp/bootreport-rebuilt-actors r)))
+      " queued=" (str (len (cp/bootreport-queued-actors r)))
+      " deferred=" (str (len (cp/bootreport-deferred-backoff-actors r)))
+      " halted=" (str (len (cp/bootreport-halted-workers r)))
+      " requeued_tasks=" (str (cp/bootreport-requeued-tasks r))
+      " failed_tasks=" (str (cp/bootreport-failed-tasks r))
+      " reclaimed_width_leases=" (str (cp/bootreport-reclaimed-width-leases r))
+      " fenced_merge_locks=" (str (len (cp/bootreport-fenced-merge-locks r)))
+      " provider_cooldowns=" (str (len (cp/bootreport-active-provider-cooldowns r)))
+      " replayed_remote_mail=" (str (cp/bootreport-replayed-remote-mail r))))
+
+  ;; Append one labeled line per rebuilt or queued actor.
+  (def- fmt-boot-workers ((label str) (bs (list cp/BootWorker)) (out !strbuf)) -> !strbuf
+    (if (null bs)
+      out
+      (fmt-boot-workers label (cdr bs)
+        (strbuf-push-str! out
+          (cat "- " label " " (boot-name (car bs)) " (from generation "
+               (str (cp/workertopo-generation (cp/bootworker-topo (car bs)))) ")\n")))))
+
+  ;; Append one line per actor still waiting out its backoff.
+  (def- fmt-boot-deferred ((ds (list cp/BootDeferred)) (out !strbuf)) -> !strbuf
+    (if (null ds)
+      out
+      (fmt-boot-deferred (cdr ds)
+        (strbuf-push-str! out
+          (cat "- deferred " (boot-name (cp/bootdeferred-worker (car ds))) " ("
+               (str (cp/bootdeferred-remaining-ms (car ds))) " ms of backoff left)\n")))))
+
+  ;; Append one line per halted worker, quoting its typed exit or the tag its row really holds.
+  (def- fmt-boot-halted ((hs (list cp/BootHalted)) (out !strbuf)) -> !strbuf
+    (if (null hs)
+      out
+      (let* ((w (cp/bootworker-worker (cp/boothalted-worker (car hs))))
+             (typed (cp/boothalted-last-exit (car hs)))
+             (why (if (null typed) (sch/workerrec-last-exit w) (sch/format-exit-reason typed))))
+        (fmt-boot-halted (cdr hs)
+          (strbuf-push-str! out
+            (cat "- halted " (sch/workerrec-name w) " [" (sch/workerrec-state w) "]"
+                 (if (fx> (len why) 0) (cat " last_exit=" why) "")
+                 (if (equal (sch/workerrec-state w) "stopping_unconfirmed") " (needs /reset)" "") "\n"))))))
+
+  ;; Append one line per merge lock boot fenced.
+  (def- fmt-boot-fenced ((fs (list cp/BootFencedLock)) (out !strbuf)) -> !strbuf
+    (if (null fs)
+      out
+      (fmt-boot-fenced (cdr fs)
+        (strbuf-push-str! out
+          (cat "- fenced merge lock " (cp/bootfencedlock-name (car fs)) " at epoch "
+               (str (cp/bootfencedlock-epoch (car fs))) "\n")))))
+
+  ;; Append one line per provider cooldown still running at boot.
+  (def- fmt-boot-cooldowns ((cs (list cp/BootCooldown)) (out !strbuf)) -> !strbuf
+    (if (null cs)
+      out
+      (fmt-boot-cooldowns (cdr cs)
+        (strbuf-push-str! out
+          (cat "- cooling " (cp/bootcooldown-provider (car cs)) "/" (cp/bootcooldown-model (car cs)) " for "
+               (str (cp/bootcooldown-remaining-ms (car cs))) " ms\n")))))
+
+  ;; Full report for /fleet: the summary, then one line for everything it counted.
+  (def format-boot-report ((r cp/BootReport)) -> str
+    (let* (((o1 !strbuf) (strbuf-push-str! (strbuf-new 512)
+                           (cat "Boot Survival Report (BOOT_REPORT): " (format-boot-report-line r) "\n")))
+           ((o2 !strbuf) (fmt-boot-workers "rebuilt" (cp/bootreport-rebuilt-actors r) o1))
+           ((o3 !strbuf) (fmt-boot-workers "queued" (cp/bootreport-queued-actors r) o2))
+           ((o4 !strbuf) (fmt-boot-deferred (cp/bootreport-deferred-backoff-actors r) o3))
+           ((o5 !strbuf) (fmt-boot-halted (cp/bootreport-halted-workers r) o4))
+           ((o6 !strbuf) (fmt-boot-fenced (cp/bootreport-fenced-merge-locks r) o5))
+           ((o7 !strbuf) (fmt-boot-cooldowns (cp/bootreport-active-provider-cooldowns r) o6)))
+      (strbuf-to-str o7)))
+
+  ;; One-line view of the width state for /fleet.
+  (def format-control-line ((s cp/ControlSnapshot)) -> str
+    (let ((w (cp/controlsnapshot-width s)))
+      (cat "Worker width: " (str (len (cp/widthstate-leases w))) "/" (str (cp/widthstate-effective-width w))
+           " in use (max=" (str (cp/widthstate-configured-max w))
+           ", queued=" (str (len (cp/widthstate-queue w)))
+           ", control_transitions=" (str (cp/controlsnapshot-transitions s)) ")\n"))))

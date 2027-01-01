@@ -11,10 +11,13 @@
   (import alien_harness.rpc_wire :as wire)
   (import alien_harness.store :as store)
   (import alien_harness.fleet :as fl)
+  (import alien_harness.control_rt :as rt)
   (import alien_harness.selftest_ext :as stext)
   (import alien_harness.selftest_v07 :as stv07)
   (import alien_harness.selftest_v08 :as stv08)
   (import alien_harness.selftest_v09 :as stv09)
+  (import alien_harness.selftest_v10_store :as stv10)
+  (import alien_harness.selftest_v10_cp :as stcp)
 
   ;; True when haystack contains needle.
   (def- str-has-p ((haystack str) (needle str)) -> bool
@@ -63,6 +66,14 @@
   (def- check-case ((label str) (ok bool) (fails i64)) -> i64 !io
     (print (cat (if ok "[PASS] " "[FAIL] ") label))
     (if ok fails (fx+ fails 1)))
+
+  ;; Control handle wide enough for suites that pile workers onto one shared fleet. They test
+  ;; supervision, not admission, and the default width would queue workers they expect running.
+  (def- test-control ((st-pid store/StorePid) (sid str) (ladder (list sch/ProviderEntry)) (clk i64))
+      -> rt/ControlHandle (!io !actors)
+    (let ((h (rt/control-start st-pid (cat "inst-" sid) sid clk ladder)))
+      (rt/width-configure h 32)
+      h))
 
   ;; T1: one-for-one crash recovery with non-blocking exponential backoff, Unix epoch ms,
   ;; and automatic requeued-task execution upon restart.
@@ -143,7 +154,7 @@
   ;; T4: one-for-all restarts active siblings, never revives stopped siblings, and preserves budgets.
   (def- t4-one-for-all ((st-pid store/StorePid) (em fl/EmitterPid) (wcfg wire/WireConfig)
                         (ladder (list sch/ProviderEntry)) (clk i64) (sid str)) -> bool (!io !exec !actors !try)
-    (let ((fp-all (fl/fleet-start st-pid em wcfg ladder clk sid)))
+    (let ((fp-all (fl/fleet-start (test-control st-pid sid ladder clk) em wcfg sid "pair" nil)))
       (fl/fleet-start-worker fp-all (fl/make-workerspec "pair-a" "build" "one-for-all" "permanent"
                                       "anthropic" "claude-sonnet-4" 2 60000 nil (fl/KindActor)))
       (fl/fleet-start-worker fp-all (fl/make-workerspec "pair-b" "verify" "one-for-all" "permanent"
@@ -182,7 +193,7 @@
         ((res/Err _) nil)
         ((res/Ok st-a)
          (let* ((em (fl/emitter-start nil))
-                (fp (fl/fleet-start st-a em wcfg lad clk "aimd-sid")))
+                (fp (fl/fleet-start (test-control st-a "aimd-sid" lad clk) em wcfg "aimd-sid" "fleet" nil)))
            (fl/fleet-start-worker fp (fl/make-workerspec "w-custom" "custom" "one-for-one" "permanent"
                                        "local" "custom-llama" 4 60000 nil (fl/KindActor)))
            (let ((ok-custom (let ((vc (view-by-name (fl/fleet-list-live fp) "w-custom")))
@@ -427,6 +438,12 @@
            (valid-host-call-frame-p rs "report_status")
            (valid-host-call-frame-p sm "send_message"))))
 
+  ;; Print each pure suite's verdict and count the failures.
+  (def- check-pure-suites ((rs (list (pair bool str))) (fails i64)) -> i64 !io
+    (if (null rs)
+      fails
+      (check-pure-suites (cdr rs) (check-case (cdr (car rs)) (car (car rs)) fails))))
+
   ;; Execute all 20 live supervision, AlienDB, subprocess, tool, LLM, web, TUI, and RPC suites.
   (def run-self-test () -> i64 (!io !fs !fs-ro !exec !actors !try)
     (let* ((root (cat "/tmp/alien-harness-selftest-" (sh/rand-hex 6)))
@@ -441,7 +458,8 @@
         ((res/Err msg) (print (cat "[FAIL] store-start: " msg)) 1)
         ((res/Ok st-pid)
          (let* ((em (fl/emitter-start nil))
-                (fp (fl/fleet-start st-pid em wcfg ladder clk sid))
+                (ctl (test-control st-pid sid ladder clk))
+                (fp (fl/fleet-start ctl em wcfg sid "fleet" nil))
                 (f0 0)
                 (f1 (check-case "T1: one-for-one non-blocking backoff + Unix epoch ms + auto requeued-task drain"
                       (t1-one-for-one fp st-pid clk) f0))
@@ -459,7 +477,7 @@
                       (t7-durable-mailbox fp st-pid em) f6))
                 (f8 (check-case "T8: Atomic SI claim + fenced ReqFinishTask + strict epoch ReqReleaseLock + Store guard"
                       (t8-si-task-and-locks st-pid clk) f7))
-                (ext-passed (stext/run-ext-self-tests root fp st-pid clk))
+                (ext-passed (stext/run-ext-self-tests root fp ctl st-pid clk))
                 (f-ext (fx+ f8 (fx- 10 ext-passed))))
            (store/store-call st-pid
              (store/ReqPutNote "arch" "supervisor" "blackboard" "harness-store"
@@ -474,9 +492,11 @@
                   (fv07 (stv07/run-v07-self-tests))
                   (fv08 (stv08/run-v08-self-tests))
                   (fv09 (stv09/run-v09-self-tests))
-                  (ftot (fx+ f10 (fx+ fv07 (fx+ fv08 fv09)))))
+                  (fv10 (stv10/run-v10-store-self-tests root))
+                  (fcp (check-pure-suites (stcp/v10-cp-self-tests) 0))
+                  (ftot (fx+ f10 (fx+ fv07 (fx+ fv08 (fx+ fv09 (fx+ fv10 fcp)))))))
              (sh/rm-rf root)
-             (print (cat "Self-test summary: " (str (fx- 35 ftot)) "/35 passed"))
+             (print (cat "Self-test summary: " (str (fx- 47 ftot)) "/47 passed"))
              (if (fx= ftot 0) 0 1)))))))
 
   ;; Execute n durable blackboard puts against AlienDB Store actor.
@@ -530,7 +550,7 @@
         ((res/Err msg) (print-err msg) 1)
         ((res/Ok st-pid)
          (let* ((em (fl/emitter-start nil))
-                (fp (fl/fleet-start st-pid em wcfg ladder clk "bench-sid"))
+                (fp (fl/fleet-start (test-control st-pid "bench-sid" ladder clk) em wcfg "bench-sid" "fleet" nil))
                 (t0 (sys-time-ns))
                 (_w (bench-wal-loop st-pid clk 0 200))
                 (t1 (sys-time-ns))

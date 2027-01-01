@@ -1,6 +1,6 @@
 # CI workflow: checks out alienlang/alien at pinned ALIEN_REV, installs
-# immutable trusted hooks, runs make check + make test on Linux, and then
-# links and self-tests the darwin-arm64 binary on macos-15.
+# immutable trusted hooks, runs make check and the named test steps on Linux,
+# and then links and self-tests the darwin-arm64 binary on macos-15.
 
 name: CI
 
@@ -25,7 +25,63 @@ jobs:
   check-and-test:
     name: Check and Test
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 55
+    env:
+      # One fixture per step, with no unbounded wait anywhere. The runner's
+      # children deliberately detach (the harness gets its own process
+      # group, and its bash, subprocess, and worktree descendants call
+      # setsid), so killing make can leave orphans holding the step's stdout
+      # pipe. Output goes to a file, the runner gets its own session, and
+      # the deadline kills the pid and its group, then polls briefly rather
+      # than ever waiting on a process that may not die.
+      BOUNDED_STEP: |
+        if [ -d /proc/self/fd ]; then for d in /proc/self/fd/*; do i=${d##*/}; case $i in 0|1|2) ;; *) eval "exec $i>&-" 2>/dev/null;; esac; done; fi
+        mkdir -p conformance-logs
+        log="conformance-logs/$FIXTURE.log"
+        setsid timeout --kill-after=5s "${STEP_DEADLINE:-90}s" bash -c "$STEP_CMD" >"$log" 2>&1 < /dev/null &
+        pid=$!
+        deadline="${STEP_DEADLINE:-90}"
+        waited=0
+        timed_out=0
+        alive() {
+          kill -0 "$pid" 2>/dev/null || return 1
+          case "$(ps -o stat= -p "$pid" 2>/dev/null)" in *Z*) return 1 ;; esac
+          return 0
+        }
+        while alive; do
+          if [ "$waited" -ge "$deadline" ]; then timed_out=1; break; fi
+          sleep 1
+          waited=$((waited + 1))
+        done
+        rc=0
+        if [ "$timed_out" -eq 1 ]; then
+          {
+            echo "fixture $FIXTURE exceeded ${deadline}s; processes before the kill:"
+            timeout 10s ps -eo pid,ppid,pgid,sid,stat,etime,cmd || true
+          } > "conformance-logs/$FIXTURE.ps.txt"
+          timeout 10s cat "conformance-logs/$FIXTURE.ps.txt" || true
+          kill -TERM "$pid" 2>/dev/null || true
+          kill -TERM -- "-$pid" 2>/dev/null || true
+          sleep 2
+          kill -KILL "$pid" 2>/dev/null || true
+          kill -KILL -- "-$pid" 2>/dev/null || true
+          grace=0
+          while alive && [ "$grace" -lt 5 ]; do sleep 1; grace=$((grace + 1)); done
+          rc=124
+        fi
+        # The group dies while the zombie still reserves its pid and group.
+        # After wait, that number may already name an unrelated process.
+        kill -KILL -- "-$pid" 2>/dev/null || true
+        if ! alive; then
+          wrc=0
+          wait "$pid" || wrc=$?
+          if [ "$timed_out" -eq 0 ]; then rc=$wrc; fi
+        fi
+        echo "----- $FIXTURE output (last 200 lines) -----"
+        timeout 10s tail -n 200 "$log" || true
+        echo "----- $FIXTURE exit $rc after ${waited}s -----"
+        { echo "## $FIXTURE exit $rc after ${waited}s"; echo '```'; timeout 10s tail -n 200 "$log" || true; timeout 10s cat "conformance-logs/$FIXTURE.ps.txt" 2>/dev/null || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
+        exit "$rc"
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -68,7 +124,17 @@ jobs:
           make bootstrap
           NO_RENDER=1 make -j4 build/alien-compiler build/alien build/alien-run build/alien-fmt build/alien-test
 
-      - name: Install trusted hooks and run checks and tests
+      # Every stage below carries its own shell timeout, well inside the job
+      # budget. A hang then fails the named step with its log archived,
+      # instead of getting the whole job cancelled with no log at all.
+      - name: Install trusted hooks
+        timeout-minutes: 4
+        run: |
+          nproc; free -m | head -2; uname -a
+          timeout -k 15s 120s make ALIEN_DIR="$PWD/_alien" install-hooks
+
+      - name: Repository check
+        timeout-minutes: 5
         env:
           EVENT_NAME: ${{ github.event_name }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -77,9 +143,178 @@ jobs:
           if [ "$EVENT_NAME" = "pull_request" ] && [ -n "$PR_HEAD_SHA" ]; then
             CHECK_TARGET="$PR_HEAD_SHA"
           fi
-          make ALIEN_DIR="$PWD/_alien" install-hooks
-          make ALIEN_DIR="$PWD/_alien" CHECK_HEAD="$CHECK_TARGET" check
-          make ALIEN_DIR="$PWD/_alien" CHECK_HEAD="$CHECK_TARGET" test
+          timeout -k 15s 180s make ALIEN_DIR="$PWD/_alien" CHECK_HEAD="$CHECK_TARGET" check
+
+      - name: Build conformance runner
+        timeout-minutes: 5
+        run: timeout -k 15s 180s make ALIEN_DIR="$PWD/_alien" build-conformance
+
+      - name: Build harness
+        timeout-minutes: 8
+        run: timeout -k 15s 360s make ALIEN_DIR="$PWD/_alien" build-harness build-sandbox
+
+      - name: Build RPC E2E
+        timeout-minutes: 5
+        run: timeout -k 15s 180s make ALIEN_DIR="$PWD/_alien" build-rpc-e2e
+
+      - name: Build control runtime and eval gates
+        timeout-minutes: 8
+        run: timeout -k 15s 360s make ALIEN_DIR="$PWD/_alien" build-control-runtime build-eval-gates
+
+      # test-self runs the plain and GC suites back to back. That is about
+      # ninety seconds pinned to two local cores and several minutes when
+      # those cores are saturated, so the deadline leaves room for a slow
+      # runner rather than turning honest work into a timeout.
+      - name: Self-tests
+        timeout-minutes: 9
+        env:
+          FIXTURE: self-tests
+          STEP_CMD: make ALIEN_DIR="$PWD/_alien" test-self
+          STEP_DEADLINE: "360"
+        run: bash -c "$BOUNDED_STEP"
+
+      - name: RPC E2E
+        timeout-minutes: 6
+        env:
+          FIXTURE: rpc-e2e
+          STEP_CMD: ./build/rpc-e2e-test
+          STEP_DEADLINE: "240"
+        run: bash -c "$BOUNDED_STEP"
+
+      - name: Conformance fixture list is complete
+        run: |
+          expected="01_resume_interrupted 01_resume_session 02_abort_bash 02_abort_stream 02_abort_worktree 03_tool_activity 03_tool_hook_withhold 04_subagent_lanes 04_subagent_worktree 05_questions_cancel_stale 05_questions_outbox 05_questions_reset"
+          actual=$(ls tests/fixtures/rpc/*.jsonl | xargs -n1 basename | sed 's/.jsonl$//' | sort | tr '\n' ' ' | sed 's/ $//')
+          echo "fixtures: $actual"
+          [ "$actual" = "$expected" ] || { echo "fixture steps are out of date: expected $expected"; exit 1; }
+
+      - name: "Conformance 01_resume_interrupted"
+        timeout-minutes: 5
+        env:
+          FIXTURE: 01_resume_interrupted
+          STEP_CMD: ./build/rpc-conformance-test 01_resume_interrupted
+          STEP_DEADLINE: "180"
+        run: bash -c "$BOUNDED_STEP"
+
+      - name: "Conformance 01_resume_session"
+        timeout-minutes: 5
+        env:
+          FIXTURE: 01_resume_session
+          STEP_CMD: ./build/rpc-conformance-test 01_resume_session
+          STEP_DEADLINE: "180"
+        run: bash -c "$BOUNDED_STEP"
+
+      - name: "Conformance 02_abort_bash"
+        timeout-minutes: 5
+        env:
+          FIXTURE: 02_abort_bash
+          STEP_CMD: ./build/rpc-conformance-test 02_abort_bash
+          STEP_DEADLINE: "180"
+        run: bash -c "$BOUNDED_STEP"
+
+      - name: "Conformance 02_abort_stream"
+        timeout-minutes: 5
+        env:
+          FIXTURE: 02_abort_stream
+          STEP_CMD: ./build/rpc-conformance-test 02_abort_stream
+          STEP_DEADLINE: "180"
+        run: bash -c "$BOUNDED_STEP"
+
+      - name: "Conformance 02_abort_worktree"
+        timeout-minutes: 5
+        env:
+          FIXTURE: 02_abort_worktree
+          STEP_CMD: ./build/rpc-conformance-test 02_abort_worktree
+          STEP_DEADLINE: "180"
+        run: bash -c "$BOUNDED_STEP"
+
+      - name: "Conformance 03_tool_activity"
+        timeout-minutes: 5
+        env:
+          FIXTURE: 03_tool_activity
+          STEP_CMD: ./build/rpc-conformance-test 03_tool_activity
+          STEP_DEADLINE: "180"
+        run: bash -c "$BOUNDED_STEP"
+
+      - name: "Conformance 03_tool_hook_withhold"
+        timeout-minutes: 5
+        env:
+          FIXTURE: 03_tool_hook_withhold
+          STEP_CMD: ./build/rpc-conformance-test 03_tool_hook_withhold
+          STEP_DEADLINE: "180"
+        run: bash -c "$BOUNDED_STEP"
+
+      - name: "Conformance 04_subagent_lanes"
+        timeout-minutes: 5
+        env:
+          FIXTURE: 04_subagent_lanes
+          STEP_CMD: ./build/rpc-conformance-test 04_subagent_lanes
+          STEP_DEADLINE: "180"
+        run: bash -c "$BOUNDED_STEP"
+
+      - name: "Conformance 04_subagent_worktree"
+        timeout-minutes: 5
+        env:
+          FIXTURE: 04_subagent_worktree
+          STEP_CMD: ./build/rpc-conformance-test 04_subagent_worktree
+          STEP_DEADLINE: "180"
+        run: bash -c "$BOUNDED_STEP"
+
+      - name: "Conformance 05_questions_cancel_stale"
+        timeout-minutes: 5
+        env:
+          FIXTURE: 05_questions_cancel_stale
+          STEP_CMD: ./build/rpc-conformance-test 05_questions_cancel_stale
+          STEP_DEADLINE: "180"
+        run: bash -c "$BOUNDED_STEP"
+
+      - name: "Conformance 05_questions_outbox"
+        timeout-minutes: 5
+        env:
+          FIXTURE: 05_questions_outbox
+          STEP_CMD: ./build/rpc-conformance-test 05_questions_outbox
+          STEP_DEADLINE: "180"
+        run: bash -c "$BOUNDED_STEP"
+
+      - name: "Conformance 05_questions_reset"
+        timeout-minutes: 5
+        env:
+          FIXTURE: 05_questions_reset
+          STEP_CMD: ./build/rpc-conformance-test 05_questions_reset
+          STEP_DEADLINE: "180"
+        run: bash -c "$BOUNDED_STEP"
+
+      - name: Control runtime
+        timeout-minutes: 6
+        env:
+          FIXTURE: control-runtime
+          STEP_CMD: ./build/control-runtime-test
+          STEP_DEADLINE: "240"
+        run: bash -c "$BOUNDED_STEP"
+
+      - name: Gate 3 fault injection
+        timeout-minutes: 6
+        env:
+          FIXTURE: fault-injection
+          STEP_CMD: ./build/fault-injection-test --strict-v10
+          STEP_DEADLINE: "240"
+        run: bash -c "$BOUNDED_STEP"
+
+      - name: Gate 4 resume recovery
+        timeout-minutes: 6
+        env:
+          FIXTURE: resume-recovery
+          STEP_CMD: ./build/resume-recovery-test --strict-v10
+          STEP_DEADLINE: "240"
+        run: bash -c "$BOUNDED_STEP"
+
+      - name: Deterministic eval evidence
+        timeout-minutes: 6
+        env:
+          FIXTURE: eval-deterministic
+          STEP_CMD: ./build/eval-runner --out build/eval-evidence-deterministic
+          STEP_DEADLINE: "240"
+        run: bash -c "$BOUNDED_STEP"
 
       - name: Cross-compile darwin-arm64 object
         run: |

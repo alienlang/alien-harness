@@ -1597,15 +1597,18 @@
                        (match (lh/read-http-head-abort c1 "" head-dl-ns 4 check-abort)
                          ((res/Err ce) (lh/conn-close (car ce)) (res/Err (cdr ce)))
                          ((res/Ok hd)
-                          (let ((c2 (at hd 0)) (st-code (at hd 1)) (chkd (at hd 3))
-                                (cl (at hd 4)) (pref (at hd 5)))
+                          (let* ((c2 (at hd 0)) (st-code (at hd 1)) (chkd (at hd 3))
+                                 (cl (at hd 4)) (pref (at hd 5))
+                                 ;; The delay travels in the message, where failover callbacks can read it.
+                                 (ra (get-or (at hd 2) "retry-after" ""))
+                                 (ra-note (if (fx> (len ra) 0) (cat "[retry-after=" ra "] ") "")))
                             (cond
                               ((or (fx= st-code 429) (fx= st-code 529))
                                (let ((eb-res (lh/read-http-body-all c2 chkd cl pref "" 8192
                                                (fx+ (sys-time-ns) 2000000000))))
                                  (match eb-res
-                                   ((res/Ok pr) (lh/conn-close (car pr)) (res/Err (lh/LlmRateLimited st-code (cdr pr))))
-                                   ((res/Err ce) (lh/conn-close (car ce)) (res/Err (lh/LlmRateLimited st-code ""))))))
+                                   ((res/Ok pr) (lh/conn-close (car pr)) (res/Err (lh/LlmRateLimited st-code (cat ra-note (cdr pr)))))
+                                   ((res/Err ce) (lh/conn-close (car ce)) (res/Err (lh/LlmRateLimited st-code ra-note))))))
                               ((or (fx< st-code 200) (fx>= st-code 300))
                                (let ((eb-res (lh/read-http-body-all c2 chkd cl pref "" 8192
                                                (fx+ (sys-time-ns) 2000000000))))
@@ -1995,7 +1998,8 @@
           (llmextopts-reasoning-effort opts) 0 0))
       (make-llmextopts (llmextopts-enable-cache opts) "" (llmextopts-reasoning-effort opts) 0 0)))
 
-  ;; Stream one turn with up to 3 automatic AIMD provider failover hops (never after visible output).
+  ;; Stream one turn with up to 3 automatic retries (never after visible output). The callback decides
+  ;; where each one goes: another provider, or the same one again once its cooldown has passed.
   (def- (stream-with-failover-ex !e1 !e2 !e3) ((cfg LlmConfig) (history (list ChatMsg))
                                                (specs (list tools/ToolSpec))
                                                (hops-left i64) (opts LlmExtOpts)
@@ -2009,12 +2013,12 @@
        (if (or (fx<= hops-left 0) (not (llm-error-retryable-p e)))
          (res/Err e)
          (let ((cfg2 (on-failover (llmconfig-provider cfg) (llmconfig-model cfg) (llm-error-msg e))))
-           (if (or (null cfg2)
-                   (and (equal (llmconfig-provider cfg2) (llmconfig-provider cfg))
-                        (equal (llmconfig-model cfg2) (llmconfig-model cfg))))
+           (if (null cfg2)
              (res/Err e)
-             (stream-with-failover-ex cfg2 (strip-reasoning-items history) specs (fx- hops-left 1)
-               (adapt-failover-opts cfg cfg2 opts) on-delta check-abort on-failover)))))))
+             (let ((same (and (equal (llmconfig-provider cfg2) (llmconfig-provider cfg))
+                              (equal (llmconfig-model cfg2) (llmconfig-model cfg)))))
+               (stream-with-failover-ex cfg2 (if same history (strip-reasoning-items history)) specs
+                 (fx- hops-left 1) (adapt-failover-opts cfg cfg2 opts) on-delta check-abort on-failover))))))))
 
   ;; Internal multi-turn accumulator tracking token totals, cache counts, and exact per-segment cost components.
   (struct LoopAcc

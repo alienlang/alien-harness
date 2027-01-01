@@ -1,0 +1,1137 @@
+;;; tools/bench/fault_proxy.aln -- Pure-Alien loopback HTTP/1.1 fault-injection
+;;; reverse proxy for deterministic CI evaluation, live paired A/B forwarding,
+;;; and Gate 3/4 fault and recovery testing.
+
+(module bench.fault_proxy
+  (export
+    FaultKind FaultHttp429 FaultHttpStatus FaultMidStreamReset FaultDelay
+    FaultRule make-faultrule faultrule-match-sub faultrule-ordinal faultrule-kind
+    ScriptStep make-scriptstep scriptstep-match-sub scriptstep-category
+    scriptstep-delay-ms scriptstep-status scriptstep-headers scriptstep-body
+    ProxyRecord make-proxyrecord proxyrecord-ordinal proxyrecord-ts-ms
+    proxyrecord-elapsed-ms proxyrecord-method proxyrecord-path proxyrecord-req-bytes
+    proxyrecord-resp-bytes proxyrecord-http-status proxyrecord-fault-injected
+    proxyrecord-category proxyrecord-input-tokens proxyrecord-output-tokens
+    proxyrecord-cache-read-tokens proxyrecord-cache-write-tokens
+    proxyrecord-in-flight proxyrecord-req-preview proxyrecord-resp-preview
+    ProxyStats make-proxystats proxystats-total-requests proxystats-peak-in-flight
+    proxystats-faults-injected proxystats-http-429-count proxystats-reset-count
+    proxystats-total-in-tokens proxystats-total-out-tokens
+    proxystats-total-cache-read proxystats-total-cache-write
+    proxystats-coord-in-tokens proxystats-coord-out-tokens
+    proxystats-prod-in-tokens proxystats-prod-out-tokens
+    proxystats-first-fault-ms proxystats-recovery-ok-ms
+    proxystats-records
+    ProxyConfig make-proxyconfig proxyconfig-upstream-url proxyconfig-faults
+    proxyconfig-scripts proxyconfig-transcript-path proxyconfig-timeout-ms
+    ProxyHandle make-proxyhandle proxyhandle-port proxyhandle-state-pid
+    proxyhandle-listen-fd
+    proxy-start proxy-snapshot proxy-append-scripts proxy-replace-scripts proxy-set-phase
+    proxy-stop proxy-stats-from-records
+    make-sse-tool-call make-sse-text make-http-sse-body make-http-429-resp
+    extract-usage-from-body)
+
+  (import result :as res)
+  (import json :as js)
+  (import sh :as sh)
+  (import acr_net :as net)
+  (import acr_tls :as tls)
+
+  ;; Kinds of deterministic faults injectable on exact request ordinals.
+  (data FaultKind
+    (FaultHttp429 (retry-after-s i64) (body str))
+    (FaultHttpStatus (status i64) (body str))
+    (FaultMidStreamReset (chunks-before-reset i64) (chunk-sse str))
+    (FaultDelay (delay-ms i64)))
+
+  ;; One fault injection rule matched by optional request substring and 1-based ordinal (0 = every match).
+  (struct FaultRule
+    (match-sub str)
+    (ordinal i64)
+    (kind FaultKind))
+
+  ;; One deterministic scripted HTTP response step consumed in FIFO order among matching requests.
+  (struct ScriptStep
+    (match-sub str)
+    (category str)
+    (delay-ms i64)
+    (status i64)
+    (headers str)
+    (body str))
+
+  ;; Exact per-request wire accounting and token/category telemetry record.
+  (struct ProxyRecord
+    (ordinal i64)
+    (ts-ms i64)
+    (elapsed-ms i64)
+    (method str)
+    (path str)
+    (req-bytes i64)
+    (resp-bytes i64)
+    (http-status i64)
+    (fault-injected str)
+    (category str)
+    (input-tokens i64)
+    (output-tokens i64)
+    (cache-read-tokens i64)
+    (cache-write-tokens i64)
+    (in-flight i64)
+    (req-preview str)
+    (resp-preview str))
+
+  ;; Aggregated proxy telemetry across all observed requests in one trial.
+  (struct ProxyStats
+    (total-requests i64)
+    (peak-in-flight i64)
+    (faults-injected i64)
+    (http-429-count i64)
+    (reset-count i64)
+    (total-in-tokens i64)
+    (total-out-tokens i64)
+    (total-cache-read i64)
+    (total-cache-write i64)
+    (coord-in-tokens i64)
+    (coord-out-tokens i64)
+    (prod-in-tokens i64)
+    (prod-out-tokens i64)
+    (first-fault-ms i64)
+    (recovery-ok-ms i64)
+    (records (list ProxyRecord)))
+
+  ;; Configuration for launching a loopback fault proxy (scripted or live upstream).
+  (struct ProxyConfig
+    (upstream-url str)
+    (faults (list FaultRule))
+    (scripts (list ScriptStep))
+    (transcript-path str)
+    (timeout-ms i64))
+
+  ;; Parsed upstream endpoint components for live reverse-proxy forwarding.
+  (struct UpstreamSpec
+    (is-tls bool)
+    (host str)
+    (port i64)
+    (base-path str))
+
+  ;; Parsed incoming HTTP/1.1 request line, headers, and full body.
+  (struct ParsedReq
+    (method str)
+    (path str)
+    (headers (list (pair str str)))
+    (body str)
+    (raw-bytes i64))
+
+  ;; State-actor request plan returned to a connection worker before serving one request.
+  (struct ReqPlan
+    (ordinal i64)
+    (in-flight i64)
+    (category str)
+    (fault (? FaultKind))
+    (script (? ScriptStep)))
+
+  ;; Tagged replies sent from proxy state and accept actors to callers.
+  (data ProxyReply
+    (PxPlan (ref i64) (plan ReqPlan))
+    (PxStats (ref i64) (stats ProxyStats))
+    (PxAck (ref i64) (ok bool)))
+
+  ;; Control message for the TCP accept loop actor.
+  (data AcceptMsg
+    (AcceptStop (ref i64) (reply (pid ProxyReply))))
+
+  ;; Messages handled by the single-owner proxy state actor.
+  (data ProxyMsg
+    (MsgBegin (req-body str) (ref i64) (reply (pid ProxyReply)))
+    (MsgFinish (rec ProxyRecord) (fault-p bool) (ref i64) (reply (pid ProxyReply)))
+    (MsgAppendScripts (steps (list ScriptStep)) (ref i64) (reply (pid ProxyReply)))
+    (MsgReplaceScripts (steps (list ScriptStep)) (ref i64) (reply (pid ProxyReply)))
+    (MsgSetPhase (phase str) (ref i64) (reply (pid ProxyReply)))
+    (MsgSnapshot (ref i64) (reply (pid ProxyReply)))
+    (MsgStop (ref i64) (reply (pid ProxyReply))))
+
+  ;; Handle returned by proxy-start for inspecting stats, updating scripts, and stopping the proxy.
+  (struct ProxyHandle
+    (port i64)
+    (state-pid (pid ProxyMsg))
+    (accept-pid (pid AcceptMsg))
+    (listen-fd i64))
+
+  ;; Internal state owned by the proxy coordinator actor.
+  (struct ProxyActorState
+    (next-ord i64)
+    (in-flight i64)
+    (peak-in-flight i64)
+    (phase str)
+    (after-fault bool)
+    (faults (list FaultRule))
+    (match-counts (map str i64))
+    (scripts (list ScriptStep))
+    (records-rev (list ProxyRecord))
+    (transcript-path str))
+
+  ;; Current monotonic wall time in milliseconds.
+  (def- now-ms () -> i64 !io
+    (fx/ (sys-time-ns) 1000000))
+
+  ;; True when haystack contains needle (empty needle always matches).
+  (def- has-sub-p ((haystack str) (needle str)) -> bool
+    (or (fx= (len needle) 0) (fx>= (string-find haystack needle 0) 0)))
+
+  ;; Truncate s to at most lim bytes for bounded previews.
+  (def- clip-str ((s0 str) (lim i64)) -> str
+    (if (fx<= (len s0) lim) s0 (sub s0 0 lim)))
+
+  ;; True when byte b is ASCII whitespace (space, tab, CR, LF).
+  (def- ws-byte-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 13) (fx= b 10)))
+
+  ;; Skip leading ASCII whitespace in s0 starting at i.
+  (def- trim-l ((s0 str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (ws-byte-p (byte s0 i))) (trim-l s0 (fx+ i 1) n) i))
+
+  ;; Skip trailing ASCII whitespace in s0 ending at j.
+  (def- trim-r ((s0 str) (i i64) (j i64)) -> i64
+    (if (and (fx> j i) (ws-byte-p (byte s0 (fx- j 1)))) (trim-r s0 i (fx- j 1)) j))
+
+  ;; Trim leading and trailing ASCII whitespace from s0.
+  (def- trim-ws ((s0 str)) -> str
+    (let* ((n (len s0))
+           (l (trim-l s0 0 n))
+           (r (trim-r s0 l n)))
+      (if (fx>= l r) "" (sub s0 l r))))
+
+  ;; True when s0 starts with pfx.
+  (def- starts-with-p ((s0 str) (pfx str)) -> bool
+    (and (fx>= (len s0) (len pfx)) (equal (sub s0 0 (len pfx)) pfx)))
+
+  ;; Split s0 on LF bytes into a list of lines (stripping trailing CR).
+  (def- split-lines-loop ((s0 str) (pos i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= pos n)
+      (reverse acc)
+      (let* ((nl (string-find s0 "\n" pos))
+             (end0 (if (fx< nl 0) n nl))
+             (end (if (and (fx> end0 pos) (fx= (byte s0 (fx- end0 1)) 13)) (fx- end0 1) end0))
+             (nxt (if (fx< nl 0) n (fx+ nl 1))))
+        (split-lines-loop s0 nxt n (cons (sub s0 pos end) acc)))))
+
+  ;; Split s0 into lines on LF.
+  (def- split-lines ((s0 str)) -> (list str)
+    (split-lines-loop s0 0 (len s0) nil))
+
+  ;; Erase representation of a parsed JSON node for strict-types narrowing.
+  (def- (jnode a b) ((value a)) -> b
+    (let ((k 1)) (vec-ref (vec 0 value) k)))
+
+  ;; Safe polymorphic field lookup returning raw JSON node or nil.
+  (def- (jget a b) ((m a) (k str)) -> b
+    (let ((node (jnode m)))
+      (if (mapp node) (jnode (get node k)) (jnode nil))))
+
+  ;; Safe polymorphic integer field lookup returning i64 or fallback.
+  (def- (jint a) ((m a) (k str) (defv i64)) -> i64
+    (js/json-get-int m k defv))
+
+  ;; Safe polymorphic key-presence predicate on a JSON map node.
+  (def- (jhas a) ((m a) (k str)) -> bool
+    (let ((node (jnode m)))
+      (and (mapp node) (has node k))))
+
+  ;; Parse non-negative base-10 integer string, returning fallback on invalid input.
+  (def- parse-i64-fb ((s0 str) (fb i64)) -> i64
+    (let ((t0 (trim-ws s0)))
+      (if (fx= (len t0) 0)
+        fb
+        (parse-i64-loop t0 0 (len t0) 0 fb))))
+
+  ;; Tail-recursive decimal digit accumulator.
+  (def- parse-i64-loop ((s0 str) (i i64) (n i64) (acc i64) (fb i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((b (byte s0 i)))
+        (if (and (fx>= b 48) (fx<= b 57) (fx< acc 1000000000))
+          (parse-i64-loop s0 (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)) fb)
+          fb))))
+
+  ;; Parse hex chunk size line (stopping at ';' extension or whitespace), returning -1 on error.
+  (def- parse-hex-size ((s0 str) (i i64) (n i64) (acc i64) (any-dig bool)) -> i64
+    (if (fx>= i n)
+      (if any-dig acc -1)
+      (let ((b (byte s0 i)))
+        (cond
+          ((or (fx= b 59) (fx= b 32) (fx= b 9) (fx= b 13)) (if any-dig acc -1))
+          ((and (fx>= b 48) (fx<= b 57))
+           (parse-hex-size s0 (fx+ i 1) n (fx+ (fx* acc 16) (fx- b 48)) t))
+          ((and (fx>= b 97) (fx<= b 102))
+           (parse-hex-size s0 (fx+ i 1) n (fx+ (fx* acc 16) (fx+ 10 (fx- b 97))) t))
+          ((and (fx>= b 65) (fx<= b 70))
+           (parse-hex-size s0 (fx+ i 1) n (fx+ (fx* acc 16) (fx+ 10 (fx- b 65))) t))
+          (t -1)))))
+
+  ;; Build an OpenAI-compatible SSE payload emitting one tool call with explicit token usage.
+  (def make-sse-tool-call ((call-id str) (tool-name str) (args-json str)
+                           (in-tok i64) (out-tok i64)) -> str
+    (cat "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":"
+         (js/json-quote-str call-id)
+         ",\"function\":{\"name\":" (js/json-quote-str tool-name)
+         ",\"arguments\":" (js/json-quote-str args-json)
+         "}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":"
+         (str in-tok) ",\"completion_tokens\":" (str out-tok) "}}\n\ndata: [DONE]\n\n"))
+
+  ;; Build an OpenAI-compatible SSE payload emitting assistant text with explicit token usage.
+  (def make-sse-text ((text str) (in-tok i64) (out-tok i64)) -> str
+    (cat "data: {\"choices\":[{\"delta\":{\"content\":"
+         (js/json-quote-str text)
+         "},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":"
+         (str in-tok) ",\"completion_tokens\":" (str out-tok) "}}\n\ndata: [DONE]\n\n"))
+
+  ;; Wrap an SSE payload in a complete HTTP/1.1 200 OK response frame.
+  (def make-http-sse-body ((sse-body str)) -> str
+    (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: "
+         (str (len sse-body)) "\r\n\r\n" sse-body))
+
+  ;; Build an HTTP/1.1 429 Too Many Requests response with Retry-After header.
+  (def make-http-429-resp ((retry-after-s i64) (body str)) -> str
+    (let ((b (if (fx> (len body) 0) body "{\"error\":{\"message\":\"rate_limit_exceeded\"}}")))
+      (cat "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: "
+           (str (if (fx> retry-after-s 0) retry-after-s 1))
+           "\r\nConnection: close\r\nContent-Length: " (str (len b)) "\r\n\r\n" b)))
+
+  ;; Build an HTTP/1.1 error response for an arbitrary status code.
+  (def- make-http-status-resp ((status i64) (extra-hdrs str) (body str)) -> str
+    (let ((reason (cond
+                    ((fx= status 200) "OK")
+                    ((fx= status 429) "Too Many Requests")
+                    ((fx= status 500) "Internal Server Error")
+                    ((fx= status 502) "Bad Gateway")
+                    ((fx= status 503) "Service Unavailable")
+                    (t "Status")))
+          (ctype
+            (cond
+              ((has-sub-p extra-hdrs "Content-Type:") "")
+              ((has-sub-p body "data: ")
+               "Content-Type: text/event-stream\r\n")
+              (t "Content-Type: application/json\r\n"))))
+      (cat "HTTP/1.1 " (str status) " " reason "\r\n" ctype extra-hdrs
+           "Connection: close\r\nContent-Length: " (str (len body)) "\r\n\r\n" body)))
+
+  ;; Read raw HTTP headers up to CRLF-CRLF from accepted socket fd within deadline.
+  (def- read-http-head ((fd i64) (buf str) (dl-ms i64)) -> str !io
+    (let ((sep (string-find buf "\r\n\r\n" 0)))
+      (if (fx>= sep 0)
+        buf
+        (let ((rem (fx- dl-ms (now-ms))))
+          (if (or (fx<= rem 0) (fx> (len buf) 131072))
+            buf
+            (let ((ch (net/acr-tcp-read-opt fd 8192 rem)))
+              (if (or (null ch) (fx= (len ch) 0))
+                buf
+                (read-http-head fd (cat buf ch) dl-ms))))))))
+
+  ;; Parse HTTP header lines into lowercase-keyed (name . value) pairs.
+  (def- parse-header-lines ((lines (list str)) (acc (list (pair str str)))) -> (list (pair str str))
+    (if (null lines)
+      (reverse acc)
+      (let* ((ln (trim-ws (car lines)))
+             (col (string-find ln ":" 0)))
+        (if (fx<= col 0)
+          (parse-header-lines (cdr lines) acc)
+          (let ((k (string-downcase (trim-ws (sub ln 0 col))))
+                (v (trim-ws (sub ln (fx+ col 1) (len ln)))))
+            (parse-header-lines (cdr lines) (cons (cons k v) acc)))))))
+
+  ;; Lookup first header value matching lowercase key k, or "".
+  (def- hdr-get ((hdrs (list (pair str str))) (k str)) -> str
+    (cond
+      ((null hdrs) "")
+      ((equal (car (car hdrs)) k) (cdr (car hdrs)))
+      (t (hdr-get (cdr hdrs) k))))
+
+  ;; Read remaining bytes of a Content-Length request body.
+  (def- read-exact-body ((fd i64) (buf str) (need i64) (dl-ms i64)) -> str !io
+    (if (fx>= (len buf) need)
+      (sub buf 0 need)
+      (let ((rem (fx- dl-ms (now-ms))))
+        (if (fx<= rem 0)
+          buf
+          (let ((ch (net/acr-tcp-read-opt fd 16384 rem)))
+            (if (or (null ch) (fx= (len ch) 0))
+              buf
+              (read-exact-body fd (cat buf ch) need dl-ms)))))))
+
+  ;; Decode RFC 7230 chunked transfer encoding from raw buffer into plain bytes.
+  (def- decode-chunked-raw ((buf str) (pos i64) (sb !strbuf)) -> (pair str bool)
+    (let ((nl (string-find buf "\r\n" pos)))
+      (if (fx< nl 0)
+        (cons (strbuf-to-str sb) nil)
+        (let ((sz (parse-hex-size (sub buf pos nl) 0 (fx- nl pos) 0 nil)))
+          (cond
+            ((fx< sz 0) (cons (strbuf-to-str sb) t))
+            ((fx= sz 0) (cons (strbuf-to-str sb) t))
+            (t
+             (let ((d0 (fx+ nl 2))
+                   (d1 (fx+ (fx+ nl 2) sz)))
+               (if (fx> (fx+ d1 2) (len buf))
+                 (cons (strbuf-to-str sb) nil)
+                 (decode-chunked-raw buf (fx+ d1 2)
+                   (strbuf-push-str! sb (sub buf d0 d1)))))))))))
+
+  ;; Read a chunked HTTP body from fd until the terminating 0-size chunk arrives.
+  (def- read-chunked-body ((fd i64) (buf str) (dl-ms i64)) -> str !io
+    (let ((dec (decode-chunked-raw buf 0 (strbuf-new 256))))
+      (if (cdr dec)
+        (car dec)
+        (let ((rem (fx- dl-ms (now-ms))))
+          (if (or (fx<= rem 0) (fx> (len buf) 2097152))
+            (car dec)
+            (let ((ch (net/acr-tcp-read-opt fd 16384 rem)))
+              (if (or (null ch) (fx= (len ch) 0))
+                (car dec)
+                (read-chunked-body fd (cat buf ch) dl-ms))))))))
+
+  ;; Parse a full incoming HTTP/1.1 request from socket fd.
+  (def- read-parsed-req ((fd i64) (timeout-ms i64)) -> (? ParsedReq) !io
+    (let* ((dl (fx+ (now-ms) timeout-ms))
+           (raw0 (read-http-head fd "" dl))
+           (sep (string-find raw0 "\r\n\r\n" 0)))
+      (if (fx< sep 0)
+        nil
+        (let* ((head (sub raw0 0 sep))
+               (pref (sub raw0 (fx+ sep 4) (len raw0)))
+               (lines (split-lines head))
+               (req-line (if (null lines) "" (trim-ws (car lines))))
+               (sp1 (string-find req-line " " 0))
+               (sp2 (if (fx>= sp1 0) (string-find req-line " " (fx+ sp1 1)) -1))
+               (meth (if (fx> sp1 0) (sub req-line 0 sp1) "POST"))
+               (path (if (and (fx>= sp1 0) (fx> sp2 (fx+ sp1 1)))
+                       (sub req-line (fx+ sp1 1) sp2) "/"))
+               (hdrs (parse-header-lines (if (null lines) nil (cdr lines)) nil))
+               (te (string-downcase (hdr-get hdrs "transfer-encoding")))
+               (cl (parse-i64-fb (hdr-get hdrs "content-length") 0))
+               (body (cond
+                       ((has-sub-p te "chunked") (read-chunked-body fd pref dl))
+                       ((fx> cl 0) (read-exact-body fd pref cl dl))
+                       (t pref))))
+          (make-parsedreq meth path hdrs body (fx+ (fx+ sep 4) (len body)))))))
+
+  ;; Write all bytes in data over TCP socket fd within timeout-ms.
+  (def- tcp-write-all ((fd i64) (data str) (off i64) (dl-ms i64)) -> bool !io
+    (if (fx>= off (len data))
+      t
+      (let ((rem (fx- dl-ms (now-ms))))
+        (if (fx<= rem 0)
+          nil
+          (let ((nw (net/acr-tcp-write-opt fd (sub data off (len data)) rem)))
+            (if (or (null nw) (fx<= nw 0))
+              nil
+              (tcp-write-all fd data (fx+ off nw) dl-ms)))))))
+
+  ;; Extract usage tokens #(in out cache-read cache-write) from one parsed JSON map
+  ;; across OpenAI Chat, OpenAI Responses (stream/non-stream), Anthropic, and Gemini dialects.
+  (def- (usage-from-json-obj v) ((m v)) -> (tuple i64 i64 i64 i64)
+    (if (not (mapp m))
+      (vec 0 0 0 0)
+      (let* ((u0 (if (jhas m "usage") (jget m "usage") (jnode nil)))
+             (u1 (if (and (not (mapp u0)) (jhas m "usageMetadata")) (jget m "usageMetadata") u0))
+             (msg (if (and (not (mapp u1)) (jhas m "message")) (jget m "message") (jnode nil)))
+             (u2 (if (and (not (mapp u1)) (mapp msg) (jhas msg "usage")) (jget msg "usage") u1))
+             (resp (if (and (not (mapp u2)) (jhas m "response")) (jget m "response") (jnode nil)))
+             (u (if (and (not (mapp u2)) (mapp resp) (jhas resp "usage")) (jget resp "usage") u2)))
+        (if (not (mapp u))
+          (vec 0 0 0 0)
+          (let* ((ptd (if (jhas u "prompt_tokens_details") (jget u "prompt_tokens_details") (jnode nil)))
+                 (itd (if (jhas u "input_tokens_details") (jget u "input_tokens_details") (jnode nil)))
+                 (cr-oa (if (mapp ptd) (jint ptd "cached_tokens" 0) 0))
+                 (cr-resp (if (mapp itd) (jint itd "cached_tokens" 0) 0))
+                 (cr (cond
+                       ((fx> cr-oa 0) cr-oa)
+                       ((fx> cr-resp 0) cr-resp)
+                       ((jhas u "cache_read_input_tokens") (jint u "cache_read_input_tokens" 0))
+                       ((jhas u "cachedContentTokenCount") (jint u "cachedContentTokenCount" 0))
+                       (t 0)))
+                 (cw (if (jhas u "cache_creation_input_tokens")
+                       (jint u "cache_creation_input_tokens" 0) 0))
+                 (has-oa (jhas u "prompt_tokens"))
+                 (has-gem (jhas u "promptTokenCount"))
+                 (has-resp-in (and (jhas u "input_tokens") (mapp itd)))
+                 (in-raw (cond
+                           (has-oa (jint u "prompt_tokens" 0))
+                           ((jhas u "input_tokens") (jint u "input_tokens" 0))
+                           (has-gem (jint u "promptTokenCount" 0))
+                           (t 0)))
+                 (sub-cr (or has-oa has-gem has-resp-in))
+                 (in-tok (if (and sub-cr (fx>= in-raw cr)) (fx- in-raw cr) in-raw))
+                 (out-tok (cond
+                            ((jhas u "completion_tokens") (jint u "completion_tokens" 0))
+                            ((jhas u "output_tokens") (jint u "output_tokens" 0))
+                            ((jhas u "candidatesTokenCount") (jint u "candidatesTokenCount" 0))
+                            (t 0))))
+            (vec in-tok out-tok cr cw))))))
+
+  ;; Merge two SSE usage tuples, preserving non-zero fields across message_start + message_delta frames.
+  (def- merge-usage ((prev (tuple i64 i64 i64 i64)) (cur (tuple i64 i64 i64 i64))) -> (tuple i64 i64 i64 i64)
+    (vec (if (fx> (at cur 0) 0) (at cur 0) (at prev 0))
+         (if (fx> (at cur 1) 0) (at cur 1) (at prev 1))
+         (if (fx> (at cur 2) 0) (at cur 2) (at prev 2))
+         (if (fx> (at cur 3) 0) (at cur 3) (at prev 3))))
+
+  ;; Scan SSE lines in body and merge usage fields #(in out cr cw) across all data frames.
+  (def- scan-sse-usage ((lines (list str)) (best (tuple i64 i64 i64 i64))) -> (tuple i64 i64 i64 i64)
+    (if (null lines)
+      best
+      (let* ((ln (trim-ws (car lines)))
+             (is-data (and (fx>= (len ln) 5) (equal (sub ln 0 5) "data:"))))
+        (if (not is-data)
+          (scan-sse-usage (cdr lines) best)
+          (let ((pay (trim-ws (sub ln 5 (len ln)))))
+            (if (or (fx= (len pay) 0) (equal pay "[DONE]"))
+              (scan-sse-usage (cdr lines) best)
+              (let ((pr (js/parse pay)))
+                (if (not (car pr))
+                  (scan-sse-usage (cdr lines) best)
+                  (scan-sse-usage (cdr lines) (merge-usage best (usage-from-json-obj (cdr pr))))))))))))
+
+  ;; Extract usage token counts #(in out cache-read cache-write) from an SSE or JSON HTTP body.
+  (def extract-usage-from-body ((body str)) -> (tuple i64 i64 i64 i64)
+    (if (has-sub-p body "data:")
+      (scan-sse-usage (split-lines body) (vec 0 0 0 0))
+      (let ((pr (js/parse (trim-ws body))))
+        (if (car pr) (usage-from-json-obj (cdr pr)) (vec 0 0 0 0)))))
+
+  ;; Parse an http:// or https:// upstream base URL (including bracketed IPv6) into UpstreamSpec.
+  (def- parse-upstream-url ((url str)) -> (res/Result UpstreamSpec str)
+    (let* ((is-tls (starts-with-p url "https://"))
+           (is-http (starts-with-p url "http://")))
+      (if (and (not is-tls) (not is-http))
+        (res/Err (cat "unsupported upstream URL scheme: " url))
+        (let* ((off (if is-tls 8 7))
+               (rest (sub url off (len url)))
+               (sl (string-find rest "/" 0))
+               (hp (if (fx< sl 0) rest (sub rest 0 sl)))
+               (bp (if (fx< sl 0) "" (sub rest sl (len rest))))
+               (is-v6 (and (fx> (len hp) 0) (fx= (byte hp 0) 91)))
+               (rb (if is-v6 (string-find hp "]" 1) -1))
+               (host (cond
+                       ((and is-v6 (fx> rb 1)) (sub hp 1 rb))
+                       (is-v6 "")
+                       (t (let ((col (string-find hp ":" 0)))
+                            (if (fx< col 0) hp (sub hp 0 col))))))
+               (port (cond
+                       ((and is-v6 (fx> rb 1))
+                        (let ((after (sub hp (fx+ rb 1) (len hp))))
+                          (cond
+                            ((fx= (len after) 0) (if is-tls 443 80))
+                            ((fx= (byte after 0) 58) (parse-i64-fb (sub after 1 (len after)) -1))
+                            (t -1))))
+                       (is-v6 -1)
+                       (t (let ((col (string-find hp ":" 0)))
+                            (if (fx< col 0) (if is-tls 443 80)
+                              (parse-i64-fb (sub hp (fx+ col 1) (len hp)) -1)))))))
+          (if (or (fx= (len host) 0) (fx<= port 0) (fx> port 65535))
+            (res/Err (cat "invalid upstream host/port: " url))
+            (res/Ok (make-upstreamspec is-tls host port bp)))))))
+
+  ;; Join upstream base path and incoming request path without duplicating /v1 or //.
+  (def- join-upstream-path ((base-p str) (req-p str)) -> str
+    (let* ((b (if (and (fx> (len base-p) 0) (fx= (byte base-p (fx- (len base-p) 1)) 47))
+                (sub base-p 0 (fx- (len base-p) 1)) base-p))
+           (r (if (and (fx> (len req-p) 0) (fx= (byte req-p 0) 47)) req-p (cat "/" req-p))))
+      (cond
+        ((fx= (len b) 0) r)
+        ((starts-with-p r (cat b "/")) r)
+        (t (cat b r)))))
+
+  ;; Serialize safe forwarded request headers (dropping hop-by-hop headers).
+  (def- format-fwd-headers ((hdrs (list (pair str str))) (sb !strbuf)) -> str
+    (if (null hdrs)
+      (strbuf-to-str sb)
+      (let* ((kv (car hdrs))
+             (k (car kv))
+             (v (cdr kv))
+             (drop (or (equal k "host") (equal k "connection") (equal k "content-length")
+                       (equal k "transfer-encoding") (equal k "keep-alive")
+                       (equal k "proxy-connection") (equal k "accept-encoding"))))
+        (format-fwd-headers (cdr hdrs)
+          (if drop sb
+            (strbuf-push-str! sb (cat k ": " v "\r\n")))))))
+
+  ;; Load system CA PEM bundle on Linux and macOS for verified TLS 1.3 upstream forwarding.
+  (def- load-ca-pem () -> str (!fs-ro !try)
+    (let ((ca (tls/acr-tls-load-system-ca)))
+      (if (fx> (len ca) 0)
+        ca
+        (let ((r (xa-try (lambda () -> str (read-file "/etc/ssl/cert.pem")))))
+          (if (eq (at r 0) 'ok) (at r 1) "")))))
+
+  ;; Pick first IPv4 answer from DNS resolution list, falling back to first address.
+  (def- pick-v4 ((ips (list str)) (fb str)) -> str
+    (cond
+      ((null ips) fb)
+      ((fx< (string-find (car ips) ":" 0) 0) (car ips))
+      (t (pick-v4 (cdr ips) (if (fx= (len fb) 0) (car ips) fb)))))
+
+  ;; Stream upstream plain-TCP response chunks directly to client socket cfd until EOF or full deadline.
+  ;; Returns (eof-ok . full-raw-wire-bytes).
+  (def- stream-plain-resp ((ufd i64) (cfd i64) (dl-ms i64) (sb !strbuf)) -> (pair bool str) !io
+    (let ((rem (fx- dl-ms (now-ms))))
+      (if (fx<= rem 0)
+        (cons nil (strbuf-to-str sb))
+        (let ((ch (net/acr-tcp-read-opt ufd 16384 rem)))
+          (cond
+            ((null ch) (cons nil (strbuf-to-str sb)))
+            ((fx= (len ch) 0) (cons t (strbuf-to-str sb)))
+            (t
+             (let ((_wr (tcp-write-all cfd ch 0 dl-ms)))
+               (stream-plain-resp ufd cfd dl-ms (strbuf-push-str! sb ch)))))))))
+
+  ;; Stream upstream TLS 1.3 response chunks directly to client socket cfd until EOF or full deadline.
+  ;; Returns (eof-ok . full-raw-wire-bytes).
+  (def- stream-tls-resp ((tc tls/TLSConnection) (cfd i64) (dl-ms i64) (sb !strbuf)) -> (pair bool str) !io
+    (let ((rem (fx- dl-ms (now-ms))))
+      (if (fx<= rem 0)
+        (let ((_cl (tls/acr-tls-close-scrub tc))) (cons nil (strbuf-to-str sb)))
+        (let ((pr (tls/acr-tls-read tc rem)))
+          (if (null pr)
+            (let ((_cl (tls/acr-tls-close-scrub tc))) (cons nil (strbuf-to-str sb)))
+            (let ((tc2 (car pr)) (ch (cdr pr)))
+              (if (fx= (len ch) 0)
+                (let ((_cl (tls/acr-tls-close-scrub tc2))) (cons t (strbuf-to-str sb)))
+                (let ((_wr (tcp-write-all cfd ch 0 dl-ms)))
+                  (stream-tls-resp tc2 cfd dl-ms (strbuf-push-str! sb ch))))))))))
+
+  ;; Extract HTTP status code from raw wire response prefix, defaulting to 502 on malformed status line.
+  (def- parse-http-status ((raw-resp str)) -> i64
+    (let* ((sep (string-find raw-resp "\r\n\r\n" 0))
+           (st-line (if (fx>= sep 0)
+                      (let ((nl (string-find raw-resp "\r\n" 0)))
+                        (if (fx>= nl 0) (sub raw-resp 0 nl) ""))
+                      ""))
+           (sp1 (string-find st-line " " 0))
+           (sp2 (if (fx>= sp1 0) (string-find st-line " " (fx+ sp1 1)) -1)))
+      (if (and (fx>= sp1 0) (fx> sp2 (fx+ sp1 1)))
+        (parse-i64-fb (sub st-line (fx+ sp1 1) sp2) 502)
+        502)))
+
+  ;; Stream one parsed HTTP request to a real upstream HTTP/HTTPS endpoint and forward chunks live to cfd.
+  ;; Returns (Ok #(status eof-ok raw-resp)) or (Err msg) when no upstream bytes were forwarded.
+  (def- forward-to-upstream-stream ((up UpstreamSpec) (req ParsedReq) (cfd i64) (timeout-ms i64))
+      -> (res/Result (tuple i64 bool str) str) (!io !fs-ro !try)
+    (let* ((dl (fx+ (now-ms) timeout-ms))
+           (host (upstreamspec-host up))
+           (port (upstreamspec-port up))
+           (is-tls (upstreamspec-is-tls up))
+           (is-v6 (net/acr-ipv6-literal-p host))
+           (ips (if is-v6 (list host) (net/acr-dns-resolve host 5000)))
+           (dip (if (null ips) "" (pick-v4 ips (car ips)))))
+      (if (fx= (len dip) 0)
+        (res/Err (cat "upstream DNS resolution failed for " host))
+        (let* ((path (join-upstream-path (upstreamspec-base-path up) (parsedreq-path req)))
+               (hfmt (if is-v6 (cat "[" host "]") host))
+               (host-hdr (if (or (and is-tls (fx= port 443)) (and (not is-tls) (fx= port 80)))
+                           hfmt (cat hfmt ":" (str port))))
+               (body (parsedreq-body req))
+               (wire (cat (parsedreq-method req) " " path " HTTP/1.1\r\n"
+                          "Host: " host-hdr "\r\n"
+                          (format-fwd-headers (parsedreq-headers req) (strbuf-new 256))
+                          "Connection: close\r\n"
+                          "Content-Length: " (str (len body)) "\r\n\r\n"
+                          body))
+               (stream-res
+                 (if is-tls
+                   (let ((ca (load-ca-pem)))
+                     (if (fx= (len ca) 0)
+                       (cons nil "")
+                       (let* ((opts (put (put (map) 'ca-pem ca) 'timeout-ms (str timeout-ms)))
+                              (c0 (tls/acr-tls-connect-opts dip port host opts)))
+                         (if (null c0)
+                           (cons nil "")
+                           (let ((c1 (tls/acr-tls-write-deadline c0 wire (fx* dl 1000000))))
+                             (if (null c1)
+                               (let ((_cl (tls/acr-tls-close-scrub c0))) (cons nil ""))
+                               (stream-tls-resp c1 cfd dl (strbuf-new 4096))))))))
+                   (let ((ufd (net/acr-tcp-connect-opt dip port timeout-ms)))
+                     (if (null ufd)
+                       (cons nil "")
+                       (let* ((wr-ok (tcp-write-all ufd wire 0 dl))
+                              (out (if wr-ok (stream-plain-resp ufd cfd dl (strbuf-new 4096)) (cons nil "")))
+                              (_cl (net/acr-tcp-close ufd)))
+                         out)))))
+               (eof-ok (car stream-res))
+               (raw-resp (cdr stream-res)))
+          (if (fx= (len raw-resp) 0)
+            (res/Err (cat "empty response from upstream " host ":" (str port)))
+            (res/Ok (vec (parse-http-status raw-resp) eof-ok raw-resp)))))))
+
+  ;; Extract the response body portion from a raw HTTP/1.1 wire response (decoding chunked if present).
+  (def- extract-resp-body ((raw-resp str)) -> str
+    (let ((sep (string-find raw-resp "\r\n\r\n" 0)))
+      (if (fx< sep 0)
+        ""
+        (let* ((head (string-downcase (sub raw-resp 0 sep)))
+               (body (sub raw-resp (fx+ sep 4) (len raw-resp))))
+          (if (has-sub-p head "transfer-encoding: chunked")
+            (car (decode-chunked-raw body 0 (strbuf-new 256)))
+            body)))))
+
+  ;; True when req-body matches FaultRule match-sub (supporting "@tool_result" across all 4 API dialects).
+  (def- fault-rule-matches-p ((ms str) (req-body str)) -> bool
+    (if (equal ms "@tool_result")
+      (or (has-sub-p req-body "\"role\":\"tool\"")
+          (has-sub-p req-body "\"role\": \"tool\"")
+          (has-sub-p req-body "\"function_call_output\"")
+          (has-sub-p req-body "\"tool_result\"")
+          (has-sub-p req-body "\"functionResponse\""))
+      (has-sub-p req-body ms)))
+
+  ;; Increment match-counts once per distinct non-empty match-sub matched by req-body.
+  (def- bump-match-counts ((rules (list FaultRule)) (req-body str)
+                           (mcounts (map str i64)) (seen (map str bool))) -> (map str i64)
+    (if (null rules)
+      mcounts
+      (let ((ms (faultrule-match-sub (car rules))))
+        (if (or (fx= (len ms) 0) (has seen ms) (not (fault-rule-matches-p ms req-body)))
+          (bump-match-counts (cdr rules) req-body mcounts seen)
+          (let ((cnt (fx+ 1 (if (has mcounts ms) (get mcounts ms) 0))))
+            (bump-match-counts (cdr rules) req-body (put mcounts ms cnt) (put seen ms t)))))))
+
+  ;; Find the first matching FaultRule against pre-incremented mcounts without mutating counts.
+  (def- match-fault-rule ((rules (list FaultRule)) (req-body str) (ord i64)
+                          (mcounts (map str i64))) -> (? FaultKind)
+    (if (null rules)
+      nil
+      (let* ((r (car rules))
+             (ms (faultrule-match-sub r)))
+        (if (not (fault-rule-matches-p ms req-body))
+          (match-fault-rule (cdr rules) req-body ord mcounts)
+          (let* ((cnt
+                   (cond
+                     ((fx= (len ms) 0) ord)
+                     ((has mcounts ms) (get mcounts ms))
+                     (t 0)))
+                 (want (faultrule-ordinal r)))
+            (if (or (fx= want 0) (fx= want cnt))
+              (faultrule-kind r)
+              (match-fault-rule (cdr rules) req-body ord mcounts)))))))
+
+  ;; Find the first matching FaultRule for req-body, incrementing each distinct match-sub at most once.
+  (def- pick-fault-rule ((rules (list FaultRule)) (req-body str) (ord i64)
+                         (mcounts (map str i64))) -> (pair (? FaultKind) (map str i64))
+    (let ((mc2 (bump-match-counts rules req-body mcounts (map))))
+      (cons (match-fault-rule rules req-body ord mc2) mc2)))
+
+  ;; Pop the first ScriptStep matching req-body from steps, returning (step-opt . remaining-steps).
+  (def- pop-matching-script ((steps (list ScriptStep)) (req-body str)
+                              (acc (list ScriptStep))) -> (pair (? ScriptStep) (list ScriptStep))
+    (if (null steps)
+      (cons nil (reverse acc))
+      (let ((st (car steps)))
+        (if (has-sub-p req-body (scriptstep-match-sub st))
+          (cons st (append (reverse acc) (cdr steps)))
+          (pop-matching-script (cdr steps) req-body (cons st acc))))))
+
+  ;; Classify request category from request payload, active phase, fault history, and optional script hint.
+  (def- classify-category ((req-body str) (ord i64) (phase str)
+                           (after-fault bool) (hint str)) -> str
+    (cond
+      ((or (has-sub-p req-body "Compaction summary")
+           (has-sub-p req-body "summarize the conversation")
+           (has-sub-p req-body "\"compaction\""))
+       "compaction")
+      ((equal phase "recovery_resume") "recovery_resume")
+      (after-fault "retry_after_fault")
+      ((fx> (len hint) 0) hint)
+      ((fx= ord 1) "initial")
+      (t "productive")))
+
+  ;; True only for faults deliberately injected by FaultRule (never real upstream outages).
+  (def- injected-fault-tag-p ((fl str)) -> bool
+    (or (equal fl "http_429") (equal fl "http_5xx")
+        (equal fl "mid_stream_reset") (equal fl "delay")))
+
+  ;; Compute aggregated ProxyStats from a chronological list of ProxyRecords.
+  (def- stats-loop ((recs (list ProxyRecord)) (peak i64) (fi i64) (c429 i64) (crst i64)
+                    (ti i64) (to i64) (tcr i64) (tcw i64) (ci i64) (co i64) (pi i64) (po i64)
+                    (ff i64) (rok i64)) -> ProxyStats
+    (if (null recs)
+      (make-proxystats 0 peak fi c429 crst ti to tcr tcw ci co pi po ff rok nil)
+      (let* ((r (car recs))
+             (fl (proxyrecord-fault-injected r))
+             (has-f (injected-fault-tag-p fl))
+             (is-429 (or (equal fl "http_429") (fx= (proxyrecord-http-status r) 429)))
+             (is-rst (equal fl "mid_stream_reset"))
+             (cat0 (proxyrecord-category r))
+             (is-coord (or (equal cat0 "retry_after_fault") (equal cat0 "recovery_resume")
+                           (equal cat0 "compaction") has-f))
+             (in-t (proxyrecord-input-tokens r))
+             (out-t (proxyrecord-output-tokens r))
+             (cr-t (proxyrecord-cache-read-tokens r))
+             (cw-t (proxyrecord-cache-write-tokens r))
+             (inf (proxyrecord-in-flight r))
+             (pk2 (if (fx> inf peak) inf peak))
+             (ff2 (if (and (fx= ff 0) has-f) (proxyrecord-ts-ms r) ff))
+             (ok2xx (and (not has-f) (fx>= (proxyrecord-http-status r) 200)
+                         (fx< (proxyrecord-http-status r) 300)))
+             ;; Reset recovery-ok timestamp whenever a new injected fault fires so rok is non-zero
+             ;; ONLY if a 2xx succeeded AFTER the most recent injected fault.
+             (rok2 (cond
+                     (has-f 0)
+                     ((and (fx> ff2 0) (fx= rok 0) ok2xx)
+                      (fx+ (proxyrecord-ts-ms r) (proxyrecord-elapsed-ms r)))
+                     (t rok))))
+        (stats-loop (cdr recs) pk2
+          (if has-f (fx+ fi 1) fi)
+          (if is-429 (fx+ c429 1) c429)
+          (if is-rst (fx+ crst 1) crst)
+          (fx+ ti in-t) (fx+ to out-t) (fx+ tcr cr-t) (fx+ tcw cw-t)
+          (if is-coord (fx+ ci in-t) ci) (if is-coord (fx+ co out-t) co)
+          (if is-coord pi (fx+ pi in-t)) (if is-coord po (fx+ po out-t))
+          ff2 rok2))))
+
+  ;; Build complete ProxyStats summary from chronological ProxyRecord list.
+  (def proxy-stats-from-records ((recs (list ProxyRecord)) (peak-override i64)) -> ProxyStats
+    (let* ((st (stats-loop recs peak-override 0 0 0 0 0 0 0 0 0 0 0 0 0))
+           (pk (if (fx> peak-override (proxystats-peak-in-flight st))
+                 peak-override (proxystats-peak-in-flight st))))
+      (make-proxystats (len recs) pk (proxystats-faults-injected st)
+        (proxystats-http-429-count st) (proxystats-reset-count st)
+        (proxystats-total-in-tokens st) (proxystats-total-out-tokens st)
+        (proxystats-total-cache-read st) (proxystats-total-cache-write st)
+        (proxystats-coord-in-tokens st) (proxystats-coord-out-tokens st)
+        (proxystats-prod-in-tokens st) (proxystats-prod-out-tokens st)
+        (proxystats-first-fault-ms st) (proxystats-recovery-ok-ms st) recs)))
+
+  ;; Format one ProxyRecord as a single RFC 8259 JSONL transcript line.
+  (def- record->jsonl ((r ProxyRecord)) -> str
+    (cat "{\"ordinal\":" (str (proxyrecord-ordinal r))
+         ",\"ts_ms\":" (str (proxyrecord-ts-ms r))
+         ",\"elapsed_ms\":" (str (proxyrecord-elapsed-ms r))
+         ",\"method\":" (js/json-quote-str (proxyrecord-method r))
+         ",\"path\":" (js/json-quote-str (proxyrecord-path r))
+         ",\"req_bytes\":" (str (proxyrecord-req-bytes r))
+         ",\"resp_bytes\":" (str (proxyrecord-resp-bytes r))
+         ",\"http_status\":" (str (proxyrecord-http-status r))
+         ",\"fault_injected\":" (js/json-quote-str (proxyrecord-fault-injected r))
+         ",\"category\":" (js/json-quote-str (proxyrecord-category r))
+         ",\"input_tokens\":" (str (proxyrecord-input-tokens r))
+         ",\"output_tokens\":" (str (proxyrecord-output-tokens r))
+         ",\"cache_read_tokens\":" (str (proxyrecord-cache-read-tokens r))
+         ",\"cache_write_tokens\":" (str (proxyrecord-cache-write-tokens r))
+         ",\"in_flight\":" (str (proxyrecord-in-flight r))
+         ",\"req_preview\":" (js/json-quote-str (proxyrecord-req-preview r))
+         ",\"resp_preview\":" (js/json-quote-str (proxyrecord-resp-preview r))
+         "}\n"))
+
+  ;; Write all recorded proxy transcripts to path as JSONL when transcript-path is configured.
+  (def- flush-transcript-jsonl ((path str) (recs (list ProxyRecord))) -> bool (!fs !try)
+    (if (fx= (len path) 0)
+      t
+      (let* ((txt (strbuf-to-str (flush-transcript-loop recs (strbuf-new 512))))
+             (r (xa-try (lambda () -> bool (write-file path txt) t))))
+        (eq (at r 0) 'ok))))
+
+  ;; Append formatted JSONL records into sb.
+  (def- flush-transcript-loop ((recs (list ProxyRecord)) (sb !strbuf)) -> !strbuf
+    (if (null recs)
+      sb
+      (flush-transcript-loop (cdr recs) (strbuf-push-str! sb (record->jsonl (car recs))))))
+
+  ;; Single-owner actor managing fault matching, script consumption, in-flight count, and telemetry.
+  (def- proxy-state-loop ((st ProxyActorState)) -> bool (!fs !actors !try)
+    (recv-match
+      ((MsgBegin req-body ref reply)
+       (let* ((ord (proxyactorstate-next-ord st))
+              (inf (fx+ (proxyactorstate-in-flight st) 1))
+              (pk (if (fx> inf (proxyactorstate-peak-in-flight st))
+                    inf (proxyactorstate-peak-in-flight st)))
+              (fpr (pick-fault-rule (proxyactorstate-faults st) req-body ord
+                     (proxyactorstate-match-counts st)))
+              (fk (car fpr))
+              (mc2 (cdr fpr))
+              (consume-script (match fk
+                                ((FaultDelay _) t)
+                                (nil t)
+                                (_ nil)))
+              (spr (if consume-script
+                     (pop-matching-script (proxyactorstate-scripts st) req-body nil)
+                     (cons nil (proxyactorstate-scripts st))))
+              (step (car spr))
+              (rem-steps (cdr spr))
+              (hint (if (null step) "" (scriptstep-category step)))
+              (cat0 (classify-category req-body ord (proxyactorstate-phase st)
+                      (proxyactorstate-after-fault st) hint))
+              (st2 (make-proxyactorstate (fx+ ord 1) inf pk (proxyactorstate-phase st)
+                     (proxyactorstate-after-fault st) (proxyactorstate-faults st)
+                     mc2 rem-steps (proxyactorstate-records-rev st)
+                     (proxyactorstate-transcript-path st))))
+         (send reply (PxPlan ref (make-reqplan ord inf cat0 fk step)))
+         (proxy-state-loop st2)))
+      ((MsgFinish rec fault-p ref reply)
+        (let* ((inf2 (let ((x (fx- (proxyactorstate-in-flight st) 1))) (if (fx> x 0) x 0)))
+               (af2
+                 (cond
+                   (fault-p t)
+                   ((and (fx>= (proxyrecord-http-status rec) 200)
+                         (fx< (proxyrecord-http-status rec) 300))
+                    nil)
+                   (t (proxyactorstate-after-fault st))))
+               (recs2 (cons rec (proxyactorstate-records-rev st)))
+               (_fl (flush-transcript-jsonl (proxyactorstate-transcript-path st) (reverse recs2)))
+               (st2 (make-proxyactorstate (proxyactorstate-next-ord st) inf2
+                      (proxyactorstate-peak-in-flight st) (proxyactorstate-phase st) af2
+                      (proxyactorstate-faults st) (proxyactorstate-match-counts st)
+                      (proxyactorstate-scripts st) recs2
+                      (proxyactorstate-transcript-path st))))
+          (send reply (PxAck ref t))
+          (proxy-state-loop st2)))
+      ((MsgAppendScripts steps ref reply)
+       (let ((st2 (make-proxyactorstate (proxyactorstate-next-ord st)
+                    (proxyactorstate-in-flight st) (proxyactorstate-peak-in-flight st)
+                    (proxyactorstate-phase st) (proxyactorstate-after-fault st)
+                    (proxyactorstate-faults st) (proxyactorstate-match-counts st)
+                    (append (proxyactorstate-scripts st) steps)
+                    (proxyactorstate-records-rev st) (proxyactorstate-transcript-path st))))
+         (send reply (PxAck ref t))
+         (proxy-state-loop st2)))
+      ((MsgReplaceScripts steps ref reply)
+       (let ((st2 (make-proxyactorstate (proxyactorstate-next-ord st)
+                    (proxyactorstate-in-flight st) (proxyactorstate-peak-in-flight st)
+                    (proxyactorstate-phase st) (proxyactorstate-after-fault st)
+                    (proxyactorstate-faults st) (proxyactorstate-match-counts st)
+                    steps
+                    (proxyactorstate-records-rev st) (proxyactorstate-transcript-path st))))
+         (send reply (PxAck ref t))
+         (proxy-state-loop st2)))
+      ((MsgSetPhase ph ref reply)
+       (let ((st2 (make-proxyactorstate (proxyactorstate-next-ord st)
+                    (proxyactorstate-in-flight st) (proxyactorstate-peak-in-flight st)
+                    ph (proxyactorstate-after-fault st)
+                    (proxyactorstate-faults st) (proxyactorstate-match-counts st)
+                    (proxyactorstate-scripts st) (proxyactorstate-records-rev st)
+                    (proxyactorstate-transcript-path st))))
+         (send reply (PxAck ref t))
+         (proxy-state-loop st2)))
+      ((MsgSnapshot ref reply)
+       (let ((sn (proxy-stats-from-records (reverse (proxyactorstate-records-rev st))
+                   (proxyactorstate-peak-in-flight st))))
+         (send reply (PxStats ref sn))
+         (proxy-state-loop st)))
+      ((MsgStop ref reply)
+       (flush-transcript-jsonl (proxyactorstate-transcript-path st)
+         (reverse (proxyactorstate-records-rev st)))
+       (send reply (PxAck ref t))
+       t)))
+
+  ;; Repeat SSE chunk n times for deterministic mid-stream TCP reset injection.
+  (def- repeat-chunk ((chunk str) (n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0)
+      (strbuf-to-str sb)
+      (repeat-chunk chunk (fx- n 1) (strbuf-push-str! sb chunk))))
+
+  ;; Wait for a matching PxPlan reply with correlation reference want-ref.
+  (def- recv-px-plan ((want-ref i64)) -> ReqPlan !actors
+    (recv-match
+      ((PxPlan r plan)
+       (if (fx= r want-ref) plan (recv-px-plan want-ref)))))
+
+  ;; Wait for a matching PxAck reply with correlation reference want-ref before dl-ms.
+  (def- recv-px-ack ((want-ref i64) (dl-ms i64)) -> bool (!io !actors)
+    (let ((rem (fx- dl-ms (now-ms))))
+      (if (fx<= rem 0)
+        nil
+        (recv-match
+          ((PxAck r ok)
+           (if (fx= r want-ref) ok (recv-px-ack want-ref dl-ms)))
+          ((:after rem) nil)))))
+
+  ;; Wait for a matching PxStats reply with correlation reference want-ref before dl-ms.
+  (def- recv-px-stats ((want-ref i64) (dl-ms i64)) -> ProxyStats (!io !actors)
+    (let ((rem (fx- dl-ms (now-ms))))
+      (if (fx<= rem 0)
+        (proxy-stats-from-records nil 0)
+        (recv-match
+          ((PxStats r sn)
+           (if (fx= r want-ref) sn (recv-px-stats want-ref dl-ms)))
+          ((:after rem) (proxy-stats-from-records nil 0))))))
+
+  ;; Execute one HTTP connection against the proxy state actor (fault, scripted, or live upstream).
+  (def- handle-client-conn ((cfd i64) (spid (pid ProxyMsg)) (up (? UpstreamSpec))
+                            (timeout-ms i64)) -> bool (!io !fs-ro !actors !try)
+    (let* ((t0 (now-ms))
+           (req (read-parsed-req cfd timeout-ms)))
+      (if (null req)
+        (progn (net/acr-tcp-close cfd) nil)
+        (let* ((rp (self-plan-call spid (parsedreq-body req)))
+               (ord (reqplan-ordinal rp))
+               (inf (reqplan-in-flight rp))
+               (cat0 (reqplan-category rp))
+               (fk (reqplan-fault rp))
+               (step (reqplan-script rp))
+               (dl (fx+ (now-ms) timeout-ms))
+               (out (serve-planned-req cfd req up fk step dl timeout-ms))
+               (st-code (at out 0))
+               (fault-tag (at out 1))
+               (resp-body (at out 2))
+               (resp-bytes (at out 3))
+               (us (extract-usage-from-body resp-body))
+               (rec (make-proxyrecord ord t0 (fx- (now-ms) t0)
+                      (parsedreq-method req) (parsedreq-path req)
+                      (parsedreq-raw-bytes req) resp-bytes st-code fault-tag cat0
+                      (at us 0) (at us 1) (at us 2) (at us 3) inf
+                      (clip-str (parsedreq-body req) 32768)
+                      (clip-str resp-body 32768)))
+               (fref (sys-time-ns))
+               (me (self)))
+          ;; Record finish synchronously before closing client socket so next client request sees updated state.
+          (send spid (MsgFinish rec (fx> (len fault-tag) 0) fref me))
+          (let ((_ack (recv-px-ack fref (fx+ (now-ms) 3000))))
+            (net/acr-tcp-close cfd)
+            t)))))
+
+  ;; Synchronous helper querying the proxy state actor for one ReqPlan.
+  (def- self-plan-call ((spid (pid ProxyMsg)) (body str)) -> ReqPlan (!io !actors)
+    (let ((me (self))
+          (ref (sys-time-ns)))
+      (send spid (MsgBegin body ref me))
+      (recv-px-plan ref)))
+
+  ;; Write the planned fault, scripted response, or live upstream response to cfd.
+  ;; Returns #(http-status fault-tag response-body raw-bytes-written).
+  (def- serve-planned-req ((cfd i64) (req ParsedReq) (up (? UpstreamSpec))
+                           (fk (? FaultKind)) (step (? ScriptStep))
+                           (dl-ms i64) (timeout-ms i64))
+      -> (tuple i64 str str i64) (!io !fs-ro !actors !try)
+    (match fk
+      ((FaultHttp429 ra body)
+       (let ((w (make-http-429-resp ra body)))
+         (tcp-write-all cfd w 0 dl-ms)
+         (vec 429 "http_429" body (len w))))
+      ((FaultHttpStatus st body)
+       (let ((w (make-http-status-resp st "" body)))
+         (tcp-write-all cfd w 0 dl-ms)
+         (vec st "http_5xx" body (len w))))
+      ((FaultMidStreamReset nchunks chunk)
+       (let* ((ch0 (if (fx> (len chunk) 0) chunk
+                     "data: {\"choices\":[{\"delta\":{}}]}\n\n"))
+              (part (repeat-chunk ch0 (if (fx> nchunks 0) nchunks 1) (strbuf-new 256)))
+              (fake-cl (fx+ (len part) 2048))
+              (w (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: "
+                      (str fake-cl) "\r\n\r\n" part)))
+         (tcp-write-all cfd w 0 dl-ms)
+         (vec 200 "mid_stream_reset" part (len w))))
+      ((FaultDelay dms)
+       (if (fx> dms 0) (recv-match ((:after dms) t)) t)
+       (let ((inner (serve-nonfault-req cfd req up step dl-ms timeout-ms)))
+         (vec (at inner 0) "delay" (at inner 2) (at inner 3))))
+      (nil
+       (serve-nonfault-req cfd req up step dl-ms timeout-ms))))
+
+  ;; Serve either a scripted response step or a live upstream streaming reverse-proxy call.
+  (def- serve-nonfault-req ((cfd i64) (req ParsedReq) (up (? UpstreamSpec))
+                            (step (? ScriptStep)) (dl-ms i64) (timeout-ms i64))
+      -> (tuple i64 str str i64) (!io !fs-ro !actors !try)
+    (cond
+      ((not (null step))
+       (let ((dly (scriptstep-delay-ms step)))
+         (if (fx> dly 0) (recv-match ((:after dly) t)) t)
+         (let* ((st (scriptstep-status step))
+                (b (scriptstep-body step))
+                (w (make-http-status-resp st (scriptstep-headers step) b)))
+           (tcp-write-all cfd w 0 dl-ms)
+           (vec st "" b (len w)))))
+      ((not (null up))
+       (match (forward-to-upstream-stream up req cfd timeout-ms)
+         ((res/Err emsg)
+          (let* ((b (cat "{\"error\":{\"message\":" (js/json-quote-str emsg) "}}"))
+                 (w (make-http-status-resp 502 "" b)))
+            (tcp-write-all cfd w 0 dl-ms)
+            (vec 502 "upstream_error" b (len w))))
+         ((res/Ok tup)
+          (let ((st (at tup 0)) (eof-ok (at tup 1)) (raw (at tup 2)))
+            (vec (if eof-ok st 502) (if eof-ok "" "upstream_truncated")
+                 (extract-resp-body raw) (len raw))))))
+      (t
+       (let* ((b (make-sse-text "ok" 8 4))
+              (w (make-http-sse-body b)))
+         (tcp-write-all cfd w 0 dl-ms)
+         (vec 200 "" b (len w))))))
+
+  ;; Accept loop spawning one green actor per client connection until stopped or lfd closes.
+  (def- accept-loop ((lfd i64) (spid (pid ProxyMsg)) (up (? UpstreamSpec))
+                     (timeout-ms i64)) -> bool (!io !fs-ro !actors !try)
+    (let ((stop-msg (recv-match
+                      ((AcceptStop ref reply) (cons ref reply))
+                      ((:after 0) nil))))
+      (if (not (null stop-msg))
+        (progn
+          (net/acr-tcp-close lfd)
+          (send (cdr stop-msg) (PxAck (car stop-msg) t))
+          t)
+        (let ((cfd (net/acr-tcp-accept-opt lfd 200)))
+          (cond
+            ((null cfd) (accept-loop lfd spid up timeout-ms))
+            ((fx< cfd 0) t)
+            (t
+             (spawn (lambda () -> bool (handle-client-conn cfd spid up timeout-ms)) nil)
+             (accept-loop lfd spid up timeout-ms)))))))
+
+  ;; Start a loopback fault proxy according to cfg, returning ProxyHandle or error.
+  (def proxy-start ((cfg ProxyConfig)) -> (res/Result ProxyHandle str) (!io !fs !fs-ro !actors !try)
+    (let* ((u-str (proxyconfig-upstream-url cfg))
+           (up-res (if (fx> (len u-str) 0)
+                     (match (parse-upstream-url u-str)
+                       ((res/Ok u) (res/Ok u))
+                       ((res/Err e) (res/Err e)))
+                     (res/Ok nil))))
+      (match up-res
+        ((res/Err e) (res/Err e))
+        ((res/Ok up)
+         (let ((lp (net/acr-tcp-listen-opt 0)))
+           (if (null lp)
+             (res/Err "failed to bind loopback TCP listener for fault proxy")
+             (let* ((lfd (car lp))
+                    (port (cdr lp))
+                    (tmo (let ((t0 (proxyconfig-timeout-ms cfg))) (if (fx> t0 0) t0 30000)))
+                    (init-st (make-proxyactorstate 1 0 0 "normal" nil
+                               (proxyconfig-faults cfg) (map)
+                               (proxyconfig-scripts cfg) nil
+                               (proxyconfig-transcript-path cfg)))
+                    (spid (spawn (lambda () -> bool (proxy-state-loop init-st)) nil))
+                    (apid (spawn (lambda () -> bool (accept-loop lfd spid up tmo)) nil)))
+               (res/Ok (make-proxyhandle port spid apid lfd)))))))))
+
+  ;; Snapshot live proxy telemetry and per-request records.
+  (def proxy-snapshot ((h ProxyHandle)) -> ProxyStats (!io !actors)
+    (let ((me (self))
+          (ref (sys-time-ns)))
+      (send (proxyhandle-state-pid h) (MsgSnapshot ref me))
+      (recv-px-stats ref (fx+ (now-ms) 5000))))
+
+  ;; Append scripted response steps to a running proxy (used for multi-phase resume scenarios).
+  (def proxy-append-scripts ((h ProxyHandle) (steps (list ScriptStep))) -> bool (!io !actors)
+    (let ((me (self))
+          (ref (sys-time-ns)))
+      (send (proxyhandle-state-pid h) (MsgAppendScripts steps ref me))
+      (recv-px-ack ref (fx+ (now-ms) 5000))))
+
+  ;; Replace remaining scripted response steps on a running proxy (used after mid-task SIGKILL).
+  (def proxy-replace-scripts ((h ProxyHandle) (steps (list ScriptStep))) -> bool (!io !actors)
+    (let ((me (self))
+          (ref (sys-time-ns)))
+      (send (proxyhandle-state-pid h) (MsgReplaceScripts steps ref me))
+      (recv-px-ack ref (fx+ (now-ms) 5000))))
+
+  ;; Set request categorization phase ("normal" | "recovery_resume") on a running proxy.
+  (def proxy-set-phase ((h ProxyHandle) (phase str)) -> bool (!io !actors)
+    (let ((me (self))
+          (ref (sys-time-ns)))
+      (send (proxyhandle-state-pid h) (MsgSetPhase phase ref me))
+      (recv-px-ack ref (fx+ (now-ms) 5000))))
+
+  ;; Stop the loopback listener cleanly, join the accept actor, and flush final JSONL transcripts.
+  (def proxy-stop ((h ProxyHandle)) -> bool (!io !actors)
+    (let ((me (self))
+          (aref (sys-time-ns)))
+      (send (proxyhandle-accept-pid h) (AcceptStop aref me))
+      (let ((_aok (recv-px-ack aref (fx+ (now-ms) 2000)))
+            (sref (sys-time-ns)))
+        (send (proxyhandle-state-pid h) (MsgStop sref me))
+        (recv-px-ack sref (fx+ (now-ms) 3000))))))

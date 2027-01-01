@@ -1,0 +1,1759 @@
+;;; tools/bench/eval_runner.aln -- Pure-Alien head-to-head evaluation runner
+;;; comparing alien-harness and an optional stock Pi baseline across 6 real
+;;; coding tasks in deterministic CI proxy mode or interleaved paired A/B live mode.
+
+(import result :as res)
+(import json :as js)
+(import sh :as sh)
+(import bench.fault_proxy :as fp)
+(import bench.task_corpus :as tc)
+
+;; CLI configuration for eval-runner.
+(struct EvalCfg
+  (harness-cmd str)
+  (baseline-cmd str)
+  (opencode-cmd str)
+  (live-mode bool)
+  (trials i64)
+  (out-dir str)
+  (provider str)
+  (model str)
+  (api-base str)
+  (api-key-env str)
+  (failover-ladder str)
+  (task-filter (list str))
+  (timeout-s i64)
+  (fleet-mem-sessions i64))
+
+;; Full telemetry captured for one (system, task, trial) execution.
+(struct TrialResult
+  (mode str)
+  (system str)
+  (system-version str)
+  (task-id str)
+  (trial-num i64)
+  (passed bool)
+  (taxonomy str)
+  (pre-verify-failed bool)
+  (wall-ms i64)
+  (cold-start-ms i64)
+  (fault-recovery-ms i64)
+  (proxy-requests i64)
+  (total-in-tokens i64)
+  (total-out-tokens i64)
+  (cache-read-tokens i64)
+  (cache-write-tokens i64)
+  (prod-in-tokens i64)
+  (prod-out-tokens i64)
+  (coord-in-tokens i64)
+  (coord-out-tokens i64)
+  (zero-llm-cp-transitions i64)
+  (faults-injected i64)
+  (http-429-count i64)
+  (reset-count i64)
+  (peak-rss-kib i64)
+  (median-rss-kib i64)
+  (rss-samples i64)
+  (transcript-path str))
+
+;; Fleet memory probe result across N concurrent RPC sessions.
+(struct FleetMemStats
+  (requested-sessions i64)
+  (alive-sessions i64)
+  (peak-total-kib i64)
+  (median-total-kib i64)
+  (per-session-median-kib i64)
+  (samples i64))
+
+;; Tagged replies returned by the background VmRSS sampler actor.
+(data MemReply
+  (MemSyncAck (ref i64) (ok bool))
+  (MemStopRes (ref i64) (stats (tuple i64 i64 i64))))
+
+;; Messages accepted by the 250ms background process-tree VmRSS sampler actor.
+(data MemSamplerMsg
+  (MemSampleNow (ref i64) (reply (pid MemReply)))
+  (MemStop (ref i64) (reply (pid MemReply))))
+
+;; Tagged replies from bounded subprocess reader/waiter helper actors.
+(data ProcReply
+  (ProcLine (ref i64) (line (? str)))
+  (ProcExit (ref i64) (rc i64)))
+
+;; Monotonic clock in milliseconds.
+(def- now-ms () -> i64 !io
+  (fx/ (sys-time-ns) 1000000))
+
+;; True when haystack contains needle.
+(def- has-sub-p ((haystack str) (needle str)) -> bool
+  (and (fx> (len needle) 0) (fx>= (string-find haystack needle 0) 0)))
+
+;; True when byte b is ASCII whitespace.
+(def- ws-p ((b i64)) -> bool
+  (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+
+;; Trim leading and trailing ASCII whitespace from s0.
+(def- trim-ws ((s0 str)) -> str
+  (let* ((n (len s0))
+         (l (trim-l s0 0 n))
+         (r (trim-r s0 l n)))
+    (if (fx>= l r) "" (sub s0 l r))))
+
+;; Scan left boundary for trim-ws.
+(def- trim-l ((s0 str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (ws-p (byte s0 i))) (trim-l s0 (fx+ i 1) n) i))
+
+;; Scan right boundary for trim-ws.
+(def- trim-r ((s0 str) (i i64) (j i64)) -> i64
+  (if (and (fx> j i) (ws-p (byte s0 (fx- j 1)))) (trim-r s0 i (fx- j 1)) j))
+
+;; Parse non-negative base-10 integer, returning fallback on malformed input.
+(def- parse-i64-fb ((s0 str) (fb i64)) -> i64
+  (parse-i64-loop (trim-ws s0) 0 (len (trim-ws s0)) 0 nil fb))
+
+;; Tail-recursive base-10 integer scanner.
+(def- parse-i64-loop ((s0 str) (i i64) (n i64) (acc i64) (seen bool) (fb i64)) -> i64
+  (if (fx>= i n)
+    (if seen acc fb)
+    (let ((b (byte s0 i)))
+      (cond
+        ((and (fx>= b 48) (fx<= b 57) (fx< acc 1000000000000))
+         (parse-i64-loop s0 (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)) t fb))
+        (seen acc)
+        (t fb)))))
+
+;; True when s0 consists solely of 1 or more ASCII decimal digits.
+(def- digits-only-p ((s0 str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx= n 0) nil)
+    ((fx>= i n) t)
+    (t (let ((b (byte s0 i)))
+         (if (and (fx>= b 48) (fx<= b 57)) (digits-only-p s0 (fx+ i 1) n) nil)))))
+
+;; Split comma-separated string into trimmed non-empty elements.
+(def- split-csv ((s0 str) (pos i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= pos n)
+    (reverse acc)
+    (let* ((cm (string-find s0 "," pos))
+           (end (if (fx< cm 0) n cm))
+           (nxt (if (fx< cm 0) n (fx+ cm 1)))
+           (tok (trim-ws (sub s0 pos end))))
+      (split-csv s0 nxt n (if (fx> (len tok) 0) (cons tok acc) acc)))))
+
+;; Insert x into sorted ascending i64 list.
+(def- insert-sorted ((x i64) (xs (list i64))) -> (list i64)
+  (cond
+    ((null xs) (list x))
+    ((fx<= x (car xs)) (cons x xs))
+    (t (cons (car xs) (insert-sorted x (cdr xs))))))
+
+;; Sort small i64 list ascending.
+(def- sort-i64 ((xs (list i64)) (acc (list i64))) -> (list i64)
+  (if (null xs) acc (sort-i64 (cdr xs) (insert-sorted (car xs) acc))))
+
+;; Return k-th element (0-indexed) of non-empty i64 list.
+(def- nth-i64 ((xs (list i64)) (k i64)) -> i64
+  (cond
+    ((null xs) 0)
+    ((fx<= k 0) (car xs))
+    (t (nth-i64 (cdr xs) (fx- k 1)))))
+
+;; Compute #(min median p95 max) over an i64 list (returns #(0 0 0 0) when empty).
+(def- stats-i64 ((xs (list i64))) -> (tuple i64 i64 i64 i64)
+  (if (null xs)
+    (vec 0 0 0 0)
+    (let* ((s (sort-i64 xs nil))
+           (n (len s))
+           (mn (nth-i64 s 0))
+           (mx (nth-i64 s (fx- n 1)))
+           (med (if (fx= (fxmod n 2) 1)
+                  (nth-i64 s (fx/ n 2))
+                  (fx/ (fx+ (nth-i64 s (fx- (fx/ n 2) 1)) (nth-i64 s (fx/ n 2))) 2)))
+           (p95-idx (let ((k (fx/ (fx* 95 (fx- n 1)) 100)))
+                      (if (fx>= k n) (fx- n 1) k)))
+           (p95 (nth-i64 s p95-idx)))
+      (vec mn med p95 mx))))
+
+;; Format KiB as decimal MiB with one fractional digit (e.g. 8496 -> "8.3").
+(def- fmt-kib-as-mib ((kib i64)) -> str
+  (let* ((tenths (fx/ (fx+ (fx* kib 10) 512) 1024))
+         (whole (fx/ tenths 10))
+         (frac (fxmod tenths 10)))
+    (cat (str whole) "." (str frac))))
+
+;; Format milliseconds as seconds with two fractional digits (e.g. 1250 -> "1.25").
+(def- fmt-ms-as-s ((ms i64)) -> str
+  (let* ((centis (fx/ (fx+ ms 5) 10))
+         (whole (fx/ centis 100))
+         (frac (fxmod centis 100)))
+    (cat (str whole) "." (if (fx< frac 10) (cat "0" (str frac)) (str frac)))))
+
+;; Count occurrences of needle across LF-delimited lines in s0.
+(def- count-lines-with ((s0 str) (needle str) (pos i64) (n i64) (acc i64)) -> i64
+  (if (fx>= pos n)
+    acc
+    (let* ((nl (string-find s0 "\n" pos))
+           (end (if (fx< nl 0) n nl))
+           (nxt (if (fx< nl 0) n (fx+ nl 1)))
+           (ln (sub s0 pos end)))
+      (count-lines-with s0 needle nxt n (if (has-sub-p ln needle) (fx+ acc 1) acc)))))
+
+;; Extract integer field value following prefix (e.g. "PPid:" or "VmRSS:") from /proc/<pid>/status.
+(def- parse-proc-status-field ((body str) (pfx str)) -> i64
+  (let ((idx (string-find body pfx 0)))
+    (if (fx< idx 0)
+      0
+      (let* ((start (fx+ idx (len pfx)))
+             (nl (string-find body "\n" start))
+             (end (if (fx< nl 0) (len body) nl)))
+        (parse-i64-fb (sub body start end) 0)))))
+
+;; Scan /proc numeric entries directly in Pure Alien, ignoring processes that vanish mid-scan.
+;; Returns #(ppid-map pgid-map rss-map pid-list).
+(def- scan-proc-entries ((entries (list str)) (par (map i64 i64)) (pgr (map i64 i64))
+                         (mem (map i64 i64)) (pids (list i64)))
+    -> (tuple (map i64 i64) (map i64 i64) (map i64 i64) (list i64)) (!fs-ro !try)
+  (if (null entries)
+    (vec par pgr mem pids)
+    (let ((nm (car entries)))
+      (if (not (digits-only-p nm 0 (len nm)))
+        (scan-proc-entries (cdr entries) par pgr mem pids)
+        (let* ((p (parse-i64-fb nm 0))
+               (rr (xa-try (lambda () -> str (read-file (cat "/proc/" nm "/status"))))))
+          (if (or (fx<= p 0) (not (eq (at rr 0) 'ok)))
+            (scan-proc-entries (cdr entries) par pgr mem pids)
+            (let* ((body (at rr 1))
+                   (pp (parse-proc-status-field body "\nPPid:"))
+                   (pg (parse-proc-status-field body "\nNSpgid:"))
+                   (rss (parse-proc-status-field body "\nVmRSS:")))
+              (scan-proc-entries (cdr entries)
+                (put par p pp) (put pgr p pg) (put mem p rss) (cons p pids)))))))))
+
+;; Parse one whitespace-separated `ps -eo pid=,ppid=,pgid=,rss=` line into #(pid ppid pgid rss).
+(def- parse-ps-row ((ln str)) -> (tuple i64 i64 i64 i64)
+  (let* ((s (trim-ws ln))
+         (n (len s))
+         (r1 (scan-tok s 0 n))
+         (r2 (scan-tok s (cdr r1) n))
+         (r3 (scan-tok s (cdr r2) n))
+         (r4 (scan-tok s (cdr r3) n)))
+    (vec (parse-i64-fb (car r1) 0) (parse-i64-fb (car r2) 0)
+         (parse-i64-fb (car r3) 0) (parse-i64-fb (car r4) 0))))
+
+;; Read next whitespace-delimited token from s starting at i, returning (token . next-idx).
+(def- scan-tok ((s str) (i i64) (n i64)) -> (pair str i64)
+  (let ((i0 (trim-l s i n)))
+    (scan-tok-end s i0 i0 n)))
+
+;; Advance j until whitespace or end of s.
+(def- scan-tok-end ((s str) (i0 i64) (j i64) (n i64)) -> (pair str i64)
+  (if (or (fx>= j n) (ws-p (byte s j)))
+    (cons (sub s i0 j) j)
+    (scan-tok-end s i0 (fx+ j 1) n)))
+
+;; Parse all lines of POSIX `ps -eo pid=,ppid=,pgid=,rss=` output into process maps.
+(def- parse-ps-lines ((s str) (pos i64) (n i64) (par (map i64 i64)) (pgr (map i64 i64))
+                      (mem (map i64 i64)) (pids (list i64)))
+    -> (tuple (map i64 i64) (map i64 i64) (map i64 i64) (list i64))
+  (if (fx>= pos n)
+    (vec par pgr mem pids)
+    (let* ((nl (string-find s "\n" pos))
+           (end (if (fx< nl 0) n nl))
+           (nxt (if (fx< nl 0) n (fx+ nl 1)))
+           (row (parse-ps-row (sub s pos end)))
+           (p (at row 0)))
+      (if (fx<= p 0)
+        (parse-ps-lines s nxt n par pgr mem pids)
+        (parse-ps-lines s nxt n (put par p (at row 1)) (put pgr p (at row 2))
+          (put mem p (at row 3)) (cons p pids))))))
+
+;; Snapshot live process table via Pure-Alien /proc scan on Linux or POSIX ps fallback on macOS.
+(def- snapshot-proc-table () -> (tuple (map i64 i64) (map i64 i64) (map i64 i64) (list i64))
+    (!io !fs-ro !exec !try)
+  (if (sh/exists-p "/proc/self/status")
+    (let ((lr (xa-try (lambda () -> (list str) (sys-readdir "/proc")))))
+      (if (eq (at lr 0) 'ok)
+        (scan-proc-entries (at lr 1) (map) (map) (map) nil)
+        (vec (map) (map) (map) nil)))
+    (let ((r (sh/exec-cmd (list "ps" "-eo" "pid=,ppid=,pgid=,rss=") "")))
+      (if (fx= (at r 0) 0)
+        (let ((out (at r 1))) (parse-ps-lines out 0 (len out) (map) (map) (map) nil))
+        (vec (map) (map) (map) nil)))))
+
+;; True when pid p belongs to root-pid's process tree or process group (up to depth 16).
+(def- in-proc-tree-p ((p i64) (root-pid i64) (par (map i64 i64)) (pgr (map i64 i64)) (depth i64)) -> bool
+  (cond
+    ((or (fx<= p 0) (fx<= root-pid 0) (fx> depth 16)) nil)
+    ((fx= p root-pid) t)
+    ((and (has pgr p) (fx= (get pgr p) root-pid)) t)
+    ((has par p) (in-proc-tree-p (get par p) root-pid par pgr (fx+ depth 1)))
+    (t nil)))
+
+;; True when pid p belongs to any root PID in roots.
+(def- in-any-tree-p ((p i64) (roots (list i64)) (par (map i64 i64)) (pgr (map i64 i64))) -> bool
+  (cond
+    ((null roots) nil)
+    ((in-proc-tree-p p (car roots) par pgr 0) t)
+    (t (in-any-tree-p p (cdr roots) par pgr))))
+
+;; Sum VmRSS in KiB across all PIDs belonging to any root in roots from one process snapshot.
+(def- sum-roots-rss-kib ((pids (list i64)) (roots (list i64)) (par (map i64 i64))
+                         (pgr (map i64 i64)) (mem (map i64 i64)) (acc i64)) -> i64
+  (if (null pids)
+    acc
+    (let* ((p (car pids))
+           (add (if (and (in-any-tree-p p roots par pgr) (has mem p)) (get mem p) 0)))
+      (sum-roots-rss-kib (cdr pids) roots par pgr mem (fx+ acc add)))))
+
+;; Collect all PIDs belonging to root-pid's process tree (used for leak-free SIGKILL cleanup).
+(def- collect-tree-pids ((pids (list i64)) (root-pid i64) (par (map i64 i64))
+                         (pgr (map i64 i64)) (acc (list i64))) -> (list i64)
+  (if (null pids)
+    acc
+    (let ((p (car pids)))
+      (collect-tree-pids (cdr pids) root-pid par pgr
+        (if (in-proc-tree-p p root-pid par pgr 0) (cons p acc) acc)))))
+
+;; Sample total process-tree VmRSS in KiB across one or more root PIDs in a single atomic scan.
+(def- sample-roots-rss-kib ((roots (list i64))) -> i64 (!io !fs-ro !exec !try)
+  (if (null roots)
+    0
+    (let ((snap (snapshot-proc-table)))
+      (sum-roots-rss-kib (at snap 3) roots (at snap 0) (at snap 1) (at snap 2) 0))))
+
+;; Read pid-file and sample its process-tree VmRSS once, returning updated sample list.
+(def- take-one-rss-sample ((pid-file str) (samples (list i64))) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((p-res (xa-try (lambda () -> str (read-file pid-file))))
+         (pid-v (if (eq (at p-res 0) 'ok) (parse-i64-fb (at p-res 1) 0) 0))
+         (rss (if (fx> pid-v 0) (sample-roots-rss-kib (list pid-v)) 0)))
+    (if (fx> rss 0) (cons rss samples) samples)))
+
+;; Background actor sampling process-tree VmRSS every 250ms (and on explicit triggers) until MemStop.
+(def- rss-sampler-loop ((pid-file str) (samples (list i64))) -> bool (!io !fs-ro !exec !actors !try)
+  (recv-match
+    ((MemSampleNow ref reply)
+     (let ((s2 (take-one-rss-sample pid-file samples)))
+       (send reply (MemSyncAck ref t))
+       (rss-sampler-loop pid-file s2)))
+    ((MemStop ref reply)
+     (let* ((final-s (if (null samples) (take-one-rss-sample pid-file samples) samples))
+            (st (stats-i64 final-s))
+            (pk (at st 3))
+            (med (at st 1)))
+       (send reply (MemStopRes ref (vec pk med (len final-s))))
+       t))
+    ((:after 250)
+     (rss-sampler-loop pid-file (take-one-rss-sample pid-file samples)))))
+
+;; Wait for matching MemSyncAck reply before dl-ms, ignoring stale refs.
+(def- recv-mem-ack ((want-ref i64) (dl-ms i64)) -> bool (!io !actors)
+  (let ((rem (fx- dl-ms (now-ms))))
+    (if (fx<= rem 0)
+      nil
+      (recv-match
+        ((MemSyncAck r ok) (if (fx= r want-ref) ok (recv-mem-ack want-ref dl-ms)))
+        ((:after rem) nil)))))
+
+;; Wait for matching MemStopRes reply before dl-ms, ignoring stale refs.
+(def- recv-mem-stop ((want-ref i64) (dl-ms i64)) -> (tuple i64 i64 i64) (!io !actors)
+  (let ((rem (fx- dl-ms (now-ms))))
+    (if (fx<= rem 0)
+      (vec 0 0 0)
+      (recv-match
+        ((MemStopRes r tup) (if (fx= r want-ref) tup (recv-mem-stop want-ref dl-ms)))
+        ((:after rem) (vec 0 0 0))))))
+
+;; Synchronously trigger one VmRSS sample while the target process is guaranteed alive.
+(def- rss-sample-sync ((sp (pid MemSamplerMsg))) -> bool (!io !actors)
+  (let ((me (self)) (ref (sys-time-ns)))
+    (send sp (MemSampleNow ref me))
+    (recv-mem-ack ref (fx+ (now-ms) 2000))))
+
+;; Start a 250ms VmRSS sampler actor watching pid-file.
+(def- rss-sampler-start ((pid-file str)) -> (pid MemSamplerMsg) (!io !fs-ro !exec !actors !try)
+  (spawn (lambda () -> bool (rss-sampler-loop pid-file nil)) nil))
+
+;; Stop sampler actor and return #(peak-kib median-kib sample-count).
+(def- rss-sampler-stop ((sp (pid MemSamplerMsg))) -> (tuple i64 i64 i64) (!io !actors)
+  (let ((me (self)) (ref (sys-time-ns)))
+    (send sp (MemStop ref me))
+    (recv-mem-stop ref (fx+ (now-ms) 3000))))
+
+;; Wait for matching ProcLine reply before dl-ms, dropping stale late-reader messages.
+(def- recv-proc-line ((want-ref i64) (dl-ms i64)) -> (tuple sym (? str)) (!io !actors)
+  (let ((rem (fx- dl-ms (now-ms))))
+    (if (fx<= rem 0)
+      (vec 'timeout nil)
+      (recv-match
+        ((ProcLine r ln) (if (fx= r want-ref) (vec 'ok ln) (recv-proc-line want-ref dl-ms)))
+        ((:after rem) (vec 'timeout nil))))))
+
+;; Wait for matching ProcExit reply before dl-ms, dropping stale waiter messages.
+(def- recv-proc-exit ((want-ref i64) (dl-ms i64)) -> (? i64) (!io !actors)
+  (let ((rem (fx- dl-ms (now-ms))))
+    (if (fx<= rem 0)
+      nil
+      (recv-match
+        ((ProcExit r rc) (if (fx= r want-ref) rc (recv-proc-exit want-ref dl-ms)))
+        ((:after rem) nil)))))
+
+;; Write to child stdin safely, returning nil instead of throwing on broken pipe / early exit.
+(def- safe-proc-write ((ph i64) (data (? str))) -> bool (!exec !try)
+  (eq (at (xa-try (lambda () -> bool (proc-write ph data) t)) 0) 'ok))
+
+;; Read one line from process handle ph with bounded wall-clock timeout rem-ms.
+(def- read-line-bounded ((ph i64) (rem-ms i64)) -> (tuple sym (? str)) (!io !exec !actors !try)
+  (if (fx<= rem-ms 0)
+    (vec 'timeout nil)
+    (let ((me (self))
+          (ref (sys-time-ns)))
+      (spawn (lambda () -> bool
+               (let* ((r (xa-try (lambda () -> (? str) (proc-read-line ph))))
+                      (ln (if (eq (at r 0) 'ok) (at r 1) nil)))
+                 (send me (ProcLine ref ln))
+                 t))
+        nil)
+      (recv-proc-line ref (fx+ (now-ms) rem-ms)))))
+
+;; Read lines from ph until needle appears, EOF, or dl-ms expires. Returns #(found-p timed-out-p output).
+(def- read-until-needle ((ph i64) (needle str) (dl-ms i64) (sb !strbuf))
+    -> (tuple bool bool str) (!io !exec !actors !try)
+  (let ((rem (fx- dl-ms (now-ms))))
+    (if (fx<= rem 0)
+      (vec nil t (strbuf-to-str sb))
+      (let ((rr (read-line-bounded ph rem)))
+        (if (not (eq (at rr 0) 'ok))
+          (vec nil t (strbuf-to-str sb))
+          (let ((ln (at rr 1)))
+            (cond
+              ((null ln) (vec nil nil (strbuf-to-str sb)))
+              ((has-sub-p ln needle)
+               (vec t nil (strbuf-to-str (strbuf-push-str! (strbuf-push-str! sb ln) "\n"))))
+              (t
+               (read-until-needle ph needle dl-ms
+                 (strbuf-push-str! (strbuf-push-str! sb ln) "\n"))))))))))
+
+;; Wait for process handle ph to exit within ms, killing its process group on timeout.
+(def- wait-proc-bounded ((ph i64) (ms i64)) -> i64 (!io !exec !actors !try)
+  (let ((me (self))
+        (ref (sys-time-ns)))
+    (spawn (lambda () -> bool
+             (let* ((r (xa-try (lambda () -> i64 (proc-wait ph))))
+                    (rc (if (eq (at r 0) 'ok) (at r 1) -1)))
+               (send me (ProcExit ref rc))
+               t))
+      nil)
+    (let ((rc (recv-proc-exit ref (fx+ (now-ms) ms))))
+      (if (not (null rc))
+        rc
+        (let ((_k (xa-try (lambda () -> bool (proc-kill-pgrp ph))))
+              (_w (xa-try (lambda () -> i64 (proc-wait ph)))))
+          -1)))))
+
+;; Kill every PID in a list (plus their process groups) with SIGKILL to guarantee zero orphans.
+(def- kill-pid-list ((pids (list i64))) -> bool (!io !fs-ro !exec)
+  (if (null pids)
+    t
+    (let ((p (car pids)))
+      (if (fx> p 1)
+        (progn
+          (sh/exec-cmd (list "kill" "-9" "--" (cat "-" (str p))) "")
+          (sh/exec-cmd (list "kill" "-9" (str p)) "")
+          (kill-pid-list (cdr pids)))
+        (kill-pid-list (cdr pids))))))
+
+;; Snapshot descendant tree of os-pid + sleeper PID file before killing harness, then kill leftovers AFTER harness exits.
+(def- collect-cleanup-pids ((os-pid i64) (sleeper-pid-file str)) -> (list i64) (!io !fs-ro !exec !try)
+  (let* ((snap (snapshot-proc-table))
+         (tree (if (fx> os-pid 0)
+                 (collect-tree-pids (at snap 3) os-pid (at snap 0) (at snap 1) nil)
+                 nil))
+         (sr (xa-try (lambda () -> str (read-file sleeper-pid-file))))
+         (spid (if (eq (at sr 0) 'ok) (parse-i64-fb (at sr 1) 0) 0)))
+    (if (fx> spid 0) (cons spid tree) tree)))
+
+;; Poll until file path exists or dl-ms expires.
+(def- wait-file-until ((path str) (dl-ms i64)) -> bool (!io !fs-ro !actors)
+  (cond
+    ((sh/exists-p path) t)
+    ((fx>= (now-ms) dl-ms) nil)
+    (t (progn (recv-match ((:after 40) t)) (wait-file-until path dl-ms)))))
+
+;; Probe exact single-line version string from bin --version with a 5s wall-clock bound (empty on failure/timeout).
+(def- probe-version ((bin str)) -> str (!io !fs-ro !exec !actors !try)
+  (if (or (fx= (len bin) 0) (not (sh/exec-p bin)))
+    ""
+    (let ((hr (xa-try (lambda () -> i64 (proc-spawn-pgrp (list bin "--version"))))))
+      (if (not (eq (at hr 0) 'ok))
+        ""
+        (let* ((h (at hr 1))
+               (_cl (safe-proc-write h nil))
+               (rr (read-line-bounded h 5000))
+               (raw-ln (at rr 1))
+               (ln (if (and (eq (at rr 0) 'ok) (not (null raw-ln))) (trim-ws raw-ln) ""))
+               (_k (if (not (eq (at rr 0) 'ok)) (xa-try (lambda () -> bool (proc-kill-pgrp h))) (vec 'ok t)))
+               (_w (wait-proc-bounded h 2000)))
+          ln)))))
+
+;; Build clean environment + workspace cwd + pidfile-recording exec argv for launching a harness.
+(def- wrap-pid-argv ((ws str) (pid-file str) (env-kv (list str)) (cmd-argv (list str))) -> (list str)
+  (append
+    (list "/bin/sh" "-c"
+      "ws=\"$1\"; pf=\"$2\"; shift 2; printf '%s\\n' \"$$\" > \"$pf\"; cd \"$ws\" && exec /usr/bin/env \"$@\""
+      "_" ws pid-file)
+    (append env-kv cmd-argv)))
+
+;; Compute effective alien-harness --failover-ladder value for this run.
+(def- effective-alien-ladder ((cfg EvalCfg)) -> str
+  (let ((prov (evalcfg-provider cfg))
+        (mod (evalcfg-model cfg))
+        (custom (evalcfg-failover-ladder cfg)))
+    (cond
+      ((fx> (len custom) 0) custom)
+      ((evalcfg-live-mode cfg) (cat prov "/" mod))
+      (t (cat prov "/" mod "," prov "/eval-slot-2," prov "/eval-slot-3," prov "/eval-slot-4")))))
+
+;; Build alien-harness RPC argv pointing at loopback proxy port.
+(def- build-alien-argv ((cfg EvalCfg) (ws str) (db-dir str) (sess-file str) (port i64)) -> (list str)
+  (let* ((prov (evalcfg-provider cfg))
+         (mod (evalcfg-model cfg))
+         (ladder (effective-alien-ladder cfg)))
+    (list (evalcfg-harness-cmd cfg)
+      "--mode" "rpc" "--live-llm" "--allow-write" "--allow-bash"
+      "--workspace" ws "--db" db-dir "--session-file" sess-file
+      "--provider" prov "--model" mod
+      "--failover-ladder" ladder
+      "--api-key-env" (evalcfg-api-key-env cfg)
+      "--api-base" (cat "http://127.0.0.1:" (str port)))))
+
+;; Build isolated stock Pi RPC argv disabling ambient extensions, skills, templates, themes, and context files.
+(def- build-baseline-argv ((cfg EvalCfg) (sess-file str)) -> (list str)
+  (list (evalcfg-baseline-cmd cfg)
+    "--mode" "rpc" "--provider" (evalcfg-provider cfg) "--model" (evalcfg-model cfg)
+    "--session" sess-file
+    "--no-extensions" "--no-skills" "--no-prompt-templates" "--no-themes" "--no-context-files"))
+
+;; Choose the provider-appropriate proxy baseUrl for stock Pi models.json:
+;; Anthropic SDK appends /v1/messages (use proxy root); Gemini SDK appends /models/... (use /v1beta,
+;; deduplicated against an upstream /v1beta base by fault_proxy join-upstream-path); OpenAI uses /v1.
+(def- pi-proxy-base-url ((prov str) (port i64)) -> str
+  (let ((p (string-downcase prov)))
+    (cond
+      ((or (equal p "anthropic") (has-sub-p p "anthropic"))
+       (cat "http://127.0.0.1:" (str port)))
+      ((or (equal p "google") (equal p "gemini")
+           (has-sub-p p "gemini") (has-sub-p p "google"))
+       (cat "http://127.0.0.1:" (str port) "/v1beta"))
+      (t
+       (cat "http://127.0.0.1:" (str port) "/v1")))))
+
+;; Write isolated stock Pi agent-dir models.json (0700 dirs, 0600 file) routing baseUrl through proxy.
+(def- setup-isolated-pi-agent ((root str) (cfg EvalCfg) (port i64)) -> (pair str str) (!fs !exec !try)
+  (let* ((pi-home (cat root "/pi-home"))
+         (pi-agent (cat root "/pi-agent"))
+         (prov (evalcfg-provider cfg))
+         (base-url (pi-proxy-base-url prov port))
+         (models-json (cat "{\"providers\":{" (js/json-quote-str prov)
+                           ":{\"baseUrl\":" (js/json-quote-str base-url) "}}}\n")))
+    (sh/chmod "700" root)
+    (sh/mkdir-p pi-home)
+    (sh/mkdir-p pi-agent)
+    (sh/chmod "700" pi-home)
+    (sh/chmod "700" pi-agent)
+    (write-file (cat pi-agent "/models.json") models-json)
+    (sh/chmod "600" (cat pi-agent "/models.json"))
+    (cons pi-home pi-agent)))
+
+;; Build isolated OpenCode one-shot CLI argv (`opencode run --format json --model <provider>/<model> <prompt>`).
+(def- build-opencode-argv ((cfg EvalCfg) (prompt str)) -> (list str)
+  (list (evalcfg-opencode-cmd cfg)
+    "run" "--format" "json"
+    "--model" (cat (evalcfg-provider cfg) "/" (evalcfg-model cfg))
+    prompt))
+
+;; Choose the provider-appropriate proxy baseURL for OpenCode opencode.json
+;; (Vercel AI SDK @ai-sdk/openai appends /chat/completions, @ai-sdk/anthropic appends /messages,
+;; and @ai-sdk/google appends /models/...; fault_proxy join-upstream-path deduplicates /v1 and /v1beta).
+(def- opencode-proxy-base-url ((prov str) (port i64)) -> str
+  (let ((p (string-downcase prov)))
+    (if (or (equal p "google") (equal p "gemini")
+            (has-sub-p p "gemini") (has-sub-p p "google"))
+      (cat "http://127.0.0.1:" (str port) "/v1beta")
+      (cat "http://127.0.0.1:" (str port) "/v1"))))
+
+;; Write isolated OpenCode XDG directories (0700) and opencode.json (0600) routing provider traffic
+;; through loopback proxy via {env:VAR} reference (never writing plaintext API keys to disk).
+(def- setup-isolated-opencode ((root str) (cfg EvalCfg) (port i64)) -> (list str) (!fs !exec !try)
+  (let* ((oc-home (cat root "/oc-home"))
+         (oc-cfg (cat root "/oc-cfg"))
+         (oc-data (cat root "/oc-data"))
+         (oc-state (cat root "/oc-state"))
+         (oc-cache (cat root "/oc-cache"))
+         (cfg-path (cat root "/opencode.json"))
+         (prov (evalcfg-provider cfg))
+         (key-var (evalcfg-api-key-env cfg))
+         (base-url (opencode-proxy-base-url prov port))
+         (cfg-json (cat "{\"$schema\":\"https://opencode.ai/config.json\","
+                        "\"permission\":\"allow\","
+                        "\"provider\":{" (js/json-quote-str prov)
+                        ":{\"options\":{\"baseURL\":" (js/json-quote-str base-url)
+                        ",\"apiKey\":" (js/json-quote-str (cat "{env:" key-var "}")) "}}}}\n")))
+    (sh/chmod "700" root)
+    (sh/mkdir-p oc-home)
+    (sh/mkdir-p oc-cfg)
+    (sh/mkdir-p oc-data)
+    (sh/mkdir-p oc-state)
+    (sh/mkdir-p oc-cache)
+    (sh/chmod "700" oc-home)
+    (sh/chmod "700" oc-cfg)
+    (sh/chmod "700" oc-data)
+    (sh/chmod "700" oc-state)
+    (sh/chmod "700" oc-cache)
+    (write-file cfg-path cfg-json)
+    (sh/chmod "600" cfg-path)
+    (list (cat "HOME=" oc-home)
+          (cat "XDG_CONFIG_HOME=" oc-cfg)
+          (cat "XDG_DATA_HOME=" oc-data)
+          (cat "XDG_STATE_HOME=" oc-state)
+          (cat "XDG_CACHE_HOME=" oc-cache)
+          (cat "OPENCODE_CONFIG=" cfg-path)
+          (cat "OPENCODE_CONFIG_DIR=" oc-cfg)
+          "OPENCODE_DISABLE_AUTOUPDATE=1"
+          "OPENCODE_DISABLE_LSP_DOWNLOAD=1"
+          "OPENCODE_DISABLE_DEFAULT_PLUGINS=1"
+          "OPENCODE_DISABLE_CLAUDE_CODE=1"
+          (cat "GOOGLE_GENERATIVE_AI_BASE_URL=http://127.0.0.1:" (str port) "/v1beta"))))
+
+;; Build env overrides passed to the harness under test so all HTTP traffic routes through proxy.
+(def- build-trial-env ((cfg EvalCfg) (sys-name str) (root str) (port i64)) -> (list str) (!fs !exec !try)
+  (let* ((key-var (evalcfg-api-key-env cfg))
+         (live-key (let ((v (sh/getenv key-var))) (if (null v) "" v)))
+         (eff-key (if (evalcfg-live-mode cfg) live-key "eval-deterministic-key"))
+         (base-url (cat "http://127.0.0.1:" (str port) "/v1"))
+         (root-url (cat "http://127.0.0.1:" (str port)))
+         (common (list (cat key-var "=" eff-key)
+                       (cat "OPENAI_BASE_URL=" base-url)
+                       (cat "ANTHROPIC_BASE_URL=" root-url)
+                       (cat "GEMINI_BASE_URL=" root-url))))
+    (cond
+      ((equal sys-name "alien-harness") common)
+      ((equal sys-name "opencode")
+       (append (setup-isolated-opencode root cfg port) common))
+      (t
+       (let ((pi-dirs (setup-isolated-pi-agent root cfg port)))
+         (append (list (cat "HOME=" (car pi-dirs))
+                       (cat "PI_CODING_AGENT_DIR=" (cdr pi-dirs)))
+           common))))))
+
+;; Read the store's own zero-LLM transition counter from the last /fleet
+;; line. Counting widgets and retry frames would wear the counter's name
+;; without measuring it, and baselines simply don't publish one.
+(def- count-zero-llm-cp ((out str)) -> i64
+  (last-counter out 0 -1))
+
+;; Last control_transitions value in out, or -1 when none was published.
+(def- last-counter ((out str) (i i64) (acc i64)) -> i64
+  (let ((p (string-find out "control_transitions=" i)))
+    (if (fx< p 0)
+      acc
+      (let* ((start (fx+ p 20))
+             (nl (string-find out ")" start))
+             (end (if (fx< nl 0) (len out) nl)))
+        (last-counter out end (parse-i64-fb (sub out start end) acc))))))
+
+;; Verify whether any recorded post-restart proxy request carries needle (proving persisted session survived).
+(def- any-recovery-req-has-p ((recs (list fp/ProxyRecord)) (needle str)) -> bool
+  (cond
+    ((null recs) nil)
+    ((and (equal (fp/proxyrecord-category (car recs)) "recovery_resume")
+          (has-sub-p (fp/proxyrecord-req-preview (car recs)) needle))
+     t)
+    (t (any-recovery-req-has-p (cdr recs) needle))))
+
+;; Execute T6_sigkill_and_resume two-phase trial: phase 1 -> SIGKILL mid-task -> restart -> resume.
+;; Returns #(settled-ok timed-out kill-valid cold-ms rec-ms out-txt early-fail-reason).
+(def- run-sigkill-trial ((cfg EvalCfg) (task tc/CorpusTask) (sys-name str)
+                         (root str) (ws str) (db-dir str) (sess-file str) (pid-file str)
+                         (phandle fp/ProxyHandle) (sp (pid MemSamplerMsg)) (dl-ms i64))
+    -> (tuple bool bool bool i64 i64 str str) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((port (fp/proxyhandle-port phandle))
+         (env-kv (build-trial-env cfg sys-name root port))
+         (argv1 (if (equal sys-name "alien-harness")
+                  (build-alien-argv cfg ws db-dir sess-file port)
+                  (build-baseline-argv cfg sess-file)))
+         (t-sp0 (now-ms))
+         (h1-r (xa-try (lambda () -> i64 (proc-spawn-pgrp (wrap-pid-argv ws pid-file env-kv argv1))))))
+    (if (not (eq (at h1-r 0) 'ok))
+      (vec nil nil nil 0 0 "" "spawn_failed")
+      (let* ((h1 (at h1-r 1))
+             (wgs1 (safe-proc-write h1 "{\"id\":\"gs1\",\"type\":\"get_state\"}\n"))
+             (gs1 (if wgs1 (read-until-needle h1 "\"id\":\"gs1\"" (fx+ (now-ms) 10000) (strbuf-new 256))
+                    (vec nil nil "")))
+             (cold-ms (fx- (now-ms) t-sp0))
+             (_ms1 (rss-sample-sync sp)))
+        (if (not (at gs1 0))
+          (progn
+            (xa-try (lambda () -> bool (proc-kill-pgrp h1)))
+            (wait-proc-bounded h1 3000)
+            (vec nil (at gs1 1) nil cold-ms 0 (at gs1 2) (if (at gs1 1) "timeout" "early_exit")))
+          (let* ((p1-msg (tc/corpustask-prompt task))
+                 (wp1 (safe-proc-write h1 (cat "{\"id\":\"p1\",\"type\":\"prompt\",\"message\":"
+                                               (js/json-quote-str p1-msg) "}\n")))
+                 (live-p (evalcfg-live-mode cfg))
+                 ;; In deterministic mode: finish Turn 1 so session-file persists T6_RESUME_CTX_7319,
+                 ;; then start Turn 2 and SIGKILL mid-execution once .t6-phase1-ready appears.
+                 ;; In live mode: interrupt as soon as first tool_execution_start fires (never after completion!).
+                 (p1-set (if (and wp1 (not live-p))
+                           (read-until-needle h1 "\"type\":\"agent_settled\"" (fx+ (now-ms) 12000) (strbuf-new 512))
+                           (vec wp1 nil "")))
+                 (wp1b (if (and (not live-p) (at p1-set 0))
+                         (safe-proc-write h1 "{\"id\":\"p1b\",\"type\":\"prompt\",\"message\":\"Proceed to stage 2 now.\"}\n")
+                         wp1))
+                 (ready-file (cat ws "/.t6-phase1-ready"))
+                 (kill-trigger (if live-p
+                                 (let ((tr (read-until-needle h1 "\"type\":\"tool_execution_start\""
+                                             (fx+ (now-ms) 30000) (strbuf-new 512))))
+                                   (at tr 0))
+                                 (and wp1b (wait-file-until ready-file (fx+ (now-ms) 12000)))))
+                 (_ms2 (rss-sample-sync sp))
+                 ;; Snapshot proxy request count + child PIDs BEFORE killing, then kill HARNESS FIRST so
+                 ;; it cannot observe child exit 137 and finish the interrupted turn before SIGKILL.
+                 (pre-kill-reqs (fp/proxystats-total-requests (fp/proxy-snapshot phandle)))
+                 (pre-kill-v (tc/verify-task-repo-trusted (tc/corpustask-id task) ws (cat root "/prekill-v")))
+                 (kill-valid (and kill-trigger (not (at pre-kill-v 0))))
+                 (t-kill (now-ms))
+                 (pid-r (xa-try (lambda () -> str (read-file pid-file))))
+                 (os-pid (if (eq (at pid-r 0) 'ok) (parse-i64-fb (at pid-r 1) 0) 0))
+                 (leftovers (collect-cleanup-pids os-pid (cat ws "/.t6-sleeper.pid")))
+                 (_k-har (if (fx> os-pid 1) (sh/exec-cmd (list "kill" "-9" (str os-pid)) "") (vec 0 "" "")))
+                 (_kp (xa-try (lambda () -> bool (proc-kill-pgrp h1))))
+                 (_w1 (wait-proc-bounded h1 3000))
+                 ;; Harness is now confirmed dead; clean up any surviving descendant sleepers.
+                 (_kt (kill-pid-list leftovers))
+                 (post-kill-reqs (fp/proxystats-total-requests (fp/proxy-snapshot phandle)))
+                 (no-extra-req (fx<= post-kill-reqs pre-kill-reqs)))
+            (cond
+              ((not kill-valid) (vec nil nil nil cold-ms 0 (at p1-set 2) "kill_not_mid_task"))
+              ((not no-extra-req) (vec nil nil nil cold-ms 0 (at p1-set 2) "kill_after_extra_request"))
+              (t
+              (let* ((_ph (fp/proxy-set-phase phandle "recovery_resume"))
+                     (_ap (if (not live-p)
+                            (fp/proxy-replace-scripts phandle (tc/corpustask-det-resume-scripts task))
+                            t))
+                     (h2-r (xa-try (lambda () -> i64 (proc-spawn-pgrp (wrap-pid-argv ws pid-file env-kv argv1))))))
+                (if (not (eq (at h2-r 0) 'ok))
+                  (vec nil nil t cold-ms 0 (at p1-set 2) "resume_spawn_failed")
+                  (let* ((h2 (at h2-r 1))
+                         (wgs2 (safe-proc-write h2 "{\"id\":\"gs2\",\"type\":\"get_state\"}\n"))
+                         (gs2 (if wgs2 (read-until-needle h2 "\"id\":\"gs2\"" (fx+ (now-ms) 10000) (strbuf-new 256))
+                                (vec nil nil "")))
+                         (_ms3 (rss-sample-sync sp))
+                         (rec-ms (fx- (now-ms) t-kill))
+                         (wfl (if (and (at gs2 0) (equal sys-name "alien-harness"))
+                                (safe-proc-write h2 "{\"id\":\"fl1\",\"type\":\"prompt\",\"message\":\"/fleet\"}\n")
+                                t))
+                         (fl-r (if (and (at gs2 0) wfl (equal sys-name "alien-harness"))
+                                 (read-until-needle h2 "\"type\":\"agent_settled\"" (fx+ (now-ms) 10000) (strbuf-new 256))
+                                 (vec t nil "")))
+                         (r-msg (tc/corpustask-resume-prompt task))
+                         (wp2 (if (at gs2 0)
+                                (safe-proc-write h2 (cat "{\"id\":\"p2\",\"type\":\"prompt\",\"message\":"
+                                                         (js/json-quote-str r-msg) "}\n"))
+                                nil))
+                         ;; Wait for agent_settled for BOTH alien-harness and stock Pi.
+                         (p2-r (if wp2
+                                 (read-until-needle h2 "\"type\":\"agent_settled\"" dl-ms (strbuf-new 512))
+                                 (vec nil nil "")))
+                         (_ms4 (rss-sample-sync sp))
+                         (fl2-r (if (and (at p2-r 0) (equal sys-name "alien-harness"))
+                                  (progn
+                                    (safe-proc-write h2 "{\"id\":\"fl2\",\"type\":\"prompt\",\"message\":\"/fleet\"}\n")
+                                    (read-until-needle h2 "\"type\":\"agent_settled\"" (fx+ (now-ms) 10000) (strbuf-new 512)))
+                                  (vec t nil "")))
+                         (_cl (safe-proc-write h2 nil))
+                         (_rc2 (wait-proc-bounded h2 5000))
+                         (all-out (cat (at gs1 2) (cat (at p1-set 2) (cat (at gs2 2) (cat (at fl-r 2) (cat (at p2-r 2) (at fl2-r 2))))))))
+                    (vec (at p2-r 0) (at p2-r 1) t cold-ms rec-ms all-out
+                         (cond ((at p2-r 0) "") ((at p2-r 1) "timeout") (t "early_exit"))))))))))))))
+
+;; Execute one standard (non-SIGKILL) trial against sys-name ("alien-harness" or "stock-pi").
+;; Returns #(settled-ok timed-out kill-valid cold-ms rec-ms out-txt early-fail-reason).
+(def- run-standard-trial ((cfg EvalCfg) (task tc/CorpusTask) (sys-name str)
+                          (root str) (ws str) (db-dir str) (sess-file str) (pid-file str)
+                          (phandle fp/ProxyHandle) (sp (pid MemSamplerMsg)) (dl-ms i64))
+    -> (tuple bool bool bool i64 i64 str str) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((port (fp/proxyhandle-port phandle))
+         (env-kv (build-trial-env cfg sys-name root port))
+         (argv (if (equal sys-name "alien-harness")
+                 (build-alien-argv cfg ws db-dir sess-file port)
+                 (build-baseline-argv cfg sess-file)))
+         (t-sp0 (now-ms))
+         (h-r (xa-try (lambda () -> i64 (proc-spawn-pgrp (wrap-pid-argv ws pid-file env-kv argv))))))
+    (if (not (eq (at h-r 0) 'ok))
+      (vec nil nil t 0 0 "" "spawn_failed")
+      (let* ((h (at h-r 1))
+             (wgs (safe-proc-write h "{\"id\":\"gs1\",\"type\":\"get_state\"}\n"))
+             (gs (if wgs (read-until-needle h "\"id\":\"gs1\"" (fx+ (now-ms) 10000) (strbuf-new 256))
+                   (vec nil nil "")))
+             (cold-ms (fx- (now-ms) t-sp0))
+             (_ms1 (rss-sample-sync sp)))
+        (if (not (at gs 0))
+          (progn
+            (xa-try (lambda () -> bool (proc-kill-pgrp h)))
+            (wait-proc-bounded h 3000)
+            (vec nil (at gs 1) t cold-ms 0 (at gs 2) (if (at gs 1) "timeout" "early_exit")))
+          (let* ((use-wt (and (equal sys-name "alien-harness") (tc/corpustask-use-worktree-lanes task)))
+                 (msg (if use-wt (tc/corpustask-worktree-cmd task) (tc/corpustask-prompt task)))
+                 (wp (safe-proc-write h (cat "{\"id\":\"p1\",\"type\":\"prompt\",\"message\":"
+                                             (js/json-quote-str msg) "}\n")))
+                 ;; Wait for agent_settled for BOTH alien-harness and stock Pi (never cut off at agent_end).
+                 (p1-r (if wp
+                         (read-until-needle h "\"type\":\"agent_settled\"" dl-ms (strbuf-new 1024))
+                         (vec nil nil "")))
+                 (_ms2 (rss-sample-sync sp))
+                 (fl-r (if (and (at p1-r 0) (equal sys-name "alien-harness"))
+                         (progn
+                           (safe-proc-write h "{\"id\":\"fl\",\"type\":\"prompt\",\"message\":\"/fleet\"}\n")
+                           (read-until-needle h "\"type\":\"agent_settled\"" (fx+ (now-ms) 10000) (strbuf-new 512)))
+                         (vec t nil "")))
+                 (_cl (safe-proc-write h nil))
+                 (_rc (wait-proc-bounded h 5000))
+                 (all-out (cat (at gs 2) (cat (at p1-r 2) (at fl-r 2)))))
+            (vec (at p1-r 0) (at p1-r 1) t cold-ms 0 all-out
+                 (cond ((at p1-r 0) "") ((at p1-r 1) "timeout") (t "early_exit")))))))))
+
+;; Drain stdout lines from one-shot OpenCode CLI until EOF or dl-ms, recording first-line timestamp
+;; and triggering a synchronous VmRSS sample on the first stdout event while the process is alive.
+;; Returns #(eof-ok timed-out first-line-ms output).
+(def- drain-opencode-stdout ((h i64) (sp (pid MemSamplerMsg)) (dl-ms i64) (first-ms i64) (sb !strbuf))
+    -> (tuple bool bool i64 str) (!io !exec !actors !try)
+  (let ((rem (fx- dl-ms (now-ms))))
+    (if (fx<= rem 0)
+      (vec nil t first-ms (strbuf-to-str sb))
+      (let ((rr (read-line-bounded h rem)))
+        (cond
+          ((eq (at rr 0) 'timeout) (vec nil t first-ms (strbuf-to-str sb)))
+          ((not (eq (at rr 0) 'ok)) (vec t nil first-ms (strbuf-to-str sb)))
+          ((null (at rr 1)) (vec t nil first-ms (strbuf-to-str sb)))
+          (t
+           (let* ((ln (or (at rr 1) ""))
+                  (_ms (if (fx= first-ms 0) (rss-sample-sync sp) nil))
+                  (f2 (if (fx= first-ms 0) (now-ms) first-ms)))
+             (drain-opencode-stdout h sp dl-ms f2
+               (strbuf-push-str! (strbuf-push-str! sb ln) "\n")))))))))
+
+;; Run a one-shot non-SIGKILL trial via `opencode run --format json`.
+;; Returns #(settled-ok timed-out kill-valid cold-ms recovery-ms stdout early-err).
+(def- run-opencode-trial ((cfg EvalCfg) (task tc/CorpusTask) (root str) (ws str)
+                          (pid-file str) (phandle fp/ProxyHandle)
+                          (sp (pid MemSamplerMsg)) (dl-ms i64))
+    -> (tuple bool bool bool i64 i64 str str) (!io !fs !exec !actors !try)
+  (let* ((port (fp/proxyhandle-port phandle))
+         (env-kv (build-trial-env cfg "opencode" root port))
+         (argv (build-opencode-argv cfg (tc/corpustask-prompt task)))
+         (t-sp0 (now-ms))
+         (h-r (xa-try (lambda () -> i64 (proc-spawn-pgrp (wrap-pid-argv ws pid-file env-kv argv))))))
+    (if (not (eq (at h-r 0) 'ok))
+      (vec nil nil t 0 0 "" "spawn_failed")
+      (let* ((h (at h-r 1))
+             (_cl (safe-proc-write h nil))
+             (dr (drain-opencode-stdout h sp dl-ms 0 (strbuf-new 1024)))
+             (_ms (rss-sample-sync sp))
+             (eof-ok (at dr 0))
+             (timed-out (at dr 1))
+             (first-ms (at dr 2))
+             (all-out (at dr 3))
+             (rc (if eof-ok
+                   (wait-proc-bounded h 5000)
+                   (progn
+                     (xa-try (lambda () -> bool (proc-kill-pgrp h)))
+                     (wait-proc-bounded h 2000)
+                     -1)))
+             (cold-ms (if (fx> first-ms t-sp0) (fx- first-ms t-sp0) (fx- (now-ms) t-sp0)))
+             (settled-ok (and eof-ok (not timed-out) (fx= rc 0))))
+        (vec settled-ok timed-out t cold-ms 0 all-out (if timed-out "timeout" ""))))))
+
+;; Run one complete isolated trial for (sys-name, task, trial-num) with fail-closed scoring.
+(def- execute-one-trial ((cfg EvalCfg) (task tc/CorpusTask) (sys-name str)
+                         (sys-ver str) (trial-num i64)) -> TrialResult (!io !fs !fs-ro !exec !actors !try)
+  (let* ((tid (tc/corpustask-id task))
+         (mode-s (if (evalcfg-live-mode cfg) "live" "deterministic"))
+         (tr-dir (cat (evalcfg-out-dir cfg) "/transcripts"))
+         (tr-path (cat tr-dir "/" tid "_" sys-name "_t" (str trial-num) ".jsonl")))
+    ;; This runner's one-shot OpenCode adapter lacks pre-tool tool_execution_start RPC events,
+    ;; so fair mid-task SIGKILL + persistent-RPC resume is labelled unsupported (pre_verify_failed=false).
+    (if (and (equal sys-name "opencode") (tc/corpustask-sigkill-mid-task task))
+      (make-trialresult mode-s sys-name sys-ver tid trial-num nil "unsupported" nil
+        0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 "")
+      (let* ((root (cat "/tmp/alien-eval-" tid "-" sys-name "-t" (str trial-num) "-" (sh/rand-hex 4)))
+             (ws (cat root "/ws"))
+             (db-dir (cat root "/db"))
+             (sess-file (cat root "/session.jsonl"))
+             (pid-file (cat root "/harness.pid"))
+             (_mk1 (sh/mkdir-p tr-dir))
+             (_mk2 (sh/mkdir-p root))
+             (_ch2 (sh/chmod "700" root))
+             (mat-res (tc/materialise-task-repo tid ws)))
+        (match mat-res
+          ((res/Err _)
+           (sh/rm-rf root)
+           (make-trialresult mode-s sys-name sys-ver tid trial-num nil "spawn_failed" nil
+             0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 tr-path))
+          ((res/Ok _)
+           (let* ((pre-v (tc/verify-task-repo-trusted tid ws (cat root "/pre-v")))
+                  (pre-failed (not (at pre-v 0)))
+                  (scripts (cond
+                             ((evalcfg-live-mode cfg) nil)
+                             ((and (tc/corpustask-use-worktree-lanes task)
+                                   (not (equal sys-name "alien-harness")))
+                              (tc/corpustask-det-seq-scripts task))
+                             (t (tc/corpustask-det-scripts task))))
+                  (pcfg (fp/make-proxyconfig
+                          (if (evalcfg-live-mode cfg) (evalcfg-api-base cfg) "")
+                          (tc/corpustask-faults task) scripts tr-path
+                          (fx* (evalcfg-timeout-s cfg) 1000))))
+             (match (fp/proxy-start pcfg)
+               ((res/Err _)
+                (sh/rm-rf root)
+                (make-trialresult mode-s sys-name sys-ver tid trial-num nil "spawn_failed" pre-failed
+                  0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 tr-path))
+               ((res/Ok phandle)
+                (let* ((t0 (now-ms))
+                       (dl (fx+ t0 (fx* (evalcfg-timeout-s cfg) 1000)))
+                       (sp (rss-sampler-start pid-file))
+                       (run-out (cond
+                                  ((equal sys-name "opencode")
+                                   (run-opencode-trial cfg task root ws pid-file phandle sp dl))
+                                  ((tc/corpustask-sigkill-mid-task task)
+                                   (run-sigkill-trial cfg task sys-name root ws db-dir sess-file pid-file phandle sp dl))
+                                  (t
+                                   (run-standard-trial cfg task sys-name root ws db-dir sess-file pid-file phandle sp dl))))
+                       (wall-ms (fx- (now-ms) t0))
+                       (mem-st (rss-sampler-stop sp))
+                       (pstats (fp/proxy-snapshot phandle))
+                       (_st (fp/proxy-stop phandle))
+                       ;; Score strictly with tamper-proof runner-owned verifier outside workspace.
+                       (post-v (tc/verify-task-repo-trusted tid ws (cat root "/post-v")))
+                       (settled-ok (at run-out 0))
+                       (timed-out (at run-out 1))
+                       (kill-valid (at run-out 2))
+                       (cold-ms (at run-out 3))
+                       (out-txt (at run-out 5))
+                       (early-err (at run-out 6))
+                       (preqs (fp/proxystats-total-requests pstats))
+                       (want-faults (len (tc/corpustask-faults task)))
+                       (got-faults (fp/proxystats-faults-injected pstats))
+                       (t6-state-ok (or (not (tc/corpustask-sigkill-mid-task task))
+                                        (any-recovery-req-has-p (fp/proxystats-records pstats) "T6_RESUME_CTX_7319")))
+                       (aborted (has-sub-p out-txt "\"stopReason\":\"aborted\""))
+                       (cp-cnt0 (count-zero-llm-cp out-txt))
+                       (tax (cond
+                              ((not pre-failed) "fixture_pre_passed")
+                              ((fx> (len early-err) 0) early-err)
+                              ((not kill-valid) "kill_not_mid_task")
+                              (timed-out "timeout")
+                              ((and (not settled-ok) (fx<= preqs 0)) "unsettled_exit")
+                              ;; Classify fault give-up BEFORE unsettled_exit / faults_not_triggered so
+                              ;; both graceful give-up and non-zero CLI exit after a 429/reset are unrecovered_fault.
+                              ((and (fx> got-faults 0) (fx= (fp/proxystats-recovery-ok-ms pstats) 0))
+                               "unrecovered_fault")
+                              ((not settled-ok) "unsettled_exit")
+                              ((fx<= preqs 0) "proxy_bypass_no_traffic")
+                              ((and (fx> want-faults 0) (fx< got-faults want-faults))
+                               "faults_not_triggered")
+                              ((not t6-state-ok) "resume_state_missing")
+                              ((and (equal sys-name "alien-harness")
+                                    (or (equal tid "T4_parallel_three_lanes")
+                                        (equal tid "T5_fault_429_and_reset")
+                                        (equal tid "T6_sigkill_and_resume"))
+                                    (fx<= cp-cnt0 0))
+                               "control_counter_missing")
+                              ((not (at post-v 0))
+                               (cond
+                                 (aborted "aborted")
+                                 ((has-sub-p out-txt "Merge conflict") "merge_conflict")
+                                 (t "verifier_failed")))
+                              (t "passed")))
+                       (passed (equal tax "passed"))
+                       (rec-ms (cond
+                                 ((fx> (at run-out 4) 0) (at run-out 4))
+                                 ((and (fx> (fp/proxystats-first-fault-ms pstats) 0)
+                                       (fx> (fp/proxystats-recovery-ok-ms pstats)
+                                            (fp/proxystats-first-fault-ms pstats)))
+                                  (fx- (fp/proxystats-recovery-ok-ms pstats)
+                                       (fp/proxystats-first-fault-ms pstats)))
+                                 (t 0)))
+                       (cp-cnt (if (fx< cp-cnt0 0) 0 cp-cnt0)))
+                  (sh/rm-rf root)
+                  (make-trialresult mode-s sys-name sys-ver tid trial-num passed tax pre-failed
+                    wall-ms cold-ms rec-ms preqs
+                    (fp/proxystats-total-in-tokens pstats)
+                    (fp/proxystats-total-out-tokens pstats)
+                    (fp/proxystats-total-cache-read pstats)
+                    (fp/proxystats-total-cache-write pstats)
+                    (fp/proxystats-prod-in-tokens pstats)
+                    (fp/proxystats-prod-out-tokens pstats)
+                    (fp/proxystats-coord-in-tokens pstats)
+                    (fp/proxystats-coord-out-tokens pstats)
+                    cp-cnt got-faults
+                    (fp/proxystats-http-429-count pstats)
+                    (fp/proxystats-reset-count pstats)
+                    (at mem-st 0) (at mem-st 1) (at mem-st 2) tr-path)))))))))))
+
+;; Spawn n concurrent alien-harness RPC sessions and return (handles . pid-files).
+(def- spawn-fleet-sessions ((bin str) (root str) (i i64) (n i64)
+                            (hs (list i64)) (pfs (list str)))
+    -> (pair (list i64) (list str)) (!io !fs !exec !try)
+  (if (fx>= i n)
+    (cons (reverse hs) (reverse pfs))
+    (let* ((sdir (cat root "/s-" (str i)))
+           (ws (cat sdir "/ws"))
+           (db (cat sdir "/db"))
+           (pf (cat sdir "/pid"))
+           (_mk (sh/mkdir-p ws))
+           (hr (xa-try (lambda () -> i64
+                         (proc-spawn-pgrp
+                           (wrap-pid-argv ws pf nil
+                             (list bin "--mode" "rpc" "--no-session" "--workspace" ws "--db" db)))))))
+      (if (eq (at hr 0) 'ok)
+        (let ((h (at hr 1)))
+          (safe-proc-write h "{\"id\":\"gs\",\"type\":\"get_state\"}\n")
+          (spawn-fleet-sessions bin root (fx+ i 1) n (cons h hs) (cons pf pfs)))
+        (spawn-fleet-sessions bin root (fx+ i 1) n hs pfs)))))
+
+;; Wait for every spawned fleet session handle to reply with ping-id within dl-ms; return alive count.
+(def- wait-fleet-ready ((hs (list i64)) (ping-id str) (dl-ms i64) (alive i64))
+    -> i64 (!io !exec !actors !try)
+  (if (null hs)
+    alive
+    (let ((r (read-until-needle (car hs) ping-id dl-ms (strbuf-new 128))))
+      (wait-fleet-ready (cdr hs) ping-id dl-ms (if (at r 0) (fx+ alive 1) alive)))))
+
+;; Send a liveness get_state ping to all fleet handles.
+(def- ping-fleet-handles ((hs (list i64)) (ping-id str)) -> bool (!exec !try)
+  (if (null hs)
+    t
+    (progn
+      (safe-proc-write (car hs) (cat "{\"id\":" (js/json-quote-str ping-id) ",\"type\":\"get_state\"}\n"))
+      (ping-fleet-handles (cdr hs) ping-id))))
+
+;; Collect OS PIDs from a list of pid files.
+(def- read-pid-files ((pfs (list str)) (acc (list i64))) -> (list i64) (!fs-ro !try)
+  (if (null pfs)
+    (reverse acc)
+    (let* ((r (xa-try (lambda () -> str (read-file (car pfs)))))
+           (v (if (eq (at r 0) 'ok) (parse-i64-fb (at r 1) 0) 0)))
+      (read-pid-files (cdr pfs) (if (fx> v 0) (cons v acc) acc)))))
+
+;; Cleanly close and reap a list of spawned process handles.
+(def- close-fleet-sessions ((hs (list i64))) -> bool (!io !exec !actors !try)
+  (if (null hs)
+    t
+    (let ((h (car hs)))
+      (safe-proc-write h nil)
+      (wait-proc-bounded h 3000)
+      (close-fleet-sessions (cdr hs)))))
+
+;; Sample combined VmRSS across fleet PIDs k times at 250ms intervals using one atomic scan per sample.
+(def- sample-fleet-loop ((pfs (list str)) (k i64) (acc (list i64))) -> (list i64) (!io !fs-ro !exec !actors !try)
+  (if (fx<= k 0)
+    acc
+    (let* ((pids (read-pid-files pfs nil))
+           (tot (sample-roots-rss-kib pids)))
+      (recv-match ((:after 250) t))
+      (sample-fleet-loop pfs (fx- k 1) (if (fx> tot 0) (cons tot acc) acc)))))
+
+;; Measure combined and per-session VmRSS across n verified-alive concurrent alien-harness RPC sessions.
+(def- probe-fleet-memory ((bin str) (n i64)) -> FleetMemStats (!io !fs !fs-ro !exec !actors !try)
+  (if (fx<= n 0)
+    (make-fleetmemstats 0 0 0 0 0 0)
+    (let* ((root (cat "/tmp/alien-eval-fleet-mem-" (sh/rand-hex 6)))
+           (_mk (sh/mkdir-p root))
+           (pr (spawn-fleet-sessions bin root 0 n nil nil))
+           (hs (car pr))
+           (pfs (cdr pr))
+           (alive-pre (wait-fleet-ready hs "\"id\":\"gs\"" (fx+ (now-ms) 8000) 0))
+           (samps (if (fx> alive-pre 0) (sample-fleet-loop pfs 4 nil) nil))
+           (_p2 (ping-fleet-handles hs "gs2"))
+           (alive-post (wait-fleet-ready hs "\"id\":\"gs2\"" (fx+ (now-ms) 5000) 0))
+           (_cl (close-fleet-sessions hs))
+           (_rm (sh/rm-rf root))
+           (alive (if (fx< alive-post alive-pre) alive-post alive-pre))
+           (st (stats-i64 samps))
+           (med (at st 1))
+           (pk (at st 3)))
+      (make-fleetmemstats n alive pk med (if (fx> alive 0) (fx/ med alive) 0) (len samps)))))
+
+;; Serialize one TrialResult to an RFC 8259 JSONL line.
+(def- trial->jsonl ((r TrialResult)) -> str
+  (cat "{\"mode\":" (js/json-quote-str (trialresult-mode r))
+       ",\"system\":" (js/json-quote-str (trialresult-system r))
+       ",\"system_version\":" (js/json-quote-str (trialresult-system-version r))
+       ",\"task_id\":" (js/json-quote-str (trialresult-task-id r))
+       ",\"trial\":" (str (trialresult-trial-num r))
+       ",\"passed\":" (if (trialresult-passed r) "true" "false")
+       ",\"taxonomy\":" (js/json-quote-str (trialresult-taxonomy r))
+       ",\"pre_verify_failed\":" (if (trialresult-pre-verify-failed r) "true" "false")
+       ",\"wall_ms\":" (str (trialresult-wall-ms r))
+       ",\"cold_start_ms\":" (str (trialresult-cold-start-ms r))
+       ",\"fault_recovery_ms\":" (str (trialresult-fault-recovery-ms r))
+       ",\"proxy_requests\":" (str (trialresult-proxy-requests r))
+       ",\"total_in_tokens\":" (str (trialresult-total-in-tokens r))
+       ",\"total_out_tokens\":" (str (trialresult-total-out-tokens r))
+       ",\"cache_read_tokens\":" (str (trialresult-cache-read-tokens r))
+       ",\"cache_write_tokens\":" (str (trialresult-cache-write-tokens r))
+       ",\"prod_in_tokens\":" (str (trialresult-prod-in-tokens r))
+       ",\"prod_out_tokens\":" (str (trialresult-prod-out-tokens r))
+       ",\"coord_in_tokens\":" (str (trialresult-coord-in-tokens r))
+       ",\"coord_out_tokens\":" (str (trialresult-coord-out-tokens r))
+       ",\"zero_llm_cp_transitions\":" (str (trialresult-zero-llm-cp-transitions r))
+       ",\"faults_injected\":" (str (trialresult-faults-injected r))
+       ",\"http_429_count\":" (str (trialresult-http-429-count r))
+       ",\"reset_count\":" (str (trialresult-reset-count r))
+       ",\"peak_rss_kib\":" (str (trialresult-peak-rss-kib r))
+       ",\"median_rss_kib\":" (str (trialresult-median-rss-kib r))
+       ",\"rss_samples\":" (str (trialresult-rss-samples r))
+       ",\"transcript_path\":" (js/json-quote-str (trialresult-transcript-path r))
+       "}\n"))
+
+;; Incrementally append one TrialResult JSONL record to path so completed trials survive interruption.
+(def- append-result-jsonl ((path str) (r TrialResult)) -> bool (!fs !fs-ro !try)
+  (let* ((prev-r (xa-try (lambda () -> str (read-file path))))
+         (prev (if (eq (at prev-r 0) 'ok) (at prev-r 1) ""))
+         (next (cat prev (trial->jsonl r))))
+    (eq (at (xa-try (lambda () -> bool (write-file path next) t)) 0) 'ok)))
+
+;; Filter TrialResult list by system name and optional task ID (empty task-id matches all tasks).
+(def- filter-results ((rs (list TrialResult)) (sys-name str) (tid str)
+                      (acc (list TrialResult))) -> (list TrialResult)
+  (if (null rs)
+    (reverse acc)
+    (let ((r (car rs)))
+      (filter-results (cdr rs) sys-name tid
+        (if (and (equal (trialresult-system r) sys-name)
+                 (or (fx= (len tid) 0) (equal (trialresult-task-id r) tid)))
+          (cons r acc) acc)))))
+
+;; Count passed trials in rs.
+(def- count-passed ((rs (list TrialResult)) (acc i64)) -> i64
+  (if (null rs) acc (count-passed (cdr rs) (if (trialresult-passed (car rs)) (fx+ acc 1) acc))))
+
+;; Map a numeric extractor over TrialResult list.
+(def- map-metric ((rs (list TrialResult)) (f (fn (TrialResult) i64)) (acc (list i64))) -> (list i64)
+  (if (null rs) (reverse acc) (map-metric (cdr rs) f (cons (f (car rs)) acc))))
+
+;; Collect positive peak-rss-kib values ONLY from trials with rss-samples > 0 (never fake 0.0 MiB).
+(def- collect-valid-rss ((rs (list TrialResult)) (acc (list i64))) -> (list i64)
+  (if (null rs)
+    (reverse acc)
+    (let ((r (car rs)))
+      (collect-valid-rss (cdr rs)
+        (if (and (fx> (trialresult-rss-samples r) 0) (fx> (trialresult-peak-rss-kib r) 0))
+          (cons (trialresult-peak-rss-kib r) acc)
+          acc)))))
+
+;; Sum an integer list.
+(def- sum-i64 ((xs (list i64)) (acc i64)) -> i64
+  (if (null xs) acc (sum-i64 (cdr xs) (fx+ acc (car xs)))))
+
+;; Format RSS median and range honestly, flagging missing samples instead of printing 0.0 MiB.
+(def- fmt-rss-summary ((rs (list TrialResult))) -> str
+  (let* ((valid (collect-valid-rss rs nil))
+         (nv (len valid))
+         (nt (len rs)))
+    (if (fx= nv 0)
+      (cat "unavailable (0/" (str nt) " sampled)")
+      (let ((m-st (stats-i64 valid)))
+        (cat "median=" (fmt-kib-as-mib (at m-st 1))
+             " (range " (fmt-kib-as-mib (at m-st 0)) ".." (fmt-kib-as-mib (at m-st 3))
+             ", sampled=" (str nv) "/" (str nt) ")")))))
+
+;; Filter TrialResults to only supported (non-"unsupported") trials.
+(def- filter-supported ((rs (list TrialResult)) (acc (list TrialResult))) -> (list TrialResult)
+  (if (null rs)
+    (reverse acc)
+    (let ((r (car rs)))
+      (filter-supported (cdr rs)
+        (if (equal (trialresult-taxonomy r) "unsupported") acc (cons r acc))))))
+
+;; Count TrialResults labelled "unsupported".
+(def- count-unsupported ((rs (list TrialResult)) (acc i64)) -> i64
+  (if (null rs)
+    acc
+    (count-unsupported (cdr rs)
+      (if (equal (trialresult-taxonomy (car rs)) "unsupported") (fx+ acc 1) acc))))
+
+;; Format one system's per-task summary bullet with median and min..max range.
+(def- fmt-sys-task-bullet ((sys-name str) (rs (list TrialResult))) -> str
+  (cond
+    ((null rs) (cat "  - " sys-name ": not run\n"))
+    ((fx= (count-unsupported rs 0) (len rs))
+     (cat "  - " sys-name
+          ": unsupported (this runner's one-shot opencode adapter lacks pre-tool tool_execution_start RPC events for fair mid-task SIGKILL/resume)\n"))
+    (t
+     (let* ((p (count-passed rs 0))
+            (n (len rs))
+            (w-st (stats-i64 (map-metric rs (lambda ((r TrialResult)) (trialresult-wall-ms r)) nil)))
+            (c-st (stats-i64 (map-metric rs (lambda ((r TrialResult)) (trialresult-cold-start-ms r)) nil)))
+            (f-st (stats-i64 (map-metric rs (lambda ((r TrialResult)) (trialresult-fault-recovery-ms r)) nil)))
+            (pt-st (stats-i64 (map-metric rs (lambda ((r TrialResult))
+                                               (fx+ (trialresult-prod-in-tokens r)
+                                                    (trialresult-prod-out-tokens r))) nil)))
+            (ct-st (stats-i64 (map-metric rs (lambda ((r TrialResult))
+                                               (fx+ (trialresult-coord-in-tokens r)
+                                                    (trialresult-coord-out-tokens r))) nil)))
+            (cp-tot (sum-i64 (map-metric rs (lambda ((r TrialResult))
+                                              (trialresult-zero-llm-cp-transitions r)) nil) 0))
+            (pr-tot (sum-i64 (map-metric rs (lambda ((r TrialResult))
+                                              (trialresult-proxy-requests r)) nil) 0))
+            (c-lbl (if (equal sys-name "opencode") "first_event_ms" "cold_start_ms")))
+       (cat "  - " sys-name ": pass=" (str p) "/" (str n)
+            " | proxy_reqs=" (str pr-tot)
+            " | wall_s median=" (fmt-ms-as-s (at w-st 1))
+            " (range " (fmt-ms-as-s (at w-st 0)) ".." (fmt-ms-as-s (at w-st 3)) ", p95=" (fmt-ms-as-s (at w-st 2)) ")"
+            " | " c-lbl " median=" (str (at c-st 1))
+            " | fault_recovery_s median=" (fmt-ms-as-s (at f-st 1))
+            " | prod_tokens median=" (str (at pt-st 1))
+            " | coord_tokens median=" (str (at ct-st 1))
+            " | store_zero_llm_cp=" (str cp-tot)
+            " | peak_rss_mib " (fmt-rss-summary rs) "\n")))))
+
+;; Format per-task bullet sections for all executed tasks.
+(def- fmt-tasks-summary ((tasks (list tc/CorpusTask)) (rs (list TrialResult))
+                         (has-base bool) (has-oc bool) (sb !strbuf)) -> str
+  (if (null tasks)
+    (strbuf-to-str sb)
+    (let* ((t0 (car tasks))
+           (tid (tc/corpustask-id t0))
+           (ra (filter-results rs "alien-harness" tid nil))
+           (rb (filter-results rs "stock-pi" tid nil))
+           (rc (filter-results rs "opencode" tid nil))
+           (note (if (tc/corpustask-use-worktree-lanes t0)
+                   " [note: alien-harness invokes /spawn-worktree 3-lane batch; single-session baselines receive equivalent 3-module single prompt]"
+                   ""))
+           (s-hdr (cat "- " tid " (" (tc/corpustask-title t0) ")" note "\n"))
+           (s-a (fmt-sys-task-bullet "alien-harness" ra))
+           (s-b (if has-base (fmt-sys-task-bullet "stock-pi" rb) ""))
+           (s-c (if has-oc (fmt-sys-task-bullet "opencode" rc) "")))
+      (fmt-tasks-summary (cdr tasks) rs has-base has-oc
+        (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb s-hdr) s-a) s-b) s-c)))))
+
+;; Format ratio b / a as "N.Nx" when both values are positive, else "n/a".
+(def- fmt-ratio-x ((num i64) (den i64)) -> str
+  (if (or (fx<= num 0) (fx<= den 0))
+    "n/a"
+    (let* ((tenths (fx/ (fx+ (fx* num 10) (fx/ den 2)) den))
+           (whole (fx/ tenths 10))
+           (frac (fxmod tenths 10)))
+      (cat (str whole) "." (str frac) "x"))))
+
+;; True when every trial in rs recorded at least 1 proxied provider request.
+(def- all-trials-had-traffic-p ((rs (list TrialResult))) -> bool
+  (cond
+    ((null rs) t)
+    ((fx<= (trialresult-proxy-requests (car rs)) 0) nil)
+    (t (all-trials-had-traffic-p (cdr rs)))))
+
+;; True when taxonomy indicates a harness or runner infrastructure failure (not an honest task miss).
+(def- infra-failure-tax-p ((tax str)) -> bool
+  (or (equal tax "spawn_failed") (equal tax "early_exit")
+      (equal tax "proxy_bypass_no_traffic") (equal tax "kill_after_extra_request")
+      (equal tax "fixture_pre_passed") (equal tax "resume_spawn_failed")
+      (equal tax "unsettled_exit")))
+
+;; Count trials in rs that hit a harness/runner infrastructure failure.
+(def- count-infra-failures ((rs (list TrialResult)) (acc i64)) -> i64
+  (if (null rs)
+    acc
+    (count-infra-failures (cdr rs)
+      (if (infra-failure-tax-p (trialresult-taxonomy (car rs))) (fx+ acc 1) acc))))
+
+;; True when taxonomy indicates an invalid fault/kill trial that invalidates sign-off evidence.
+(def- invalid-evidence-tax-p ((tax str)) -> bool
+  (or (equal tax "faults_not_triggered") (equal tax "kill_not_mid_task")))
+
+;; Count trials in rs whose fault or mid-task kill condition failed to trigger properly.
+(def- count-invalid-evidence ((rs (list TrialResult)) (acc i64)) -> i64
+  (if (null rs)
+    acc
+    (count-invalid-evidence (cdr rs)
+      (if (invalid-evidence-tax-p (trialresult-taxonomy (car rs))) (fx+ acc 1) acc))))
+
+;; True when every task in all-tasks has at least want-trials results in rs.
+(def- all-corpus-covered-p ((all-tasks (list tc/CorpusTask)) (rs (list TrialResult))
+                            (sys-name str) (want-trials i64)) -> bool
+  (if (null all-tasks)
+    t
+    (let* ((tid (tc/corpustask-id (car all-tasks)))
+           (sub-rs (filter-results rs sys-name tid nil)))
+      (if (fx< (len sub-rs) want-trials)
+        nil
+        (all-corpus-covered-p (cdr all-tasks) rs sys-name want-trials)))))
+
+;; Disclose alien-harness failover-ladder configuration and single-model HTTP 429 limitation.
+(def- build-failover-disclosure ((cfg EvalCfg)) -> str
+  (let* ((lad (effective-alien-ladder cfg))
+         (multi (has-sub-p lad ",")))
+    (if (evalcfg-live-mode cfg)
+      (if multi
+        (cat "- alien-harness live --failover-ladder: " lad " (multi-slot failover enabled)\n")
+        (cat "- Note (alien-harness live 429): single-model --failover-ladder (" lad
+             ") waits out the journaled cooldown and retries the same model, bounded at 60s per wait; it only gives up when the cooldown outlasts that bound or the hop budget runs out.\n"))
+      "")))
+
+;; Build honest Live Paired A/B sign-off status section requiring full 6-task corpus, trials >= 3,
+;; per-trial proxy traffic on BOTH systems, >= 1 pass on BOTH systems, zero infra failures, and
+;; zero untriggered-fault or late-kill trials (faults_not_triggered / kill_not_mid_task).
+(def- build-live-signoff-text ((cfg EvalCfg) (has-base bool) (pi-ver str)
+                               (ra (list TrialResult)) (rb (list TrialResult))
+                               (pa i64) (pb i64) (req-a i64) (req-b i64)) -> str
+  (let* ((all-t (tc/all-corpus-tasks))
+         (tr (evalcfg-trials cfg))
+         (cov-a (all-corpus-covered-p all-t ra "alien-harness" tr))
+         (cov-b (all-corpus-covered-p all-t rb "stock-pi" tr))
+         (traf-a (and (not (null ra)) (all-trials-had-traffic-p ra)))
+         (traf-b (and (not (null rb)) (all-trials-had-traffic-p rb)))
+         (inf-a (count-infra-failures ra 0))
+         (inf-b (count-infra-failures rb 0))
+         (inv-a (count-invalid-evidence ra 0))
+         (inv-b (count-invalid-evidence rb 0))
+         (disc (build-failover-disclosure cfg)))
+    (cat
+      (cond
+        ((not (evalcfg-live-mode cfg))
+         (cat "- Pending for v0.10.0 release sign-off: run on a network-enabled host with clean upstream stock Pi binary and runtime provider credentials:\n"
+              "- Command: ./build/eval-runner --live --baseline-cmd /path/to/pi --trials 3 --provider <provider> --model <model> --api-base <upstream-url> --out /tmp/v0.10-evidence\n"
+              "- Optional extra baseline: pass --opencode-cmd /path/to/opencode to also record OpenCode across T1-T5 (T6 is labelled unsupported; not required for v0.10.0 sign-off).\n"
+              "- Note (live 429 failover): pass --failover-ladder <p1/m1,p2/m2,...> if testing multi-slot HTTP 429 failover; a single-model ladder waits out the journaled cooldown (bounded at 60s per wait) and retries the same model.\n"))
+        ((not has-base)
+         "- INCOMPLETE: --live ran without a --baseline-cmd stock Pi binary.\n")
+        ((fx< tr 3)
+         (cat "- INCOMPLETE: --live requires --trials >= 3 for sign-off (observed trials=" (str tr) ").\n"))
+        ((fx= (len pi-ver) 0)
+         "- INCOMPLETE: baseline --version output was empty (exact stock Pi version must be recorded).\n")
+        ((or (not cov-a) (not cov-b))
+         (cat "- INCOMPLETE: live sign-off requires all 6 corpus tasks x " (str tr)
+              " trials on BOTH systems (alien-harness trials=" (str (len ra))
+              ", stock-pi trials=" (str (len rb)) ").\n"))
+        ((or (not traf-a) (not traf-b))
+         (cat "- INCOMPLETE: live sign-off requires proxied provider traffic in EVERY trial on BOTH systems (alien-harness proxy_reqs="
+              (str req-a) ", stock-pi proxy_reqs=" (str req-b) ").\n"))
+        ((or (fx> inf-a 0) (fx> inf-b 0))
+         (cat "- INCOMPLETE: harness infrastructure failures detected (alien-harness infra_failures="
+              (str inf-a) ", stock-pi infra_failures=" (str inf-b) ").\n"))
+        ((or (fx> inv-a 0) (fx> inv-b 0))
+         (cat "- INCOMPLETE: untriggered fault or non-mid-task kill trials invalidate sign-off evidence (alien-harness invalid_trials="
+              (str inv-a) ", stock-pi invalid_trials=" (str inv-b)
+              "; faults_not_triggered / kill_not_mid_task).\n"))
+        ((or (fx<= pa 0) (fx<= pb 0))
+         (cat "- INCOMPLETE: live sign-off requires at least 1 passing task on BOTH systems to rule out misrouted endpoints or broken credentials (alien-harness pass="
+              (str pa) ", stock-pi pass=" (str pb) ").\n"))
+        (t
+         (cat "- Live interleaved paired A/B trials completed across all 6 corpus tasks against recorded stock Pi baseline ("
+              pi-ver ", alien-harness proxy_reqs=" (str req-a) ", stock-pi proxy_reqs=" (str req-b) ").\n")))
+      disc)))
+
+;; Collect unique task IDs present in rs.
+(def- collect-task-ids ((rs (list TrialResult)) (acc (list str))) -> (list str)
+  (if (null rs)
+    (reverse acc)
+    (let ((tid (trialresult-task-id (car rs))))
+      (collect-task-ids (cdr rs) (if (str-in-p tid acc) acc (cons tid acc))))))
+
+;; Filter TrialResult list to only trials whose task-id is in tids.
+(def- filter-by-task-ids ((rs (list TrialResult)) (tids (list str)) (acc (list TrialResult))) -> (list TrialResult)
+  (if (null rs)
+    (reverse acc)
+    (let ((r (car rs)))
+      (filter-by-task-ids (cdr rs) tids
+        (if (str-in-p (trialresult-task-id r) tids) (cons r acc) acc)))))
+
+;; Format optional OpenCode baseline summary bullets, comparing strictly over shared supported tasks
+;; and omitting misleading ratios whenever either system has 0 passing trials on the shared set.
+(def- fmt-opencode-overview ((has-oc bool) (oc-ver str) (ra (list TrialResult))
+                             (rc (list TrialResult))) -> str
+  (if (not has-oc)
+    "- OpenCode optional baseline: not run (no --opencode-cmd binary provided on this host; optional baseline, not required for v0.10.0 sign-off)\n"
+    (let* ((sup (filter-supported rc nil))
+           (unsup (count-unsupported rc 0))
+           (shared-tids (collect-task-ids sup nil))
+           (ra-sh (filter-by-task-ids ra shared-tids nil))
+           (pa-sh (count-passed ra-sh 0))
+           (pc (count-passed sup 0))
+           (nc (len sup))
+           (req-c (sum-i64 (map-metric sup (lambda ((r TrialResult)) (trialresult-proxy-requests r)) nil) 0))
+           (wa-sh (stats-i64 (map-metric ra-sh (lambda ((r TrialResult)) (trialresult-wall-ms r)) nil)))
+           (wc (stats-i64 (map-metric sup (lambda ((r TrialResult)) (trialresult-wall-ms r)) nil)))
+           (ma-sh (stats-i64 (collect-valid-rss ra-sh nil)))
+           (mc (stats-i64 (collect-valid-rss sup nil)))
+           (cta-sh (sum-i64 (map-metric ra-sh (lambda ((r TrialResult))
+                                                (fx+ (trialresult-coord-in-tokens r)
+                                                     (trialresult-coord-out-tokens r))) nil) 0))
+           (ctc (sum-i64 (map-metric sup (lambda ((r TrialResult))
+                                           (fx+ (trialresult-coord-in-tokens r)
+                                                (trialresult-coord-out-tokens r))) nil) 0))
+           (cpc (sum-i64 (map-metric sup (lambda ((r TrialResult))
+                                           (trialresult-zero-llm-cp-transitions r)) nil) 0))
+           (traf-c (and (not (null sup)) (all-trials-had-traffic-p sup)))
+           (inf-c (count-infra-failures sup 0))
+           (inv-c (count-invalid-evidence sup 0))
+           (ratios-ok (and (fx> pc 0) (fx> pa-sh 0))))
+      (cat "- OpenCode optional baseline: present (" (if (fx> (len oc-ver) 0) oc-ver "unknown-version")
+           "; T1-T5 via one-shot `opencode run --format json`, T6 unsupported in this runner's one-shot adapter)\n"
+           "- Relative comparison (opencode / alien-harness on " (str (len shared-tids)) " shared tasks): "
+           (if ratios-ok
+             (cat "wall=" (fmt-ratio-x (at wc 1) (at wa-sh 1))
+                  " | peak_rss=" (fmt-ratio-x (at mc 1) (at ma-sh 1))
+                  " | coord_tokens=" (fmt-ratio-x ctc cta-sh))
+             "n/a (0 passing tasks on one or both systems in shared set; ratios omitted)")
+           "\n"
+           "- opencode completion: " (str pc) "/" (str nc) " supported trials"
+           (if (fx> unsup 0) (cat " (" (str unsup) " unsupported: T6_sigkill_and_resume)") "")
+           " | proxy_reqs=" (str req-c)
+           " | wall median=" (fmt-ms-as-s (at wc 1)) "s (range " (fmt-ms-as-s (at wc 0)) "s.."
+           (fmt-ms-as-s (at wc 3)) "s, p95=" (fmt-ms-as-s (at wc 2)) "s)"
+           " | coordination tokens total=" (str ctc)
+           " | store zero-LLM cp=" (str cpc)
+           " | peak VmRSS " (fmt-rss-summary sup)
+           (if (or (not traf-c) (fx> inf-c 0) (fx> inv-c 0) (fx<= pc 0))
+             (cat " [note: opencode caveats: pass=" (str pc) "/" (str nc)
+                  ", all_proxied=" (if traf-c "true" "false")
+                  ", infra_failures=" (str inf-c) ", invalid_trials=" (str inv-c) "]")
+             "")
+           "\n"))))
+
+;; Build clean 7-bit ASCII bulleted eval-summary.md (zero tables, zero em dashes, zero model names).
+(def- build-eval-summary ((cfg EvalCfg) (ah-ver str) (pi-ver str) (has-base bool)
+                          (oc-ver str) (has-oc bool) (tasks (list tc/CorpusTask))
+                          (rs (list TrialResult)) (fmem FleetMemStats)) -> str
+  (let* ((ra (filter-results rs "alien-harness" "" nil))
+         (rb (filter-results rs "stock-pi" "" nil))
+         (rc (filter-results rs "opencode" "" nil))
+         (pa (count-passed ra 0))
+         (na (len ra))
+         (pb (count-passed rb 0))
+         (nb (len rb))
+         (req-a (sum-i64 (map-metric ra (lambda ((r TrialResult)) (trialresult-proxy-requests r)) nil) 0))
+         (req-b (sum-i64 (map-metric rb (lambda ((r TrialResult)) (trialresult-proxy-requests r)) nil) 0))
+         (wa (stats-i64 (map-metric ra (lambda ((r TrialResult)) (trialresult-wall-ms r)) nil)))
+         (wb (stats-i64 (map-metric rb (lambda ((r TrialResult)) (trialresult-wall-ms r)) nil)))
+         (ca (stats-i64 (map-metric ra (lambda ((r TrialResult)) (trialresult-cold-start-ms r)) nil)))
+         (ma (stats-i64 (collect-valid-rss ra nil)))
+         (mb (stats-i64 (collect-valid-rss rb nil)))
+         (cta (sum-i64 (map-metric ra (lambda ((r TrialResult))
+                                        (fx+ (trialresult-coord-in-tokens r)
+                                             (trialresult-coord-out-tokens r))) nil) 0))
+         (ctb (sum-i64 (map-metric rb (lambda ((r TrialResult))
+                                        (fx+ (trialresult-coord-in-tokens r)
+                                             (trialresult-coord-out-tokens r))) nil) 0))
+         (cpa (sum-i64 (map-metric ra (lambda ((r TrialResult))
+                                        (trialresult-zero-llm-cp-transitions r)) nil) 0))
+         (cpb (sum-i64 (map-metric rb (lambda ((r TrialResult))
+                                        (trialresult-zero-llm-cp-transitions r)) nil) 0))
+         (mode-s (if (evalcfg-live-mode cfg) "live paired A/B" "deterministic proxy CI")))
+    (cat "# alien-harness Evaluation Evidence Summary\n\n"
+         "## At a Glance\n\n"
+         "- Mode: " mode-s " (trials per task: " (str (evalcfg-trials cfg)) ")\n"
+         "- alien-harness version: " (if (fx> (len ah-ver) 0) ah-ver "unknown") "\n"
+         "- Stock Pi baseline: "
+         (if has-base
+           (cat "present (" (if (fx> (len pi-ver) 0) pi-ver "unknown-version") ")")
+           "not run (no --baseline-cmd stock Pi binary provided on this host; no baseline numbers invented)")
+         "\n"
+         (fmt-opencode-overview has-oc oc-ver ra rc)
+         "- alien-harness completion: " (str pa) "/" (str na)
+         " | proxy_reqs=" (str req-a)
+         " | wall median=" (fmt-ms-as-s (at wa 1)) "s (range " (fmt-ms-as-s (at wa 0)) "s.."
+         (fmt-ms-as-s (at wa 3)) "s, p95=" (fmt-ms-as-s (at wa 2)) "s)"
+         " | cold-start median=" (str (at ca 1)) "ms\n"
+         "- alien-harness coordination tokens total=" (str cta)
+         " | store zero-LLM control-plane transitions=" (str cpa)
+         " | peak VmRSS " (fmt-rss-summary ra) "\n"
+         (if has-base
+           (cat "- Relative comparison (stock-pi / alien-harness): "
+                (if (and (fx> pb 0) (fx> pa 0))
+                  (cat "wall=" (fmt-ratio-x (at wb 1) (at wa 1))
+                       " | peak_rss=" (fmt-ratio-x (at mb 1) (at ma 1))
+                       " | coord_tokens=" (fmt-ratio-x ctb cta))
+                  "n/a (0 passing tasks on one or both systems; ratios omitted)")
+                "\n"
+                "- stock-pi completion: " (str pb) "/" (str nb)
+                " | proxy_reqs=" (str req-b)
+                " | wall median=" (fmt-ms-as-s (at wb 1)) "s (range " (fmt-ms-as-s (at wb 0)) "s.."
+                (fmt-ms-as-s (at wb 3)) "s, p95=" (fmt-ms-as-s (at wb 2)) "s)"
+                " | coordination tokens total=" (str ctb)
+                " | store zero-LLM cp=" (str cpb)
+                " | peak VmRSS " (fmt-rss-summary rb) "\n")
+           "")
+         "- Multi-session fleet memory probe (" (str (fleetmemstats-alive-sessions fmem)) "/"
+         (str (fleetmemstats-requested-sessions fmem)) " verified-alive concurrent RPC sessions): combined median="
+         (fmt-kib-as-mib (fleetmemstats-median-total-kib fmem)) " MiB, combined peak="
+         (fmt-kib-as-mib (fleetmemstats-peak-total-kib fmem)) " MiB, per-session median="
+         (fmt-kib-as-mib (fleetmemstats-per-session-median-kib fmem)) " MiB ("
+         (str (fleetmemstats-samples fmem)) " samples)\n\n"
+         "## Per-Task Metrics (Completion, Wall Time, Tokens, Fault Recovery, Memory)\n\n"
+         (fmt-tasks-summary tasks rs has-base has-oc (strbuf-new 1024))
+         "\n## Live Paired A/B Sign-Off Status\n\n"
+         (build-live-signoff-text cfg has-base pi-ver ra rb pa pb req-a req-b))))
+
+;; Rotate a list left by k positions so multi-system trial order interleaves fairly across trials 1..N.
+(def- rotate-sys-list ((xs (list (pair str str))) (k i64)) -> (list (pair str str))
+  (if (or (null xs) (fx<= k 0))
+    xs
+    (rotate-sys-list (append (cdr xs) (list (car xs))) (fx- k 1))))
+
+;; Execute one trial number across an ordered list of (system-name . version) pairs.
+(def- run-systems-in-order ((cfg EvalCfg) (task tc/CorpusTask) (sys-order (list (pair str str)))
+                            (trial-num i64) (jsonl-p str) (acc (list TrialResult)))
+    -> (list TrialResult) (!io !fs !fs-ro !exec !actors !try)
+  (if (null sys-order)
+    acc
+    (let* ((sv (car sys-order))
+           (r (execute-one-trial cfg task (car sv) (cdr sv) trial-num))
+           (_ap (append-result-jsonl jsonl-p r)))
+      (run-systems-in-order cfg task (cdr sys-order) trial-num jsonl-p (cons r acc)))))
+
+;; Run trials 1..N for one task in interleaved rotation across active systems, appending each result immediately.
+(def- run-task-trials ((cfg EvalCfg) (task tc/CorpusTask) (sys-list (list (pair str str)))
+                       (jsonl-p str) (i i64) (acc (list TrialResult)))
+    -> (list TrialResult) (!io !fs !fs-ro !exec !actors !try)
+  (if (fx> i (evalcfg-trials cfg))
+    (reverse acc)
+    (let* ((n (len sys-list))
+           (rot (if (fx> n 1) (rotate-sys-list sys-list (fxmod (fx- i 1) n)) sys-list))
+           (acc1 (run-systems-in-order cfg task rot i jsonl-p acc)))
+      (run-task-trials cfg task sys-list jsonl-p (fx+ i 1) acc1))))
+
+;; Execute all selected tasks sequentially and collect every TrialResult.
+(def- run-all-tasks ((cfg EvalCfg) (tasks (list tc/CorpusTask)) (sys-list (list (pair str str)))
+                     (jsonl-p str) (acc (list TrialResult)))
+    -> (list TrialResult) (!io !fs !fs-ro !exec !actors !try)
+  (if (null tasks)
+    acc
+    (let ((tr (run-task-trials cfg (car tasks) sys-list jsonl-p 1 nil)))
+      (run-all-tasks cfg (cdr tasks) sys-list jsonl-p (append acc tr)))))
+
+;; Return true if s0 is in xs.
+(def- str-in-p ((s0 str) (xs (list str))) -> bool
+  (cond ((null xs) nil) ((equal s0 (car xs)) t) (t (str-in-p s0 (cdr xs)))))
+
+;; Validate every requested task ID in filt exists in all; return first unknown ID or "".
+(def- find-unknown-task ((filt (list str)) (all (list tc/CorpusTask))) -> str
+  (cond
+    ((null filt) "")
+    ((null (tc/find-corpus-task (car filt))) (car filt))
+    (t (find-unknown-task (cdr filt) all))))
+
+;; Filter corpus tasks by optional task-filter list (empty filter selects all 6 tasks).
+(def- select-tasks ((all (list tc/CorpusTask)) (filt (list str))
+                    (acc (list tc/CorpusTask))) -> (list tc/CorpusTask)
+  (if (null all)
+    (reverse acc)
+    (let ((t0 (car all)))
+      (select-tasks (cdr all) filt
+        (if (or (null filt) (str-in-p (tc/corpustask-id t0) filt))
+          (cons t0 acc) acc)))))
+
+;; Rebuild EvalCfg helper for clean immutable CLI parsing.
+(def- default-eval-cfg () -> EvalCfg
+  (make-evalcfg "./build/alien-harness" "" "" nil 1 "/tmp/alien-eval-out"
+    "openai" "eval-proxy-model" "" "OPENAI_API_KEY" "" nil 60 4))
+
+;; Parse CLI arguments into EvalCfg.
+(def- parse-eval-args ((args (list str)) (c EvalCfg) (trials-set bool)) -> EvalCfg
+  (if (null args)
+    (if (and (evalcfg-live-mode c) (not trials-set))
+      (make-evalcfg (evalcfg-harness-cmd c) (evalcfg-baseline-cmd c) (evalcfg-opencode-cmd c) t 3
+        (evalcfg-out-dir c) (evalcfg-provider c) (evalcfg-model c)
+        (evalcfg-api-base c) (evalcfg-api-key-env c) (evalcfg-failover-ladder c)
+        (evalcfg-task-filter c)
+        (if (fx= (evalcfg-timeout-s c) 60) 240 (evalcfg-timeout-s c))
+        (evalcfg-fleet-mem-sessions c))
+      c)
+    (let ((a (car args)) (rest (cdr args)))
+      (cond
+        ((equal a "--live")
+         (parse-eval-args rest
+           (make-evalcfg (evalcfg-harness-cmd c) (evalcfg-baseline-cmd c) (evalcfg-opencode-cmd c)
+             t (evalcfg-trials c)
+             (evalcfg-out-dir c) (evalcfg-provider c) (evalcfg-model c) (evalcfg-api-base c)
+             (evalcfg-api-key-env c) (evalcfg-failover-ladder c) (evalcfg-task-filter c)
+             (evalcfg-timeout-s c) (evalcfg-fleet-mem-sessions c)) trials-set))
+        ((and (equal a "--harness-cmd") (not (null rest)))
+         (parse-eval-args (cdr rest)
+           (make-evalcfg (car rest) (evalcfg-baseline-cmd c) (evalcfg-opencode-cmd c)
+             (evalcfg-live-mode c) (evalcfg-trials c)
+             (evalcfg-out-dir c) (evalcfg-provider c) (evalcfg-model c) (evalcfg-api-base c)
+             (evalcfg-api-key-env c) (evalcfg-failover-ladder c) (evalcfg-task-filter c)
+             (evalcfg-timeout-s c) (evalcfg-fleet-mem-sessions c)) trials-set))
+        ((and (equal a "--baseline-cmd") (not (null rest)))
+         (parse-eval-args (cdr rest)
+           (make-evalcfg (evalcfg-harness-cmd c) (car rest) (evalcfg-opencode-cmd c)
+             (evalcfg-live-mode c) (evalcfg-trials c)
+             (evalcfg-out-dir c) (evalcfg-provider c) (evalcfg-model c) (evalcfg-api-base c)
+             (evalcfg-api-key-env c) (evalcfg-failover-ladder c) (evalcfg-task-filter c)
+             (evalcfg-timeout-s c) (evalcfg-fleet-mem-sessions c)) trials-set))
+        ((and (equal a "--opencode-cmd") (not (null rest)))
+         (parse-eval-args (cdr rest)
+           (make-evalcfg (evalcfg-harness-cmd c) (evalcfg-baseline-cmd c) (car rest)
+             (evalcfg-live-mode c) (evalcfg-trials c)
+             (evalcfg-out-dir c) (evalcfg-provider c) (evalcfg-model c) (evalcfg-api-base c)
+             (evalcfg-api-key-env c) (evalcfg-failover-ladder c) (evalcfg-task-filter c)
+             (evalcfg-timeout-s c) (evalcfg-fleet-mem-sessions c)) trials-set))
+        ((and (equal a "--trials") (not (null rest)))
+         (parse-eval-args (cdr rest)
+           (make-evalcfg (evalcfg-harness-cmd c) (evalcfg-baseline-cmd c) (evalcfg-opencode-cmd c)
+             (evalcfg-live-mode c)
+             (let ((v (parse-i64-fb (car rest) 1))) (if (fx> v 0) v 1))
+             (evalcfg-out-dir c) (evalcfg-provider c) (evalcfg-model c) (evalcfg-api-base c)
+             (evalcfg-api-key-env c) (evalcfg-failover-ladder c) (evalcfg-task-filter c)
+             (evalcfg-timeout-s c) (evalcfg-fleet-mem-sessions c)) t))
+        ((and (equal a "--out") (not (null rest)))
+         (parse-eval-args (cdr rest)
+           (make-evalcfg (evalcfg-harness-cmd c) (evalcfg-baseline-cmd c) (evalcfg-opencode-cmd c)
+             (evalcfg-live-mode c) (evalcfg-trials c) (car rest) (evalcfg-provider c)
+             (evalcfg-model c) (evalcfg-api-base c) (evalcfg-api-key-env c)
+             (evalcfg-failover-ladder c) (evalcfg-task-filter c) (evalcfg-timeout-s c)
+             (evalcfg-fleet-mem-sessions c)) trials-set))
+        ((and (equal a "--provider") (not (null rest)))
+         (parse-eval-args (cdr rest)
+           (make-evalcfg (evalcfg-harness-cmd c) (evalcfg-baseline-cmd c) (evalcfg-opencode-cmd c)
+             (evalcfg-live-mode c) (evalcfg-trials c) (evalcfg-out-dir c) (car rest)
+             (evalcfg-model c) (evalcfg-api-base c) (evalcfg-api-key-env c)
+             (evalcfg-failover-ladder c) (evalcfg-task-filter c) (evalcfg-timeout-s c)
+             (evalcfg-fleet-mem-sessions c)) trials-set))
+        ((and (equal a "--model") (not (null rest)))
+         (parse-eval-args (cdr rest)
+           (make-evalcfg (evalcfg-harness-cmd c) (evalcfg-baseline-cmd c) (evalcfg-opencode-cmd c)
+             (evalcfg-live-mode c) (evalcfg-trials c) (evalcfg-out-dir c) (evalcfg-provider c)
+             (car rest) (evalcfg-api-base c) (evalcfg-api-key-env c) (evalcfg-failover-ladder c)
+             (evalcfg-task-filter c) (evalcfg-timeout-s c)
+             (evalcfg-fleet-mem-sessions c)) trials-set))
+        ((and (equal a "--api-base") (not (null rest)))
+         (parse-eval-args (cdr rest)
+           (make-evalcfg (evalcfg-harness-cmd c) (evalcfg-baseline-cmd c) (evalcfg-opencode-cmd c)
+             (evalcfg-live-mode c) (evalcfg-trials c) (evalcfg-out-dir c) (evalcfg-provider c)
+             (evalcfg-model c) (car rest) (evalcfg-api-key-env c) (evalcfg-failover-ladder c)
+             (evalcfg-task-filter c) (evalcfg-timeout-s c)
+             (evalcfg-fleet-mem-sessions c)) trials-set))
+        ((and (equal a "--api-key-env") (not (null rest)))
+         (parse-eval-args (cdr rest)
+           (make-evalcfg (evalcfg-harness-cmd c) (evalcfg-baseline-cmd c) (evalcfg-opencode-cmd c)
+             (evalcfg-live-mode c) (evalcfg-trials c) (evalcfg-out-dir c) (evalcfg-provider c)
+             (evalcfg-model c) (evalcfg-api-base c) (car rest) (evalcfg-failover-ladder c)
+             (evalcfg-task-filter c) (evalcfg-timeout-s c)
+             (evalcfg-fleet-mem-sessions c)) trials-set))
+        ((and (equal a "--failover-ladder") (not (null rest)))
+         (parse-eval-args (cdr rest)
+           (make-evalcfg (evalcfg-harness-cmd c) (evalcfg-baseline-cmd c) (evalcfg-opencode-cmd c)
+             (evalcfg-live-mode c) (evalcfg-trials c) (evalcfg-out-dir c) (evalcfg-provider c)
+             (evalcfg-model c) (evalcfg-api-base c) (evalcfg-api-key-env c) (car rest)
+             (evalcfg-task-filter c) (evalcfg-timeout-s c)
+             (evalcfg-fleet-mem-sessions c)) trials-set))
+        ((and (equal a "--tasks") (not (null rest)))
+         (parse-eval-args (cdr rest)
+           (make-evalcfg (evalcfg-harness-cmd c) (evalcfg-baseline-cmd c) (evalcfg-opencode-cmd c)
+             (evalcfg-live-mode c) (evalcfg-trials c) (evalcfg-out-dir c) (evalcfg-provider c)
+             (evalcfg-model c) (evalcfg-api-base c) (evalcfg-api-key-env c)
+             (evalcfg-failover-ladder c) (split-csv (car rest) 0 (len (car rest)) nil)
+             (evalcfg-timeout-s c) (evalcfg-fleet-mem-sessions c)) trials-set))
+        ((and (equal a "--timeout-s") (not (null rest)))
+         (parse-eval-args (cdr rest)
+           (make-evalcfg (evalcfg-harness-cmd c) (evalcfg-baseline-cmd c) (evalcfg-opencode-cmd c)
+             (evalcfg-live-mode c) (evalcfg-trials c) (evalcfg-out-dir c) (evalcfg-provider c)
+             (evalcfg-model c) (evalcfg-api-base c) (evalcfg-api-key-env c)
+             (evalcfg-failover-ladder c) (evalcfg-task-filter c) (parse-i64-fb (car rest) 60)
+             (evalcfg-fleet-mem-sessions c)) trials-set))
+        ((and (equal a "--fleet-mem-sessions") (not (null rest)))
+         (parse-eval-args (cdr rest)
+           (make-evalcfg (evalcfg-harness-cmd c) (evalcfg-baseline-cmd c) (evalcfg-opencode-cmd c)
+             (evalcfg-live-mode c) (evalcfg-trials c) (evalcfg-out-dir c) (evalcfg-provider c)
+             (evalcfg-model c) (evalcfg-api-base c) (evalcfg-api-key-env c)
+             (evalcfg-failover-ladder c) (evalcfg-task-filter c) (evalcfg-timeout-s c)
+             (parse-i64-fb (car rest) 4)) trials-set))
+        (t (parse-eval-args rest c trials-set))))))
+
+;; Resolve command path (absolute, relative to cwd, or PATH lookup via `command -v`).
+(def- resolve-cmd-path ((p str)) -> str (!io !fs-ro !exec !try)
+  (cond
+    ((fx= (len p) 0) "")
+    ((fx= (byte p 0) 47) p)
+    ((fx>= (string-find p "/" 0) 0)
+     (let ((cwd0 (or (sh/cwd) ".")))
+       (cat cwd0 "/" p)))
+    (t
+     (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "command -v -- \"$1\" 2>/dev/null || true" "_" p) "")))
+       (trim-ws (at r 1))))))
+
+;; Build ordered active (system-name . version) list for this evaluation run.
+(def- build-active-systems ((ah-ver str) (has-base bool) (pi-ver str)
+                            (has-oc bool) (oc-ver str)) -> (list (pair str str))
+  (let* ((s1 (list (cons "alien-harness" ah-ver)))
+         (s2 (if has-base (append s1 (list (cons "stock-pi" pi-ver))) s1)))
+    (if has-oc (append s2 (list (cons "opencode" oc-ver))) s2)))
+
+;; Entry point for Pure-Alien evaluation evidence runner.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((ca (cli-args))
+         (sa (sys-argv))
+         (via-run (and (not (null sa)) (fx>= (string-find (car sa) "alien-run" 0) 0)))
+         (raw-args (cond ((and via-run (not (null ca))) ca) ((null sa) nil) (t (cdr sa))))
+         (cfg0 (parse-eval-args raw-args (default-eval-cfg) nil))
+         (hcmd (resolve-cmd-path (evalcfg-harness-cmd cfg0)))
+         (raw-bcmd (evalcfg-baseline-cmd cfg0))
+         (bcmd (resolve-cmd-path raw-bcmd))
+         (raw-ocmd (evalcfg-opencode-cmd cfg0))
+         (ocmd (resolve-cmd-path raw-ocmd))
+         (cfg (make-evalcfg hcmd bcmd ocmd (evalcfg-live-mode cfg0) (evalcfg-trials cfg0)
+                (evalcfg-out-dir cfg0) (evalcfg-provider cfg0) (evalcfg-model cfg0)
+                (evalcfg-api-base cfg0) (evalcfg-api-key-env cfg0) (evalcfg-failover-ladder cfg0)
+                (evalcfg-task-filter cfg0) (evalcfg-timeout-s cfg0)
+                (evalcfg-fleet-mem-sessions cfg0)))
+         (bad-task (find-unknown-task (evalcfg-task-filter cfg) (tc/all-corpus-tasks))))
+    (cond
+      ((not (sh/exec-p hcmd))
+       (print-err (cat "eval-runner: missing or non-executable harness binary: " hcmd))
+       2)
+      ((and (fx> (len raw-bcmd) 0) (or (fx= (len bcmd) 0) (not (sh/exec-p bcmd))))
+       (print-err (cat "eval-runner: --baseline-cmd not found or non-executable: " raw-bcmd))
+       2)
+      ((and (fx> (len raw-ocmd) 0) (or (fx= (len ocmd) 0) (not (sh/exec-p ocmd))))
+       (print-err (cat "eval-runner: --opencode-cmd not found or non-executable: " raw-ocmd))
+       2)
+      ((fx> (len bad-task) 0)
+       (print-err (cat "eval-runner: unknown task ID in --tasks: " bad-task))
+       2)
+      ((and (not (evalcfg-live-mode cfg))
+            (or (fx> (len raw-bcmd) 0) (fx> (len raw-ocmd) 0)))
+       (print-err "eval-runner: --baseline-cmd and --opencode-cmd require --live (deterministic proxy scripts speak OpenAI chat-completions SSE for alien-harness CI only)")
+       2)
+      ((and (evalcfg-live-mode cfg) (fx= (len (evalcfg-api-base cfg)) 0))
+       (print-err "eval-runner: --live requires explicit --api-base <upstream-url>")
+       2)
+      (t
+       (let* ((ah-ver (probe-version hcmd))
+              (has-base (and (fx> (len bcmd) 0) (sh/exec-p bcmd)))
+              (pi-ver (if has-base (probe-version bcmd) ""))
+              (has-oc (and (fx> (len ocmd) 0) (sh/exec-p ocmd)))
+              (oc-ver (if has-oc (probe-version ocmd) ""))
+              (sys-list (build-active-systems ah-ver has-base pi-ver has-oc oc-ver))
+              (tasks (select-tasks (tc/all-corpus-tasks) (evalcfg-task-filter cfg) nil))
+              (_mk (sh/mkdir-p (evalcfg-out-dir cfg)))
+              (jsonl-p (cat (evalcfg-out-dir cfg) "/eval-results.jsonl"))
+              (summ-p (cat (evalcfg-out-dir cfg) "/eval-summary.md"))
+              (_cl (write-file jsonl-p ""))
+              (results (run-all-tasks cfg tasks sys-list jsonl-p nil))
+              (fmem (probe-fleet-memory hcmd (evalcfg-fleet-mem-sessions cfg)))
+              (summ (build-eval-summary cfg ah-ver pi-ver has-base oc-ver has-oc tasks results fmem))
+              (_w2 (write-file summ-p summ))
+              (ra (filter-results results "alien-harness" "" nil))
+              (pa (count-passed ra 0))
+              (na (len ra))
+              (rss-ok (fx= (len (collect-valid-rss ra nil)) na))
+              (fleet-ok (or (fx<= (fleetmemstats-requested-sessions fmem) 0)
+                            (and (fx= (fleetmemstats-alive-sessions fmem)
+                                      (fleetmemstats-requested-sessions fmem))
+                                 (fx> (fleetmemstats-samples fmem) 0)))))
+         (print summ)
+         (print (cat "Artifacts written: " jsonl-p " and " summ-p))
+         (if (and (fx= pa na) (fx> na 0) rss-ok fleet-ok) 0 1))))))

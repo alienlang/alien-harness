@@ -739,13 +739,10 @@
   (def- parse-pos-int ((s str)) -> i64
     (let ((n (parse-rc-strict s))) (if (fx> n 0) n 0)))
 
-  ;; Kill a hook process group by PGID safely.
-  (def- kill-hook-pgrp ((pgid i64)) -> bool (!exec !try)
-    (if (fx<= pgid 1)
-      t
-      (let ((_ (xa-try (lambda () -> (tuple i64 str str)
-                         (sh/exec-cmd (list "/bin/kill" "-KILL" (cat "-" (str pgid))) "")))))
-        t)))
+  ;; Kill a hook process group through the shared tree teardown, whose shell builtin form is safe on
+  ;; procps, dash, and BSD alike. A bare negative PGID to /bin/kill once became kill(-1) on Ubuntu.
+  (def- kill-hook-pgrp ((pgid i64)) -> bool (!fs-ro !exec !try)
+    (tools/kill-pgrp! pgid))
 
   ;; Dedicated single control-pipe reader actor sending HDONE or EOF to owner without pipe contention.
   (def- hook-ctrl-read-loop ((ph i64) (owner (pid (tuple sym i64))) (dref i64)) -> bool (!io !exec !actors !try)
@@ -840,10 +837,10 @@
                       (tmo (clamp-hook-timeout (hookrule-timeout-ms rule)))
                       (dl-ns (fx+ (sys-time-ns) (fx* tmo 1000000)))
                       (argv (build-hook-argv rule ws repo-ws-id tool in-file out-file rc-file done-file cap))
-                      (sp0 (xa-try (lambda () -> i64 (proc-spawn-pgrp argv))))
+                      (sp0 (xa-try (lambda () -> i64 (proc-spawn-pgrp (tools/close-inherited-fds-argv argv)))))
                       (sp (if (or (eq (at sp0 0) 'ok) (not (sh/exists-p "/usr/bin/perl")))
                             sp0
-                            (xa-try (lambda () -> i64 (proc-spawn (tools/wrap-setsid-argv argv nil)))))))
+                            (xa-try (lambda () -> i64 (proc-spawn (tools/close-inherited-fds-argv (tools/wrap-setsid-argv argv nil))))))))
                  (if (not (eq (at sp 0) 'ok))
                    (let ((_0 (unlink-tmp in-file)) (_1 (unlink-tmp out-file))
                          (_2 (unlink-tmp rc-file)) (_3 (unlink-tmp done-file)))
@@ -854,6 +851,7 @@
                                  (vec 'timeout "")
                                  (tools/proc-read-line-deadline ph (if (fx< rem0 1000) rem0 1000))))
                           (pgid (if (eq (at hdr 0) 'line) (parse-pos-int (at hdr 1)) 0))
+                          (_dbg-hdr (tools/subprocess-debug (cat "hook header " (str (at hdr 0)) " pgid=" (str pgid) " event=" (hookrule-event rule))))
                           (pre-ab (abort-check))
                           (pre-tmo (fx>= (sys-time-ns) dl-ns))
                           (can-go (and (eq (at hdr 0) 'line) (fx> pgid 1) (not pre-ab) (not pre-tmo)))
@@ -887,7 +885,8 @@
                           (out-tr (match out-r ((res/Ok p) (cdr p)) ((res/Err _) nil)))
                           (out-err (match out-r ((res/Ok _) "") ((res/Err e) e)))
                           (dn-txt (match dn-r ((res/Ok p) (trim-ws (car p))) ((res/Err _) "")))
-                          (dn-ok (equal dn-txt "OK")))
+                          (dn-ok (equal dn-txt "OK"))
+                          (_dbg-end (tools/subprocess-debug (cat "hook done status=" (str st) " wait=" (str (at wres 0)) " rc=" (str rc-parsed) " sentinel=" dn-txt))))
                      (cond
                        ((equal dn-txt "WS_MISMATCH")
                         (vec 'ws-err 126 "" nil "workspace directory identity changed; refusing repo hook execution"))

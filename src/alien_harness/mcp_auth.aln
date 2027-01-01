@@ -27,9 +27,12 @@
     oauth-url-matches-target-p
     mcp-method-idempotent-p
     mcp-backoff-ms
+    RetryOp RetryBefore RetryFail RetryOk RetryGateMsg RetryAsk RetryGateStop RetryGatePid
+    RetryNote retry-gate-ask retry-gate-note retry-gate-stop retry-after->ms
     mcp-retryable-status-p
     mcp-http-rpc-retry
     mcp-http-rpc-retry-ex
+    mcp-http-rpc-gated
     encode-resources-list-params
     decode-resources-list
     encode-resource-read-params
@@ -454,6 +457,131 @@
   (def mcp-retryable-status-p ((st i64)) -> bool
     (or (fx= st 408) (fx= st 429) (fx= st 500) (fx= st 502) (fx= st 503) (fx= st 504)))
 
+  ;; What an MCP HTTP client asks or tells its backoff gate about one request.
+  (data RetryOp
+    (RetryBefore)
+    (RetryFail (floor-ms i64))
+    (RetryOk))
+
+  ;; Messages served by a backoff gate. The gate belongs to whoever owns the journal, so this module
+  ;; only knows how to ask it and stays free of any store dependency.
+  (data RetryGateMsg
+    (RetryAsk (ref i64) (server str) (req-id i64) (op RetryOp) (reply (pid (pair i64 i64))))
+    (RetryNote (ref i64) (server str) (req-id i64) (op RetryOp))
+    (RetryGateStop))
+
+  ;; Typed PID of a backoff gate.
+  (type RetryGatePid (pid RetryGateMsg))
+
+  ;; Ask the gate how long to wait: 0 means go ahead and -1 means the server used up its attempts.
+  ;; Without a gate, or when it can't answer before the request's own deadline or an abort, the
+  ;; caller's stateless fallback applies.
+  (def (retry-gate-ask !e) ((g (? RetryGatePid)) (server str) (req-id i64) (op RetryOp) (fallback-ms i64)
+                            (dl-ms i64) (abort-check (fn () bool !e))) -> i64 (!io !actors !e)
+    (if (null g)
+      fallback-ms
+      (let (((me (pid (pair i64 i64))) (self))
+            (ref (sys-time-ns)))
+        (send g (RetryAsk ref server req-id op me))
+        (await-gate-reply ref fallback-ms dl-ms abort-check))))
+
+  ;; Wait for one gate reply in short steps, so neither a deadline nor an abort waits on the gate.
+  (def- (await-gate-reply !e) ((ref i64) (fallback-ms i64) (dl-ms i64) (abort-check (fn () bool !e)))
+      -> i64 (!io !actors !e)
+    (let ((left (fx- dl-ms (fx/ (sys-time-ns) 1000000))))
+      (recv-match
+        ((cons r ms) :when (and (numberp r) (fx= r ref) (numberp ms)) ms)
+        ((:after (cond ((fx<= left 0) 0) ((fx< left 50) left) (t 50)))
+         (if (or (fx<= left 0) (abort-check))
+           fallback-ms
+           (await-gate-reply ref fallback-ms dl-ms abort-check))))))
+
+  ;; Tell the gate how a request went when nothing depends on its answer.
+  (def retry-gate-note ((g (? RetryGatePid)) (server str) (req-id i64) (op RetryOp)) -> bool (!io !actors)
+    (if (null g)
+      t
+      (progn (send g (RetryNote (sys-time-ns) server req-id op)) t)))
+
+  ;; Stop a backoff gate once no client can ask it again.
+  (def retry-gate-stop ((g (? RetryGatePid))) -> bool !actors
+    (if (null g) t (progn (send g (RetryGateStop)) t)))
+
+  ;; Sleep to a monotonic deadline in short steps, returning nil as soon as the caller aborts.
+  (def- (retry-nap !e) ((until-ms i64) (abort-check (fn () bool !e))) -> bool (!io !actors !e)
+    (let ((left (fx- until-ms (fx/ (sys-time-ns) 1000000))))
+      (cond
+        ((abort-check) nil)
+        ((fx<= left 0) t)
+        (t
+         (recv-match ((:after (if (fx< left 50) left 50)) t))
+         (retry-nap until-ms abort-check)))))
+
+  ;; Parse a plain decimal number, or -1 for anything else.
+  (def- plain-digits ((s str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len s))
+      (if (fx= i 0) -1 acc)
+      (let ((c (byte s i)))
+        (if (and (fx>= c 48) (fx<= c 57))
+          ;; Past any real value the number only has to stay large.
+          (plain-digits s (fx+ i 1) (if (fx< acc 1000000000000) (fx+ (fx* acc 10) (fx- c 48)) acc))
+          -1))))
+
+  ;; Month number of a three-letter English month name, or 0.
+  (def- month-number ((name str)) -> i64
+    (let ((p (string-find "JanFebMarAprMayJunJulAugSepOctNovDec" name 0)))
+      (if (or (fx< p 0) (not (fx= (len name) 3)) (not (fx= (fxmod p 3) 0))) 0 (fx+ (fx/ p 3) 1))))
+
+  ;; Days from 1970-01-01 to a Gregorian date.
+  (def- days-from-civil ((y0 i64) (m i64) (d i64)) -> i64
+    (let* ((y (if (fx<= m 2) (fx- y0 1) y0))
+           (era (fx/ y 400))
+           (yoe (fx- y (fx* era 400)))
+           (doy (fx+ (fx/ (fx+ (fx* 153 (fx+ m (if (fx> m 2) -3 9))) 2) 5) (fx- d 1)))
+           (doe (fx+ (fx+ (fx* yoe 365) (fx- (fx/ yoe 4) (fx/ yoe 100))) doy)))
+      (fx- (fx+ (fx* era 146097) doe) 719468)))
+
+  ;; Unix seconds of a date given as its parts, with the clock as "hh:mm:ss", or -1 when any is off.
+  (def- civil-seconds ((y i64) (month str) (day str) (clock str)) -> i64
+    (let ((m (month-number month))
+          (d (plain-digits (if (string-eq-at day 0 " ") (sub day 1 (len day)) day) 0 0))
+          (hh (plain-digits (sub clock 0 2) 0 0))
+          (mm (plain-digits (sub clock 3 5) 0 0))
+          (ss (plain-digits (sub clock 6 8) 0 0)))
+      (if (or (fx< d 1) (fx> d 31) (fx= m 0) (fx< y 1970) (fx< hh 0) (fx> hh 23) (fx< mm 0) (fx> mm 59)
+              (fx< ss 0) (fx> ss 60))
+        -1
+        (fx+ (fx* (days-from-civil y m d) 86400) (fx+ (fx* hh 3600) (fx+ (fx* mm 60) ss))))))
+
+  ;; Unix seconds of an HTTP date in any of the three forms a recipient has to accept, or -1:
+  ;; "Sun, 06 Nov 1994 08:49:37 GMT", "Sunday, 06-Nov-94 08:49:37 GMT", "Sun Nov  6 08:49:37 1994".
+  (def- http-date-seconds ((s str) (now-s i64)) -> i64
+    (let* ((n (len s))
+           (comma (string-find s ", " 0))
+           (r (if (fx< comma 0) "" (sub s (fx+ comma 2) n))))
+      (cond
+        ((and (fx= n 24) (fx< comma 0))
+         (civil-seconds (plain-digits (sub s 20 24) 0 0) (sub s 4 7) (sub s 8 10) (sub s 11 19)))
+        ((and (fx= (len r) 24) (equal (sub r 20 24) " GMT"))
+         (civil-seconds (plain-digits (sub r 7 11) 0 0) (sub r 3 6) (sub r 0 2) (sub r 12 20)))
+        ((and (fx= (len r) 22) (equal (sub r 18 22) " GMT"))
+         ;; A two-digit year means this century, unless that lands over fifty years ahead.
+         (let* ((yy (plain-digits (sub r 7 9) 0 0))
+                (near (civil-seconds (fx+ 2000 yy) (sub r 3 6) (sub r 0 2) (sub r 10 18))))
+           (if (fx> near (fx+ now-s 1577880000))
+             (civil-seconds (fx+ 1900 yy) (sub r 3 6) (sub r 0 2) (sub r 10 18))
+             near)))
+        (t -1))))
+
+  ;; Milliseconds a Retry-After value asks for, in either of its two HTTP forms, or 0 for none. Nothing
+  ;; gets more than a day, since a longer one is a mistake that would outlive everybody's patience.
+  (def retry-after->ms ((v str) (now-s i64)) -> i64
+    (let* ((secs (plain-digits v 0 0))
+           (at-s (if (fx< secs 0) (http-date-seconds v now-s) -1)))
+      (cond
+        ((fx> secs 0) (fx* (if (fx> secs 86400) 86400 secs) 1000))
+        ((fx> at-s now-s) (fx* (if (fx> (fx- at-s now-s) 86400) 86400 (fx- at-s now-s)) 1000))
+        (t 0))))
+
   ;; Truncate error response body snippet to 256 bytes so error messages stay bounded.
   (def- clip-err-body ((s str)) -> str
     (if (fx<= (len s) 256) s (cat (sub s 0 256) "...(truncated)")))
@@ -488,41 +616,87 @@
       body
       (extract-sse-loop body 0 (len body) want-id)))
 
-  ;; Internal retry loop for Streamable HTTP MCP JSON-RPC calls sharing ONE wall-clock deadline dl-ms,
+  ;; Fixed facts about one MCP HTTP call, shared by every attempt.
+  (struct RetryCall
+    (gate (? RetryGatePid))
+    (server str)
+    (url str)
+    (hdrs (list (pair str str)))
+    (method str)
+    (params-json str)
+    (base-id i64)
+    (dl-ms i64)
+    (max-retries i64)
+    (sid str))
+
+  ;; Milliseconds left before the call's shared deadline.
+  (def- call-left-ms ((c RetryCall)) -> i64 !io
+    (fx- (retrycall-dl-ms c) (fx/ (sys-time-ns) 1000000)))
+
+  ;; Wait until the server's standing backoff lets a request go. Returns "" when it may go now, or
+  ;; the reason it can't: aborted, given up, or a wait that outlasts the request's own deadline.
+  (def- (await-gate !e) ((c RetryCall) (req-id i64) (abort-check (fn () bool !e))) -> str (!io !actors !e)
+    (let ((wait (retry-gate-ask (retrycall-gate c) (retrycall-server c) req-id (RetryBefore) 0
+                  (retrycall-dl-ms c) abort-check))
+          (left (call-left-ms c)))
+      (cond
+        ((fx= wait 0) "")
+        ((fx< wait 0)
+         (cat "MCP server '" (retrycall-server c) "' is backing off after repeated failures; try again shortly"))
+        ((fx>= wait left)
+         (cat "MCP server '" (retrycall-server c) "' is backing off for " (str wait)
+              " ms, past this request's deadline"))
+        ((retry-nap (fx+ (fx/ (sys-time-ns) 1000000) wait) abort-check) "")
+        (t "aborted"))))
+
+  ;; Record a failed attempt and, when another is allowed, wait out its backoff. Returns t only when
+  ;; the next attempt may go. A journaled wait is never cut short to fit the deadline.
+  (def- (pause-after-failure !e) ((c RetryCall) (req-id i64) (attempt i64) (floor-ms i64)
+                                  (abort-check (fn () bool !e))) -> bool (!io !actors !e)
+    (if (fx>= attempt (retrycall-max-retries c))
+      (progn
+        (retry-gate-note (retrycall-gate c) (retrycall-server c) req-id (RetryFail floor-ms))
+        nil)
+      (let* ((base (mcp-backoff-ms attempt))
+             (own (if (fx> floor-ms base) floor-ms base))
+             (wait (retry-gate-ask (retrycall-gate c) (retrycall-server c) req-id (RetryFail floor-ms) own
+                     (retrycall-dl-ms c) abort-check))
+             (left (fx- (call-left-ms c) 25))
+             ;; Only a wait nobody asked for may shrink to fit the deadline.
+             (nap (if (and (null (retrycall-gate c)) (fx= floor-ms 0) (fx> wait left)) left wait)))
+        (and (fx>= wait 0) (fx> left 25) (fx<= nap left)
+             (retry-nap (fx+ (fx/ (sys-time-ns) 1000000) nap) abort-check)))))
+
+  ;; Internal retry loop for Streamable HTTP MCP JSON-RPC calls sharing ONE wall-clock deadline,
   ;; allocating a fresh request ID `(fx+ base-id attempt)` on every attempt. It reports an aborted
   ;; ID as in flight only when the transport says bytes may have been dispatched, so aborting during
   ;; backoff or before the write worker spawns never cancels an ID the server cannot have seen. The
   ;; returned ID still covers every allocated attempt, so callers always advance next-id past it.
-  (def- (mcp-http-retry-loop !e) ((url str) (hdrs (list (pair str str))) (method str) (params-json str)
-                                  (base-id i64) (last-sent i64) (dl-ms i64) (attempt i64) (max-retries i64)
-                                  (sid str) (can-retry bool) (abort-check (fn () bool !e)))
+  (def- (mcp-http-retry-loop !e) ((c RetryCall) (last-sent i64) (attempt i64) (abort-check (fn () bool !e)))
       -> (res/Result (tuple str str i64) (tuple str i64 bool)) (!io !fs-ro !actors !try !e)
-    (let* ((now-ms (fx/ (sys-time-ns) 1000000))
-           (rem-ms (fx- dl-ms now-ms)))
+    (let* ((req-id (fx+ (retrycall-base-id c) attempt))
+           (held (cond ((abort-check) "aborted")
+                       ((fx<= (call-left-ms c) 0) "MCP HTTP request timed out")
+                       (t (await-gate c req-id abort-check))))
+           (rem-ms (call-left-ms c)))
       (cond
-        ((abort-check) (res/Err (vec "aborted" last-sent nil)))
+        ((fx> (len held) 0) (res/Err (vec held last-sent nil)))
         ((fx<= rem-ms 0) (res/Err (vec "MCP HTTP request timed out" last-sent nil)))
         (t
-         (let* ((req-id (fx+ base-id attempt))
-                (req (cat "{\"jsonrpc\":\"2.0\",\"id\":" (str req-id) ",\"method\":" (js/json-quote-str method)
-                       ",\"params\":" params-json "}")))
-           (match (llm/http-post-sse-until-abort-ex url hdrs req rem-ms
+         (let ((req (cat "{\"jsonrpc\":\"2.0\",\"id\":" (str req-id) ",\"method\":"
+                      (js/json-quote-str (retrycall-method c)) ",\"params\":" (retrycall-params-json c) "}")))
+           (match (llm/http-post-sse-until-abort-ex (retrycall-url c) (retrycall-hdrs c) req rem-ms
                     (lambda ((ev str)) -> (? str) (match-jsonrpc-payload ev req-id))
                     abort-check)
              ((res/Err de)
               (let ((e (llm/dispatcherr-err de)))
-              (match e
-                ((lh/LlmAborted _ _)
-                 (res/Err (vec "aborted" req-id (llm/dispatcherr-may-have-dispatched de))))
-                (_
-                 (let ((rem2 (fx- dl-ms (fx/ (sys-time-ns) 1000000))))
-                   (if (and can-retry (fx< attempt max-retries) (fx> rem2 50))
-                     (let* ((bk (mcp-backoff-ms attempt))
-                            (sl (if (fx> bk (fx- rem2 25)) (fx- rem2 25) bk))
-                            (_sl (recv-match ((:after sl) t))))
-                       (mcp-http-retry-loop url hdrs method params-json base-id req-id dl-ms
-                         (fx+ attempt 1) max-retries sid can-retry abort-check))
-                     (res/Err (vec (llm/llm-error-msg e) req-id nil))))))))
+                (match e
+                  ((lh/LlmAborted _ _)
+                   (res/Err (vec "aborted" req-id (llm/dispatcherr-may-have-dispatched de))))
+                  (_
+                   (if (pause-after-failure c req-id attempt 0 abort-check)
+                     (mcp-http-retry-loop c req-id (fx+ attempt 1) abort-check)
+                     (res/Err (vec (if (abort-check) "aborted" (llm/llm-error-msg e)) req-id nil)))))))
              ((res/Ok t3)
               (let ((st (at t3 0))
                     (rh (at t3 1))
@@ -532,23 +706,23 @@
                    (let ((matched (match-jsonrpc-payload body req-id)))
                      (if (null matched)
                        (res/Err (vec (cat "MCP HTTP response missing matching JSON-RPC id " (str req-id)) req-id nil))
-                       (res/Ok (vec (get-or rh "mcp-session-id" sid) matched req-id)))))
-                  ((and can-retry (mcp-retryable-status-p st) (fx< attempt max-retries))
-                   (let ((rem2 (fx- dl-ms (fx/ (sys-time-ns) 1000000))))
-                     (if (fx<= rem2 50)
-                       (res/Err (vec (cat "MCP HTTP status " (str st) " (deadline exhausted)") req-id nil))
-                       (let* ((bk (mcp-backoff-ms attempt))
-                              (sl (if (fx> bk (fx- rem2 25)) (fx- rem2 25) bk))
-                              (_sl (recv-match ((:after sl) t))))
-                         (mcp-http-retry-loop url hdrs method params-json base-id req-id dl-ms
-                           (fx+ attempt 1) max-retries sid can-retry abort-check)))))
-                  (t (res/Err (vec (cat "MCP HTTP status " (str st) ": " (clip-err-body body)) req-id nil))))))))))))
+                       (progn
+                         (retry-gate-note (retrycall-gate c) (retrycall-server c) req-id (RetryOk))
+                         (res/Ok (vec (get-or rh "mcp-session-id" (retrycall-sid c)) matched req-id))))))
+                  ((and (mcp-retryable-status-p st)
+                        (pause-after-failure c req-id attempt
+                          (retry-after->ms (get-or rh "retry-after" "") (sys-wall-seconds)) abort-check))
+                   (mcp-http-retry-loop c req-id (fx+ attempt 1) abort-check))
+                  (t (res/Err (vec (if (abort-check) "aborted"
+                                     (cat "MCP HTTP status " (str st) ": " (clip-err-body body)))
+                                req-id nil))))))))))))
 
-  ;; Send an MCP JSON-RPC 2.0 request over Streamable HTTP with bounded exponential backoff,
-  ;; allocating a fresh request ID per attempt and returning (err-msg last-sent-id in-flight-p) on Err.
-  (def (mcp-http-rpc-retry-ex !e) ((url str) (headers (list (pair str str))) (sid str) (pver str)
-                                   (id i64) (method str) (params-json str) (timeout-ms i64)
-                                   (max-retries i64) (abort-check (fn () bool !e)))
+  ;; Send an MCP JSON-RPC 2.0 request for a named server over Streamable HTTP. The gate holds the
+  ;; request until the server's journaled backoff allows it and hears how it went; only idempotent
+  ;; methods are retried. Returns (err-msg last-sent-id in-flight-p) on Err.
+  (def (mcp-http-rpc-gated !e) ((gate (? RetryGatePid)) (server str) (url str) (headers (list (pair str str)))
+                                (sid str) (pver str) (id i64) (method str) (params-json str)
+                                (timeout-ms i64) (max-retries i64) (abort-check (fn () bool !e)))
       -> (res/Result (tuple str str i64) (tuple str i64 bool)) (!io !fs-ro !actors !try !e)
     (let* ((tmo (if (fx<= timeout-ms 0) 15000 timeout-ms))
            (dl-ms (fx+ (fx/ (sys-time-ns) 1000000) tmo))
@@ -559,7 +733,15 @@
                  (cons (cons "accept" "application/json, text/event-stream") headers)))
            (h2 (if (fx> (len sid) 0) (cons (cons "mcp-session-id" sid) h1) h1))
            (h3 (if (fx> (len pver) 0) (cons (cons "mcp-protocol-version" pver) h2) h2)))
-      (mcp-http-retry-loop url h3 method params-json id 0 dl-ms 0 cap-r sid (fx> cap-r 0) abort-check)))
+      (mcp-http-retry-loop
+        (make-retrycall gate server url h3 method params-json id dl-ms cap-r sid) 0 0 abort-check)))
+
+  ;; Ungated form for callers with no journal behind them, using the stateless backoff.
+  (def (mcp-http-rpc-retry-ex !e) ((url str) (headers (list (pair str str))) (sid str) (pver str)
+                                   (id i64) (method str) (params-json str) (timeout-ms i64)
+                                   (max-retries i64) (abort-check (fn () bool !e)))
+      -> (res/Result (tuple str str i64) (tuple str i64 bool)) (!io !fs-ro !actors !try !e)
+    (mcp-http-rpc-gated nil "" url headers sid pver id method params-json timeout-ms max-retries abort-check))
 
   ;; Compatibility wrapper returning (next-sid . matched-body) or error string.
   (def (mcp-http-rpc-retry !e) ((url str) (headers (list (pair str str))) (sid str) (pver str)

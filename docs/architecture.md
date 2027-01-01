@@ -139,6 +139,14 @@
     OpenAI Responses `/v1/responses`, exact micro-USD cost ledger (`/cost`),
     and 20 live adversarial integration suites (`T1`..`T20`).
 
+## Design Docs
+
+- [v0.10.0-design.md](v0.10.0-design.md): Planned `v0.10.0` design for a
+  pure journal-backed control plane, typed exit reasons, Boot Survival Report,
+  recorded-frame RPC conformance suite, head-to-head evaluation harness, and
+  acceptance gates (Lane 0 landed at `52a3a86`; Lanes A-F in progress or
+  planned).
+
 ## Verification
 
 ```sh

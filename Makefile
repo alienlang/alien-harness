@@ -9,7 +9,7 @@ ALIEN_RUN := $(ALIEN_BIN_DIR)/alien-run
 ALIEN_FMT := $(ALIEN_BIN_DIR)/alien-fmt
 CHECK_HEAD ?= HEAD
 
-.PHONY: install-hooks check build build-binaries build-sandbox build-win64 test test-conformance bench clean
+.PHONY: install-hooks check build build-binaries build-harness build-rpc-e2e build-control-runtime build-conformance build-sandbox build-win64 test test-self test-rpc-e2e run-conformance test-conformance bench clean
 
 # Atomically install immutable trusted hooks, all 5 Alien toolchain binaries, Alien lib/,
 # and tools/scripts/ into <git-common-dir>/alien-trusted-hooks.d/v-<sha256-16>, verify
@@ -148,6 +148,10 @@ install-hooks:
 	echo "[OK] Installed and verified trusted hooks + 5-binary toolchain in $$VDIR$$SCOPE"
 
 # Run the Pure-Alien gate self-test, staged/HEAD gate check, and alien-fmt --check on tracked .aln/.als files.
+# The kill scan in this target has a specific history worth keeping. A hook
+# teardown once passed a bare negative PGID to /bin/kill, Ubuntu's procps
+# parsed only its first digit, and a group starting with 1 became kill(-1),
+# which killed the CI runner and every watchdog alongside the hook.
 check:
 	@set -eu; \
 	if [ ! -x "$(ALIEN_RUN)" ] || [ ! -x "$(ALIEN_FMT)" ]; then \
@@ -170,6 +174,7 @@ check:
 	     [ -n "$$(git -c core.hooksPath=/dev/null ls-files --cached | head -n 1)" ]; then \
 	  ALIEN_TRUSTED_FMT="$(ALIEN_FMT)" "$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB_DIR)" tools/scripts/check_pre_push.aln --staged --bootstrap; \
 	fi; \
+	if ! git -c core.hooksPath=/dev/null ls-files src tests tools .github Makefile | xargs awk 'function isneg(s) { return (s ~ /\(cat "-"/ || s ~ /"-\$$/ || s ~ /[[:space:]]-\$$/ || s ~ /k[i]ll[[:space:]]+(-[A-Za-z0-9]+[[:space:]]+)?(-s[[:space:]]+[A-Za-z0-9]+[[:space:]]+)?-[1-9][0-9]+/) } function iskill(s) { return (s ~ /(^|[^A-Za-z-])k[i]ll[[:space:]]/ || s ~ /"\/bin\/k[i]ll"/ || s ~ /"\/usr\/bin\/k[i]ll"/ || s ~ /"k[i]ll"/) } function issafe(s) { return (s ~ /[[:space:]]--[[:space:]]/ || s ~ /"--"/) } FNR == 1 { prev = "" } { cur = $$0; joined = prev " " cur; if (isneg(cur) && ((iskill(cur) && !issafe(cur)) || (iskill(joined) && !issafe(joined)))) { print FILENAME ":" FNR ": " cur; bad = 1 } prev = cur } END { exit bad }'; then echo "check: a negative process-group id reaches kill without --, and procps kill would parse it as an option" >&2; exit 1; fi; \
 	git -c core.hooksPath=/dev/null ls-files -z ':(icase)*.aln' ':(icase)*.als' | \
 	  xargs -0 sh -c 'fmt="$$1"; shift; if [ "$$#" -gt 0 ]; then "$$fmt" --check -- "$$@"; fi' _ "$(ALIEN_FMT)"
 
@@ -209,26 +214,55 @@ endef
 build-sandbox:
 	@SBX_DEST_DIR="$(SBX_OUT_DIR)"; $(BUILD_SANDBOX_SH)
 
-build-binaries:
-	@set -eu; \
-	umask 022; \
+# Every recipe that writes binaries into build/ starts here: a real directory, and nothing group-writable.
+define BUILD_DIR_SH
+umask 022; \
 	if [ -L build ]; then echo "error: build must not be a symlink" >&2; exit 1; fi; \
 	mkdir -p build; \
-	chmod 0755 build; \
-	TARGET_ARGS=""; \
-	OUT_FLAG="--out-elf"; \
-	if [ -n "$(ALIEN_TARGET)" ]; then TARGET_ARGS="--target $(ALIEN_TARGET)"; fi; \
-	if [ "$$(uname -s)" = "Darwin" ] || printf '%s' "$(ALIEN_TARGET)" | grep -q "darwin"; then \
-	  OUT_FLAG="--link-exe"; \
-	fi; \
+	chmod 0755 build
+endef
+
+# Shared shell setup for the binary builds, which stay separate targets so CI can
+# time and name each compilation instead of losing a hang inside one long recipe.
+define BUILD_SETUP_SH
+set -eu; \
+$(BUILD_DIR_SH); \
+TARGET_ARGS=""; \
+OUT_FLAG="--out-elf"; \
+if [ -n "$(ALIEN_TARGET)" ]; then TARGET_ARGS="--target $(ALIEN_TARGET)"; fi; \
+if [ "$$(uname -s)" = "Darwin" ] || printf '%s' "$(ALIEN_TARGET)" | grep -q "darwin"; then \
+  OUT_FLAG="--link-exe"; \
+fi
+endef
+
+# Pure capability checks plus the harness binary.
+build-harness:
+	@$(BUILD_SETUP_SH); \
 	"$(ALIEN)" --check-only --strict-types --caps none --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/alien_harness/schema.aln; \
 	"$(ALIEN)" --check-only --strict-types --caps none --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/alien_harness/control_plane.aln; \
+	"$(ALIEN)" --check-only --strict-types --caps none --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/alien_harness/selftest_v10_cp.aln; \
 	"$(ALIEN)" --check-only --strict-types --caps none --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/alien_harness/rpc_wire.aln; \
 	"$(ALIEN)" --check-only --strict-types --caps none --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/alien_harness/memory_ext.aln; \
 	"$(ALIEN)" --check-only --strict-types --caps none --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/alien_harness/llm_cost.aln; \
-	"$(ALIEN)" --acr $$TARGET_ARGS --strict-types -O2 --lib-dir src/platform/posix --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/main.aln $$OUT_FLAG build/alien-harness; \
-	"$(ALIEN)" --acr $$TARGET_ARGS --strict-types -O2 --lib-dir src/platform/posix --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file tests/rpc_e2e_test.aln $$OUT_FLAG build/rpc-e2e-test; \
+	"$(ALIEN)" --acr $$TARGET_ARGS --strict-types -O2 --lib-dir src/platform/posix --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/main.aln $$OUT_FLAG build/alien-harness
+
+# Live RPC end-to-end test binary only.
+build-rpc-e2e:
+	@$(BUILD_SETUP_SH); \
+	"$(ALIEN)" --acr $$TARGET_ARGS --strict-types -O2 --lib-dir src/platform/posix --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file tests/rpc_e2e_test.aln $$OUT_FLAG build/rpc-e2e-test
+
+# Control-plane runtime test binary only.
+build-control-runtime:
+	@$(BUILD_SETUP_SH); \
+	"$(ALIEN)" --acr $$TARGET_ARGS --strict-types -O2 --lib-dir src/platform/posix --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file tests/control_runtime_test.aln $$OUT_FLAG build/control-runtime-test
+
+# Recorded-frame conformance runner only. It needs the toolchain and nothing else, so CI
+# builds it first and a compiler hang here cannot hide behind the harness build.
+build-conformance:
+	@$(BUILD_SETUP_SH); \
 	"$(ALIEN)" --acr $$TARGET_ARGS --strict-types -O2 --lib-dir src/platform/posix --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file tests/rpc_conformance_test.aln $$OUT_FLAG build/rpc-conformance-test
+
+build-binaries: build-harness build-rpc-e2e build-control-runtime build-conformance
 
 build: build-binaries build-sandbox
 
@@ -238,8 +272,22 @@ build-win64:
 	mkdir -p build; \
 	"$(ALIEN)" --target win64 --acr --strict-types -O2 --lib-dir src/platform/win --lib-dir src --lib-dir "$(ALIEN_LIB_DIR)" --file src/main.aln --out-obj build/alien-harness-win64.obj
 
-# Full test suite: template gate + strict pure checks + 35-suite self-test + GC 64 KiB stress + live RPC E2E + recorded-frame RPC conformance.
-test: check build
+# Pick how the fault and resume gates run. Strict v0.10 is the default whatever version string the
+# binary reports; an older binary needs an explicit V10_COMPAT=1, and any other value is an error.
+V10_STRICT ?=
+V10_COMPAT ?=
+define V10_FLAG_SH
+case "$(V10_STRICT)/$(V10_COMPAT)" in \
+	    /|1/) V10_FLAG="--strict-v10" ;; \
+	    /1) V10_FLAG="--pre-v10-compat" ;; \
+	    *) echo "set V10_COMPAT=1 for a pre-v0.10 binary, or neither variable (V10_STRICT='$(V10_STRICT)' V10_COMPAT='$(V10_COMPAT)')" >&2; exit 2 ;; \
+	  esac
+endef
+
+# Sandbox destination regression, 47-suite self-test, and GC 64 KiB stress. The run
+# targets below deliberately have no build prerequisites: CI builds each binary in its
+# own timed step, and a prerequisite here would quietly rebuild everything.
+test-self:
 	@set -eu; \
 	if [ "$$(uname -s)" = "Linux" ]; then \
 	  SBX_REG=$$(umask 077 && mktemp -d); \
@@ -258,9 +306,32 @@ test: check build
 	./build/alien-harness --self-test; \
 	gc_out="$$(./build/alien-harness --gc-size 65536 --self-test)"; \
 	printf '%s\n' "$$gc_out"; \
-	printf '%s\n' "$$gc_out" | grep -q "Self-test summary: 35/35 passed"; \
-	./build/rpc-e2e-test; \
+	printf '%s\n' "$$gc_out" | grep -q "Self-test summary: 47/47 passed"
+
+# Live RPC end-to-end suite, assuming build already ran.
+test-rpc-e2e:
+	./build/rpc-e2e-test
+
+# Recorded-frame conformance, assuming build already ran.
+run-conformance:
+	@echo "running recorded-frame RPC conformance"
 	./build/rpc-conformance-test
+
+# Full test suite: template gate + strict pure checks + 47-suite self-test + GC 64 KiB stress + control-plane runtime + live RPC E2E + recorded-frame RPC conformance + deterministic fault/resume/eval gates.
+test: check build build-eval-gates
+	@set -eu; \
+	if [ -n "$(ALIEN_TARGET)" ]; then \
+	  echo "Built binaries for $(ALIEN_TARGET); skipping host test execution."; \
+	else \
+	  $(MAKE) test-self; \
+	  ./build/control-runtime-test; \
+	  $(MAKE) test-rpc-e2e; \
+	  $(MAKE) run-conformance; \
+	  $(V10_FLAG_SH); \
+	  ./build/fault-injection-test $$V10_FLAG; \
+	  ./build/resume-recovery-test $$V10_FLAG; \
+	  ./build/eval-runner --out build/eval-evidence-deterministic; \
+	fi
 
 # Recorded-frame RPC conformance only (fixtures are Linux-labelled and skip elsewhere).
 test-conformance: build
@@ -269,6 +340,60 @@ test-conformance: build
 # Run measured AlienDB WAL, BM25 recall, and live actor crash-recovery microbenchmarks.
 bench: build
 	./build/alien-harness --bench
+
+# Fault injection (Gate 3), interruption + resume (Gate 4), and deterministic evaluation (Gate 6) gates.
+.PHONY: build-eval-gates test-faults test-resume eval-evidence-deterministic
+
+build-eval-gates:
+	@set -eu; \
+	$(BUILD_DIR_SH); \
+	TARGET_ARGS=""; OUT_FLAG="--out-elf"; \
+	if [ -n "$(ALIEN_TARGET)" ]; then TARGET_ARGS="--target $(ALIEN_TARGET)"; fi; \
+	if [ "$$(uname -s)" = "Darwin" ] || printf '%s' "$(ALIEN_TARGET)" | grep -q "darwin"; then OUT_FLAG="--link-exe"; fi; \
+	"$(ALIEN)" --acr $$TARGET_ARGS --strict-types -O2 --lib-dir src/platform/posix --lib-dir src --lib-dir tools --lib-dir "$(ALIEN_LIB_DIR)" --file tests/fault_injection_test.aln $$OUT_FLAG build/fault-injection-test; \
+	"$(ALIEN)" --acr $$TARGET_ARGS --strict-types -O2 --lib-dir src/platform/posix --lib-dir src --lib-dir tools --lib-dir "$(ALIEN_LIB_DIR)" --file tests/resume_recovery_test.aln $$OUT_FLAG build/resume-recovery-test; \
+	"$(ALIEN)" --acr $$TARGET_ARGS --strict-types -O2 --lib-dir tools --lib-dir "$(ALIEN_LIB_DIR)" --file tools/bench/eval_runner.aln $$OUT_FLAG build/eval-runner
+
+test-faults: build
+	@set -eu; \
+	$(BUILD_DIR_SH); \
+	TARGET_ARGS=""; OUT_FLAG="--out-elf"; \
+	if [ -n "$(ALIEN_TARGET)" ]; then TARGET_ARGS="--target $(ALIEN_TARGET)"; fi; \
+	if [ "$$(uname -s)" = "Darwin" ] || printf '%s' "$(ALIEN_TARGET)" | grep -q "darwin"; then OUT_FLAG="--link-exe"; fi; \
+	"$(ALIEN)" --acr $$TARGET_ARGS --strict-types -O2 --lib-dir src/platform/posix --lib-dir src --lib-dir tools --lib-dir "$(ALIEN_LIB_DIR)" --file tests/fault_injection_test.aln $$OUT_FLAG build/fault-injection-test; \
+	if [ -n "$(ALIEN_TARGET)" ]; then \
+	  echo "Built build/fault-injection-test for $(ALIEN_TARGET); skipping host execution."; \
+	else \
+	  $(V10_FLAG_SH); \
+	  ./build/fault-injection-test $$V10_FLAG; \
+	fi
+
+test-resume: build
+	@set -eu; \
+	$(BUILD_DIR_SH); \
+	TARGET_ARGS=""; OUT_FLAG="--out-elf"; \
+	if [ -n "$(ALIEN_TARGET)" ]; then TARGET_ARGS="--target $(ALIEN_TARGET)"; fi; \
+	if [ "$$(uname -s)" = "Darwin" ] || printf '%s' "$(ALIEN_TARGET)" | grep -q "darwin"; then OUT_FLAG="--link-exe"; fi; \
+	"$(ALIEN)" --acr $$TARGET_ARGS --strict-types -O2 --lib-dir src/platform/posix --lib-dir src --lib-dir tools --lib-dir "$(ALIEN_LIB_DIR)" --file tests/resume_recovery_test.aln $$OUT_FLAG build/resume-recovery-test; \
+	if [ -n "$(ALIEN_TARGET)" ]; then \
+	  echo "Built build/resume-recovery-test for $(ALIEN_TARGET); skipping host execution."; \
+	else \
+	  $(V10_FLAG_SH); \
+	  ./build/resume-recovery-test $$V10_FLAG; \
+	fi
+
+eval-evidence-deterministic: build
+	@set -eu; \
+	$(BUILD_DIR_SH); \
+	TARGET_ARGS=""; OUT_FLAG="--out-elf"; \
+	if [ -n "$(ALIEN_TARGET)" ]; then TARGET_ARGS="--target $(ALIEN_TARGET)"; fi; \
+	if [ "$$(uname -s)" = "Darwin" ] || printf '%s' "$(ALIEN_TARGET)" | grep -q "darwin"; then OUT_FLAG="--link-exe"; fi; \
+	"$(ALIEN)" --acr $$TARGET_ARGS --strict-types -O2 --lib-dir tools --lib-dir "$(ALIEN_LIB_DIR)" --file tools/bench/eval_runner.aln $$OUT_FLAG build/eval-runner; \
+	if [ -n "$(ALIEN_TARGET)" ]; then \
+	  echo "Built build/eval-runner for $(ALIEN_TARGET); skipping host execution."; \
+	else \
+	  ./build/eval-runner --out build/eval-evidence-deterministic; \
+	fi
 
 # Remove compiled build artifacts.
 clean:

@@ -18,12 +18,14 @@
     ReqBranchSwitch ReqBranchList ReqBranchActive ReqBranchDiff ReqBranchMerge ReqBranchMergeFork
     ReqBranchRewind ReqBranchDrop ReqBranchAncestry
     ReqReconcileBoot ReqCheckpoint ReqStats ReqTailEvents ReqLogEvent ReqClose
+    ReqControl ReqBranchMergeFenced ReqBranchMergeForkFenced
     RespOk RespErr RespTimeout RespWorker RespWorkerOpt RespWorkers RespDownResult
     RespTask RespTaskOpt RespTasks RespMail RespMails RespLock RespLocks
     RespProvider RespNote RespNoteDense RespNotes RespHits RespBranches RespBranchActive RespCount
     RespBranchLsn RespDiff RespMerge RespRewind
-    RespAncestry RespReconcile RespStats RespEvents
+    RespAncestry RespReconcile RespStats RespEvents RespControl
     MAX-NOTE-BYTES truncate-note-content-to-fit
+    branch-merge-lock-name
     store-start store-start-memory store-call store-stop)
 
   (import result :as res)
@@ -39,6 +41,8 @@
   (import alien_harness.schema :as sch)
   (import alien_harness.memory_ext :as mext)
   (import alien_harness.store_codec :as sc)
+  (import alien_harness.control_plane :as cp)
+  (import alien_harness.store_control)
 
   ;; Synchronous request protocol served by the AlienDB Store actor.
   (data StoreReq
@@ -83,6 +87,10 @@
     (ReqBranchDiff (name-a str) (name-b str))
     (ReqBranchMerge (base-name str) (ours-name str) (theirs-name str) (target-branch str) (now-ms i64))
     (ReqBranchMergeFork (sub-branch str) (target-branch str) (now-ms i64))
+    (ReqBranchMergeFenced (base-name str) (ours-name str) (theirs-name str) (target-branch str)
+                          (holder str) (epoch i64) (now-ms i64))
+    (ReqBranchMergeForkFenced (sub-branch str) (target-branch str) (holder str) (epoch i64) (now-ms i64))
+    (ReqControl (req cp/ControlReq))
     (ReqBranchRewind (name str) (target-lsn i64))
     (ReqBranchDrop (name str))
     (ReqBranchAncestry)
@@ -124,7 +132,8 @@
     (RespAncestry (ancestry-json str))
     (RespReconcile (workers (list sch/WorkerRec)) (requeued-tasks i64))
     (RespStats (stats sch/FleetStats))
-    (RespEvents (evs (list sch/EventRec))))
+    (RespEvents (evs (list sch/EventRec)))
+    (RespControl (resp cp/ControlResp)))
 
   ;; Asynchronous cast protocol for fire-and-forget audit logging.
   (data StoreCast
@@ -133,37 +142,10 @@
   ;; Typed PID alias for the single-writer Store actor.
   (type StorePid (pid (gen/GenMsg StoreReq StoreResp StoreCast)))
 
-  ;; Internal state owned exclusively by the single-writer Store actor with secondary indices.
-  (struct StoreState
-    (db stor/DiskDb)
-    (fts-idx fts/FtsIndex)
-    (doc-to-pk (map i64 i64))
-    (pk-to-doc (map i64 i64))
-    (oldest-note-pk i64)
-    (note-count i64)
-    (fts-tombstones i64)
-    (next-pks (map i64 i64))
-    (worker-pks (map str i64))
-    (lock-pks (map str i64))
-    (pending-mail (map str (list i64)))
-    (active-tasks (list i64))
-    (done-tasks (list i64))
-    (oldest-ev-pk i64)
-    (newest-ev-pk i64)
-    (aimd-streaks (map str i64))
-    (lock-epoch-floor i64)
-    (released-locks (map str bool))
-    (lock-prune-ticks i64)
-    (lock-sweep-wait i64)
-    (hybrid-mem mext/HybridMem)
-    (dense-mem (? mext/HybridMem))
-    (branches mext/BranchSet)
-    (branch-ancestry (map str (pair str i64)))
-    (board-bytes i64)
-    (ladder (list sch/ProviderEntry))
-    (closed bool))
+  ;; Reserved merge-lock name for one AlienDB branch target.
+  (def branch-merge-lock-name ((target str)) -> str (cp-branch-lock-name target))
 
-  ;; Build initial StoreState from an open DiskDb (ensuring all 8 schemas exist and rehydrating branches).
+  ;; Build initial StoreState from an open DiskDb (ensuring all 9 schemas exist and rehydrating branches).
   ;; Maximum note payload size in bytes (delegates to store_codec).
   (def MAX-NOTE-BYTES () -> i64 (sc/MAX-NOTE-BYTES))
 
@@ -182,6 +164,9 @@
          (progn (stor/disk-db-close ddb) (res/Err "database writer fenced; reopen required"))
          (let* ((snap (stor/diskdb-snap ddb))
                 (brows (st/db-snap-all-rows snap (sch/TBL-BLACKBOARD))))
+           (match (index-control-rows (st/db-snap-all-rows snap (sch/TBL-CONTROL)) (map))
+             ((res/Err e) (stor/disk-db-close ddb) (res/Err e))
+             ((res/Ok cpks)
            (match (sc/hydrate-branches-full snap brows)
              ((res/Err e)
               (stor/disk-db-close ddb)
@@ -210,7 +195,7 @@
                                (car nt-mm) (len brows) 0 pks wpks (at ls-tr 0) pmail
                                (car tp) (cdr tp) (car ev-mm) (cdr ev-mm) (at ls-tr 1)
                                (at ls-tr 2) (at ls-tr 3) 0 (sc/sweep-wait-for (len (at ls-tr 0)))
-                               hm nil (at bres 0) (at bres 1) bb-bytes ladder nil)))))))))))))
+                               hm nil (at bres 0) (at bres 1) bb-bytes ladder cpks (map) (map) (map) nil)))))))))))))))
 
   ;; Return DurableTier2Sync on POSIX and documented single-writer DurableWalBuffered (Tier 1) on Windows.
   (def- store-durability-mode () -> stor/DurabilityMode
@@ -220,7 +205,7 @@
   ;; published DB directory entry is durable on disk.
   (def- open-durable-and-hydrate ((dir str) (ladder (list sch/ProviderEntry)) (err-prefix str))
       -> (res/Result StoreState str) (!fs !try)
-    (let ((rc (osfd/os-fsync-dir (sc/parent-dir dir))))
+    (let ((rc (if (equal (sc/parent-dir dir) "/proc/self/fd") 0 (osfd/os-fsync-dir (sc/parent-dir dir)))))
       (if (fx< rc 0)
         (res/Err (cat "parent fsync failed: errno=" (str (fx* rc -1))))
         (match (stor/disk-db-open-mode dir (sc/MAX-MEM-ROWS) (sc/CKPT-THRESH) (store-durability-mode))
@@ -298,7 +283,7 @@
           (eff-ladder (if (null ladder) (sch/default-provider-ladder) ladder)))
       (match (stor/disk-db-open-mode dir (sc/MAX-MEM-ROWS) (sc/CKPT-THRESH) (store-durability-mode))
         ((res/Ok ddb)
-         (let ((rc (osfd/os-fsync-dir (sc/parent-dir dir))))
+         (let ((rc (if (equal (sc/parent-dir dir) "/proc/self/fd") 0 (osfd/os-fsync-dir (sc/parent-dir dir)))))
            (if (fx< rc 0)
              (progn (stor/disk-db-close ddb) (res/Err (cat "parent fsync failed: errno=" (str (fx* rc -1)))))
              (hydrate-store-state ddb eff-ladder))))
@@ -308,56 +293,6 @@
             (res/Err (cat "open db failed: " (dbt/db-err-msg open-err))))
            ((sh/exists-p dir) (create-in-existing-dir dir eff-ladder 50))
            (t (create-staged-atomic dir eff-ladder)))))))
-
-  ;; Decode all rows of a table using decoder fn f in ascending PK order.
-  (def- (decode-rows a) ((rows (list dbt/DbRow)) (f (fn (dbt/DbRow) a)) (acc (list a))) -> (list a)
-    (if (null rows)
-      (reverse acc)
-      (decode-rows (cdr rows) f (cons (funcall f (car rows)) acc))))
-
-  ;; Look up one WorkerRec by name in O(1) using the secondary worker-pks index.
-  (def- get-worker-by-name ((s StoreState) (name str)) -> (? sch/WorkerRec)
-    (let ((pk (get (storestate-worker-pks s) name)))
-      (if (null pk)
-        nil
-        (match (st/db-snap-get (stor/diskdb-snap (storestate-db s)) (sch/TBL-WORKERS) pk)
-          ((res/Ok row) (sch/row->worker row))
-          ((res/Err _) nil)))))
-
-  ;; Look up one LockRec by name in O(1) using the secondary lock-pks index.
-  (def- get-lock-by-name ((s StoreState) (name str)) -> (? sch/LockRec)
-    (let ((pk (get (storestate-lock-pks s) name)))
-      (if (null pk)
-        nil
-        (match (st/db-snap-get (stor/diskdb-snap (storestate-db s)) (sch/TBL-LOCKS) pk)
-          ((res/Ok row) (sch/row->lock row))
-          ((res/Err _) nil)))))
-
-  ;; Delete excess oldest event rows inside tx so the events ring stays strictly <= sc/MAX-EVENTS.
-  (def- prune-events-txn ((tx st/DbTxn) (lo i64) (hi i64)) -> (res/Result (pair st/DbTxn i64) dbt/DbErr)
-    (if (or (fx<= lo 0) (fx<= (fx+ (fx- hi lo) 1) (sc/MAX-EVENTS)))
-      (res/Ok (cons tx lo))
-      (match (st/db-txn-del tx (sch/TBL-EVENTS) lo)
-        ((res/Ok tx1) (prune-events-txn tx1 (fx+ lo 1) hi))
-        ((res/Err _) (prune-events-txn tx (fx+ lo 1) hi)))))
-
-  ;; Append an EventRec and prune excess oldest events atomically inside an open DbTxn.
-  (def- txn-put-event-bounded ((tx st/DbTxn) (ev-pk i64) (old-lo i64) (ts-ms i64)
-                               (actor str) (kind str) (detail str))
-      -> (res/Result (pair st/DbTxn i64) dbt/DbErr)
-    (match (st/db-txn-put tx (sch/TBL-EVENTS)
-             (sch/event->row (sch/make-eventrec ev-pk ts-ms actor kind detail)))
-      ((res/Err e) (res/Err e))
-      ((res/Ok tx1)
-       (prune-events-txn tx1 (if (fx<= old-lo 0) ev-pk old-lo) ev-pk))))
-
-  ;; Prune oldest completed/failed task rows inside tx when done-pks exceeds sc/MAX-DONE-TASKS.
-  (def- prune-done-tasks-txn ((tx st/DbTxn) (done (list i64))) -> (res/Result (pair st/DbTxn (list i64)) dbt/DbErr)
-    (if (or (null done) (fx<= (len done) (sc/MAX-DONE-TASKS)))
-      (res/Ok (cons tx done))
-      (match (st/db-txn-del tx (sch/TBL-TASKS) (car done))
-        ((res/Ok tx1) (prune-done-tasks-txn tx1 (cdr done)))
-        ((res/Err _) (prune-done-tasks-txn tx (cdr done))))))
 
   ;; Evict oldest existing live blackboard rows inside tx until count <= sc/MAX-NOTES and bytes <= sc/MAX-BOARD-BYTES.
   (def- prune-existing-notes-loop ((tx st/DbTxn) (rows (list dbt/DbRow)) (cnt i64)
@@ -405,11 +340,22 @@
                           (pmail (map str (list i64))) (act-t (list i64)) (done-t (list i64))
                           (ev-lo i64) (ev-hi i64) (streaks (map str i64)) (resp StoreResp))
       -> (pair StoreState StoreResp)
-    (let ((s2 (make-storestate db2 idx d2p p2d nt-lo nt-cnt tombs pks wpks lpks pmail act-t done-t
-                ev-lo ev-hi streaks (storestate-lock-epoch-floor s) (storestate-released-locks s)
-                (storestate-lock-prune-ticks s) (storestate-lock-sweep-wait s)
-                (storestate-hybrid-mem s) (storestate-dense-mem s) (storestate-branches s) (storestate-branch-ancestry s)
-                (storestate-board-bytes s) (storestate-ladder s) (storestate-closed s))))
+    (let* ((s1 (storestate-with-db s db2))
+           (s1 (storestate-with-fts-idx s1 idx))
+           (s1 (storestate-with-doc-to-pk s1 d2p))
+           (s1 (storestate-with-pk-to-doc s1 p2d))
+           (s1 (storestate-with-oldest-note-pk s1 nt-lo))
+           (s1 (storestate-with-note-count s1 nt-cnt))
+           (s1 (storestate-with-fts-tombstones s1 tombs))
+           (s1 (storestate-with-next-pks s1 pks))
+           (s1 (storestate-with-worker-pks s1 wpks))
+           (s1 (storestate-with-lock-pks s1 lpks))
+           (s1 (storestate-with-pending-mail s1 pmail))
+           (s1 (storestate-with-active-tasks s1 act-t))
+           (s1 (storestate-with-done-tasks s1 done-t))
+           (s1 (storestate-with-oldest-ev-pk s1 ev-lo))
+           (s1 (storestate-with-newest-ev-pk s1 ev-hi))
+           (s2 (storestate-with-aimd-streaks s1 streaks)))
       (if (stor/diskdb-fenced-p db2)
         (cons s2 (RespErr "database writer fenced; reopen required"))
         (cons s2 resp))))
@@ -420,14 +366,7 @@
                             (anc (map str (pair str i64))) (bbytes i64))
       -> (pair StoreState StoreResp)
     (let ((s (car pr)))
-      (cons (make-storestate (storestate-db s) (storestate-fts-idx s) (storestate-doc-to-pk s)
-              (storestate-pk-to-doc s) (storestate-oldest-note-pk s) (storestate-note-count s)
-              (storestate-fts-tombstones s) (storestate-next-pks s) (storestate-worker-pks s)
-              (storestate-lock-pks s) (storestate-pending-mail s) (storestate-active-tasks s)
-              (storestate-done-tasks s) (storestate-oldest-ev-pk s) (storestate-newest-ev-pk s)
-              (storestate-aimd-streaks s) (storestate-lock-epoch-floor s) (storestate-released-locks s)
-              (storestate-lock-prune-ticks s) (storestate-lock-sweep-wait s) hm dm bs anc bbytes
-              (storestate-ladder s) (storestate-closed s))
+      (cons (storestate-with-board-bytes (storestate-with-branch-ancestry (storestate-with-branches (storestate-with-dense-mem (storestate-with-hybrid-mem s hm) dm) bs) anc) bbytes)
             (cdr pr))))
 
   ;; Rebuild StoreState updating hybrid-mem, branch-set, branch-ancestry, and running board-bytes cleanly.
@@ -445,14 +384,7 @@
   (def- with-lock-meta ((pr (pair StoreState StoreResp)) (ef i64) (rel (map str bool))
                         (ticks i64) (sw-wait i64)) -> (pair StoreState StoreResp)
     (let ((s (car pr)))
-      (cons (make-storestate (storestate-db s) (storestate-fts-idx s) (storestate-doc-to-pk s)
-              (storestate-pk-to-doc s) (storestate-oldest-note-pk s) (storestate-note-count s)
-              (storestate-fts-tombstones s) (storestate-next-pks s) (storestate-worker-pks s)
-              (storestate-lock-pks s) (storestate-pending-mail s) (storestate-active-tasks s)
-              (storestate-done-tasks s) (storestate-oldest-ev-pk s) (storestate-newest-ev-pk s)
-              (storestate-aimd-streaks s) ef rel ticks sw-wait
-              (storestate-hybrid-mem s) (storestate-dense-mem s) (storestate-branches s) (storestate-branch-ancestry s)
-              (storestate-board-bytes s) (storestate-ladder s) (storestate-closed s))
+      (cons (storestate-with-lock-sweep-wait (storestate-with-lock-prune-ticks (storestate-with-released-locks (storestate-with-lock-epoch-floor s ef) rel) ticks) sw-wait)
             (cdr pr))))
 
   ;; Shorthand preserving unchanged FTS/note fields when updating non-note tables.
@@ -463,6 +395,7 @@
     (finish-db-update s db2 (storestate-fts-idx s) (storestate-doc-to-pk s) (storestate-pk-to-doc s)
       (storestate-oldest-note-pk s) (storestate-note-count s) (storestate-fts-tombstones s)
       pks wpks lpks pmail act-t done-t ev-lo ev-hi streaks resp))
+
 
   ;; Commit a worker upsert by name (always allocating monotonic PKs safely) plus bounded audit event.
   (def- handle-upsert-worker ((s StoreState) (w0 sch/WorkerRec)) -> (pair StoreState StoreResp) (!fs !try)
@@ -1076,61 +1009,56 @@
                   (storestate-lock-prune-ticks s)
                   (storestate-lock-sweep-wait s))))))))))
 
-  ;; Record a (provider, model) fault with persisted AIMD streak that never shortens an active cooldown.
+  ;; Typed provider fault for a legacy reason string. Canonical and v0.9.x
+  ;; tags parse directly; a free-form provider error still cools the pair,
+  ;; as the old cooldown lock did, and a 429 in it still means a throttle.
+  (def- legacy-provider-reason ((reason str)) -> sch/ExitReason
+    (let ((parsed (sch/parse-exit-reason reason)))
+      (cond
+        ((and (not (null parsed)) (sch/exit-provider-fault-p parsed)) parsed)
+        ((fx>= (string-find reason "429" 0) 0) (sch/ExitProviderThrottle 0))
+        ((fx>= (string-find reason "safety" 0) 0) (sch/ExitSafetyBlock))
+        (t (sch/ExitProviderServer 500)))))
+
+  ;; Rate window for one pair, or nil.
+  (def- find-rate-state ((xs (list cp/RateState)) (p str) (m str)) -> (? cp/RateState)
+    (cond
+      ((null xs) nil)
+      ((and (equal (cp/ratestate-provider (car xs)) p) (equal (cp/ratestate-model (car xs)) m)) (car xs))
+      (t (find-rate-state (cdr xs) p m))))
+
+  ;; Record a provider fault in the session rate book. The reply keeps its
+  ;; old lock shape for existing callers, but no cooldown lock is written.
   (def- handle-provider-fault ((s StoreState) (provider str) (model str) (reason str)
                                (base-ms i64) (now-ms i64)) -> (pair StoreState StoreResp) (!fs !try)
-    (let* ((lname (sch/provider-entry-lock-key provider model))
-           (existing (get-lock-by-name s lname))
-           (prev-s (get-or (storestate-aimd-streaks s) lname
-                     (if (null existing) 0 (sch/parse-aimd-streak (sch/lockrec-meta existing)))))
-           (active-p (and (not (null existing)) (fx> (sch/lockrec-expires-ms existing) now-ms)))
-           (streak
-             (cond
-               (active-p (fx+ prev-s 1))
-               ((fx> prev-s 1) (fx- prev-s 1))
-               (t 1)))
-           (bms (if (fx<= base-ms 0) 5000 base-ms))
-           (shift (if (fx> streak 4) 4 (fx- streak 1)))
-           (raw-cd (fx* bms (fxshl 1 shift)))
-           (cd0 (if (fx> raw-cd 60000) 60000 raw-cd))
-           (rem-ms (if (null existing)
-                     0
-                     (let ((r (fx- (sch/lockrec-expires-ms existing) now-ms)))
-                       (if (fx> r 0) r 0))))
-           (cd (if (fx> rem-ms cd0) rem-ms cd0))
-           (streaks2 (put (storestate-aimd-streaks s) lname streak)))
-      (acquire-lock-internal s lname "aimd-cooldown" cd (cat reason ":streak=" (str streak)) streaks2 now-ms)))
+    (match (handle-cp-rate s "session"
+             (cp/RateProviderFault provider model (legacy-provider-reason reason) base-ms) now-ms)
+      ((CpDbError s2 e) (cons s2 (RespErr e)))
+      ((CpReply s2 r)
+       (match r
+         ((cp/CpRateDone epoch book _)
+          (let ((w (find-rate-state (cp/ratebook-states book) provider model)))
+            (cons s2 (RespLock t
+                       (sch/make-lockrec 0 (sch/provider-entry-lock-key provider model) "aimd-cooldown"
+                         epoch (if (null w) 0 (cp/ratestate-cool-until-ms w))
+                         (cat reason ":streak=" (str (if (null w) 0 (cp/ratestate-streak w)))))))))
+         ((cp/CpRejected e) (cons s2 (RespErr e)))
+         (_ (cons s2 (RespErr "unexpected rate reply")))))))
 
-  ;; Walk configured failover ladder returning the first healthy entry, or least-cooled if all cooled.
-  (def- pick-best-entry-loop ((s StoreState) (ladder (list sch/ProviderEntry)) (cand sch/ProviderEntry)
-                              (left i64) (now-ms i64) (best sch/ProviderEntry) (best-exp i64))
-      -> sch/ProviderEntry
-    (if (fx<= left 0)
-      best
-      (let* ((lk (get-lock-by-name s (sch/provider-entry-lock-key
-                                       (sch/providerentry-provider cand) (sch/providerentry-model cand))))
-             (exp (if (null lk) 0 (sch/lockrec-expires-ms lk))))
-        (if (fx<= exp now-ms)
-          cand
-          (let ((nxt (sch/ladder-next-entry ladder (sch/providerentry-provider cand) (sch/providerentry-model cand))))
-            (if (or (fx< best-exp 0) (fx< exp best-exp))
-              (pick-best-entry-loop s ladder nxt (fx- left 1) now-ms cand exp)
-              (pick-best-entry-loop s ladder nxt (fx- left 1) now-ms best best-exp)))))))
-
-  ;; Respect the exact requested (provider, model) unless it is actively cooling down; only then fail over.
-  (def- handle-pick-provider ((s StoreState) (pref-p str) (pref-m str) (now-ms i64)) -> StoreResp
-    (let* ((exact-lk (get-lock-by-name s (sch/provider-entry-lock-key pref-p pref-m)))
-           (cooled-p (and (not (null exact-lk)) (fx> (sch/lockrec-expires-ms exact-lk) now-ms))))
-      (if (and (fx> (len pref-p) 0) (fx> (len pref-m) 0) (not cooled-p))
-        (RespProvider pref-p pref-m)
-        (let* ((lad (storestate-ladder s))
-               (start0 (sch/ladder-find-entry lad pref-p pref-m))
-               (start1 (if (not (null start0)) start0 (sch/ladder-find-by-provider lad pref-p)))
-               (start (cond ((not (null start1)) start1)
-                            ((not (null lad)) (car lad))
-                            (t (sch/make-providerentry pref-p pref-m))))
-               (picked (pick-best-entry-loop s lad start (len lad) now-ms start -1)))
-          (RespProvider (sch/providerentry-provider picked) (sch/providerentry-model picked))))))
+  ;; Pick a provider through the rate book, preserving v0.9.x preference order.
+  (def- handle-pick-provider ((s StoreState) (pref-p str) (pref-m str) (now-ms i64))
+      -> (pair StoreState StoreResp) (!fs !try)
+    (match (handle-cp-rate s "session"
+             (cp/RatePick (sch/make-providerentry pref-p pref-m) (storestate-ladder s)) now-ms)
+      ((CpDbError s2 e) (cons s2 (RespErr e)))
+      ((CpReply s2 r)
+       (match r
+         ((cp/CpRateDone _ _ es)
+          (match es
+            ((cons (cp/RatePicked p m) nil) (cons s2 (RespProvider p m)))
+            (_ (cons s2 (RespErr "unexpected rate reply")))))
+         ((cp/CpRejected e) (cons s2 (RespErr e)))
+         (_ (cons s2 (RespErr "unexpected rate reply")))))))
 
   ;; Batch-delete evicted note PKs in an optional dynamic-dimension dense vector index (at most one bulk rebuild).
   (def- mark-dense-evictions ((dm mext/HybridMem) (evicted (list i64))) -> mext/HybridMem
@@ -1354,13 +1282,14 @@
         ((res/Ok tx1) (del-pks-txn tx1 tid (cdr pks))))))
 
   ;; Skips materializing TBL-BRANCH-REVS completely on clean calls with no new revisions.
-  (def- commit-branch-txn ((s StoreState) (new-revs (list (tuple str i64 i64 (list dbt/DbRow))))
-                           (replace-bb bool) (target-rows (list dbt/DbRow))
-                           (bs2 mext/BranchSet) (anc2 (map str (pair str i64))) (resp StoreResp))
+  (def- commit-branch-txn-cp ((s StoreState) (plan0 CpTxn) (new-revs (list (tuple str i64 i64 (list dbt/DbRow))))
+                              (replace-bb bool) (target-rows (list dbt/DbRow))
+                              (bs2 mext/BranchSet) (anc2 (map str (pair str i64))) (resp StoreResp))
       -> (pair StoreState StoreResp) (!fs !try)
-    (let* ((snap0 (stor/diskdb-snap (storestate-db s)))
+    (let* ((plan (cp-flush s plan0))
+           (snap0 (stor/diskdb-snap (storestate-db s)))
            (cur-bb (if replace-bb (st/db-snap-all-rows snap0 (sch/TBL-BLACKBOARD)) nil))
-           (rr-pr (sc/build-all-rev-rows new-revs (storestate-next-pks s) nil))
+           (rr-pr (sc/build-all-rev-rows new-revs (cptxn-next-pks plan) nil))
            (rev-rows (car rr-pr))
            (pks1 (cdr rr-pr))
            (grouped (sc/group-new-rev-lsns new-revs (map)))
@@ -1385,11 +1314,18 @@
            (meta-bytes (fx+ (fx+ (len anc-json) (len (mext/branchset-active bs3))) 128))
            (bb-put-bytes (if replace-bb (fx+ target-bytes (fx* (len target-rows) 64)) 0))
            (txn-bytes (fx+ (fx+ (sc/sum-rev-rows-bytes rev-rows 0) del-bytes)
-                           (fx+ (fx+ meta-bytes bb-put-bytes) 4096))))
+                           (fx+ (fx+ meta-bytes bb-put-bytes) (fx+ (cp-plan-bytes (cptxn-writes plan) 0) 4096)))))
       (if (fx> txn-bytes (sc/MAX-TXN-BYTES))
-        (cons s (RespErr (cat "branch transaction exceeds encoded byte budget (" (str (sc/MAX-TXN-BYTES)) " bytes)")))
+        (let ((done (commit-branch-lock-plan s plan)))
+          (match (cdr done)
+            ((res/Ok _)
+             (cons (car done) (RespErr (cat "branch transaction exceeds encoded byte budget (" (str (sc/MAX-TXN-BYTES)) " bytes)"))))
+            ((res/Err e) (cons (car done) (RespErr e)))))
         (match (stor/disk-db-exec-txn-checked (storestate-db s)
-                 (lambda ((tx st/DbTxn))
+                 (lambda ((tx0 st/DbTxn))
+                   (match (apply-cp-plan tx0 plan)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok tx)
                    (match (sc/put-rows-txn tx (sch/TBL-BRANCH-REVS) rev-rows)
                      ((res/Err e) (res/Err e))
                      ((res/Ok tx1)
@@ -1406,31 +1342,44 @@
                              ((res/Ok tx3)
                               (match (st/db-txn-put tx3 (sch/TBL-BRANCH-META) (sch/branchmeta->row meta-rec))
                                 ((res/Err e) (res/Err e))
-                                ((res/Ok tx4) (res/Ok (cons tx4 t)))))))))))))
+                                ((res/Ok tx4) (res/Ok (cons tx4 t)))))))))))))))
           ((stor/DiskTxnErr db2 e)
            (finish-non-note s db2 (storestate-next-pks s) (storestate-worker-pks s)
              (storestate-lock-pks s) (storestate-pending-mail s) (storestate-active-tasks s)
              (storestate-done-tasks s) (storestate-oldest-ev-pk s) (storestate-newest-ev-pk s)
              (storestate-aimd-streaks s) (RespErr (dbt/db-err-msg e))))
           ((stor/DiskTxnOk db2 _)
+           (if (stor/diskdb-fenced-p db2)
+             (finish-non-note s db2 (storestate-next-pks s) (storestate-worker-pks s)
+               (storestate-lock-pks s) (storestate-pending-mail s) (storestate-active-tasks s)
+               (storestate-done-tasks s) (storestate-oldest-ev-pk s) (storestate-newest-ev-pk s)
+               (storestate-aimd-streaks s) (RespErr "database writer fenced; reopen required"))
+           (let ((s (cp-state-with s plan)))
            (if replace-bb
              (let* ((rebuilt (sc/rebuild-fts-linear target-rows))
                     (hm2 (sc/rebuild-hybrid-linear target-rows (mext/hybrid-new)))
                     (dm2 (sync-dense-after-swap (storestate-dense-mem s) cur-bb target-rows)))
                (with-mem-ext-dense
                  (finish-db-update s db2 (at rebuilt 0) (at rebuilt 1) (at rebuilt 2)
-                   (car nt-mm) (len target-rows) 0 pks2 (storestate-worker-pks s)
-                   (storestate-lock-pks s) (storestate-pending-mail s)
-                   (storestate-active-tasks s) (storestate-done-tasks s)
+                   (car nt-mm) (len target-rows) 0 pks2 (cptxn-worker-pks plan)
+                   (cptxn-lock-pks plan) (storestate-pending-mail s)
+                   (cptxn-active-tasks plan) (cptxn-done-tasks plan)
                    (storestate-oldest-ev-pk s) (storestate-newest-ev-pk s)
                    (storestate-aimd-streaks s) resp)
                  hm2 dm2 bs3 anc2 target-bytes))
              (with-mem-ext-full
-               (finish-non-note s db2 pks2 (storestate-worker-pks s) (storestate-lock-pks s)
-                 (storestate-pending-mail s) (storestate-active-tasks s)
-                 (storestate-done-tasks s) (storestate-oldest-ev-pk s)
+               (finish-non-note s db2 pks2 (cptxn-worker-pks plan) (cptxn-lock-pks plan)
+                 (storestate-pending-mail s) (cptxn-active-tasks plan)
+                 (cptxn-done-tasks plan) (storestate-oldest-ev-pk s)
                  (storestate-newest-ev-pk s) (storestate-aimd-streaks s) resp)
-               (storestate-hybrid-mem s) bs3 anc2 (storestate-board-bytes s))))))))
+               (storestate-hybrid-mem s) bs3 anc2 (storestate-board-bytes s))))))))))
+
+  ;; Commit a branch transaction with no control-plane plan.
+  (def- commit-branch-txn ((s StoreState) (new-revs (list (tuple str i64 i64 (list dbt/DbRow))))
+                           (replace-bb bool) (target-rows (list dbt/DbRow))
+                           (bs2 mext/BranchSet) (anc2 (map str (pair str i64))) (resp StoreResp))
+      -> (pair StoreState StoreResp) (!fs !try)
+    (commit-branch-txn-cp s (cp-txn-new s "" 0) new-revs replace-bb target-rows bs2 anc2 resp))
 
   ;; Build map pk -> sc/note-search-text for rows so branch swaps preserve unchanged dense vectors.
   (def- bb-row-text-map ((rows (list dbt/DbRow)) (acc (map i64 str))) -> (map i64 str)
@@ -1556,36 +1505,60 @@
                    (commit-branch-txn s auto-revs t rows bs2
                      (storestate-branch-ancestry s) (RespOk t))))))))))))
 
+  ;; Commit only the lock plan when a merge can't proceed, keeping its response.
+  (def- branch-merge-stop ((s StoreState) (plan CpTxn) (resp StoreResp))
+      -> (pair StoreState StoreResp) (!fs !try)
+    (let ((done (commit-branch-lock-plan s plan)))
+      (match (cdr done)
+        ((res/Ok _) (cons (car done) resp))
+        ((res/Err e) (cons (car done) (RespErr e))))))
+
   ;; 3-way branch merge: saves dirty active branch first, runs br/branch-merge, and commits
   ;; merged snapshot + live DB + meta.active atomically in ONE WAL txn.
-  (def- handle-branch-merge ((s StoreState) (base-n str) (ours-n str) (theirs-n str)
+  (def- handle-branch-merge-plan ((s StoreState) (plan CpTxn) (base-n str) (ours-n str) (theirs-n str)
                              (target-n str) (now-ms i64)) -> (pair StoreState StoreResp) (!fs !try)
     (match (stage-active-auto-ckpt s now-ms)
-      ((res/Err e) (cons s (RespErr e)))
+      ((res/Err e) (branch-merge-stop s plan (RespErr e)))
       ((res/Ok ck-pr)
        (let ((bs1 (car ck-pr))
              (auto-revs (cdr ck-pr)))
          (match (mext/branchset-merge bs1 base-n ours-n theirs-n)
-           ((res/Err e) (cons s (RespErr e)))
+           ((res/Err e) (branch-merge-stop s plan (RespErr e)))
            ((res/Ok out)
             (match out
-              ((br/Conflicted cs) (cons s (RespMerge nil (len cs) 0)))
+              ((br/Conflicted cs) (branch-merge-stop s plan (RespMerge nil (len cs) 0)))
               ((br/Merged snap)
                (let ((mrows (st/db-snap-all-rows snap (sch/TBL-BLACKBOARD))))
                  (cond
                    ((fx> (len mrows) (sc/MAX-NOTES))
-                    (cons s (RespErr (cat "merged blackboard exceeds sc/MAX-NOTES (" (str (sc/MAX-NOTES)) " notes)"))))
+                    (branch-merge-stop s plan (RespErr (cat "merged blackboard exceeds sc/MAX-NOTES (" (str (sc/MAX-NOTES)) " notes)"))))
                    ((fx> (sc/sum-board-bytes mrows 0) (sc/MAX-BOARD-BYTES))
-                    (cons s (RespErr (cat "merged blackboard exceeds byte budget (" (str (sc/MAX-BOARD-BYTES)) " bytes)"))))
+                    (branch-merge-stop s plan (RespErr (cat "merged blackboard exceeds byte budget (" (str (sc/MAX-BOARD-BYTES)) " bytes)"))))
                    (t
                     (match (mext/branchset-checkpoint bs1 target-n snap now-ms)
-                      ((res/Err e) (cons s (RespErr e)))
+                      ((res/Err e) (branch-merge-stop s plan (RespErr e)))
                       ((res/Ok cpr)
                        (let* ((bs2 (mext/branchset-set-active (car cpr) target-n))
                               (mlsn (cdr cpr))
                               (revs2 (append auto-revs (list (vec target-n mlsn now-ms mrows)))))
-                         (commit-branch-txn s revs2 t mrows bs2
+                         (commit-branch-txn-cp s plan revs2 t mrows bs2
                            (storestate-branch-ancestry s) (RespMerge t 0 mlsn))))))))))))))))
+
+  ;; Prepare the branch lock, then merge. A holder and epoch make this the
+  ;; fenced request; an empty holder is the legacy actor-internal merge.
+  (def- handle-branch-merge ((s StoreState) (base-n str) (ours-n str) (theirs-n str)
+                             (target-n str) (holder str) (epoch i64) (fenced-p bool) (now-ms i64))
+      -> (pair StoreState StoreResp) (!fs !try)
+    (let ((bs (storestate-branches s)))
+      (cond
+        ((null (mext/branchset-get-head bs base-n)) (cons s (RespErr (cat "unknown base branch: " base-n))))
+        ((null (mext/branchset-get-head bs ours-n)) (cons s (RespErr (cat "unknown ours branch: " ours-n))))
+        ((null (mext/branchset-get-head bs theirs-n)) (cons s (RespErr (cat "unknown theirs branch: " theirs-n))))
+        ((null (mext/branchset-get-head bs target-n)) (cons s (RespErr (cat "unknown branch: " target-n))))
+        (t
+         (match (prepare-branch-merge s target-n holder epoch fenced-p now-ms)
+           ((BranchLockError s2 e) (cons s2 (RespErr e)))
+           ((BranchLockReady plan) (handle-branch-merge-plan s plan base-n ours-n theirs-n target-n now-ms)))))))
 
   ;; Fork new-name from parent WITHOUT switching active-branch (for concurrent branch-per-subagent actors).
   (def- handle-branch-fork-detached ((s StoreState) (raw-parent str) (new-name str))
@@ -1655,48 +1628,75 @@
                          ((res/Ok cpr)
                           (let* ((bs1 (mext/branchset-set-active (car cpr) act))
                                  (new-lsn (cdr cpr))
-                                 (s-pk (make-storestate (storestate-db s) (storestate-fts-idx s)
-                                         (storestate-doc-to-pk s) (storestate-pk-to-doc s)
-                                         (storestate-oldest-note-pk s) (storestate-note-count s)
-                                         (storestate-fts-tombstones s) pks1 (storestate-worker-pks s)
-                                         (storestate-lock-pks s) (storestate-pending-mail s)
-                                         (storestate-active-tasks s) (storestate-done-tasks s)
-                                         (storestate-oldest-ev-pk s) (storestate-newest-ev-pk s)
-                                         (storestate-aimd-streaks s) (storestate-lock-epoch-floor s)
-                                         (storestate-released-locks s) (storestate-lock-prune-ticks s)
-                                         (storestate-lock-sweep-wait s) (storestate-hybrid-mem s)
-                                         (storestate-dense-mem s)
-                                         (storestate-branches s) (storestate-branch-ancestry s)
-                                         (storestate-board-bytes s) (storestate-ladder s) (storestate-closed s))))
+                                 (s-pk (storestate-with-next-pks s pks1)))
                             (commit-branch-txn s-pk (list (vec branch new-lsn now-ms rows2)) nil nil
                               bs1 (storestate-branch-ancestry s) (RespNote note))))))))))))))))
 
   ;; Commit a clean 3-way merged DbSnap onto target-branch while keeping active-branch untouched.
-  (def- commit-merged-fork-snap ((s StoreState) (bs1 mext/BranchSet)
+  (def- commit-merged-fork-snap ((s StoreState) (plan CpTxn) (bs1 mext/BranchSet)
                                  (auto-revs (list (tuple str i64 i64 (list dbt/DbRow))))
                                  (act str) (target str) (snap st/DbSnap) (now-ms i64))
       -> (pair StoreState StoreResp) (!fs !try)
     (let ((mrows (st/db-snap-all-rows snap (sch/TBL-BLACKBOARD))))
       (cond
         ((fx> (len mrows) (sc/MAX-NOTES))
-         (cons s (RespErr (cat "merged blackboard exceeds sc/MAX-NOTES (" (str (sc/MAX-NOTES)) ")"))))
+         (branch-merge-stop s plan (RespErr (cat "merged blackboard exceeds sc/MAX-NOTES (" (str (sc/MAX-NOTES)) ")"))))
         ((fx> (sc/sum-board-bytes mrows 0) (sc/MAX-BOARD-BYTES))
-         (cons s (RespErr (cat "merged blackboard exceeds byte budget (" (str (sc/MAX-BOARD-BYTES)) ")"))))
+         (branch-merge-stop s plan (RespErr (cat "merged blackboard exceeds byte budget (" (str (sc/MAX-BOARD-BYTES)) ")"))))
         (t
          (match (mext/branchset-checkpoint bs1 target snap now-ms)
-           ((res/Err e) (cons s (RespErr e)))
+           ((res/Err e) (branch-merge-stop s plan (RespErr e)))
            ((res/Ok cpr)
             (let* ((bs2 (mext/branchset-set-active (car cpr) act))
                    (mlsn (cdr cpr))
                    (revs2 (append auto-revs (list (vec target mlsn now-ms mrows))))
                    (swap-live (equal target act)))
-              (commit-branch-txn s revs2 swap-live mrows bs2
+              (commit-branch-txn-cp s plan revs2 swap-live mrows bs2
                 (storestate-branch-ancestry s) (RespMerge t 0 mlsn)))))))))
 
   ;; True 3-way merge of a forked subagent branch back into its recorded parent branch using exact fork LSN.
   ;; Fails closed on missing ancestry, parent mismatch, or missing exact fork revision (never switches active branch).
-  (def- handle-branch-merge-fork ((s StoreState) (sub-b str) (raw-target str) (now-ms i64))
+  (def- handle-branch-merge-fork-plan ((s StoreState) (plan CpTxn) (sub-b str) (raw-target str) (now-ms i64))
       -> (pair StoreState StoreResp) (!fs !try)
+    (let* ((bs0 (storestate-branches s))
+           (act (mext/branchset-active bs0))
+           (target (if (fx= (len raw-target) 0) act raw-target))
+           (anc-entry (get (storestate-branch-ancestry s) sub-b)))
+      (cond
+        ((null (mext/branchset-get-head bs0 sub-b))
+         (branch-merge-stop s plan (RespErr (cat "unknown subagent branch: " sub-b))))
+        ((null (mext/branchset-get-head bs0 target))
+         (branch-merge-stop s plan (RespErr (cat "unknown target branch: " target))))
+        ((null anc-entry)
+         (branch-merge-stop s plan (RespErr (cat "missing fork ancestry for branch: " sub-b))))
+        ((not (equal (car anc-entry) target))
+         (branch-merge-stop s plan (RespErr (cat "merge target '" target "' does not match recorded parent '" (car anc-entry) "'"))))
+        (t
+         (match (stage-active-auto-ckpt s now-ms)
+           ((res/Err e) (branch-merge-stop s plan (RespErr e)))
+           ((res/Ok ck-pr)
+            (let* ((bs1 (car ck-pr))
+                   (auto-revs (cdr ck-pr))
+                   (par-name (car anc-entry))
+                   (fork-lsn (cdr anc-entry))
+                   (sours (mext/branchset-get-head bs1 target))
+                   (stheirs (mext/branchset-get-head bs1 sub-b)))
+              (if (or (null sours) (null stheirs))
+                (branch-merge-stop s plan (RespErr "missing branch head during fork merge"))
+                (match (mext/branchset-exact-rev bs1 par-name fork-lsn)
+                  ((res/Err e) (branch-merge-stop s plan (RespErr e)))
+                  ((res/Ok sbase)
+                   (match (br/branch-merge sbase sours stheirs)
+                     ((res/Err e) (branch-merge-stop s plan (RespErr (dbt/db-err-msg e))))
+                     ((res/Ok out)
+                      (match out
+                        ((br/Conflicted cs) (branch-merge-stop s plan (RespMerge nil (len cs) 0)))
+                        ((br/Merged snap)
+                         (commit-merged-fork-snap s plan bs1 auto-revs act target snap now-ms)))))))))))))))
+
+  ;; Resolve and validate a fork merge target before preparing its lock.
+  (def- handle-branch-merge-fork ((s StoreState) (sub-b str) (raw-target str) (holder str)
+                                  (epoch i64) (fenced-p bool) (now-ms i64)) -> (pair StoreState StoreResp) (!fs !try)
     (let* ((bs0 (storestate-branches s))
            (act (mext/branchset-active bs0))
            (target (if (fx= (len raw-target) 0) act raw-target))
@@ -1711,27 +1711,9 @@
         ((not (equal (car anc-entry) target))
          (cons s (RespErr (cat "merge target '" target "' does not match recorded parent '" (car anc-entry) "'"))))
         (t
-         (match (stage-active-auto-ckpt s now-ms)
-           ((res/Err e) (cons s (RespErr e)))
-           ((res/Ok ck-pr)
-            (let* ((bs1 (car ck-pr))
-                   (auto-revs (cdr ck-pr))
-                   (par-name (car anc-entry))
-                   (fork-lsn (cdr anc-entry))
-                   (sours (mext/branchset-get-head bs1 target))
-                   (stheirs (mext/branchset-get-head bs1 sub-b)))
-              (if (or (null sours) (null stheirs))
-                (cons s (RespErr "missing branch head during fork merge"))
-                (match (mext/branchset-exact-rev bs1 par-name fork-lsn)
-                  ((res/Err e) (cons s (RespErr e)))
-                  ((res/Ok sbase)
-                   (match (br/branch-merge sbase sours stheirs)
-                     ((res/Err e) (cons s (RespErr (dbt/db-err-msg e))))
-                     ((res/Ok out)
-                      (match out
-                        ((br/Conflicted cs) (cons s (RespMerge nil (len cs) 0)))
-                        ((br/Merged snap)
-                         (commit-merged-fork-snap s bs1 auto-revs act target snap now-ms)))))))))))))))
+         (match (prepare-branch-merge s target holder epoch fenced-p now-ms)
+           ((BranchLockError s2 e) (cons s2 (RespErr e)))
+           ((BranchLockReady plan) (handle-branch-merge-fork-plan s plan sub-b target now-ms)))))))
 
   ;; Check whether any branch in anc-ks lists target as its parent.
   (def- has-child-branch-p ((anc-ks (list str)) (anc (map str (pair str i64))) (target str)) -> bool
@@ -2053,7 +2035,7 @@
                    sch/row->lock nil))))
         ((ReqRecordProviderFault prov mod why base-ms now-ms)
          (handle-provider-fault s prov mod why base-ms now-ms))
-        ((ReqPickProvider pref-p pref-m now-ms) (cons s (handle-pick-provider s pref-p pref-m now-ms)))
+        ((ReqPickProvider pref-p pref-m now-ms) (handle-pick-provider s pref-p pref-m now-ms))
         ((ReqPutNote ns author kind kname content now-ms)
          (handle-put-note s ns author kind kname content now-ms))
         ((ReqPutNoteWithVec ns author kind kname content emb now-ms)
@@ -2091,9 +2073,17 @@
            ((res/Err e) (cons s (RespErr e)))
            ((res/Ok df) (cons s (RespDiff df)))))
         ((ReqBranchMerge base-n ours-n theirs-n target-n now-ms)
-         (handle-branch-merge s base-n ours-n theirs-n target-n now-ms))
+         (handle-branch-merge s base-n ours-n theirs-n target-n "" 0 nil now-ms))
         ((ReqBranchMergeFork sub-b target-n now-ms)
-         (handle-branch-merge-fork s sub-b target-n now-ms))
+         (handle-branch-merge-fork s sub-b target-n "" 0 nil now-ms))
+        ((ReqBranchMergeFenced base-n ours-n theirs-n target-n holder epoch now-ms)
+         (handle-branch-merge s base-n ours-n theirs-n target-n holder epoch t now-ms))
+        ((ReqBranchMergeForkFenced sub-b target-n holder epoch now-ms)
+         (handle-branch-merge-fork s sub-b target-n holder epoch t now-ms))
+        ((ReqControl req)
+         (match (handle-control s req)
+           ((CpReply s2 r) (cons s2 (RespControl r)))
+           ((CpDbError s2 e) (cons s2 (RespErr e)))))
         ((ReqBranchRewind name target-lsn) (handle-branch-rewind s name target-lsn))
         ((ReqBranchDrop name) (handle-branch-drop s name))
         ((ReqBranchAncestry) (cons s (RespAncestry (mext/encode-ancestry-json (storestate-branch-ancestry s)))))
@@ -2107,17 +2097,7 @@
         ((ReqLogEvent actor kind detail now-ms) (handle-log-event s actor kind detail now-ms))
         ((ReqClose)
          (stor/disk-db-close (storestate-db s))
-         (cons (make-storestate (storestate-db s) (storestate-fts-idx s) (storestate-doc-to-pk s)
-                 (storestate-pk-to-doc s) (storestate-oldest-note-pk s) (storestate-note-count s)
-                 (storestate-fts-tombstones s) (storestate-next-pks s) (storestate-worker-pks s)
-                 (storestate-lock-pks s) (storestate-pending-mail s) (storestate-active-tasks s)
-                 (storestate-done-tasks s) (storestate-oldest-ev-pk s) (storestate-newest-ev-pk s)
-                 (storestate-aimd-streaks s) (storestate-lock-epoch-floor s)
-                 (storestate-released-locks s) (storestate-lock-prune-ticks s)
-                 (storestate-lock-sweep-wait s) (storestate-hybrid-mem s)
-                 (storestate-dense-mem s)
-                 (storestate-branches s) (storestate-branch-ancestry s)
-                 (storestate-board-bytes s) (storestate-ladder s) t)
+         (cons (storestate-with-closed s t)
                (RespOk t))))))
 
   ;; Asynchronous cast handler for background audit log appends.

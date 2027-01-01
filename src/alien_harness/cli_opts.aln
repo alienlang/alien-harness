@@ -10,7 +10,7 @@
     v07opts-daemon-file v07opts-once v07opts-volatile-sessions v07opts-allow-web-fetch
     ExtOpts make-extopts extopts-ui-mode extopts-api-dialect extopts-prompt-cache
     extopts-embed-url extopts-embed-model extopts-embed-key-env extopts-skills-dirs
-    extopts-web-allow-write extopts-session-file extopts-explicit extopts-v07
+    extopts-web-allow-write extopts-session-file extopts-explicit extopts-v07 extopts-max-workers
     CliOpts make-cliopts cliopts-mode cliopts-db-dir cliopts-provider cliopts-model
     cliopts-thinking cliopts-lanes-key cliopts-activity-key cliopts-call-proto
     cliopts-source-name cliopts-ladder-spec cliopts-api-base cliopts-api-key-env
@@ -25,6 +25,7 @@
   (import alien_harness.rpc_wire :as wire)
   (import alien_harness.context :as ctxmod)
   (import alien_harness.sandbox :as sb)
+  (import alien_harness.control_plane :as cp)
 
   ;; v0.7 CLI options for OS bash sandboxing, fail-closed lifecycle hooks, daemon, and agentview.
   (struct V07Opts
@@ -55,7 +56,8 @@
     (web-allow-write bool)
     (session-file str)
     (explicit (map str bool))
-    (v07 V07Opts))
+    (v07 V07Opts)
+    (max-workers i64))
 
   ;; Complete parsed CLI configuration for alien-harness.
   (struct CliOpts
@@ -134,7 +136,7 @@
 
   ;; Default ExtOpts with RPC mode, prompt caching enabled, and read-only web inspector.
   (def default-ext-opts () -> ExtOpts
-    (make-extopts "rpc" "" t "" "" "" nil nil "" (map) (default-v07-opts)))
+    (make-extopts "rpc" "" t "" "" "" nil nil "" (map) (default-v07-opts) (cp/WIDTH-DEFAULT)))
 
   ;; Construct default CliOpts matching alien-harness baseline defaults.
   (def default-cli-opts () -> CliOpts
@@ -155,7 +157,7 @@
   ;; Rebuild ExtOpts updating one or more fields cleanly.
   (def- ext-with ((e ExtOpts) (ui str) (ad str) (pc bool) (eu str) (em str) (eke str)
                   (sd (list str)) (waw bool) (sf str) (ex (map str bool)) (v07 V07Opts)) -> ExtOpts
-    (make-extopts ui ad pc eu em eke sd waw sf ex v07))
+    (make-extopts ui ad pc eu em eke sd waw sf ex v07 (extopts-max-workers e)))
 
   ;; Rebuild CliOpts updating ExtOpts cleanly.
   (def- cli-with-ext ((o CliOpts) (e ExtOpts)) -> CliOpts
@@ -619,6 +621,12 @@
                             (parse-i64-or-zero (car rest)) (cliopts-mcp-stdio-specs o)
                             (cliopts-mcp-http-specs o))
                           "max-turns")))
+      ((and (equal a "--max-workers") (not (null rest)) (not (looks-like-flag-p (car rest))))
+       (let ((n (parse-nonneg-strict (car rest))))
+         (cons (cdr rest)
+           (if (and (fx>= n 1) (fx<= n (cp/WIDTH-HARD-MAX)))
+             (cli-with-ext o (extopts-with-max-workers (cliopts-ext o) n))
+             (cli-with-err o (cat "invalid --max-workers (expected 1.." (str (cp/WIDTH-HARD-MAX)) "): " (car rest)))))))
       ((and (equal a "--mcp-stdio") (not (null rest)) (not (looks-like-flag-p (car rest))))
        (cons (cdr rest) (cli-with-net o (cliopts-api-base o) (cliopts-api-key-env o)
                           (cliopts-live-llm o) (cliopts-workspace o)
@@ -786,7 +794,7 @@
   (def- recognized-val-flag-p ((k str)) -> bool
     (or (equal k "--ui") (equal k "--api-base") (equal k "--api-key-env") (equal k "--api-dialect")
         (equal k "--workspace") (equal k "--web-port") (equal k "--web-token")
-        (equal k "--max-turns") (equal k "--mcp-stdio") (equal k "--mcp-http")
+        (equal k "--max-turns") (equal k "--max-workers") (equal k "--mcp-stdio") (equal k "--mcp-http")
         (equal k "--mcp-env") (equal k "--mcp-timeout-ms") (equal k "--thinking")
         (equal k "--lanes-widget-key") (equal k "--activity-widget-key")
         (equal k "--call-protocol") (equal k "--source") (equal k "--failover-ladder")

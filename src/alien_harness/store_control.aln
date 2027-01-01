@@ -1,0 +1,1943 @@
+;;; alien_harness/store_control.aln -- Table 9 control-plane transactions for
+;;; the single-writer store actor, plus the actor state they share with
+;;; store.aln. The actor runs every pure step itself and commits the result
+;;; in one AlienDB transaction before any effect reaches a caller.
+
+(module alien_harness.store_control
+  (export
+    StoreState make-storestate storestate-db storestate-fts-idx storestate-doc-to-pk
+    storestate-pk-to-doc storestate-oldest-note-pk storestate-note-count storestate-fts-tombstones
+    storestate-next-pks storestate-worker-pks storestate-lock-pks storestate-pending-mail
+    storestate-active-tasks storestate-done-tasks storestate-oldest-ev-pk storestate-newest-ev-pk
+    storestate-aimd-streaks storestate-lock-epoch-floor storestate-released-locks
+    storestate-lock-prune-ticks storestate-lock-sweep-wait storestate-hybrid-mem
+    storestate-dense-mem storestate-branches storestate-branch-ancestry storestate-board-bytes
+    storestate-ladder storestate-control-pks storestate-width-live storestate-rate-live
+    storestate-transitions storestate-closed storestate-with-db storestate-with-fts-idx
+    storestate-with-doc-to-pk storestate-with-pk-to-doc storestate-with-oldest-note-pk
+    storestate-with-note-count storestate-with-fts-tombstones storestate-with-next-pks
+    storestate-with-worker-pks storestate-with-lock-pks storestate-with-pending-mail
+    storestate-with-active-tasks storestate-with-done-tasks storestate-with-oldest-ev-pk
+    storestate-with-newest-ev-pk storestate-with-aimd-streaks storestate-with-lock-epoch-floor
+    storestate-with-released-locks storestate-with-lock-prune-ticks
+    storestate-with-lock-sweep-wait storestate-with-hybrid-mem storestate-with-dense-mem
+    storestate-with-branches storestate-with-branch-ancestry storestate-with-board-bytes
+    storestate-with-ladder storestate-with-control-pks storestate-with-width-live
+    storestate-with-rate-live storestate-with-transitions storestate-with-closed CpTxn make-cptxn
+    cptxn-next-pks cptxn-control-pks cptxn-lock-pks cptxn-worker-pks cptxn-active-tasks
+    cptxn-done-tasks cptxn-lock-epoch-floor cptxn-floor-dirty cptxn-width-live cptxn-rate-live
+    cptxn-transitions cptxn-writes cptxn-worker-rows cptxn-worker-deletes cptxn-task-rows
+    cptxn-lock-deletes cptxn-event cptxn-prune-done cptxn-scope cptxn-now-ms cptxn-with-next-pks
+    cptxn-with-control-pks cptxn-with-lock-pks cptxn-with-worker-pks cptxn-with-active-tasks
+    cptxn-with-done-tasks cptxn-with-lock-epoch-floor cptxn-with-floor-dirty cptxn-with-width-live
+    cptxn-with-rate-live cptxn-with-transitions cptxn-with-writes cptxn-with-worker-rows
+    cptxn-with-worker-deletes cptxn-with-task-rows cptxn-with-lock-deletes cptxn-with-event
+    cptxn-with-prune-done cptxn-with-scope cptxn-with-now-ms CpWrite CpOutcome CpReply CpDbError
+    index-control-rows cp-branch-lock-name decode-rows get-worker-by-name get-lock-by-name
+    txn-put-event-bounded prune-done-tasks-txn handle-cp-width handle-cp-rate handle-cp-merge
+    handle-cp-backoff handle-cp-budget handle-cp-snapshot handle-cp-clean handle-cp-reconcile-boot
+    handle-cp-reconcile-daemon-session handle-cp-finish-recovery handle-control cp-reject commit-cp cp-txn-new cp-flush
+    cp-state-with apply-control-writes cp-del-rows cp-put-workers cp-put-tasks cp-put-floor
+    BranchLockOutcome BranchLockReady BranchLockError prepare-branch-merge commit-branch-lock-plan
+    apply-cp-plan cp-plan-bytes)
+
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db.store :as st)
+  (import db.storage :as stor)
+  (import db.fts :as fts)
+  (import alien_harness.schema :as sch)
+  (import alien_harness.memory_ext :as mext)
+  (import alien_harness.store_codec :as sc)
+  (import alien_harness.control_plane :as cp)
+
+
+  ;; Internal state owned exclusively by the single-writer Store actor with secondary indices.
+  (struct StoreState
+    (db stor/DiskDb)
+    (fts-idx fts/FtsIndex)
+    (doc-to-pk (map i64 i64))
+    (pk-to-doc (map i64 i64))
+    (oldest-note-pk i64)
+    (note-count i64)
+    (fts-tombstones i64)
+    (next-pks (map i64 i64))
+    (worker-pks (map str i64))
+    (lock-pks (map str i64))
+    (pending-mail (map str (list i64)))
+    (active-tasks (list i64))
+    (done-tasks (list i64))
+    (oldest-ev-pk i64)
+    (newest-ev-pk i64)
+    (aimd-streaks (map str i64))
+    (lock-epoch-floor i64)
+    (released-locks (map str bool))
+    (lock-prune-ticks i64)
+    (lock-sweep-wait i64)
+    (hybrid-mem mext/HybridMem)
+    (dense-mem (? mext/HybridMem))
+    (branches mext/BranchSet)
+    (branch-ancestry (map str (pair str i64)))
+    (board-bytes i64)
+    (ladder (list sch/ProviderEntry))
+    (control-pks (map str i64))
+    (width-live (map str i64))
+    (rate-live (map str i64))
+    (transitions (map str i64))
+    (closed bool))
+
+  ;; One table 9 write in a planned transaction, with the exact row it replaces.
+  ;; A nil next row is a delete; a nil previous row must still be absent at commit.
+  (struct CpWrite
+    (prev (? sch/ControlRec))
+    (next (? sch/ControlRec)))
+
+  ;; Everything one control transaction may change, built from the actor state
+  ;; and applied only after AlienDB accepts the whole transaction. Keeping the
+  ;; tentative indexes, overlay, and transition count here is what lets a
+  ;; failed commit return the actor exactly as it found it.
+  (struct CpTxn
+    (next-pks (map i64 i64))
+    (control-pks (map str i64))
+    (lock-pks (map str i64))
+    (worker-pks (map str i64))
+    (active-tasks (list i64))
+    (done-tasks (list i64))
+    (lock-epoch-floor i64)
+    (floor-dirty bool)
+    (width-live (map str i64))
+    (rate-live (map str i64))
+    (transitions (map str i64))
+    (writes (map str CpWrite))
+    (worker-rows (list sch/WorkerRec))
+    (worker-deletes (list i64))
+    (task-rows (list sch/TaskRec))
+    (lock-deletes (list i64))
+    (event (? (tuple str str str i64)))
+    (prune-done bool)
+    (scope str)
+    (now-ms i64))
+
+  ;; One decoded daemon recovery row with the timestamps pruning needs.
+  (struct CpRecoveryRow
+    (identity str)
+    (record sch/ControlRec)
+    (fragment sc/RecoveryFragment))
+
+  ;; Decoded table 9 contents for one scope, in row-key order within each kind.
+  (struct CpRows
+    (width (? cp/WidthState))
+    (rates (? cp/RateBook))
+    (budgets (list cp/BudgetState))
+    (topology (list cp/WorkerTopo))
+    (merge-locks (list cp/MergeLockState))
+    (backoffs (list cp/BackoffState))
+    (marker (? cp/BootMarker))
+    (report (? cp/BootReport))
+    (recovery (list CpRecoveryRow)))
+
+  ;; A control request's outcome. Database failures stay separate from
+  ;; control replies, so store.aln can keep them as RespErr.
+  (data CpOutcome
+    (CpReply (state StoreState) (resp cp/ControlResp))
+    (CpDbError (state StoreState) (msg str)))
+
+  ;; Index key for one control row. Scopes are the two fixed names, so the
+  ;; newline can't be confused with part of a scope.
+  (def- control-key ((scope str) (kind str)) -> str (cat scope "\n" kind))
+
+  ;; Reserved merge-lock name for one AlienDB branch target.
+  (def cp-branch-lock-name ((target str)) -> str (cat "cp:merge:branch:" target))
+
+  ;; Index table 9 by (scope, kind), refusing a duplicate or an unaddressable
+  ;; row. Two rows for one state would make every later choice arbitrary, so
+  ;; the store doesn't open at all rather than picking one quietly.
+  (def index-control-rows ((rows (list dbt/DbRow)) (m (map str i64)))
+      -> (res/Result (map str i64) str)
+    (if (null rows)
+      (res/Ok m)
+      (let* ((r (sch/row->control (car rows)))
+             (scope (sch/controlrec-scope r))
+             (kind (sch/controlrec-kind r))
+             (k (control-key scope kind)))
+        (cond
+          ((not (or (equal scope "session") (equal scope "daemon")))
+           (res/Err (cat "unknown control scope in table 9: " scope)))
+          ((or (fx= (len kind) 0) (fx<= (sch/controlrec-pk r) 0))
+           (res/Err "unaddressable control row in table 9"))
+          ((has m k)
+           (res/Err (cat "duplicate control row for " scope " " kind)))
+          (t (index-control-rows (cdr rows) (put m k (sch/controlrec-pk r))))))))
+
+  ;; Decode all rows of a table using decoder fn f in ascending PK order.
+  (def (decode-rows a) ((rows (list dbt/DbRow)) (f (fn (dbt/DbRow) a)) (acc (list a))) -> (list a)
+    (if (null rows)
+      (reverse acc)
+      (decode-rows (cdr rows) f (cons (funcall f (car rows)) acc))))
+
+  ;; Look up one WorkerRec by name in O(1) using the secondary worker-pks index.
+  (def get-worker-by-name ((s StoreState) (name str)) -> (? sch/WorkerRec)
+    (let ((pk (get (storestate-worker-pks s) name)))
+      (if (null pk)
+        nil
+        (match (st/db-snap-get (stor/diskdb-snap (storestate-db s)) (sch/TBL-WORKERS) pk)
+          ((res/Ok row) (sch/row->worker row))
+          ((res/Err _) nil)))))
+
+  ;; Look up one LockRec by name in O(1) using the secondary lock-pks index.
+  (def get-lock-by-name ((s StoreState) (name str)) -> (? sch/LockRec)
+    (let ((pk (get (storestate-lock-pks s) name)))
+      (if (null pk)
+        nil
+        (match (st/db-snap-get (stor/diskdb-snap (storestate-db s)) (sch/TBL-LOCKS) pk)
+          ((res/Ok row) (sch/row->lock row))
+          ((res/Err _) nil)))))
+
+  ;; Delete excess oldest event rows inside tx so the events ring stays strictly <= sc/MAX-EVENTS.
+  (def- prune-events-txn ((tx st/DbTxn) (lo i64) (hi i64)) -> (res/Result (pair st/DbTxn i64) dbt/DbErr)
+    (if (or (fx<= lo 0) (fx<= (fx+ (fx- hi lo) 1) (sc/MAX-EVENTS)))
+      (res/Ok (cons tx lo))
+      (match (st/db-txn-del tx (sch/TBL-EVENTS) lo)
+        ((res/Ok tx1) (prune-events-txn tx1 (fx+ lo 1) hi))
+        ((res/Err _) (prune-events-txn tx (fx+ lo 1) hi)))))
+
+  ;; Append an EventRec and prune excess oldest events atomically inside an open DbTxn.
+  (def txn-put-event-bounded ((tx st/DbTxn) (ev-pk i64) (old-lo i64) (ts-ms i64)
+                               (actor str) (kind str) (detail str))
+      -> (res/Result (pair st/DbTxn i64) dbt/DbErr)
+    (match (st/db-txn-put tx (sch/TBL-EVENTS)
+             (sch/event->row (sch/make-eventrec ev-pk ts-ms actor kind detail)))
+      ((res/Err e) (res/Err e))
+      ((res/Ok tx1)
+       (prune-events-txn tx1 (if (fx<= old-lo 0) ev-pk old-lo) ev-pk))))
+
+  ;; Prune oldest completed/failed task rows inside tx when done-pks exceeds sc/MAX-DONE-TASKS.
+  (def prune-done-tasks-txn ((tx st/DbTxn) (done (list i64))) -> (res/Result (pair st/DbTxn (list i64)) dbt/DbErr)
+    (if (or (null done) (fx<= (len done) (sc/MAX-DONE-TASKS)))
+      (res/Ok (cons tx done))
+      (match (st/db-txn-del tx (sch/TBL-TASKS) (car done))
+        ((res/Ok tx1) (prune-done-tasks-txn tx1 (cdr done)))
+        ((res/Err _) (prune-done-tasks-txn tx (cdr done))))))
+
+  ;; ================================================================
+  ;; Table 9 control-plane transactions
+  ;; ================================================================
+  ;;
+  ;; The actor reads a row, merges its liveness overlay, runs the pure
+  ;; step, and commits the result here. Callers never read-modify-write a
+  ;; control state, and a failed commit returns no effects at all.
+
+  ;; True for the two control scopes the store understands.
+  (def- control-scope-p ((scope str)) -> bool
+    (or (equal scope "session") (equal scope "daemon")))
+
+  ;; True when s begins with pre.
+  (def- cp-prefix-p ((s str) (pre str)) -> bool
+    (and (fx>= (len s) (len pre)) (equal (sub s 0 (len pre)) pre)))
+
+  ;; Text after a known prefix.
+  (def- cp-suffix ((s str) (pre str)) -> str (sub s (len pre) (len s)))
+
+  ;; A transaction plan holding only the actor's current indexes and overlay.
+  (def cp-txn-new ((s StoreState) (scope str) (now-ms i64)) -> CpTxn
+    (make-cptxn (storestate-next-pks s) (storestate-control-pks s) (storestate-lock-pks s)
+      (storestate-worker-pks s) (storestate-active-tasks s) (storestate-done-tasks s)
+      (storestate-lock-epoch-floor s) nil (storestate-width-live s) (storestate-rate-live s)
+      (storestate-transitions s) (map) nil nil nil nil nil nil scope now-ms))
+
+  ;; The control row for a key, or an error when the index and table disagree.
+  (def- control-row ((s StoreState) (scope str) (kind str))
+      -> (res/Result (? sch/ControlRec) str)
+    (let ((pk (get (storestate-control-pks s) (control-key scope kind))))
+      (if (null pk)
+        (res/Ok nil)
+        (match (st/db-snap-get (stor/diskdb-snap (storestate-db s)) (sch/TBL-CONTROL) pk)
+          ((res/Err _) (res/Err (cat "control index points at a missing row: " scope " " kind)))
+          ((res/Ok row)
+           (let ((r (sch/row->control row)))
+             (if (and (equal (sch/controlrec-scope r) scope) (equal (sch/controlrec-kind r) kind)
+                      (fx>= (sch/controlrec-epoch r) 1))
+               (res/Ok r)
+               (res/Err (cat "malformed control row: " scope " " kind)))))))))
+
+  ;; Decode an optional control row with decoder.
+  (def- (cp-read a) ((s StoreState) (scope str) (kind str) (decoder (fn (str) (res/Result a str))))
+      -> (res/Result (? a) str)
+    (match (control-row s scope kind)
+      ((res/Err e) (res/Err e))
+      ((res/Ok r)
+       (if (null r)
+         (res/Ok nil)
+         (match (decoder (sch/controlrec-state-json r))
+           ((res/Err e) (res/Err e))
+           ((res/Ok x) (res/Ok x)))))))
+
+  ;; Begin a control transaction, loading the scope's flushed transition count
+  ;; once. A malformed count fails closed like any other control row.
+  (def- cp-begin ((s StoreState) (scope str) (now-ms i64)) -> (res/Result CpTxn str)
+    (cond
+      ((not (control-scope-p scope)) (res/Err (cat "unknown control scope: " scope)))
+      ((fx< now-ms 0) (res/Err "control timestamp cannot be negative"))
+      ((has (storestate-transitions s) scope) (res/Ok (cp-txn-new s scope now-ms)))
+      (t
+       (match (cp-read s scope "transitions" sc/decode-transitions)
+         ((res/Err e) (res/Err e))
+         ((res/Ok n)
+          (res/Ok (cptxn-with-transitions (cp-txn-new s scope now-ms)
+                    (put (storestate-transitions s) scope (if (null n) 0 n)))))))))
+
+  ;; Count pure steps executed in this transaction.
+  (def- cp-bump ((tx CpTxn) (n i64)) -> CpTxn
+    (let ((scope (cptxn-scope tx)))
+      (cptxn-with-transitions tx
+        (put (cptxn-transitions tx) scope (fx+ (get-or (cptxn-transitions tx) scope 0) n)))))
+
+  ;; Plan a control row at its next store-owned epoch. Identical state isn't a
+  ;; committed change, so it doesn't advance the epoch or force a WAL write.
+  (def- cp-put-ex ((s StoreState) (tx CpTxn) (scope str) (kind str) (json str) (force bool)) -> CpTxn
+    (let* ((k (control-key scope kind))
+           (planned (get (cptxn-writes tx) k))
+           (prev (cond
+                   ((not (null planned)) (cpwrite-prev planned))
+                   (t (match (control-row s scope kind)
+                        ((res/Ok r) r)
+                        ((res/Err _) nil)))))
+           (standing (if (null planned) prev (cpwrite-next planned))))
+      (if (and (not force) (not (null standing)) (equal (sch/controlrec-state-json standing) json))
+        tx
+        (let* ((pk-pr (cond
+                        ((not (null planned))
+                         (let ((r (if (null (cpwrite-next planned)) (cpwrite-prev planned) (cpwrite-next planned))))
+                           (cons (if (null r) 0 (sch/controlrec-pk r)) (cptxn-next-pks tx))))
+                        ((not (null prev)) (cons (sch/controlrec-pk prev) (cptxn-next-pks tx)))
+                        (t (sc/alloc-pk (cptxn-next-pks tx) (sch/TBL-CONTROL)))))
+               (epoch (if (null prev) 1 (fx+ (sch/controlrec-epoch prev) 1)))
+               (r (sch/make-controlrec (car pk-pr) scope kind json epoch (cptxn-now-ms tx)))
+               (tx1 (cptxn-with-next-pks tx (cdr pk-pr)))
+               (tx2 (cptxn-with-control-pks tx1 (put (cptxn-control-pks tx1) k (car pk-pr)))))
+          (if (and (not force) (not (null prev)) (equal (sch/controlrec-state-json prev) json))
+            (cptxn-with-writes tx2 (del (cptxn-writes tx2) k))
+            (cptxn-with-writes tx2 (put (cptxn-writes tx2) k (make-cpwrite prev r))))))))
+
+  ;; Plan a control row unless it already holds this state.
+  (def- cp-put ((s StoreState) (tx CpTxn) (scope str) (kind str) (json str)) -> CpTxn
+    (cp-put-ex s tx scope kind json nil))
+
+  ;; Plan a control row delete, or withdraw a row this transaction created.
+  (def- cp-delete ((s StoreState) (tx CpTxn) (scope str) (kind str)) -> CpTxn
+    (let* ((k (control-key scope kind))
+           (planned (get (cptxn-writes tx) k))
+           (prev (if (not (null planned))
+                   (cpwrite-prev planned)
+                   (match (control-row s scope kind) ((res/Ok r) r) ((res/Err _) nil))))
+           (tx1 (cptxn-with-control-pks tx (del (cptxn-control-pks tx) k)))
+           (rest (del (cptxn-writes tx1) k)))
+      (cptxn-with-writes tx1
+        (if (null prev) rest (put rest k (make-cpwrite prev nil))))))
+
+  ;; Epoch a control row will have after this transaction, or 0 when absent.
+  (def- cp-epoch ((s StoreState) (tx CpTxn) (scope str) (kind str)) -> i64
+    (let ((planned (get (cptxn-writes tx) (control-key scope kind))))
+      (cond
+        ((not (null planned))
+         (let ((r (cpwrite-next planned))) (if (null r) 0 (sch/controlrec-epoch r))))
+        (t (match (control-row s scope kind)
+             ((res/Ok r) (if (null r) 0 (sch/controlrec-epoch r)))
+             ((res/Err _) 0))))))
+
+  ;; Raise the global lock-epoch floor and reserve its sentinel row if needed.
+  (def- cp-raise-floor ((tx CpTxn) (floor i64)) -> CpTxn
+    (if (fx<= floor (cptxn-lock-epoch-floor tx))
+      tx
+      (let* ((mpk (get (cptxn-lock-pks tx) (sc/LOCK-EPOCH-META-NAME)))
+             (pr (if (null mpk) (sc/alloc-pk (cptxn-next-pks tx) (sch/TBL-LOCKS)) (cons mpk (cptxn-next-pks tx))))
+             (tx1 (cptxn-with-next-pks tx (cdr pr)))
+             (tx2 (cptxn-with-lock-pks tx1 (put (cptxn-lock-pks tx1) (sc/LOCK-EPOCH-META-NAME) (car pr)))))
+        (cptxn-with-floor-dirty (cptxn-with-lock-epoch-floor tx2 floor) t))))
+
+  ;; Overlay key for a lease in one scope.
+  (def- live-key ((scope str) (id str)) -> str (cat scope "\n" id))
+
+  ;; Drop every overlay entry for one scope, after its deadlines were committed.
+  (def- drop-live-scope ((ks (list str)) (m (map str i64)) (scope str)) -> (map str i64)
+    (if (null ks)
+      m
+      (drop-live-scope (cdr ks)
+        (if (cp-prefix-p (car ks) (cat scope "\n")) (del m (car ks)) m) scope)))
+
+  ;; Apply the actor's width deadlines. While the actor lives they are the
+  ;; single authority, however old the durable grant looks.
+  (def- width-live-state ((s StoreState) (scope str) (w cp/WidthState)) -> cp/WidthState
+    (cp/make-widthstate (cp/widthstate-configured-max w) (cp/widthstate-effective-width w)
+      (cp/widthstate-throttle-streak w) (cp/widthstate-next-epoch w)
+      (live-width-leases (storestate-width-live s) scope (cp/widthstate-leases w) nil)
+      (cp/widthstate-queue w)))
+
+  ;; Width leases with overlay deadlines substituted.
+  (def- live-width-leases ((m (map str i64)) (scope str) (xs (list cp/WidthLease))
+                           (acc (list cp/WidthLease))) -> (list cp/WidthLease)
+    (if (null xs)
+      (reverse acc)
+      (let* ((l (car xs)) (exp (get m (live-key scope (cp/widthlease-request-id l)))))
+        (live-width-leases m scope (cdr xs)
+          (cons (if (null exp)
+                  l
+                  (cp/make-widthlease (cp/widthlease-slot-id l) (cp/widthlease-request-id l)
+                    (cp/widthlease-instance-id l) (cp/widthlease-session-id l)
+                    (cp/widthlease-owner-id l) (cp/widthlease-kind l) (cp/widthlease-epoch l) exp))
+                acc)))))
+
+  ;; Apply the actor's rate deadlines to a rate book.
+  (def- rate-live-book ((s StoreState) (scope str) (b cp/RateBook)) -> cp/RateBook
+    (cp/make-ratebook (cp/ratebook-states b)
+      (live-rate-leases (storestate-rate-live s) scope (cp/ratebook-leases b) nil)))
+
+  ;; Rate leases with overlay deadlines substituted.
+  (def- live-rate-leases ((m (map str i64)) (scope str) (xs (list cp/RateLease))
+                          (acc (list cp/RateLease))) -> (list cp/RateLease)
+    (if (null xs)
+      (reverse acc)
+      (let* ((l (car xs)) (exp (get m (live-key scope (cp/ratelease-lease-id l)))))
+        (live-rate-leases m scope (cdr xs)
+          (cons (if (null exp)
+                  l
+                  (cp/make-ratelease (cp/ratelease-lease-id l) (cp/ratelease-request-id l)
+                    (cp/ratelease-instance-id l) (cp/ratelease-session-id l)
+                    (cp/ratelease-provider l) (cp/ratelease-model l) (cp/ratelease-gen l) exp))
+                acc)))))
+
+  ;; Current control row inside an open transaction.
+  (def- txn-control-row ((tx st/DbTxn) (pk i64)) -> (? sch/ControlRec)
+    (match (st/db-snap-get (st/dbtxn-staging-snap tx) (sch/TBL-CONTROL) pk)
+      ((res/Ok row) (sch/row->control row))
+      ((res/Err _) nil)))
+
+  ;; Apply planned table 9 writes, refusing any row whose epoch or contents
+  ;; moved since the actor read it.
+  (def apply-control-writes ((tx st/DbTxn) (ws (map str CpWrite)))
+      -> (res/Result st/DbTxn dbt/DbErr)
+    (apply-control-write-keys tx ws (map-keys ws)))
+
+  ;; Apply planned writes by key.
+  (def- apply-control-write-keys ((tx st/DbTxn) (ws (map str CpWrite)) (ks (list str)))
+      -> (res/Result st/DbTxn dbt/DbErr)
+    (if (null ks)
+      (res/Ok tx)
+      (let* ((w (get ws (car ks)))
+             (prev (cpwrite-prev w))
+             (next (cpwrite-next w))
+             (pk (cond ((not (null prev)) (sch/controlrec-pk prev))
+                       ((not (null next)) (sch/controlrec-pk next))
+                       (t 0))))
+        (if (not (equal (txn-control-row tx pk) prev))
+          (dbt/db-err-conflict "control row epoch moved during transaction")
+          (match (if (null next)
+                   (st/db-txn-del tx (sch/TBL-CONTROL) pk)
+                   (st/db-txn-put tx (sch/TBL-CONTROL) (sch/control->row next)))
+            ((res/Err e) (res/Err e))
+            ((res/Ok tx1) (apply-control-write-keys tx1 ws (cdr ks))))))))
+
+  ;; Delete rows by key from one table inside a transaction.
+  (def cp-del-rows ((tx st/DbTxn) (tid i64) (pks (list i64))) -> (res/Result st/DbTxn dbt/DbErr)
+    (if (null pks)
+      (res/Ok tx)
+      (match (st/db-txn-del tx tid (car pks))
+        ((res/Err e) (res/Err e))
+        ((res/Ok tx1) (cp-del-rows tx1 tid (cdr pks))))))
+
+  ;; Put mirrored worker rows inside a transaction.
+  (def cp-put-workers ((tx st/DbTxn) (ws (list sch/WorkerRec))) -> (res/Result st/DbTxn dbt/DbErr)
+    (if (null ws)
+      (res/Ok tx)
+      (match (st/db-txn-put tx (sch/TBL-WORKERS) (sch/worker->row (car ws)))
+        ((res/Err e) (res/Err e))
+        ((res/Ok tx1) (cp-put-workers tx1 (cdr ws))))))
+
+  ;; Put changed task rows inside a transaction.
+  (def cp-put-tasks ((tx st/DbTxn) (ts (list sch/TaskRec))) -> (res/Result st/DbTxn dbt/DbErr)
+    (if (null ts)
+      (res/Ok tx)
+      (match (st/db-txn-put tx (sch/TBL-TASKS) (sch/task->row (car ts)))
+        ((res/Err e) (res/Err e))
+        ((res/Ok tx1) (cp-put-tasks tx1 (cdr ts))))))
+
+  ;; Put the raised lock-epoch sentinel when this transaction moved it.
+  (def cp-put-floor ((tx st/DbTxn) (plan CpTxn)) -> (res/Result st/DbTxn dbt/DbErr)
+    (if (not (cptxn-floor-dirty plan))
+      (res/Ok tx)
+      (let ((pk (get-or (cptxn-lock-pks plan) (sc/LOCK-EPOCH-META-NAME) 0)))
+        (st/db-txn-put tx (sch/TBL-LOCKS)
+          (sch/lock->row (sch/make-lockrec pk (sc/LOCK-EPOCH-META-NAME) ""
+                           (cptxn-lock-epoch-floor plan) 0 "floor"))))))
+
+  ;; Encoded size of planned control rows, for branch transaction budgets.
+  (def cp-plan-bytes ((ws (map str CpWrite)) (n i64)) -> i64
+    (cp-plan-bytes-keys ws (map-keys ws) n))
+
+  ;; Encoded size of planned rows by key.
+  (def- cp-plan-bytes-keys ((ws (map str CpWrite)) (ks (list str)) (n i64)) -> i64
+    (if (null ks)
+      n
+      (let ((r (cpwrite-next (get ws (car ks)))))
+        (cp-plan-bytes-keys ws (cdr ks) (fx+ n (if (null r) 64
+                                                  (fx+ (len (sch/controlrec-state-json r)) 128)))))))
+
+  ;; Apply every durable row in a plan except its event and task pruning.
+  (def apply-cp-plan ((tx st/DbTxn) (plan CpTxn)) -> (res/Result st/DbTxn dbt/DbErr)
+    (match (apply-control-writes tx (cptxn-writes plan))
+      ((res/Err e) (res/Err e))
+      ((res/Ok tx1)
+       (match (cp-del-rows tx1 (sch/TBL-WORKERS) (cptxn-worker-deletes plan))
+         ((res/Err e) (res/Err e))
+         ((res/Ok tx2)
+          (match (cp-put-workers tx2 (cptxn-worker-rows plan))
+            ((res/Err e) (res/Err e))
+            ((res/Ok tx3)
+             (match (cp-put-tasks tx3 (cptxn-task-rows plan))
+               ((res/Err e) (res/Err e))
+               ((res/Ok tx4)
+                (match (cp-del-rows tx4 (sch/TBL-LOCKS) (cptxn-lock-deletes plan))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok tx5) (cp-put-floor tx5 plan))))))))))))
+
+  ;; Flush the exact transition count with a durable control transaction.
+  (def cp-flush ((s StoreState) (tx CpTxn)) -> CpTxn
+    (if (equal (cptxn-scope tx) "")
+      tx
+      (cp-put s tx (cptxn-scope tx) "transitions"
+        (sc/encode-transitions (get-or (cptxn-transitions tx) (cptxn-scope tx) 0)))))
+
+  ;; True when a plan has anything AlienDB needs to hear about.
+  (def- cp-dirty-p ((tx CpTxn)) -> bool
+    (or (fx> (len (cptxn-writes tx)) 0) (not (null (cptxn-worker-rows tx)))
+        (not (null (cptxn-worker-deletes tx))) (not (null (cptxn-task-rows tx)))
+        (not (null (cptxn-lock-deletes tx))) (not (null (cptxn-event tx)))
+        (cptxn-floor-dirty tx)))
+
+  ;; Apply a committed plan's control indexes, overlay, and count to a state.
+  (def cp-state-with ((s StoreState) (tx CpTxn)) -> StoreState
+    (storestate-with-transitions
+      (storestate-with-rate-live
+        (storestate-with-width-live
+          (storestate-with-control-pks (storestate-with-lock-epoch-floor s (cptxn-lock-epoch-floor tx))
+            (cptxn-control-pks tx))
+          (cptxn-width-live tx))
+        (cptxn-rate-live tx))
+      (cptxn-transitions tx)))
+
+  ;; Return the original actor indexes with only the database handle updated.
+  (def- cp-finish-error ((s StoreState) (db2 stor/DiskDb) (msg str)) -> CpOutcome
+    (CpDbError (storestate-with-db s db2) msg))
+
+  ;; Commit one whole control plan in one AlienDB transaction. The response,
+  ;; effects included, exists only on the success side of that commit.
+  (def commit-cp ((s StoreState) (plan0 CpTxn) (resp cp/ControlResp))
+      -> CpOutcome (!fs !try)
+    (let* ((plan (cp-flush s plan0))
+           (ev (cptxn-event plan))
+           (epk-pr (if (null ev) (cons (storestate-newest-ev-pk s) (cptxn-next-pks plan))
+                       (sc/alloc-pk (cptxn-next-pks plan) (sch/TBL-EVENTS))))
+           (epk (car epk-pr))
+           (pks2 (cdr epk-pr)))
+      (match (stor/disk-db-exec-txn-checked (storestate-db s)
+               (lambda ((tx st/DbTxn))
+                 (match (apply-cp-plan tx plan)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok tx6)
+                                   (let ((dpr (if (cptxn-prune-done plan)
+                                                (prune-done-tasks-txn tx6 (cptxn-done-tasks plan))
+                                                (res/Ok (cons tx6 (cptxn-done-tasks plan))))))
+                                     (match dpr
+                                       ((res/Err e) (res/Err e))
+                                       ((res/Ok dp)
+                                        (if (null ev)
+                                          (res/Ok (cons (car dp) (cons (storestate-oldest-ev-pk s) (cdr dp))))
+                                          (match (txn-put-event-bounded (car dp) epk (storestate-oldest-ev-pk s)
+                                                   (at ev 3) (at ev 0) (at ev 1) (at ev 2))
+                                            ((res/Err e) (res/Err e))
+                                            ((res/Ok epr) (res/Ok (cons (car epr) (cons (cdr epr) (cdr dp))))))))))))))
+        ((stor/DiskTxnErr db2 e) (cp-finish-error s db2 (dbt/db-err-msg e)))
+        ((stor/DiskTxnOk db2 out)
+         (if (stor/diskdb-fenced-p db2)
+           (cp-finish-error s db2 "database writer fenced; reopen required")
+           (let* ((s1 (storestate-with-db s db2))
+                  (s1 (storestate-with-next-pks s1 pks2))
+                  (s1 (storestate-with-worker-pks s1 (cptxn-worker-pks plan)))
+                  (s1 (storestate-with-lock-pks s1 (cptxn-lock-pks plan)))
+                  (s1 (storestate-with-active-tasks s1 (cptxn-active-tasks plan)))
+                  (s1 (storestate-with-done-tasks s1 (cdr out)))
+                  (s1 (storestate-with-oldest-ev-pk s1 (car out)))
+                  (s1 (storestate-with-newest-ev-pk s1 epk)))
+             (CpReply (cp-state-with s1 plan) resp)))))))
+  ;; Keep an in-memory transition without touching the journal.
+  (def- cp-keep ((s StoreState) (tx CpTxn) (resp cp/ControlResp)) -> CpOutcome
+    (CpReply (storestate-with-transitions
+               (storestate-with-rate-live (storestate-with-width-live s (cptxn-width-live tx))
+                 (cptxn-rate-live tx))
+               (cptxn-transitions tx))
+             resp))
+
+  ;; Reject a control request and leave a bounded diagnostic event behind.
+  ;; The diagnostic transaction has no scope, so it can't flush a transition
+  ;; count over the very row that may have caused the rejection.
+  (def cp-reject ((s StoreState) (now-ms i64) (reason str))
+      -> CpOutcome (!fs !try)
+    (let* ((detail (if (fx> (len reason) 512) (sub reason 0 512) reason))
+           (tx (cptxn-with-event (cp-txn-new s "" now-ms)
+                 (vec "control" "CONTROL_REJECTED" detail (if (fx< now-ms 0) 0 now-ms)))))
+      (commit-cp s tx (cp/CpRejected reason))))
+
+
+  ;; Empty decoded control contents.
+  (def- cp-rows-new () -> CpRows
+    (make-cprows nil nil nil nil nil nil nil nil nil))
+
+  ;; Add one decoded row to a scope gathering, or reject its kind or identity.
+  (def- cp-gather-row ((rows CpRows) (r sch/ControlRec)) -> (res/Result CpRows str)
+    (let ((kind (sch/controlrec-kind r)) (json (sch/controlrec-state-json r)))
+      (cond
+        ((equal kind "width")
+         (match (sc/decode-width-state json)
+           ((res/Err e) (res/Err e)) ((res/Ok x) (res/Ok (cprows-with-width rows x)))))
+        ((equal kind "rates")
+         (match (sc/decode-rate-book json)
+           ((res/Err e) (res/Err e)) ((res/Ok x) (res/Ok (cprows-with-rates rows x)))))
+        ((equal kind "boot_marker")
+         (match (sc/decode-boot-marker json)
+           ((res/Err e) (res/Err e)) ((res/Ok x) (res/Ok (cprows-with-marker rows x)))))
+        ((equal kind "boot_report")
+         (match (sc/decode-boot-report json)
+           ((res/Err e) (res/Err e)) ((res/Ok x) (res/Ok (cprows-with-report rows x)))))
+        ((equal kind "transitions")
+         (match (sc/decode-transitions json)
+           ((res/Err e) (res/Err e)) ((res/Ok _) (res/Ok rows))))
+        ((cp-prefix-p kind "budget:")
+         (match (sc/decode-budget-state json)
+           ((res/Err e) (res/Err e))
+           ((res/Ok x)
+            (if (equal (cp/budgetstate-group-id x) (cp-suffix kind "budget:"))
+              (res/Ok (cprows-with-budgets rows (cons x (cprows-budgets rows))))
+              (res/Err (cat "control row identity mismatch: " kind))))))
+        ((cp-prefix-p kind "topo:")
+         (match (sc/decode-worker-topo json)
+           ((res/Err e) (res/Err e))
+           ((res/Ok x)
+            (if (equal (cp/workertopo-name x) (cp-suffix kind "topo:"))
+              (res/Ok (cprows-with-topology rows (cons x (cprows-topology rows))))
+              (res/Err (cat "control row identity mismatch: " kind))))))
+        ((cp-prefix-p kind "merge:")
+         (match (sc/decode-merge-lock json)
+           ((res/Err e) (res/Err e))
+           ((res/Ok x)
+            (if (equal (cp/mergelockstate-name x) (cp-suffix kind "merge:"))
+              (res/Ok (cprows-with-merge-locks rows (cons x (cprows-merge-locks rows))))
+              (res/Err (cat "control row identity mismatch: " kind))))))
+        ((cp-prefix-p kind "backoff:")
+         (match (sc/decode-backoff-state json)
+           ((res/Err e) (res/Err e))
+           ((res/Ok x)
+            (if (equal (cp/backoffstate-entity-id x) (cp-suffix kind "backoff:"))
+              (res/Ok (cprows-with-backoffs rows (cons x (cprows-backoffs rows))))
+              (res/Err (cat "control row identity mismatch: " kind))))))
+        ((cp-prefix-p kind "recovery:")
+         (let ((id (cp-suffix kind "recovery:")))
+           (if (fx= (len id) 0)
+             (res/Err "malformed control row: recovery")
+             (match (sc/decode-recovery-fragment json)
+               ((res/Err e) (res/Err e))
+               ((res/Ok x)
+                (res/Ok (cprows-with-recovery rows
+                          (cons (make-cprecoveryrow id r x) (cprows-recovery rows)))))))))
+        (t (res/Err (cat "unknown control row kind: " kind))))))
+
+  ;; True when a gathering mode needs this row kind. Budget steps shouldn't
+  ;; decode a boot report on every exit, and daemon recovery has no use for
+  ;; session budgets.
+  (def- cp-wanted-p ((mode sym) (kind str)) -> bool
+    (cond
+      ((eq mode 'budget) (or (cp-prefix-p kind "budget:") (cp-prefix-p kind "topo:")))
+      ((eq mode 'daemon)
+       (or (equal kind "rates") (equal kind "boot_marker")
+           (cp-prefix-p kind "merge:") (cp-prefix-p kind "recovery:")))
+      (t t)))
+
+  ;; Gather rows for one scope in key order, accumulating lists reversed.
+  (def- cp-gather-loop ((xs (list dbt/DbRow)) (scope str) (mode sym) (rows CpRows))
+      -> (res/Result CpRows str)
+    (if (null xs)
+      (res/Ok rows)
+      (let ((r (sch/row->control (car xs))))
+        (cond
+          ((or (not (equal (sch/controlrec-scope r) scope)) (not (cp-wanted-p mode (sch/controlrec-kind r))))
+           (cp-gather-loop (cdr xs) scope mode rows))
+          ((fx< (sch/controlrec-epoch r) 1)
+           (res/Err (cat "malformed control row: " scope " " (sch/controlrec-kind r))))
+          (t
+           (match (cp-gather-row rows r)
+             ((res/Err e) (res/Err e))
+             ((res/Ok rows2) (cp-gather-loop (cdr xs) scope mode rows2))))))))
+
+  ;; True when no budgeted worker appears in two groups.
+  (def- cp-budget-names-ok-p ((gs (list cp/BudgetState)) (seen (map str bool))) -> bool
+    (if (null gs)
+      t
+      (let ((names (budget-worker-names (cp/budgetstate-workers (car gs)) nil)))
+        (and (cp-names-fresh-p names seen)
+             (cp-budget-names-ok-p (cdr gs) (cp-mark-names names seen))))))
+
+  ;; Names in one budget group.
+  (def- budget-worker-names ((ws (list cp/WorkerBudget)) (acc (list str))) -> (list str)
+    (if (null ws) acc (budget-worker-names (cdr ws) (cons (cp/workerbudget-name (car ws)) acc))))
+
+  ;; True when none of these names was seen.
+  (def- cp-names-fresh-p ((xs (list str)) (seen (map str bool))) -> bool
+    (or (null xs) (and (not (has seen (car xs))) (cp-names-fresh-p (cdr xs) seen))))
+
+  ;; Add names to a seen set.
+  (def- cp-mark-names ((xs (list str)) (seen (map str bool))) -> (map str bool)
+    (if (null xs) seen (cp-mark-names (cdr xs) (put seen (car xs) t))))
+
+  ;; Decode every table 9 row in one scope. Boot and snapshots use this, so a
+  ;; malformed row anywhere in the scope fails the whole read closed.
+  (def- cp-gather-mode ((s StoreState) (scope str) (mode sym)) -> (res/Result CpRows str)
+    (match (cp-gather-loop (st/db-snap-all-rows (stor/diskdb-snap (storestate-db s)) (sch/TBL-CONTROL))
+             scope mode (cp-rows-new))
+      ((res/Err e) (res/Err e))
+      ((res/Ok r)
+       (let ((rows (make-cprows (cprows-width r) (cprows-rates r) (reverse (cprows-budgets r))
+                     (reverse (cprows-topology r)) (reverse (cprows-merge-locks r))
+                     (reverse (cprows-backoffs r)) (cprows-marker r) (cprows-report r)
+                     (reverse (cprows-recovery r)))))
+         (if (cp-budget-names-ok-p (cprows-budgets rows) (map))
+           (res/Ok rows)
+           (res/Err "malformed control row: worker appears in two budget groups"))))))
+
+  ;; Decode every table 9 row in one scope.
+  (def- cp-gather ((s StoreState) (scope str)) -> (res/Result CpRows str)
+    (cp-gather-mode s scope 'all))
+
+  ;; Provider and model named by a v0.9.x cooldown lock, or nil. Only the
+  ;; first slash separates them, since a model name may contain more.
+  (def- legacy-rate-pair ((name str)) -> (? (pair str str))
+    (if (not (cp-prefix-p name "aimd:provider:"))
+      nil
+      (let* ((rest (cp-suffix name "aimd:provider:"))
+             (sl (bytes-find-byte-in rest 0 (len rest) 47)))
+        (if (and (fx> sl 0) (fx< (fx+ sl 1) (len rest)))
+          (cons (sub rest 0 sl) (sub rest (fx+ sl 1) (len rest)))
+          nil))))
+
+  ;; Seed rate windows and their source rows from v0.9.x cooldown locks.
+  ;; Streaks and deadlines carry over exactly; the old journal recorded no
+  ;; congestion window, so that part starts where a fresh window starts.
+  (def- legacy-rates ((rows (list dbt/DbRow)) (states (list cp/RateState))
+                      (locks (list sch/LockRec)))
+      -> (pair cp/RateBook (list sch/LockRec))
+    (if (null rows)
+      (cons (cp/make-ratebook (reverse states) nil) (reverse locks))
+      (let* ((lk (sch/row->lock (car rows)))
+             (pair0 (legacy-rate-pair (sch/lockrec-name lk))))
+        (if (or (null pair0) (not (equal (sch/lockrec-holder lk) "aimd-cooldown")))
+          (legacy-rates (cdr rows) states locks)
+          (legacy-rates (cdr rows)
+            (cons (cp/make-ratestate (car pair0) (cdr pair0) 4 16 1
+                    (sch/parse-aimd-streak (sch/lockrec-meta lk))
+                    (sch/lockrec-expires-ms lk)
+                    (if (fx>= (string-find (sch/lockrec-meta lk) "429" 0) 0) 1 0))
+                  states)
+            (cons lk locks))))))
+
+  ;; The rate book for a scope, plus v0.9.x rows to retire on its first
+  ;; durable write. A session with no rate row yet still cools providers
+  ;; exactly as its old journal left them.
+  (def- cp-rate-book ((s StoreState) (scope str) (standing (? cp/RateBook)))
+      -> (pair cp/RateBook (list sch/LockRec))
+    (cond
+      ((not (null standing)) (cons (rate-live-book s scope standing) nil))
+      ((equal scope "session")
+       (legacy-rates (st/db-snap-all-rows (stor/diskdb-snap (storestate-db s)) (sch/TBL-LOCKS)) nil nil))
+      (t (cons (cp/initial-rate-book) nil))))
+
+  ;; Plan retirement of v0.9.x cooldown locks now represented in the book.
+  (def- cp-drop-legacy-rates ((tx CpTxn) (locks (list sch/LockRec))) -> CpTxn
+    (if (null locks)
+      tx
+      (let* ((lk (car locks))
+             (tx1 (cptxn-with-lock-pks tx (del (cptxn-lock-pks tx) (sch/lockrec-name lk)))))
+        (cp-drop-legacy-rates
+          (cptxn-with-lock-deletes tx1 (cons (sch/lockrec-pk lk) (cptxn-lock-deletes tx1)))
+          (cdr locks)))))
+
+  ;; Width state for a scope, fresh at the default when no row exists.
+  (def- cp-width-state ((s StoreState) (scope str) (standing (? cp/WidthState))) -> cp/WidthState
+    (if (null standing)
+      (cp/initial-width-state (cp/WIDTH-DEFAULT))
+      (width-live-state s scope standing)))
+
+
+  ;; True when leases differ only in one lease's deadline.
+  (def- width-renew-only-p ((xs (list cp/WidthLease)) (ys (list cp/WidthLease)) (rid str)) -> bool
+    (cond
+      ((and (null xs) (null ys)) t)
+      ((or (null xs) (null ys)) nil)
+      (t
+       (let ((a (car xs)) (b (car ys)))
+         (and (or (equal a b)
+                  (and (equal (cp/widthlease-request-id a) rid)
+                       (equal (cp/make-widthlease (cp/widthlease-slot-id b) (cp/widthlease-request-id b)
+                                (cp/widthlease-instance-id b) (cp/widthlease-session-id b)
+                                (cp/widthlease-owner-id b) (cp/widthlease-kind b) (cp/widthlease-epoch b)
+                                (cp/widthlease-expires-ms a)) a)))
+              (width-renew-only-p (cdr xs) (cdr ys) rid))))))
+
+  ;; Width lease for a request, or nil.
+  (def- find-width-lease ((xs (list cp/WidthLease)) (rid str)) -> (? cp/WidthLease)
+    (cond
+      ((null xs) nil)
+      ((equal (cp/widthlease-request-id (car xs)) rid) (car xs))
+      (t (find-width-lease (cdr xs) rid))))
+
+  ;; Run one width step inside the actor. A plain renewal stays in the
+  ;; overlay, but a renewal that also expired or promoted somebody commits,
+  ;; because those effects aren't the renewal's to keep in memory.
+  (def handle-cp-width ((s StoreState) (scope str) (ev cp/WidthEvent) (now-ms i64))
+      -> CpOutcome (!fs !try)
+    (match (cp-begin s scope now-ms)
+      ((res/Err e) (cp-reject s now-ms e))
+      ((res/Ok tx0)
+       (match (cp-read s scope "width" sc/decode-width-state)
+         ((res/Err e) (cp-reject s now-ms e))
+         ((res/Ok standing)
+          (let* ((old (cp-width-state s scope standing))
+                 (r (cp/width-step old ev now-ms))
+                 (new (car r))
+                 (tx (cp-bump tx0 1))
+                 (rid (match ev ((cp/WidthRenew id _ _) id) (_ "")))
+                 (plain (and (fx> (len rid) 0)
+                             (fx= (cp/widthstate-configured-max old) (cp/widthstate-configured-max new))
+                             (fx= (cp/widthstate-effective-width old) (cp/widthstate-effective-width new))
+                             (fx= (cp/widthstate-throttle-streak old) (cp/widthstate-throttle-streak new))
+                             (fx= (cp/widthstate-next-epoch old) (cp/widthstate-next-epoch new))
+                             (equal (cp/widthstate-queue old) (cp/widthstate-queue new))
+                             (width-renew-only-p (cp/widthstate-leases old) (cp/widthstate-leases new) rid))))
+            (cond
+              (plain
+               (let ((lease (find-width-lease (cp/widthstate-leases new) rid)))
+                 (cp-keep s
+                   (if (null lease)
+                     tx
+                     (cptxn-with-width-live tx
+                       (put (cptxn-width-live tx) (live-key scope rid) (cp/widthlease-expires-ms lease))))
+                   (cp/CpWidthDone (cp-epoch s tx scope "width") new (cdr r)))))
+              ((equal new old)
+               (cp-keep s tx (cp/CpWidthDone (cp-epoch s tx scope "width") new (cdr r))))
+              ((not (res/ok-p (sc/decode-width-state (sc/encode-width-state new))))
+               (cp-reject s now-ms "width step produced an unpersistable state"))
+              (t
+               (let* ((tx1 (cp-put s tx scope "width" (sc/encode-width-state new)))
+                      (tx2 (cptxn-with-width-live tx1
+                             (drop-live-scope (map-keys (cptxn-width-live tx1)) (cptxn-width-live tx1) scope))))
+                 (commit-cp s tx2
+                   (cp/CpWidthDone (cp-epoch s tx2 scope "width") new (cdr r))))))))))))
+
+  ;; True when rate leases differ only in one lease's deadline.
+  (def- rate-renew-only-p ((xs (list cp/RateLease)) (ys (list cp/RateLease)) (lid str)) -> bool
+    (cond
+      ((and (null xs) (null ys)) t)
+      ((or (null xs) (null ys)) nil)
+      (t
+       (let ((a (car xs)) (b (car ys)))
+         (and (or (equal a b)
+                  (and (equal (cp/ratelease-lease-id a) lid)
+                       (equal (cp/make-ratelease (cp/ratelease-lease-id b) (cp/ratelease-request-id b)
+                                (cp/ratelease-instance-id b) (cp/ratelease-session-id b)
+                                (cp/ratelease-provider b) (cp/ratelease-model b) (cp/ratelease-gen b)
+                                (cp/ratelease-expires-ms a)) a)))
+              (rate-renew-only-p (cdr xs) (cdr ys) lid))))))
+
+  ;; Rate lease by identifier, or nil.
+  (def- find-rate-lease ((xs (list cp/RateLease)) (lid str)) -> (? cp/RateLease)
+    (cond
+      ((null xs) nil)
+      ((equal (cp/ratelease-lease-id (car xs)) lid) (car xs))
+      (t (find-rate-lease (cdr xs) lid))))
+
+  ;; Run one rate step against a prepared transaction and book, returning the
+  ;; caller's response shape. Heartbeats follow the width renewal rule.
+  (def- run-cp-rate ((s StoreState) (tx0 CpTxn) (scope str) (old cp/RateBook)
+                     (legacy (list sch/LockRec)) (ev cp/RateEvent) (now-ms i64)
+                     (make-resp (fn (i64 cp/RateBook (list cp/RateEffect)) cp/ControlResp)))
+      -> CpOutcome (!fs !try)
+    (let* ((r (cp/rate-step old ev now-ms))
+           (new (car r))
+           (tx (cp-bump tx0 1))
+           (lid (match ev ((cp/RateHeartbeat id _) id) (_ "")))
+           (plain (and (fx> (len lid) 0) (equal (cp/ratebook-states old) (cp/ratebook-states new))
+                       (rate-renew-only-p (cp/ratebook-leases old) (cp/ratebook-leases new) lid))))
+      (cond
+        (plain
+         (let ((lease (find-rate-lease (cp/ratebook-leases new) lid)))
+           (cp-keep s
+             (if (null lease)
+               tx
+               (cptxn-with-rate-live tx
+                 (put (cptxn-rate-live tx) (live-key scope lid) (cp/ratelease-expires-ms lease))))
+             (make-resp (cp-epoch s tx scope "rates") new (cdr r)))))
+        ((equal new old) (cp-keep s tx (make-resp (cp-epoch s tx scope "rates") new (cdr r))))
+        ((not (res/ok-p (sc/decode-rate-book (sc/encode-rate-book new))))
+         (cp-reject s now-ms "rate step produced an unpersistable state"))
+        (t
+         (let* ((tx1 (cp-drop-legacy-rates (cp-put s tx scope "rates" (sc/encode-rate-book new)) legacy))
+                (tx2 (cptxn-with-rate-live tx1
+                       (drop-live-scope (map-keys (cptxn-rate-live tx1)) (cptxn-rate-live tx1) scope))))
+           (commit-cp s tx2 (make-resp (cp-epoch s tx2 scope "rates") new (cdr r))))))))
+
+  ;; Run one provider-rate step inside the actor.
+  (def handle-cp-rate ((s StoreState) (scope str) (ev cp/RateEvent) (now-ms i64))
+      -> CpOutcome (!fs !try)
+    (match (cp-begin s scope now-ms)
+      ((res/Err e) (cp-reject s now-ms e))
+      ((res/Ok tx)
+       (match (cp-read s scope "rates" sc/decode-rate-book)
+         ((res/Err e) (cp-reject s now-ms e))
+         ((res/Ok standing)
+          (let ((book (cp-rate-book s scope standing)))
+            (run-cp-rate s tx scope (car book) (cdr book) ev now-ms
+              (lambda ((epoch i64) (b cp/RateBook) (es (list cp/RateEffect)))
+                (cp/CpRateDone epoch b es)))))))))
+
+  ;; Run one merge-lock step. Absent locks start at the global sentinel, and a
+  ;; grant or fence past it raises the sentinel in the same transaction.
+  (def handle-cp-merge ((s StoreState) (scope str) (name str) (ev cp/MergeEvent) (now-ms i64))
+      -> CpOutcome (!fs !try)
+    (match (cp-begin s scope now-ms)
+      ((res/Err e) (cp-reject s now-ms e))
+      ((res/Ok tx0)
+       (if (not (and (cp-prefix-p name "cp:merge:") (fx> (len name) 9)))
+         (cp-reject s now-ms (cat "merge lock name must be cp:merge:<target>: " name))
+         (match (cp-read s scope (cat "merge:" name) sc/decode-merge-lock)
+           ((res/Err e) (cp-reject s now-ms e))
+           ((res/Ok standing)
+            (if (and (not (null standing)) (not (equal (cp/mergelockstate-name standing) name)))
+              (cp-reject s now-ms (cat "control row identity mismatch: merge:" name))
+              (let* ((old (if (null standing)
+                            (cp/initial-merge-lock name (storestate-lock-epoch-floor s))
+                            standing))
+                     (r (cp/merge-step old ev now-ms))
+                     (new (car r))
+                     (tx (cp-bump tx0 1)))
+                (cond
+                  ((equal new old)
+                   (cp-keep s tx
+                     (cp/CpMergeDone (cp-epoch s tx scope (cat "merge:" name)) new (cdr r))))
+                  ((not (res/ok-p (sc/decode-merge-lock (sc/encode-merge-lock new))))
+                   (cp-reject s now-ms "merge step produced an unpersistable state"))
+                  (t
+                  (let ((tx1 (cp-raise-floor
+                               (cp-put s tx scope (cat "merge:" name) (sc/encode-merge-lock new))
+                               (cp/mergelockstate-epoch-floor new))))
+                    (commit-cp s tx1
+                      (cp/CpMergeDone (cp-epoch s tx1 scope (cat "merge:" name)) new (cdr r))))))))))))))
+
+  ;; Exhaustion span for a backoff row, using the pure step's default cap.
+  (def- backoff-cap ((b cp/BackoffState)) -> i64
+    (if (fx> (cp/backoffstate-cap-ms b) 0) (cp/backoffstate-cap-ms b) 30000))
+
+  ;; True when an exhausted row has waited out its cap and this event may reset it.
+  (def- backoff-reset-due-p ((b cp/BackoffState) (ev cp/BackoffEvent) (updated i64) (now-ms i64)) -> bool
+    (and (match (cp/backoffstate-phase b) ((cp/BackoffExhausted _) t) (_ nil))
+         (match ev ((cp/BackoffPoll) t) ((cp/BackoffFailed _ _ _ _) t) (_ nil))
+         (fx>= (fx- now-ms updated) (backoff-cap b))))
+
+  ;; Run one retry-backoff step. Exhaustion has no timestamp in the pure
+  ;; state, so the actor owns its timing through the row's updated_ms and
+  ;; resets atomically before evaluating a poll or a new failure.
+  (def handle-cp-backoff ((s StoreState) (scope str) (initial cp/BackoffState)
+                           (ev cp/BackoffEvent) (now-ms i64))
+      -> CpOutcome (!fs !try)
+    (match (cp-begin s scope now-ms)
+      ((res/Err e) (cp-reject s now-ms e))
+      ((res/Ok tx0)
+       (let ((id (cp/backoffstate-entity-id initial)))
+         (if (or (fx= (len id) 0) (fx< (cp/backoffstate-max-attempts initial) 1))
+           (cp-reject s now-ms "backoff initial state needs an entity and an attempt limit")
+           (match (control-row s scope (cat "backoff:" id))
+             ((res/Err e) (cp-reject s now-ms e))
+             ((res/Ok row)
+              (match (if (null row) (res/Ok initial) (sc/decode-backoff-state (sch/controlrec-state-json row)))
+                ((res/Err e) (cp-reject s now-ms e))
+                ((res/Ok old)
+                 (if (not (equal (cp/backoffstate-entity-id old) id))
+                   (cp-reject s now-ms (cat "control row identity mismatch: backoff:" id))
+                   (let* ((due (and (not (null row))
+                                    (backoff-reset-due-p old ev (sch/controlrec-updated-ms row) now-ms)))
+                          (base (if due (car (cp/backoff-step old (cp/BackoffReset) now-ms)) old))
+                          ;; A failure numbered past the old exhaustion is the
+                          ;; first failure of the reset schedule, not a duplicate.
+                          (ev2 (if (not due)
+                                 ev
+                                 (match ev
+                                   ((cp/BackoffFailed eid _ epoch floor) (cp/BackoffFailed eid 1 epoch floor))
+                                   (_ ev))))
+                          (r (cp/backoff-step base ev2 now-ms))
+                          (new (car r))
+                          (tx (cp-bump tx0 (if due 2 1))))
+                     (cond
+                       ((and (not due) (equal new old))
+                        (cp-keep s tx
+                         (cp/CpBackoffDone (cp-epoch s tx scope (cat "backoff:" id)) new (cdr r))))
+                       ((not (res/ok-p (sc/decode-backoff-state (sc/encode-backoff-state new))))
+                        (cp-reject s now-ms "backoff step produced an unpersistable state"))
+                       (t
+                       (let ((tx1 (cp-put-ex s tx scope (cat "backoff:" id) (sc/encode-backoff-state new) due)))
+                         (commit-cp s tx1
+                           (cp/CpBackoffDone (cp-epoch s tx1 scope (cat "backoff:" id)) new (cdr r)))))))))))))))))
+
+  ;; Inspect one scope without changing it, overlay deadlines included.
+  (def handle-cp-snapshot ((s StoreState) (scope str) (now-ms i64))
+      -> CpOutcome (!fs !try)
+    (match (cp-begin s scope now-ms)
+      ((res/Err e) (cp-reject s now-ms e))
+      ((res/Ok tx)
+       (match (cp-gather s scope)
+         ((res/Err e) (cp-reject s now-ms e))
+         ((res/Ok rows)
+          (cp-keep s tx
+            (cp/CpSnapshotDone
+                           (cp/make-controlsnapshot (cp-width-state s scope (cprows-width rows))
+                             (car (cp-rate-book s scope (cprows-rates rows)))
+                             (cprows-budgets rows) (cprows-merge-locks rows) (cprows-report rows)
+                             (cprows-backoffs rows) (get-or (cptxn-transitions tx) scope 0)))))))))
+
+  ;; Flip a matching boot marker clean. A missing or foreign marker records
+  ;; nothing, because clean shutdown has to be proven by its own instance.
+  (def handle-cp-clean ((s StoreState) (scope str) (inst str) (now-ms i64))
+      -> CpOutcome (!fs !try)
+    (match (cp-begin s scope now-ms)
+      ((res/Err e) (cp-reject s now-ms e))
+      ((res/Ok tx)
+       (match (cp-read s scope "boot_marker" sc/decode-boot-marker)
+         ((res/Err e) (cp-reject s now-ms e))
+         ((res/Ok m)
+          (cond
+            ((or (null m) (not (equal (cp/bootmarker-instance-id m) inst)))
+             (cp-keep s tx (cp/CpCleanShutdownDone nil)))
+            ((cp/bootmarker-clean-shutdown m)
+             (cp-keep s tx (cp/CpCleanShutdownDone t)))
+            (t
+             (commit-cp s
+               (cp-put s tx scope "boot_marker"
+                 (sc/encode-boot-marker (cp/make-bootmarker inst t now-ms)))
+               (cp/CpCleanShutdownDone t)))))))))
+
+  ;; Budget group by identifier, or nil.
+  (def- find-budget-group ((gs (list cp/BudgetState)) (gid str)) -> (? cp/BudgetState)
+    (cond
+      ((null gs) nil)
+      ((equal (cp/budgetstate-group-id (car gs)) gid) (car gs))
+      (t (find-budget-group (cdr gs) gid))))
+
+  ;; Worker budget by name, or nil.
+  (def- find-worker-budget ((ws (list cp/WorkerBudget)) (name str)) -> (? cp/WorkerBudget)
+    (cond
+      ((null ws) nil)
+      ((equal (cp/workerbudget-name (car ws)) name) (car ws))
+      (t (find-worker-budget (cdr ws) name))))
+
+  ;; True when another group already owns this worker.
+  (def- worker-elsewhere-p ((gs (list cp/BudgetState)) (gid str) (name str)) -> bool
+    (and (not (null gs))
+         (or (and (not (equal (cp/budgetstate-group-id (car gs)) gid))
+                  (not (null (find-worker-budget (cp/budgetstate-workers (car gs)) name))))
+             (worker-elsewhere-p (cdr gs) gid name))))
+
+  ;; Highest persisted start order.
+  (def- topo-max ((ts (list cp/WorkerTopo)) (n i64)) -> i64
+    (if (null ts)
+      n
+      (topo-max (cdr ts) (if (fx> (cp/workertopo-start-order (car ts)) n)
+                           (cp/workertopo-start-order (car ts)) n))))
+
+  ;; Positive start slots a group already holds.
+  (def- group-slots ((ts (list cp/WorkerTopo)) (gid str) (acc (list i64))) -> (list i64)
+    (cond
+      ((null ts) acc)
+      ((and (equal (cp/workertopo-group-id (car ts)) gid) (fx> (cp/workertopo-start-order (car ts)) 0))
+       (group-slots (cdr ts) gid (cons (cp/workertopo-start-order (car ts)) acc)))
+      (t (group-slots (cdr ts) gid acc))))
+
+  ;; Delete topology rows in a group whose workers are no longer in it.
+  (def- cp-drop-stale-topo ((s StoreState) (tx CpTxn) (scope str) (gid str)
+                            (ts (list cp/WorkerTopo)) (ws (map str bool))) -> CpTxn
+    (cond
+      ((null ts) tx)
+      ((and (equal (cp/workertopo-group-id (car ts)) gid)
+            (not (has ws (cp/workertopo-name (car ts)))))
+       (cp-drop-stale-topo s (cp-delete s tx scope (cat "topo:" (cp/workertopo-name (car ts))))
+         scope gid (cdr ts) ws))
+      (t (cp-drop-stale-topo s tx scope gid (cdr ts) ws))))
+
+  ;; Write one group's topology in budget order. The group keeps the fleet
+  ;; slots it already held, which is what stops a cascade reorder in one
+  ;; group from moving every other group around it.
+  (def- cp-put-group-topo ((s StoreState) (tx CpTxn) (scope str) (gid str)
+                           (ws (list cp/WorkerBudget)) (slots (list i64)) (next-slot i64)) -> CpTxn
+    (if (null ws)
+      tx
+      (let* ((w (car ws))
+             (slot (if (null slots) next-slot (car slots)))
+             (topo (cp/make-workertopo (cp/workerbudget-name w) gid slot
+                     (cp/workerbudget-generation w) (cp/workerbudget-next-eligible-ms w))))
+        (cp-put-group-topo s (cp-put s tx scope (cat "topo:" (cp/workerbudget-name w))
+                               (sc/encode-worker-topo topo))
+          scope gid (cdr ws) (if (null slots) nil (cdr slots))
+          (if (fx>= slot next-slot) (fx+ slot 1) next-slot)))))
+
+  ;; Sync one group's topology projection with its authoritative budget.
+  (def- cp-sync-topo ((s StoreState) (tx CpTxn) (scope str) (rows CpRows) (g cp/BudgetState)) -> CpTxn
+    (let* ((gid (cp/budgetstate-group-id g))
+           (ws (cp/budgetstate-workers g))
+           (tx1 (cp-drop-stale-topo s tx scope gid (cprows-topology rows) (cp-mark-names (budget-worker-names ws nil) (map)))))
+      (cp-put-group-topo s tx1 scope gid ws
+        (sc/sort-i64-asc (group-slots (cprows-topology rows) gid nil))
+        (fx+ (topo-max (cprows-topology rows) 0) 1))))
+
+  ;; Mirror one touched worker into TBL-WORKERS. A row that already agrees
+  ;; with the budget keeps its timestamp, exactly as boot leaves it.
+  (def- cp-mirror-worker ((s StoreState) (tx CpTxn) (w cp/WorkerBudget) (tag str)) -> CpTxn
+    (let* ((prev (get-worker-by-name s (cp/workerbudget-name w)))
+           (at-ms (if (null prev) (cptxn-now-ms tx) (sch/workerrec-updated-ms prev)))
+           (same (cp/budget->workerrec w prev tag at-ms)))
+      (if (and (not (null prev)) (equal same prev))
+        tx
+        (let* ((row0 (if (null prev) same (cp/budget->workerrec w prev tag (cptxn-now-ms tx))))
+               (pr (if (fx> (sch/workerrec-pk row0) 0)
+                     (cons (sch/workerrec-pk row0) (cptxn-next-pks tx))
+                     (sc/alloc-pk (cptxn-next-pks tx) (sch/TBL-WORKERS))))
+               (row (sch/make-workerrec (car pr) (sch/workerrec-name row0) (sch/workerrec-role row0)
+                      (sch/workerrec-kind-tag row0) (sch/workerrec-strategy row0)
+                      (sch/workerrec-restart-policy row0) (sch/workerrec-provider row0)
+                      (sch/workerrec-model row0) (sch/workerrec-state row0) (sch/workerrec-restarts row0)
+                      (sch/workerrec-win-start-ms row0) (sch/workerrec-max-restarts row0)
+                      (sch/workerrec-win-ms row0) (sch/workerrec-backoff-ms row0)
+                      (sch/workerrec-last-exit row0) (sch/workerrec-fail-window row0)
+                      (sch/workerrec-updated-ms row0)))
+               (tx1 (cptxn-with-next-pks tx (cdr pr)))
+               (tx2 (cptxn-with-worker-pks tx1
+                      (put (cptxn-worker-pks tx1) (sch/workerrec-name row) (car pr)))))
+          (cptxn-with-worker-rows tx2 (cons row (cptxn-worker-rows tx2)))))))
+
+  ;; Worker and journal tag a budget event touches.
+  (def- budget-touch ((s StoreState) (ev cp/BudgetEvent)) -> (pair str str)
+    (match ev
+      ((cp/BudgetAddWorker w)
+       (let ((prev (get-worker-by-name s (cp/workerbudget-name w))))
+         (cons (cp/workerbudget-name w) (if (null prev) "" (sch/workerrec-last-exit prev)))))
+      ((cp/BudgetExit name _ reason) (cons name (sch/format-exit-reason reason)))
+      ((cp/BudgetRestartDue name _)
+       (let ((prev (get-worker-by-name s name)))
+         (cons name (if (null prev) "" (sch/workerrec-last-exit prev)))))
+      ((cp/BudgetSpawned name _ _ _ _ tag) (cons name tag))
+      ((cp/BudgetSetLifecycle name _ _ tag) (cons name tag))
+      ((cp/BudgetReset name _ tag) (cons name tag))
+      ((cp/BudgetForget name) (cons name ""))))
+
+  ;; Run one restart-budget step and mirror its worker and topology in the
+  ;; same transaction. The budget row is the source of truth throughout.
+  (def handle-cp-budget ((s StoreState) (scope str) (gid str) (ev cp/BudgetEvent) (now-ms i64))
+      -> CpOutcome (!fs !try)
+    (match (cp-begin s scope now-ms)
+      ((res/Err e) (cp-reject s now-ms e))
+      ((res/Ok tx0)
+       (if (fx= (len gid) 0)
+         (cp-reject s now-ms "budget group is required")
+         (match (cp-gather-mode s scope 'budget)
+           ((res/Err e) (cp-reject s now-ms e))
+           ((res/Ok rows)
+            (let* ((touch (budget-touch s ev))
+                   (name (car touch))
+                   (standing (find-budget-group (cprows-budgets rows) gid))
+                   (old (if (null standing) (cp/initial-budget-state gid) standing)))
+              (if (worker-elsewhere-p (cprows-budgets rows) gid name)
+                (cp-reject s now-ms (cat "worker belongs to another budget group: " name))
+                (let* ((r (cp/budget-step old ev now-ms))
+                       (new (car r))
+                       (tx (cp-bump tx0 1))
+                       (resp (lambda ((t2 CpTxn))
+                               (cp/CpBudgetDone (cp-epoch s t2 scope (cat "budget:" gid)) new (cdr r)))))
+                  (cond
+                    ((equal new old) (cp-keep s tx (resp tx)))
+                    ((not (res/ok-p (sc/decode-budget-state (sc/encode-budget-state new))))
+                     (cp-reject s now-ms "budget step produced an unpersistable state"))
+                    (t
+                    (let* ((tx1 (cp-sync-topo s
+                                  (cp-put s tx scope (cat "budget:" gid) (sc/encode-budget-state new))
+                                  scope rows new))
+                           (w (find-worker-budget (cp/budgetstate-workers new) name))
+                           (prev (get-worker-by-name s name))
+                           (tx2 (cond
+                                  ((not (null w)) (cp-mirror-worker s tx1 w (cdr touch)))
+                                  ((null prev) tx1)
+                                  (t
+                                   (cptxn-with-worker-deletes
+                                     (cptxn-with-worker-pks tx1 (del (cptxn-worker-pks tx1) name))
+                                     (cons (sch/workerrec-pk prev) (cptxn-worker-deletes tx1)))))))
+                      (commit-cp s tx2 (resp tx2))))))))))))))
+
+  ;; Worker rows by name.
+  (def- worker-rec-index ((ws (list sch/WorkerRec)) (m (map str sch/WorkerRec)))
+      -> (map str sch/WorkerRec)
+    (if (null ws) m (worker-rec-index (cdr ws) (put m (sch/workerrec-name (car ws)) (car ws)))))
+
+  ;; Names of worker rows.
+  (def- worker-rec-names ((ws (list sch/WorkerRec)) (acc (list str))) -> (list str)
+    (if (null ws) acc (worker-rec-names (cdr ws) (cons (sch/workerrec-name (car ws)) acc))))
+
+  ;; True when names are nonempty and distinct.
+  (def- distinct-names-p ((xs (list str)) (seen (map str bool))) -> bool
+    (cond
+      ((null xs) t)
+      ((or (equal (car xs) "") (has seen (car xs))) nil)
+      (t (distinct-names-p (cdr xs) (put seen (car xs) t)))))
+
+  ;; Assign keys to workers boot restored from a budget alone.
+  (def- boot-assign-workers ((tx CpTxn) (ws (list sch/WorkerRec)) (acc (list sch/WorkerRec)))
+      -> (pair CpTxn (list sch/WorkerRec))
+    (if (null ws)
+      (cons tx (reverse acc))
+      (let ((w (car ws)))
+        (if (fx> (sch/workerrec-pk w) 0)
+          (boot-assign-workers tx (cdr ws) (cons w acc))
+          (let* ((pr (sc/alloc-pk (cptxn-next-pks tx) (sch/TBL-WORKERS)))
+                 (row (sch/make-workerrec (car pr) (sch/workerrec-name w) (sch/workerrec-role w)
+                        (sch/workerrec-kind-tag w) (sch/workerrec-strategy w)
+                        (sch/workerrec-restart-policy w) (sch/workerrec-provider w)
+                        (sch/workerrec-model w) (sch/workerrec-state w) (sch/workerrec-restarts w)
+                        (sch/workerrec-win-start-ms w) (sch/workerrec-max-restarts w)
+                        (sch/workerrec-win-ms w) (sch/workerrec-backoff-ms w)
+                        (sch/workerrec-last-exit w) (sch/workerrec-fail-window w)
+                        (sch/workerrec-updated-ms w))))
+            (boot-assign-workers (cptxn-with-next-pks tx (cdr pr)) (cdr ws) (cons row acc)))))))
+
+  ;; Replace a boot worker's row with its assigned journal row.
+  (def- boot-remap-worker ((ws (map str sch/WorkerRec)) (b cp/BootWorker)) -> cp/BootWorker
+    (let ((row (get ws (sch/workerrec-name (cp/bootworker-worker b)))))
+      (if (null row) b (cp/make-bootworker row (cp/bootworker-topo b)))))
+
+  ;; Remap a list of boot workers.
+  (def- boot-remap-workers ((ws (map str sch/WorkerRec)) (bs (list cp/BootWorker))
+                            (acc (list cp/BootWorker))) -> (list cp/BootWorker)
+    (if (null bs)
+      (reverse acc)
+      (boot-remap-workers ws (cdr bs) (cons (boot-remap-worker ws (car bs)) acc))))
+
+  ;; Remap deferred boot workers.
+  (def- boot-remap-deferred ((ws (map str sch/WorkerRec)) (ds (list cp/BootDeferred))
+                             (acc (list cp/BootDeferred))) -> (list cp/BootDeferred)
+    (if (null ds)
+      (reverse acc)
+      (boot-remap-deferred ws (cdr ds)
+        (cons (cp/make-bootdeferred (boot-remap-worker ws (cp/bootdeferred-worker (car ds)))
+                (cp/bootdeferred-remaining-ms (car ds))) acc))))
+
+  ;; Remap halted boot workers.
+  (def- boot-remap-halted ((ws (map str sch/WorkerRec)) (hs (list cp/BootHalted))
+                           (acc (list cp/BootHalted))) -> (list cp/BootHalted)
+    (if (null hs)
+      (reverse acc)
+      (boot-remap-halted ws (cdr hs)
+        (cons (cp/make-boothalted (boot-remap-worker ws (cp/boothalted-worker (car hs)))
+                (cp/boothalted-last-exit (car hs))) acc))))
+
+  ;; A report whose rows carry assigned keys and whose daemon facts, when
+  ;; there are any, arrived as reported data rather than boot-step input.
+  (def- boot-final-report ((plan cp/BootPlan) (ws (list sch/WorkerRec))
+                           (recovery (? cp/DaemonRecovery))) -> cp/BootReport
+    (let ((r (cp/bootplan-report plan)) (ws (worker-rec-index ws (map))))
+      (cp/make-bootreport (cp/bootreport-clean-prior-shutdown r)
+        (boot-remap-workers ws (cp/bootreport-rebuilt-actors r) nil)
+        (boot-remap-deferred ws (cp/bootreport-deferred-backoff-actors r) nil)
+        (boot-remap-halted ws (cp/bootreport-halted-workers r) nil)
+        (cp/bootreport-requeued-tasks r) (cp/bootreport-failed-tasks r)
+        (cp/bootreport-reclaimed-width-leases r)
+        (append (cp/bootreport-fenced-merge-locks r)
+          (if (null recovery) nil (cp/daemonrecovery-fenced-locks recovery)))
+        (if (null recovery)
+          (cp/bootreport-active-provider-cooldowns r)
+          (cp/daemonrecovery-active-cooldowns recovery))
+        (cp/bootreport-replayed-remote-mail r)
+        (boot-remap-workers ws (cp/bootreport-queued-actors r) nil))))
+
+  ;; Put every budget group in a plan.
+  (def- cp-put-budgets ((s StoreState) (tx CpTxn) (scope str) (gs (list cp/BudgetState))) -> CpTxn
+    (if (null gs)
+      tx
+      (cp-put-budgets s (cp-put s tx scope (cat "budget:" (cp/budgetstate-group-id (car gs)))
+                          (sc/encode-budget-state (car gs)))
+        scope (cdr gs))))
+
+  ;; Put every topology row in a plan.
+  (def- cp-put-topology ((s StoreState) (tx CpTxn) (scope str) (ts (list cp/WorkerTopo))) -> CpTxn
+    (if (null ts)
+      tx
+      (cp-put-topology s (cp-put s tx scope (cat "topo:" (cp/workertopo-name (car ts)))
+                           (sc/encode-worker-topo (car ts)))
+        scope (cdr ts))))
+
+  ;; Put every merge lock in a plan.
+  (def- cp-put-merges ((s StoreState) (tx CpTxn) (scope str) (ls (list cp/MergeLockState))) -> CpTxn
+    (if (null ls)
+      tx
+      (cp-put-merges s (cp-put s tx scope (cat "merge:" (cp/mergelockstate-name (car ls)))
+                         (sc/encode-merge-lock (car ls)))
+        scope (cdr ls))))
+
+  ;; Delete budget groups a full replacement no longer contains.
+  (def- cp-drop-budgets ((s StoreState) (tx CpTxn) (scope str) (old (list cp/BudgetState))
+                         (new (map str bool))) -> CpTxn
+    (cond
+      ((null old) tx)
+      ((not (has new (cp/budgetstate-group-id (car old))))
+       (cp-drop-budgets s (cp-delete s tx scope (cat "budget:" (cp/budgetstate-group-id (car old))))
+         scope (cdr old) new))
+      (t (cp-drop-budgets s tx scope (cdr old) new))))
+
+  ;; Delete topology rows a full replacement no longer contains.
+  (def- cp-drop-topology ((s StoreState) (tx CpTxn) (scope str) (old (list cp/WorkerTopo))
+                          (new (map str bool))) -> CpTxn
+    (cond
+      ((null old) tx)
+      ((not (has new (cp/workertopo-name (car old))))
+       (cp-drop-topology s (cp-delete s tx scope (cat "topo:" (cp/workertopo-name (car old))))
+         scope (cdr old) new))
+      (t (cp-drop-topology s tx scope (cdr old) new))))
+
+  ;; Budget group identifiers.
+  (def- budget-group-ids ((gs (list cp/BudgetState)) (acc (list str))) -> (list str)
+    (if (null gs) acc (budget-group-ids (cdr gs) (cons (cp/budgetstate-group-id (car gs)) acc))))
+
+  ;; Topology worker names.
+  (def- topo-names ((ts (list cp/WorkerTopo)) (acc (list str))) -> (list str)
+    (if (null ts) acc (topo-names (cdr ts) (cons (cp/workertopo-name (car ts)) acc))))
+
+  ;; Plan the full worker replacement, writing only rows that changed.
+  (def- boot-plan-workers ((tx CpTxn) (old (list sch/WorkerRec)) (new (list sch/WorkerRec))) -> CpTxn
+    (let* ((gone (boot-gone-workers old (worker-rec-index new (map)) nil))
+           (tx1 (cptxn-with-worker-deletes tx gone))
+           (tx2 (cptxn-with-worker-pks tx1 (boot-worker-index new (map)))))
+      (cptxn-with-worker-rows tx2 (boot-changed-workers (worker-rec-index old (map)) new nil))))
+
+  ;; Keys of worker rows absent from a replacement.
+  (def- boot-gone-workers ((old (list sch/WorkerRec)) (new (map str sch/WorkerRec)) (acc (list i64)))
+      -> (list i64)
+    (cond
+      ((null old) acc)
+      ((not (has new (sch/workerrec-name (car old))))
+       (boot-gone-workers (cdr old) new (cons (sch/workerrec-pk (car old)) acc)))
+      (t (boot-gone-workers (cdr old) new acc))))
+
+  ;; Worker name index for a replacement.
+  (def- boot-worker-index ((ws (list sch/WorkerRec)) (m (map str i64))) -> (map str i64)
+    (if (null ws)
+      m
+      (boot-worker-index (cdr ws) (put m (sch/workerrec-name (car ws)) (sch/workerrec-pk (car ws))))))
+
+  ;; Worker rows that differ from the journal.
+  (def- boot-changed-workers ((old (map str sch/WorkerRec)) (new (list sch/WorkerRec))
+                              (acc (list sch/WorkerRec))) -> (list sch/WorkerRec)
+    (cond
+      ((null new) (reverse acc))
+      ((equal (get old (sch/workerrec-name (car new))) (car new))
+       (boot-changed-workers old (cdr new) acc))
+      (t (boot-changed-workers old (cdr new) (cons (car new) acc)))))
+
+  ;; Keys from xs that aren't in drop.
+  (def- cp-keep-pks ((xs (list i64)) (drop (map i64 bool)) (acc (list i64))) -> (list i64)
+    (cond
+      ((null xs) (reverse acc))
+      ((has drop (car xs)) (cp-keep-pks (cdr xs) drop acc))
+      (t (cp-keep-pks (cdr xs) drop (cons (car xs) acc)))))
+
+  ;; Failed task keys from boot's changed rows.
+  (def- boot-failed-pks ((ts (list sch/TaskRec)) (acc (list i64))) -> (list i64)
+    (cond
+      ((null ts) (reverse acc))
+      ((equal (sch/taskrec-status (car ts)) "failed")
+       (boot-failed-pks (cdr ts) (cons (sch/taskrec-pk (car ts)) acc)))
+      (t (boot-failed-pks (cdr ts) acc))))
+
+  ;; Mark keys in a set.
+  (def- cp-pk-set ((xs (list i64)) (m (map i64 bool))) -> (map i64 bool)
+    (if (null xs) m (cp-pk-set (cdr xs) (put m (car xs) t))))
+
+  ;; Merge locks this boot owns. A daemon session owns branch locks only;
+  ;; workspace locks live in the daemon store and must not be fenced here.
+  (def- boot-owned-locks ((ls (list cp/MergeLockState)) (daemon-p bool) (acc (list cp/MergeLockState)))
+      -> (list cp/MergeLockState)
+    (cond
+      ((null ls) (reverse acc))
+      ((or (not daemon-p) (cp-prefix-p (cp/mergelockstate-name (car ls)) "cp:merge:branch:"))
+       (boot-owned-locks (cdr ls) daemon-p (cons (car ls) acc)))
+      (t (boot-owned-locks (cdr ls) daemon-p acc))))
+
+  ;; Pending mailbox rows. Boot filters remote mail itself; the store never
+  ;; replaces the mailbox with what boot returns for replay.
+  (def- pending-mail-rows ((rows (list dbt/DbRow)) (acc (list sch/MailRec))) -> (list sch/MailRec)
+    (if (null rows)
+      (reverse acc)
+      (let ((m (sch/row->mail (car rows))))
+        (pending-mail-rows (cdr rows)
+          (if (equal (sch/mailrec-status m) "pending") (cons m acc) acc)))))
+
+  ;; True when daemon facts really describe workspace locks and live cooldowns.
+  (def- recovery-facts-ok-p ((r cp/DaemonRecovery)) -> bool
+    (and (cp-fenced-ok-p (cp/daemonrecovery-fenced-locks r))
+         (cp-cooldowns-ok-p (cp/daemonrecovery-active-cooldowns r))))
+
+  ;; True when every fenced lock is a workspace lock at a real epoch.
+  (def- cp-fenced-ok-p ((xs (list cp/BootFencedLock))) -> bool
+    (or (null xs)
+        (let ((n (cp/bootfencedlock-name (car xs))))
+          (and (cp-prefix-p n "cp:merge:") (not (cp-prefix-p n "cp:merge:branch:"))
+               (fx> (cp/bootfencedlock-epoch (car xs)) 0) (cp-fenced-ok-p (cdr xs))))))
+
+  ;; True when every reported cooldown is named and still running.
+  (def- cp-cooldowns-ok-p ((xs (list cp/BootCooldown))) -> bool
+    (or (null xs)
+        (and (fx> (len (cp/bootcooldown-provider (car xs))) 0)
+             (fx> (len (cp/bootcooldown-model (car xs))) 0)
+             (fx> (cp/bootcooldown-remaining-ms (car xs)) 0)
+             (cp-cooldowns-ok-p (cdr xs)))))
+
+  ;; Reconcile a session in one local transaction. Standalone boot also owns
+  ;; rates and workspace locks; daemon step 2 deliberately doesn't, and it
+  ;; merges the daemon's reported facts into the report after boot-step has
+  ;; decided session state alone.
+  (def- handle-cp-boot ((s StoreState) (scope str) (input cp/BootInput)
+                        (recovery (? cp/DaemonRecovery)) (now-ms i64)) -> CpOutcome (!fs !try)
+    (match (cp-begin s scope now-ms)
+      ((res/Err e) (cp-reject s now-ms e))
+      ((res/Ok tx0)
+       (cond
+         ((not (equal scope "session")) (cp-reject s now-ms "boot reconciliation belongs to a session store"))
+         ((fx= (len (cp/bootinput-instance-id input)) 0)
+          (cp-reject s now-ms "boot instance is required"))
+         ((and (not (null recovery)) (not (recovery-facts-ok-p recovery)))
+          (cp-reject s now-ms "malformed daemon recovery facts"))
+         (t
+          (match (cp-gather s scope)
+            ((res/Err e) (cp-reject s now-ms e))
+            ((res/Ok rows)
+             (let* ((snap (stor/diskdb-snap (storestate-db s)))
+                    (workers (decode-rows (st/db-snap-all-rows snap (sch/TBL-WORKERS)) sch/row->worker nil)))
+               (if (not (distinct-names-p (worker-rec-names workers nil) (map)))
+                 (cp-reject s now-ms "malformed worker journal: duplicate worker name")
+                 (boot-commit s (cp-bump tx0 1) rows workers input recovery now-ms))))))))))
+
+  ;; Build and commit a boot plan from validated session state.
+  (def- boot-commit ((s StoreState) (tx CpTxn) (rows CpRows) (workers (list sch/WorkerRec))
+                     (input cp/BootInput) (recovery (? cp/DaemonRecovery)) (now-ms i64))
+      -> CpOutcome (!fs !try)
+    (let* ((daemon-p (not (null recovery)))
+           (snap (stor/diskdb-snap (storestate-db s)))
+           (rates (if daemon-p (cons (cp/initial-rate-book) nil) (cp-rate-book s "session" (cprows-rates rows))))
+           (locks (boot-owned-locks (cprows-merge-locks rows) daemon-p nil))
+           (snapshot (cp/make-bootsnapshot (cprows-marker rows) workers (cprows-topology rows)
+                       (cprows-budgets rows)
+                       (decode-rows (st/db-snap-all-rows snap (sch/TBL-TASKS)) sch/row->task nil)
+                       (pending-mail-rows (st/db-snap-all-rows snap (sch/TBL-MAILBOX)) nil)
+                       (cp-width-state s "session" (cprows-width rows)) (car rates) locks
+                       (storestate-lock-epoch-floor s) (cprows-backoffs rows)))
+           (plan0 (cp/boot-step snapshot input now-ms))
+           (assigned (boot-assign-workers tx (cp/bootplan-workers plan0) nil))
+           (tx1 (car assigned))
+           (ws (cdr assigned))
+           (report (boot-final-report plan0 ws recovery))
+           (plan (cp/make-bootplan (cp/bootplan-instance-id plan0) (cp/bootplan-marker plan0) report ws
+                   (cp/bootplan-topology plan0) (cp/bootplan-budgets plan0) (cp/bootplan-tasks plan0)
+                   (cp/bootplan-remote-mail plan0) (cp/bootplan-width plan0) (cp/bootplan-rates plan0)
+                   (cp/bootplan-merge-locks plan0) (cp/bootplan-lock-epoch-floor plan0)))
+           (tx2 (cp-put s tx1 "session" "width" (sc/encode-width-state (cp/bootplan-width plan))))
+           (tx3 (if daemon-p
+                  tx2
+                  (cp-drop-legacy-rates
+                    (cp-put s tx2 "session" "rates" (sc/encode-rate-book (cp/bootplan-rates plan)))
+                    (cdr rates))))
+           (tx4 (cp-put-merges s tx3 "session" (cp/bootplan-merge-locks plan)))
+           (tx5 (cp-put-budgets s (cp-drop-budgets s tx4 "session" (cprows-budgets rows)
+                                    (cp-mark-names (budget-group-ids (cp/bootplan-budgets plan) nil) (map)))
+                  "session" (cp/bootplan-budgets plan)))
+           (tx6 (cp-put-topology s (cp-drop-topology s tx5 "session" (cprows-topology rows)
+                                     (cp-mark-names (topo-names (cp/bootplan-topology plan) nil) (map)))
+                  "session" (cp/bootplan-topology plan)))
+           (tx7 (cp-put s (cp-put s tx6 "session" "boot_marker"
+                            (sc/encode-boot-marker (cp/bootplan-marker plan)))
+                  "session" "boot_report" (sc/encode-boot-report report)))
+           (tx8 (boot-plan-workers (cp-raise-floor tx7 (cp/bootplan-lock-epoch-floor plan)) workers ws))
+           (failed (boot-failed-pks (cp/bootplan-tasks plan) nil))
+           (tx9 (cptxn-with-task-rows tx8 (cp/bootplan-tasks plan)))
+           (tx10 (cptxn-with-active-tasks tx9
+                   (cp-keep-pks (cptxn-active-tasks tx9) (cp-pk-set failed (map)) nil)))
+           (tx11 (cptxn-with-done-tasks tx10 (append (cptxn-done-tasks tx10) failed)))
+           (tx12 (cptxn-with-prune-done tx11 t))
+           (tx13 (cptxn-with-width-live tx12
+                   (drop-live-scope (map-keys (cptxn-width-live tx12)) (cptxn-width-live tx12) "session")))
+           (tx14 (if daemon-p
+                   tx13
+                   (cptxn-with-rate-live tx13
+                     (drop-live-scope (map-keys (cptxn-rate-live tx13)) (cptxn-rate-live tx13) "session"))))
+           (tx15 (cptxn-with-event tx14
+                   (vec "control" "BOOT_REPORT" (sc/encode-boot-report report) now-ms))))
+      (commit-cp s tx15 (cp/CpBootDone plan))))
+
+  ;; Standalone boot reconciliation in one store transaction.
+  (def handle-cp-reconcile-boot ((s StoreState) (scope str) (input cp/BootInput) (now-ms i64))
+      -> CpOutcome (!fs !try)
+    (handle-cp-boot s scope input nil now-ms))
+
+  ;; Daemon step 2: session boot with daemon facts merged into its report.
+  (def handle-cp-reconcile-daemon-session ((s StoreState) (scope str) (input cp/BootInput)
+                                           (recovery cp/DaemonRecovery) (now-ms i64))
+      -> CpOutcome (!fs !try)
+    (handle-cp-boot s scope input recovery now-ms))
+
+  ;; Cooldowns still running in a rate book, computed at now-ms.
+  (def- live-cooldowns ((xs (list cp/RateState)) (now-ms i64) (acc (list cp/BootCooldown)))
+      -> (list cp/BootCooldown)
+    (cond
+      ((null xs) (reverse acc))
+      ((fx> (cp/ratestate-cool-until-ms (car xs)) now-ms)
+       (live-cooldowns (cdr xs) now-ms
+         (cons (cp/make-bootcooldown (cp/ratestate-provider (car xs)) (cp/ratestate-model (car xs))
+                 (fx- (cp/ratestate-cool-until-ms (car xs)) now-ms)) acc)))
+      (t (live-cooldowns (cdr xs) now-ms acc))))
+
+  ;; Rate leases except those owned by one instance or session.
+  (def- reclaim-rate-leases ((xs (list cp/RateLease)) (id str) (session-p bool)
+                             (acc (list cp/RateLease))) -> (list cp/RateLease)
+    (cond
+      ((null xs) (reverse acc))
+      ((equal (if session-p (cp/ratelease-session-id (car xs)) (cp/ratelease-instance-id (car xs))) id)
+       (reclaim-rate-leases (cdr xs) id session-p acc))
+      (t (reclaim-rate-leases (cdr xs) id session-p (cons (car xs) acc)))))
+
+  ;; True when a workspace lock is held by one instance or session.
+  (def- lock-owned-p ((l cp/MergeLockState) (id str) (session-p bool)) -> bool
+    (and (cp-prefix-p (cp/mergelockstate-name l) "cp:merge:")
+         (not (cp-prefix-p (cp/mergelockstate-name l) "cp:merge:branch:"))
+         (match (cp/mergelockstate-phase l)
+           ((cp/MergeHeld inst sess _ _ _ _) (equal (if session-p sess inst) id))
+           (_ nil))))
+
+  ;; Highest epoch a lock records anywhere.
+  (def- lock-top-epoch ((l cp/MergeLockState)) -> i64
+    (let ((ep (match (cp/mergelockstate-phase l)
+                ((cp/MergeHeld _ _ _ _ e _) e)
+                ((cp/MergeFenced _ e _) e)
+                (_ 0))))
+      (if (fx> ep (cp/mergelockstate-epoch-floor l)) ep (cp/mergelockstate-epoch-floor l))))
+
+  ;; Highest epoch across locks and a starting floor.
+  (def- locks-top-epoch ((ls (list cp/MergeLockState)) (n i64)) -> i64
+    (if (null ls)
+      n
+      (locks-top-epoch (cdr ls) (let ((x (lock-top-epoch (car ls)))) (if (fx> x n) x n)))))
+
+  ;; Fence only locks one identity held, rising from the highest epoch the
+  ;; daemon journal knows. Live siblings aren't stepped at all, so even an
+  ;; overdue sibling lock stays exactly where its owner left it.
+  (def- fence-owned-locks ((s StoreState) (tx CpTxn) (ls (list cp/MergeLockState)) (id str)
+                           (session-p bool) (floor i64) (now-ms i64) (acc (list cp/BootFencedLock)))
+      -> (tuple CpTxn (list cp/BootFencedLock) i64)
+    (cond
+      ((null ls) (vec tx (reverse acc) floor))
+      ((not (lock-owned-p (car ls) id session-p))
+       (fence-owned-locks s tx (cdr ls) id session-p floor now-ms acc))
+      (t
+       (let* ((l0 (car ls))
+              (l (cp/make-mergelockstate (cp/mergelockstate-name l0) floor (cp/mergelockstate-phase l0)))
+              (ev (if session-p (cp/MergeFenceSession id "session_crash")
+                      (cp/MergeFenceInstance id "instance_restart")))
+              (new (car (cp/merge-step l ev now-ms)))
+              (epoch (cp/mergelockstate-epoch-floor new)))
+         (fence-owned-locks s (cp-put s tx "daemon" (cat "merge:" (cp/mergelockstate-name new))
+                                (sc/encode-merge-lock new))
+           (cdr ls) id session-p epoch now-ms
+           (cons (cp/make-bootfencedlock (cp/mergelockstate-name new) epoch) acc))))))
+
+  ;; Fenced lock by name, or nil.
+  (def- find-fenced ((xs (list cp/BootFencedLock)) (name str)) -> (? cp/BootFencedLock)
+    (cond
+      ((null xs) nil)
+      ((equal (cp/bootfencedlock-name (car xs)) name) (car xs))
+      (t (find-fenced (cdr xs) name))))
+
+  ;; Union of a persisted fragment and locks fenced on this execution.
+  (def- merge-fenced ((old (list cp/BootFencedLock)) (new (list cp/BootFencedLock))) -> (list cp/BootFencedLock)
+    (append (cp-keep-fenced old new nil) new))
+
+  ;; Persisted fences no new fence replaced.
+  (def- cp-keep-fenced ((xs (list cp/BootFencedLock)) (new (list cp/BootFencedLock))
+                        (acc (list cp/BootFencedLock))) -> (list cp/BootFencedLock)
+    (cond
+      ((null xs) (reverse acc))
+      ((null (find-fenced new (cp/bootfencedlock-name (car xs))))
+       (cp-keep-fenced (cdr xs) new (cons (car xs) acc)))
+      (t (cp-keep-fenced (cdr xs) new acc))))
+
+  ;; Recovery row for an identity, or nil.
+  (def- find-recovery ((xs (list CpRecoveryRow)) (id str)) -> (? CpRecoveryRow)
+    (cond
+      ((null xs) nil)
+      ((equal (cprecoveryrow-identity (car xs)) id) (car xs))
+      (t (find-recovery (cdr xs) id))))
+
+  ;; True when recovery row a was created before b. Keys don't move when a
+  ;; clock steps backwards, unlike update times.
+  (def- recovery-older-p ((a CpRecoveryRow) (b CpRecoveryRow)) -> bool
+    (fx< (sch/controlrec-pk (cprecoveryrow-record a)) (sch/controlrec-pk (cprecoveryrow-record b))))
+
+  ;; Merge two recovery runs oldest first.
+  (def- merge-recovery ((xs (list CpRecoveryRow)) (ys (list CpRecoveryRow))
+                        (acc (list CpRecoveryRow))) -> (list CpRecoveryRow)
+    (cond
+      ((null xs) (append (reverse acc) ys))
+      ((null ys) (append (reverse acc) xs))
+      ((recovery-older-p (car ys) (car xs)) (merge-recovery xs (cdr ys) (cons (car ys) acc)))
+      (t (merge-recovery (cdr xs) ys (cons (car xs) acc)))))
+
+  ;; Merge sort recovery rows oldest first.
+  (def- sort-recovery ((xs (list CpRecoveryRow))) -> (list CpRecoveryRow)
+    (let ((n (len xs)))
+      (if (fx<= n 1)
+        xs
+        (let ((hp (mext/split-at-n xs (fx/ n 2) nil)))
+          (merge-recovery (sort-recovery (car hp)) (sort-recovery (cdr hp)) nil)))))
+
+  ;; Instance recovery rows only.
+  (def- instance-recovery ((xs (list CpRecoveryRow)) (acc (list CpRecoveryRow))) -> (list CpRecoveryRow)
+    (cond
+      ((null xs) (reverse acc))
+      ((equal (sc/recoveryfragment-identity-kind (cprecoveryrow-fragment (car xs))) "instance")
+       (instance-recovery (cdr xs) (cons (car xs) acc)))
+      (t (instance-recovery (cdr xs) acc))))
+
+  ;; Delete the oldest instance fragments beyond sixteen. Session fragments
+  ;; aren't counted, because a pending one still has a step 2 to finish.
+  (def- prune-instance-recovery ((s StoreState) (tx CpTxn) (xs (list CpRecoveryRow))
+                                 (id str) (now-ms i64)) -> CpTxn
+    (let* ((old (instance-recovery xs nil))
+           (standing (find-recovery old id))
+           (rows (if (null standing)
+                   (cons (make-cprecoveryrow id
+                           (sch/make-controlrec (get-or (cptxn-control-pks tx)
+                                                  (control-key "daemon" (cat "recovery:" id)) 0)
+                             "daemon" (cat "recovery:" id) "" 1 now-ms)
+                           (sc/make-recoveryfragment "instance" nil t)) old)
+                   (recovery-with-updated old id now-ms nil)))
+           (sorted (sort-recovery rows))
+           (excess (fx- (len sorted) 16)))
+      (if (fx<= excess 0)
+        tx
+        (cp-delete-recovery-rows s tx sorted excess id))))
+
+  ;; Recovery rows with one identity's update time replaced.
+  (def- recovery-with-updated ((xs (list CpRecoveryRow)) (id str) (now-ms i64)
+                               (acc (list CpRecoveryRow))) -> (list CpRecoveryRow)
+    (if (null xs)
+      (reverse acc)
+      (let* ((x (car xs)) (r (cprecoveryrow-record x)))
+        (recovery-with-updated (cdr xs) id now-ms
+          (cons (if (equal (cprecoveryrow-identity x) id)
+                  (make-cprecoveryrow id
+                    (sch/make-controlrec (sch/controlrec-pk r) (sch/controlrec-scope r)
+                      (sch/controlrec-kind r) (sch/controlrec-state-json r)
+                      (sch/controlrec-epoch r) now-ms)
+                    (cprecoveryrow-fragment x))
+                  x)
+                acc)))))
+
+  ;; Delete the oldest n recovery rows, never the active one.
+  (def- cp-delete-recovery-rows ((s StoreState) (tx CpTxn) (xs (list CpRecoveryRow)) (n i64) (id str)) -> CpTxn
+    (cond
+      ((or (null xs) (fx<= n 0)) tx)
+      ((equal (cprecoveryrow-identity (car xs)) id)
+       (cp-delete-recovery-rows s tx (cdr xs) n id))
+      (t
+       (cp-delete-recovery-rows s
+         (cp-delete s tx "daemon" (cat "recovery:" (cprecoveryrow-identity (car xs))))
+         (cdr xs) (fx- n 1) id))))
+
+  ;; Fenced locks from every pending instance fragment, oldest first, with
+  ;; a later fence for one lock replacing the earlier report of it.
+  (def- pending-fenced ((xs (list CpRecoveryRow)) (acc (list cp/BootFencedLock)))
+      -> (list cp/BootFencedLock)
+    (cond
+      ((null xs) acc)
+      ((and (equal (sc/recoveryfragment-identity-kind (cprecoveryrow-fragment (car xs))) "instance")
+            (sc/recoveryfragment-pending (cprecoveryrow-fragment (car xs))))
+       (pending-fenced (cdr xs)
+         (merge-fenced acc (sc/recoveryfragment-fenced-locks (cprecoveryrow-fragment (car xs))))))
+      (t (pending-fenced (cdr xs) acc))))
+
+  ;; Commit daemon recovery step 1 for one dead instance or crashed session.
+  (def- recover-daemon-identity ((s StoreState) (tx0 CpTxn) (rows CpRows) (id str)
+                                 (session-p bool) (now-ms i64)) -> CpOutcome (!fs !try)
+    (let* ((kind (if session-p "session" "instance"))
+           (standing (find-recovery (cprows-recovery rows) id)))
+      (if (and (not (null standing))
+               (not (equal (sc/recoveryfragment-identity-kind (cprecoveryrow-fragment standing)) kind)))
+        (cp-reject s now-ms (cat "recovery identity already names another kind: " id))
+        (let* ((book (cp-rate-book s "daemon" (cprows-rates rows)))
+               (old (car book))
+               (new (cp/make-ratebook (cp/ratebook-states old)
+                      (reclaim-rate-leases (cp/ratebook-leases old) id session-p nil)))
+               (tx (cp-bump tx0 1))
+               (tx1 (if (equal new old)
+                      tx
+                      (cptxn-with-rate-live
+                        (cp-put s tx "daemon" "rates" (sc/encode-rate-book new))
+                        (drop-live-scope (map-keys (cptxn-rate-live tx)) (cptxn-rate-live tx) "daemon"))))
+               (fenced (fence-owned-locks s tx1 (cprows-merge-locks rows) id session-p
+                         (locks-top-epoch (cprows-merge-locks rows) (storestate-lock-epoch-floor s))
+                         now-ms nil))
+               (all (merge-fenced
+                      (if session-p
+                        (if (null standing) nil (sc/recoveryfragment-fenced-locks (cprecoveryrow-fragment standing)))
+                        (pending-fenced (cprows-recovery rows) nil))
+                      (at fenced 1)))
+               (tx2 (cp-raise-floor (at fenced 0) (at fenced 2)))
+               (tx3 (cp-put s tx2 "daemon" (cat "recovery:" id)
+                      (sc/encode-recovery-fragment (sc/make-recoveryfragment kind all t))))
+               (tx4 (if session-p tx3 (prune-instance-recovery s tx3 (cprows-recovery rows) id now-ms)))
+               (recovery (cp/make-daemonrecovery id all
+                           (live-cooldowns (cp/ratebook-states new) now-ms nil))))
+          (if (cp-dirty-p (cp-flush s tx4))
+            (commit-cp s tx4 (cp/CpRecoveryDone recovery))
+            (cp-keep s tx4 (cp/CpRecoveryDone recovery)))))))
+
+  ;; Daemon step 1 for the instance named by the standing marker. No marker
+  ;; means no daemon ever claimed this store, so there's nothing to reclaim.
+  (def handle-cp-recover-daemon ((s StoreState) (scope str) (now-ms i64)) -> CpOutcome (!fs !try)
+    (match (cp-begin s scope now-ms)
+      ((res/Err e) (cp-reject s now-ms e))
+      ((res/Ok tx)
+       (if (not (equal scope "daemon"))
+         (cp-reject s now-ms "daemon recovery belongs to the daemon store")
+         (match (cp-gather s scope)
+           ((res/Err e) (cp-reject s now-ms e))
+           ((res/Ok rows)
+            (let ((m (cprows-marker rows)))
+              (if (null m)
+                (cp-keep s tx (cp/CpRecoveryDone (cp/make-daemonrecovery "" (pending-fenced (cprows-recovery rows) nil)
+                                                    (live-cooldowns
+                                                      (cp/ratebook-states (car (cp-rate-book s scope (cprows-rates rows))))
+                                                      now-ms nil))))
+                (recover-daemon-identity s tx rows (cp/bootmarker-instance-id m) nil now-ms)))))))))
+
+  ;; Daemon step 1 for one crashed session inside a live daemon.
+  (def handle-cp-recover-daemon-session ((s StoreState) (scope str) (sid str) (now-ms i64))
+      -> CpOutcome (!fs !try)
+    (match (cp-begin s scope now-ms)
+      ((res/Err e) (cp-reject s now-ms e))
+      ((res/Ok tx)
+       (cond
+         ((not (equal scope "daemon")) (cp-reject s now-ms "daemon recovery belongs to the daemon store"))
+         ((fx= (len sid) 0) (cp-reject s now-ms "recovery session is required"))
+         (t
+          (match (cp-gather s scope)
+            ((res/Err e) (cp-reject s now-ms e))
+            ((res/Ok rows) (recover-daemon-identity s tx rows sid t now-ms))))))))
+
+  ;; Claim the new daemon instance after session reconciliation has committed.
+  (def handle-cp-claim-daemon ((s StoreState) (scope str) (inst str) (now-ms i64))
+      -> CpOutcome (!fs !try)
+    (match (cp-begin s scope now-ms)
+      ((res/Err e) (cp-reject s now-ms e))
+      ((res/Ok tx)
+       (cond
+         ((not (equal scope "daemon")) (cp-reject s now-ms "daemon claim belongs to the daemon store"))
+         ((fx= (len inst) 0) (cp-reject s now-ms "daemon instance is required"))
+         (t
+          (match (cp-read s scope "boot_marker" sc/decode-boot-marker)
+            ((res/Err e) (cp-reject s now-ms e))
+            ((res/Ok _)
+             (let ((tx1 (cp-put s tx scope "boot_marker"
+                          (sc/encode-boot-marker (cp/make-bootmarker inst nil now-ms)))))
+               (if (cp-dirty-p (cp-flush s tx1))
+                 (commit-cp s tx1 (cp/CpInstanceClaimed t))
+                 (cp-keep s tx1 (cp/CpInstanceClaimed t)))))))))))
+
+  ;; Prune a session recovery fragment after step 2 or session deletion.
+  (def handle-cp-prune-recovery ((s StoreState) (scope str) (id str) (now-ms i64))
+      -> CpOutcome (!fs !try)
+    (match (cp-begin s scope now-ms)
+      ((res/Err e) (cp-reject s now-ms e))
+      ((res/Ok tx)
+       (if (not (equal scope "daemon"))
+         (cp-reject s now-ms "daemon recovery belongs to the daemon store")
+         (match (cp-read s scope (cat "recovery:" id) sc/decode-recovery-fragment)
+           ((res/Err e) (cp-reject s now-ms e))
+           ((res/Ok f)
+            (cond
+              ((null f) (cp-keep s tx (cp/CpRecoveryPruned nil)))
+              ((not (equal (sc/recoveryfragment-identity-kind f) "session"))
+               (cp-reject s now-ms "only a session recovery fragment can be pruned directly"))
+              (t (commit-cp s (cp-delete s tx scope (cat "recovery:" id))
+                   (cp/CpRecoveryPruned t))))))))))
+
+  ;; Mark pending instance fragments consumed in one transaction.
+  (def- cp-consume-recovery ((s StoreState) (tx CpTxn) (xs (list CpRecoveryRow))) -> CpTxn
+    (cond
+      ((null xs) tx)
+      ((and (equal (sc/recoveryfragment-identity-kind (cprecoveryrow-fragment (car xs))) "instance")
+            (sc/recoveryfragment-pending (cprecoveryrow-fragment (car xs))))
+       (cp-consume-recovery s
+         (cp-put s tx "daemon" (cat "recovery:" (cprecoveryrow-identity (car xs)))
+           (sc/encode-recovery-fragment
+             (sc/make-recoveryfragment "instance"
+               (sc/recoveryfragment-fenced-locks (cprecoveryrow-fragment (car xs))) nil)))
+         (cdr xs)))
+      (t (cp-consume-recovery s tx (cdr xs)))))
+
+  ;; Consume instance recovery after every restored session has reconciled.
+  ;; Until this runs, claims and further crashes carry the facts forward.
+  (def handle-cp-finish-recovery ((s StoreState) (scope str) (id str) (now-ms i64))
+      -> CpOutcome (!fs !try)
+    (match (cp-begin s scope now-ms)
+      ((res/Err e) (cp-reject s now-ms e))
+      ((res/Ok tx)
+       (if (not (equal scope "daemon"))
+         (cp-reject s now-ms "daemon recovery belongs to the daemon store")
+         (match (cp-gather s scope)
+           ((res/Err e) (cp-reject s now-ms e))
+           ((res/Ok rows)
+            (let ((standing (find-recovery (cprows-recovery rows) id)))
+              (if (or (null standing)
+                      (not (equal (sc/recoveryfragment-identity-kind (cprecoveryrow-fragment standing)) "instance")))
+                (cp-keep s tx (cp/CpRecoveryFinished nil))
+                (let ((tx1 (cp-consume-recovery s tx (cprows-recovery rows))))
+                  (if (cp-dirty-p tx1)
+                    (commit-cp s tx1 (cp/CpRecoveryFinished t))
+                    (cp-keep s tx1 (cp/CpRecoveryFinished t))))))))))))
+
+  ;; Dispatch one control-plane request inside the single-writer actor.
+  (def handle-control ((s StoreState) (req cp/ControlReq)) -> CpOutcome (!fs !try)
+    (match req
+      ((cp/CpWidth scope ev now-ms) (handle-cp-width s scope ev now-ms))
+      ((cp/CpMerge scope name ev now-ms) (handle-cp-merge s scope name ev now-ms))
+      ((cp/CpBackoff scope initial ev now-ms) (handle-cp-backoff s scope initial ev now-ms))
+      ((cp/CpBudget scope gid ev now-ms) (handle-cp-budget s scope gid ev now-ms))
+      ((cp/CpRate scope ev now-ms) (handle-cp-rate s scope ev now-ms))
+      ((cp/CpSnapshot scope now-ms) (handle-cp-snapshot s scope now-ms))
+      ((cp/CpReconcileBoot scope input now-ms) (handle-cp-reconcile-boot s scope input now-ms))
+      ((cp/CpMarkCleanShutdown scope inst now-ms) (handle-cp-clean s scope inst now-ms))
+      ((cp/CpRecoverDaemon scope now-ms) (handle-cp-recover-daemon s scope now-ms))
+      ((cp/CpRecoverDaemonSession scope sid now-ms) (handle-cp-recover-daemon-session s scope sid now-ms))
+      ((cp/CpClaimDaemonInstance scope inst now-ms) (handle-cp-claim-daemon s scope inst now-ms))
+      ((cp/CpReconcileDaemonSession scope input recovery now-ms)
+       (handle-cp-reconcile-daemon-session s scope input recovery now-ms))
+      ((cp/CpPruneRecovery scope id now-ms) (handle-cp-prune-recovery s scope id now-ms))
+      ((cp/CpFinishDaemonRecovery scope id now-ms) (handle-cp-finish-recovery s scope id now-ms))))
+
+  ;; A branch merge lock prepared for the merge's own transaction, or the
+  ;; error that stops it. A rejection may already have committed the expiry
+  ;; fence, which is why it carries the actor state back with it.
+  (data BranchLockOutcome
+    (BranchLockReady (plan CpTxn))
+    (BranchLockError (state StoreState) (msg str)))
+
+  ;; Turn a diagnostic control outcome into a branch-lock error.
+  (def- branch-lock-reject ((s StoreState) (now-ms i64) (msg str)) -> BranchLockOutcome (!fs !try)
+    (match (cp-reject s now-ms msg)
+      ((CpReply s2 _) (BranchLockError s2 msg))
+      ((CpDbError s2 e) (BranchLockError s2 e))))
+
+  ;; Commit a swept lock before rejecting, or keep the transition in memory
+  ;; when the sweep changed nothing durable.
+  (def- branch-lock-stop ((s StoreState) (tx CpTxn) (changed bool) (msg str))
+      -> BranchLockOutcome (!fs !try)
+    (if (not changed)
+      (match (cp-keep s tx (cp/CpRejected msg))
+        ((CpReply s2 _) (BranchLockError s2 msg))
+        ((CpDbError s2 e) (BranchLockError s2 e)))
+      (match (commit-cp s tx (cp/CpRejected msg))
+        ((CpReply s2 _) (BranchLockError s2 msg))
+        ((CpDbError s2 e) (BranchLockError s2 e)))))
+
+  ;; True when a lock is held at exactly one holder and epoch.
+  (def- merge-held-exact-p ((l cp/MergeLockState) (holder str) (epoch i64)) -> bool
+    (match (cp/mergelockstate-phase l)
+      ((cp/MergeHeld _ _ h _ e _) (and (equal h holder) (fx= e epoch)))
+      (_ nil)))
+
+  ;; Holder named by a busy merge effect, or an empty string.
+  (def- merge-busy-holder ((es (list cp/MergeEffect))) -> str
+    (cond
+      ((null es) "")
+      (t (match (car es)
+           ((cp/MergeBusy h _ _) h)
+           (_ (merge-busy-holder (cdr es)))))))
+
+  ;; Prepare a branch merge lock. The expiry sweep runs first in every case.
+  ;; A fenced caller must then hold the lock at its exact epoch, so a zombie
+  ;; whose TTL lapsed can't commit even when nobody contended. A legacy
+  ;; caller with no holder gets an actor-internal acquire and release folded
+  ;; into the merge transaction itself: the single writer makes that atomic,
+  ;; and a lock another caller holds still stops the merge.
+  (def prepare-branch-merge ((s StoreState) (target str) (holder str) (epoch i64) (fenced-p bool) (now-ms i64))
+      -> BranchLockOutcome (!fs !try)
+    (match (cp-begin s "session" now-ms)
+      ((res/Err e) (branch-lock-reject s now-ms e))
+      ((res/Ok tx0)
+       (let ((name (cp-branch-lock-name target)))
+         (if (or (fx= (len target) 0) (and fenced-p (fx= (len holder) 0)))
+           (branch-lock-reject s now-ms "branch merge target and fenced holder are required")
+           (match (cp-read s "session" (cat "merge:" name) sc/decode-merge-lock)
+             ((res/Err e) (branch-lock-reject s now-ms e))
+             ((res/Ok standing)
+              (if (and (not (null standing)) (not (equal (cp/mergelockstate-name standing) name)))
+                (branch-lock-reject s now-ms (cat "control row identity mismatch: merge:" name))
+                (let* ((old (if (null standing)
+                              (cp/initial-merge-lock name (storestate-lock-epoch-floor s)) standing))
+                       (swept (car (cp/merge-step old (cp/MergeExpire) now-ms)))
+                       (tx (cp-bump tx0 1))
+                       (tx1 (cp-raise-floor
+                              (cp-put s tx "session" (cat "merge:" name) (sc/encode-merge-lock swept))
+                              (cp/mergelockstate-epoch-floor swept))))
+                  (cond
+                    (fenced-p
+                     (if (merge-held-exact-p swept holder epoch)
+                       (BranchLockReady tx1)
+                       (branch-lock-stop s tx1 (not (equal swept old))
+                         (cat "merge lock stale epoch: " name " holder=" holder
+                              " epoch=" (str epoch)))))
+                    (t
+                     (let* ((acq (cp/merge-step swept
+                                   (cp/MergeAcquire "store-actor" "" "store:branch-merge" target 30000)
+                                   now-ms))
+                            (busy (merge-busy-holder (cdr acq))))
+                       (if (fx> (len busy) 0)
+                         (branch-lock-stop s (cp-bump tx1 1) (not (equal swept old))
+                           (cat "merge lock busy: " name " holder=" busy))
+                         (let* ((held (car acq))
+                                (ep (cp/mergelockstate-epoch-floor held))
+                                (done (car (cp/merge-step held
+                                             (cp/MergeRelease "store:branch-merge" ep) now-ms)))
+                                (tx2 (cp-raise-floor
+                                       (cp-put s (cp-bump tx1 2) "session" (cat "merge:" name)
+                                         (sc/encode-merge-lock done))
+                                       (cp/mergelockstate-epoch-floor done))))
+                           (BranchLockReady tx2)))))))))))))))
+
+  ;; Commit only a prepared lock plan, for a merge that conflicted or failed
+  ;; its own checks after the lock was swept. The state comes back either
+  ;; way: a failed commit fences the database handle, and continuing with
+  ;; the old one would acknowledge writes the journal can't reopen.
+  (def commit-branch-lock-plan ((s StoreState) (tx CpTxn))
+      -> (pair StoreState (res/Result bool str)) (!fs !try)
+    (match (if (cp-dirty-p tx) (commit-cp s tx (cp/CpRejected "")) (cp-keep s tx (cp/CpRejected "")))
+      ((CpReply s2 _) (cons s2 (res/Ok t)))
+      ((CpDbError s2 e) (cons s2 (res/Err e)))))
+
+)

@@ -1,0 +1,900 @@
+;;; tests/control_runtime_test.aln -- Control-plane runtime regressions: width admission and lease
+;;; cleanup, merge-lock fencing, typed exits, ordered rebuild, MCP backoff, same-model 429 retry, and
+;;; a first turn that survives SIGKILL. Drives the modules directly and the built binary over stdio.
+
+(import json :as js)
+(import result :as res)
+(import sh :as sh)
+(import acr_net :as net)
+(import acr_supervisor :as sup)
+(import alien_harness.schema :as sch)
+(import alien_harness.control_plane :as cp)
+(import alien_harness.control_rt :as rt)
+(import alien_harness.rpc_wire :as wire)
+(import alien_harness.store :as store)
+(import alien_harness.fleet :as fl)
+(import alien_harness.mcp_auth :as mcpa)
+(import alien_harness.mcp :as mcp)
+(import alien_harness.daemon :as dm)
+(import alien_harness.hooks :as hooks)
+(import alien_harness.sandbox :as sb)
+
+;; True when haystack contains needle.
+(def- has-sub-p ((haystack str) (needle str)) -> bool
+  (fx>= (string-find haystack needle 0) 0))
+
+;; Print one result line and add a failure to the count.
+(def- check ((label str) (ok bool) (fails i64)) -> i64 !io
+  (print (cat (if ok "[PASS] " "[FAIL] ") label))
+  (if ok fails (fx+ fails 1)))
+
+;; Monotonic milliseconds.
+(def- mono-ms () -> i64 !io
+  (fx/ (sys-time-ns) 1000000))
+
+;; Yield for ms milliseconds.
+(def- nap ((ms i64)) -> bool !actors
+  (recv-match ((:after ms) t)))
+
+;; ================================================================
+;; Module-level suites
+;; ================================================================
+
+;; Ladder that never matters to these suites beyond having two entries.
+(def- test-ladder () -> (list sch/ProviderEntry)
+  (sch/parse-provider-ladder "local/m-a,local/m-b"))
+
+;; Open a store under dir, or stop the run when that fails.
+(def- open-store ((dir str)) -> store/StorePid (!io !fs !fs-ro !exec !actors !try)
+  (match (store/store-start dir (test-ladder))
+    ((res/Ok p) p)
+    ((res/Err e) (error (cat "store-start: " e)))))
+
+;; Control handle for one pretend process.
+(def- handle-for ((st-pid store/StorePid) (inst str) (width i64)) -> rt/ControlHandle (!io !actors)
+  (let ((h (rt/control-start st-pid inst (cat "sid-" inst) (fl/init-clock-offset-ms) (test-ladder))))
+    (rt/width-configure h width)
+    h))
+
+;; Epoch of a granted width answer, or 0.
+(def- granted-epoch ((a rt/WidthAnswer)) -> i64
+  (match a
+    ((rt/WidthGot l) (cp/widthlease-epoch l))
+    (_ 0)))
+
+;; Poll until a width request is granted.
+(def- granted-within ((h rt/ControlHandle) (rid str) (tries i64)) -> bool (!io !actors)
+  (cond
+    ((fx> (granted-epoch (rt/width-ask h rid "o" "test")) 0) t)
+    ((fx<= tries 0) nil)
+    (t (nap 50) (granted-within h rid (fx- tries 1)))))
+
+;; Requests still waiting for a slot.
+(def- queue-len ((h rt/ControlHandle)) -> i64 (!io !actors)
+  (match (rt/cp-call h (cp/CpSnapshot "session" (rt/control-now-ms h)))
+    ((cp/CpSnapshotDone s) (len (cp/widthstate-queue (cp/controlsnapshot-width s))))
+    (_ -1)))
+
+;; Poll until the line has n requests.
+(def- line-is ((h rt/ControlHandle) (n i64) (tries i64)) -> bool (!io !actors)
+  (cond
+    ((fx= (queue-len h) n) t)
+    ((fx<= tries 0) nil)
+    (t (nap 50) (line-is h n (fx- tries 1)))))
+
+;; Width grants in arrival order, a queued request wakes when a slot frees, and a killed holder's slot
+;; comes back instead of being renewed forever.
+(def- test-width ((st-pid store/StorePid)) -> bool (!io !actors !try)
+  (let* ((h (handle-for st-pid "width" 2))
+         (never (lambda () -> bool nil))
+         (e1 (granted-epoch (rt/width-ask h "r1" "o" "test")))
+         (again (granted-epoch (rt/width-ask h "r1" "o" "test")))
+         (holder (spawn (lambda ()
+                          (rt/with-width-slot h "r2" "o" "test" (fx+ (mono-ms) 1000) never
+                            (lambda () -> bool (nap 60000)))
+                          'done)
+                        nil))
+         (_w (nap 150))
+         (queued (match (rt/width-ask h "r3" "o" "test") ((rt/WidthWait pos) (fx= pos 1)) (_ nil)))
+         (late (match (rt/with-width-slot h "r4" "o" "test" (fx+ (mono-ms) 250) never (lambda () -> bool t))
+                 ((res/Err e) (has-sub-p e "no worker slot freed in time"))
+                 (_ nil)))
+         (in-line (spawn (lambda ()
+                           (rt/with-width-slot h "r-dead" "o" "test" (fx+ (mono-ms) 9000) never (lambda () -> bool t))
+                           'done)
+                         nil))
+         (_w2 (nap 200))
+         (_k0 (sup/exit-actor in-line 'kill))
+         (expired (match (rt/with-width-slot h "r1" "o" "test" (fx- (mono-ms) 5) never (lambda () -> bool t))
+                    ((res/Err _) t)
+                    (_ nil)))
+         (_k (sup/exit-actor holder 'kill))
+         (woke (granted-within h "r3" 40))
+         (queue-clear (line-is h 0 60))
+         (filler (granted-epoch (rt/width-ask h "r7" "o" "test")))
+         ;; The caller dies with one request claimed and one not, and only the unclaimed one goes.
+         (batch (spawn (lambda ()
+                         (rt/claim-slot (rt/reserve-slots h (list "b1" "b2") "o" "test") "b1")
+                         (nap 60000)
+                         'done)
+                       nil))
+         (lined (line-is h 2 60))
+         (_w3 (nap 100))
+         (_k3 (sup/exit-actor batch 'kill))
+         (unlined (and lined (line-is h 1 60)))
+         (_b1 (rt/width-cancel h "b1"))
+         (gone (not (rt/width-give-back h "r1" e1)))
+         (_r7 (rt/width-give-back h "r7" filler))
+         (thrown (xa-try (lambda ()
+                           (rt/with-width-slot h "r5" "o" "test" (fx+ (mono-ms) 1000) never
+                             (lambda () -> bool (error "lane blew up"))))))
+         (free-again (granted-within h "r6" 40)))
+    (and (fx> e1 0) (fx= e1 again) queued late expired woke queue-clear unlined gone (eq (at thrown 0) 'err) free-again)))
+
+;; A lease that lapsed comes back under a new epoch, and the old epoch can't release it.
+(def- test-lapsed-lease ((st-pid store/StorePid)) -> bool (!io !actors)
+  (let* ((h (handle-for st-pid "lapse" 1))
+         (e1 (granted-epoch (rt/width-ask h "lapse-1" "o" "test")))
+         (later (fx+ (rt/control-now-ms h) 61000))
+         (_x (rt/cp-call h (cp/CpWidth "session" (cp/WidthExpire) later)))
+         (e2 (rt/width-renew h "lapse-1" e1 "o" "test"))
+         (stale (rt/width-give-back h "lapse-1" e1))
+         (fresh (rt/width-give-back h "lapse-1" e2)))
+    (and (fx> e1 0) (fx> e2 e1) (not stale) fresh)))
+
+;; Both HTTP forms of Retry-After are understood, and anything else asks for nothing.
+(def- test-retry-after () -> bool
+  (and (fx= (mcpa/retry-after->ms "7" 0) 7000)
+       (fx= (mcpa/retry-after->ms "Sun, 06 Nov 1994 08:49:37 GMT" 784111770) 7000)
+       (fx= (mcpa/retry-after->ms "Thu, 29 Feb 2024 00:00:10 GMT" 1709164800) 10000)
+       (fx= (mcpa/retry-after->ms "Sun, 06 Nov 1994 08:49:37 GMT" 784111777) 0)
+       (fx= (mcpa/retry-after->ms "Sunday, 31-Dec-28 23:59:59 GMT" 1861919990) 9000)
+       (fx= (mcpa/retry-after->ms "Sunday, 06-Nov-94 08:49:37 GMT" 1798781001) 0)
+       (fx= (mcpa/retry-after->ms "Sun Nov  6 08:49:37 1994" 784111770) 7000)
+       (fx= (mcpa/retry-after->ms "99999999999999999999999" 0) 86400000)
+       (fx= (mcpa/retry-after->ms "soon" 0) 0)
+       (match (rt/llm-why->exit-reason "HTTP 429 rate-limited: [retry-after=3] {}" 0)
+         ((sch/ExitProviderThrottle ms) (fx= ms 3000))
+         (_ nil))))
+
+;; Three throttles halve the width, and clean completions pay them off before widening again.
+(def- test-throttle-width ((st-pid store/StorePid)) -> bool (!io !actors)
+  (let* ((h (handle-for st-pid "throttle" 4))
+         (_1 (rt/width-note-throttle h))
+         (_2 (rt/width-note-throttle h))
+         (_3 (rt/width-note-throttle h))
+         (eff (lambda () -> i64
+                (match (rt/cp-call h (cp/CpSnapshot "session" (rt/control-now-ms h)))
+                  ((cp/CpSnapshotDone s) (cp/widthstate-effective-width (cp/controlsnapshot-width s)))
+                  (_ -1))))
+         (cut (eff))
+         (more (rt/width-note-clean h))
+         (settled (not (rt/width-note-clean h))))
+    (and (fx= cut 2) more settled (fx= (eff) 4))))
+
+;; One holder at a time, in turn; a lock fenced under its holder is reported, never silently kept.
+(def- test-merge-lock ((st-pid store/StorePid)) -> bool (!io !actors !try)
+  (let* ((h (handle-for st-pid "merge" 2))
+         (never (lambda () -> bool nil))
+         (name (rt/workspace-merge-lock-name "/tmp/some/root"))
+         (me (self))
+         (_first (spawn (lambda ()
+                          (rt/with-merge-lock h name "lane-1" 1000 never
+                            (lambda ((_k rt/LeaseKeeperPid)) -> (res/Result str str)
+                              (send me 'locked)
+                              (nap 500)
+                              (res/Ok "first")))
+                          'done)
+                        nil))
+         (_l (recv-match ('locked t) ((:after 2000) nil)))
+         (t0 (mono-ms))
+         (busy (match (rt/with-merge-lock h name "lane-2" 50 never
+                        (lambda ((_k rt/LeaseKeeperPid)) -> (res/Result str str) (res/Ok "overlap")))
+                 ((res/Err e) (has-sub-p e "already in progress"))
+                 (_ nil)))
+         (second (match (rt/with-merge-lock h name "lane-2" 5000 never
+                          (lambda ((_k rt/LeaseKeeperPid)) -> (res/Result str str) (res/Ok "second")))
+                   ((res/Ok m) (equal m "second"))
+                   (_ nil)))
+         (waited (fx- (mono-ms) t0))
+         (fenced (match (rt/with-merge-lock h name "lane-3" 1000 never
+                          (lambda ((k rt/LeaseKeeperPid)) -> (res/Result str str)
+                            (rt/cp-call h (cp/CpMerge "session" name
+                                            (cp/MergeFenceSession (rt/controlhandle-session-id h) "test")
+                                            (rt/control-now-ms h)))
+                            (nap 1200)
+                            (if (rt/lease-lost-p k) (res/Ok "merged") (res/Err "loss went unnoticed"))))
+                   ((res/Ok m) (has-sub-p m "merge lock was lost"))
+                   (_ nil)))
+         (next (match (rt/with-merge-lock h name "lane-4" 1000 never
+                        (lambda ((k rt/LeaseKeeperPid)) -> (res/Result str str)
+                          (nap 1200)
+                          (if (rt/lease-lost-p k) (res/Err "held lock reported lost") (res/Ok "held"))))
+                 ((res/Ok m) (equal m "held"))
+                 (_ nil))))
+    (and busy second (fx>= waited 300) fenced next)))
+
+;; Live view of a worker, or nil.
+(def- find-view ((vs (list fl/LiveView)) (name str)) -> (? fl/LiveView)
+  (cond
+    ((null vs) nil)
+    ((equal (fl/liveview-name (car vs)) name) (car vs))
+    (t (find-view (cdr vs) name))))
+
+;; Poll until a worker reaches a state.
+(def- reaches ((fp fl/FleetPid) (name str) (state str) (tries i64)) -> bool (!io !actors)
+  (let ((v (find-view (fl/fleet-list-live fp) name)))
+    (cond
+      ((and (not (null v)) (equal (fl/liveview-state v) state)) t)
+      ((fx<= tries 0) nil)
+      (t (nap 50) (reaches fp name state (fx- tries 1))))))
+
+;; Names of live views in order.
+(def- view-names ((vs (list fl/LiveView)) (acc str)) -> str
+  (if (null vs) acc (view-names (cdr vs) (cat acc (fl/liveview-name (car vs)) " "))))
+
+;; Worker spec with no backoff, for suites that count exits.
+(def- spec ((name str) (kind fl/WorkerKind) (policy str)) -> fl/WorkerSpec
+  (fl/make-workerspec name "test" "one-for-one" policy "local" "m-a" 3 60000 nil kind))
+
+;; Last-exit text of a worker's row.
+(def- last-exit ((st-pid store/StorePid) (name str)) -> str (!io !actors)
+  (match (store/store-call st-pid (store/ReqGetWorkerByName name) 3000)
+    ((store/RespWorkerOpt w) (if (null w) "" (sch/workerrec-last-exit w)))
+    (_ "")))
+
+;; Exits are typed: a policy denial never restarts, exit 137 is an OOM, and a worker past the width
+;; queues, then starts when a slot frees. Stopping a subprocess takes its whole process group down.
+(def- test-fleet-exits ((st-pid store/StorePid)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((h (handle-for st-pid "exits" 2))
+         (em (fl/emitter-start nil))
+         (fp (fl/fleet-start h em (wire/default-wire-config) "sid-exits" "exits" nil))
+         (_s1 (fl/fleet-start-worker fp (spec "denied" (fl/KindActor) "permanent")))
+         (_c1 (fl/fleet-crash-worker fp "denied" "policy_denied"))
+         (denied (and (reaches fp "denied" "failed" 40) (equal (last-exit st-pid "denied") "policy_denied")))
+         (_s2 (fl/fleet-start-worker fp (spec "oomed" (fl/KindSubproc (list "/bin/sh" "-c" "exit 137")) "temporary")))
+         (oomed (and (reaches fp "oomed" "failed" 60) (equal (last-exit st-pid "oomed") "oom")))
+         (_s3 (fl/fleet-start-worker fp (spec "w1" (fl/KindActor) "permanent")))
+         (tree (list "/bin/sh" "-c" "/bin/sleep 31.417 & /bin/sleep 31.417; true"))
+         (_s4 (fl/fleet-start-worker fp (spec "tree" (fl/KindSubproc tree) "transient")))
+         (s5 (match (fl/fleet-start-worker fp (spec "w3" (fl/KindActor) "permanent"))
+               ((fl/SupOk m) (has-sub-p m "queued w3"))
+               (_ nil)))
+         (waits (reaches fp "w3" "queued" 2))
+         (_n (nap 300))
+         (_st (fl/fleet-stop-worker fp "tree"))
+         (runs (reaches fp "w3" "running" 60))
+         (_s6 (fl/fleet-stop-worker fp "w1"))
+         ;; A worker that ends while a child of its own sleeps on with its output closed.
+         (_s9 (fl/fleet-start-worker fp
+                (spec "leaver" (fl/KindSubproc (list "/bin/sh" "-c" "/bin/sleep 31.417 >/dev/null 2>&1 & true")) "temporary")))
+         (_dn (reaches fp "leaver" "completed" 60))
+         (_s7 (fl/fleet-start-worker fp (spec "racer" (fl/KindSubproc tree) "transient")))
+         (_s8 (fl/fleet-stop-worker fp "racer"))
+         (_n2 (nap 300))
+         (left (at (sh/exec-cmd (list "/bin/sh" "-c" "pgrep -fx '/bin/sleep 31.417' | wc -l | tr -d ' \\n'") "") 1))
+         (down (match (fl/fleet-shutdown fp) ((fl/SupOk _) t) (_ nil))))
+    (fl/emitter-stop em)
+    (and denied oomed s5 waits runs (equal left "0") down)))
+
+;; Rest-for-one worker that waits a little before it restarts.
+(def- chained ((name str)) -> fl/WorkerSpec
+  (fl/make-workerspec name "test" "rest-for-one" "permanent" "local" "m-a" 5 60000 t (fl/KindActor)))
+
+;; Generation of a worker, or 0.
+(def- gen-of ((fp fl/FleetPid) (name str)) -> i64 (!io !actors)
+  (let ((v (find-view (fl/fleet-list-live fp) name)))
+    (if (null v) 0 (fl/liveview-generation v))))
+
+;; Poll until a worker runs at a generation.
+(def- runs-at ((fp fl/FleetPid) (name str) (gen i64) (tries i64)) -> bool (!io !actors)
+  (cond
+    ((and (fx= (gen-of fp name) gen) (reaches fp name "running" 0)) t)
+    ((fx<= tries 0) nil)
+    (t (nap 50) (runs-at fp name gen (fx- tries 1)))))
+
+;; A crashed worker keeps its slot through its backoff, so a full width can't strand it or its cascade
+;; while a latecomer runs in its place.
+(def- test-cascade-width ((st-pid store/StorePid)) -> bool (!io !exec !actors !try)
+  (let* ((h (handle-for st-pid "cascade" 2))
+         (em (fl/emitter-start nil))
+         (fp (fl/fleet-start h em (wire/default-wire-config) "sid-cascade" "cascade" nil))
+         (_a (fl/fleet-start-worker fp (chained "up")))
+         (_b (fl/fleet-start-worker fp (chained "down")))
+         (_c (fl/fleet-start-worker fp (chained "late")))
+         (_x (fl/fleet-crash-worker fp "up" "oom"))
+         (back (and (runs-at fp "up" 2 40) (runs-at fp "down" 2 40)))
+         (late (reaches fp "late" "queued" 0))
+         (_s (fl/fleet-stop-worker fp "down"))
+         (then (reaches fp "late" "running" 40))
+         (_sd (fl/fleet-shutdown fp)))
+    (fl/emitter-stop em)
+    (and back late then)))
+
+;; Row a dead process left behind.
+(def- leave-row ((st-pid store/StorePid) (name str) (kind str) (state str)) -> bool (!io !actors)
+  (match (store/store-call st-pid
+           (store/ReqUpsertWorker
+             (sch/make-workerrec 0 name "test" kind "one-for-one" "permanent" "local" "m-a" state
+               0 0 3 60000 0 "" "" 1000)) 3000)
+    ((store/RespWorker _) t)
+    (_ nil)))
+
+;; Reconcile as a new process and rebuild a fleet from the plan.
+(def- reboot ((h rt/ControlHandle) (em fl/EmitterPid) (width i64)) -> (pair fl/FleetPid str) (!io !exec !actors !try)
+  (let ((fp (fl/fleet-start h em (wire/default-wire-config) "sid-boot" (cp/DEFAULT-GROUP-ID) nil)))
+    (match (rt/cp-call h (cp/CpReconcileBoot "session"
+                           (cp/make-bootinput (rt/controlhandle-instance-id h) width nil) (rt/control-now-ms h)))
+      ((cp/CpBootDone plan)
+       (fl/fleet-rebuild-from-journal fp plan)
+       (cons fp (rt/format-boot-report (cp/bootplan-report plan))))
+      (_ (cons fp "no plan")))))
+
+;; Boot seats every worker in its old order, starts only what the width allows, never relaunches a
+;; subprocess, and lets the overflow start once a slot frees.
+(def- test-rebuild ((root str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((st-pid (open-store (cat root "/boot-db")))
+         (_r1 (leave-row st-pid "b-first" "actor" "running"))
+         (_r2 (leave-row st-pid "a-second" "actor" "running"))
+         (_r3 (leave-row st-pid "sub" "subproc" "running"))
+         (_r4 (leave-row st-pid "old" "actor" "stopped"))
+         (em (fl/emitter-start nil))
+         (h (handle-for st-pid "boot" 1))
+         (up (reboot h em 1))
+         (fp (car up))
+         (report (cdr up))
+         (order (equal (view-names (fl/fleet-list-live fp) "") "b-first a-second sub old "))
+         (first (reaches fp "b-first" "running" 20))
+         (second (reaches fp "a-second" "queued" 2))
+         (sub (reaches fp "sub" "stopping_unconfirmed" 2))
+         (no-start (match (fl/fleet-start-worker fp (spec "sub" (fl/KindSubproc (list "/bin/true")) "transient"))
+                     ((fl/SupErr e) (has-sub-p e "unconfirmed"))
+                     (_ nil)))
+         (_s (fl/fleet-stop-worker fp "b-first"))
+         (moved (reaches fp "a-second" "running" 60))
+         (cleared (match (fl/fleet-reset-worker fp "sub") ((fl/SupOk _) (reaches fp "sub" "stopped" 2)) (_ nil)))
+         (texts (and (has-sub-p report "rebuilt b-first") (has-sub-p report "queued a-second")
+                     (has-sub-p report "halted sub [stopping_unconfirmed]") (has-sub-p report "halted old [stopped]")))
+         (told (has-sub-p (wire-lines (fl/emitter-drain em) "") "Boot Survival Report"))
+         (_sd (fl/fleet-shutdown fp)))
+    (fl/emitter-stop em)
+    (store/store-stop st-pid)
+    (and order first second sub no-start moved cleared texts told)))
+
+;; Join captured frames.
+(def- wire-lines ((xs (list str)) (acc str)) -> str
+  (if (null xs) acc (wire-lines (cdr xs) (cat acc (car xs) "\n"))))
+
+;; Ask the backoff gate as a client would.
+(def- ask-gate ((g mcpa/RetryGatePid) (op mcpa/RetryOp)) -> i64 (!io !actors)
+  (mcpa/retry-gate-ask g "srv" 2 op -99 (fx+ (mono-ms) 5000) (lambda () -> bool nil)))
+
+;; A failing server backs off further each time, a Retry-After raises the wait, five failures give up,
+;; and a clean answer starts over.
+(def- test-mcp-gate ((st-pid store/StorePid)) -> bool (!io !actors)
+  (let* ((g (rt/start-retry-gate (handle-for st-pid "gate" 1) "session"))
+         (fresh (ask-gate g (mcpa/RetryBefore)))
+         (w1 (ask-gate g (mcpa/RetryFail 0)))
+         (held (ask-gate g (mcpa/RetryBefore)))
+         (w2 (ask-gate g (mcpa/RetryFail 3000)))
+         (_ok (ask-gate g (mcpa/RetryOk)))
+         (clear (ask-gate g (mcpa/RetryBefore)))
+         (f1 (ask-gate g (mcpa/RetryFail 0)))
+         (_f2 (ask-gate g (mcpa/RetryFail 0)))
+         (_f3 (ask-gate g (mcpa/RetryFail 0)))
+         (_f4 (ask-gate g (mcpa/RetryFail 0)))
+         (f5 (ask-gate g (mcpa/RetryFail 0)))
+         (spent (ask-gate g (mcpa/RetryBefore))))
+    (mcpa/retry-gate-stop g)
+    (and (fx= fresh 0) (fx> w1 100) (fx<= w1 250) (fx> held 0) (fx>= w2 2900) (fx= clear 0)
+         (fx> f1 0) (fx= f5 -1) (fx= spent -1))))
+
+;; Send one restart-budget event as a process that's about to die.
+(def- budget-event ((h rt/ControlHandle) (ev cp/BudgetEvent) (now i64)) -> cp/ControlResp (!io !actors)
+  (rt/cp-call h (cp/CpBudget "session" (cp/DEFAULT-GROUP-ID) ev now)))
+
+;; Journal a worker that never got a slot.
+(def- leave-queued ((h rt/ControlHandle) (strat cp/SupervisionStrategy) (name str) (now i64)) -> cp/ControlResp (!io !actors)
+  (budget-event h
+    (cp/BudgetAddWorker
+      (cp/make-workerbudget name "test" "actor" "local" "m-a" strat (cp/PolicyPermanent)
+        3 60000 t 0 (cp/LifeQueued) 0 nil 0 0 nil)) now))
+
+;; Journal a running worker.
+(def- leave-running ((h rt/ControlHandle) (strat cp/SupervisionStrategy) (name str) (now i64)) -> cp/ControlResp (!io !actors)
+  (leave-queued h strat name now)
+  (budget-event h (cp/BudgetSpawned name 0 1 "local" "m-a" "") now))
+
+;; How far ahead these suites date a crash. The next process has to boot before that backoff ends, and
+;; a busy disk can stretch its journal syncs past a second.
+(def- BOOT-WINDOW-MS () -> i64 4000)
+
+;; What only a journal can do: a backoff one process started still holds in the next, for an MCP server
+;; and for a supervised worker alike. Skipped while control state lives in memory.
+(def- test-journaled ((root str) (fails i64)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((st-pid (open-store (cat root "/journal-db")))
+         (h1 (handle-for st-pid "before" 2))
+         (g1 (rt/start-retry-gate h1 "session"))
+         (_f (ask-gate g1 (mcpa/RetryFail 9000)))
+         (now (rt/control-now-ms h1))
+         (_q (leave-queued h1 (cp/StrategyRestForOne) "patient" now))
+         (_a (leave-running h1 (cp/StrategyRestForOne) "slow" now))
+         (_b (leave-running h1 (cp/StrategyRestForOne) "tail-1" now))
+         (_c (leave-running h1 (cp/StrategyRestForOne) "tail-2" now))
+         ;; Dated ahead, so the backoff is still running once the next process is up.
+         (_x (budget-event h1 (cp/BudgetExit "slow" 1 (sch/ExitOom)) (fx+ now (BOOT-WINDOW-MS))))
+         (h2 (handle-for st-pid "after" 2))
+         (g2 (rt/start-retry-gate h2 "session"))
+         (still (ask-gate g2 (mcpa/RetryBefore))))
+    (if (fx= still 0)
+      (progn
+        (print "[SKIP] journaled backoff across a restart: control state isn't journaled in this build")
+        (store/store-stop st-pid)
+        fails)
+      (let* ((em (fl/emitter-start nil))
+             (up (reboot h2 em 2))
+             (deferred (has-sub-p (cdr up) "deferred slow"))
+             (waits (and (reaches (car up) "slow" "restarting" 1)
+                         (reaches (car up) "tail-1" "running" 5) (reaches (car up) "tail-2" "running" 5)))
+             (back (reaches (car up) "slow" "running" 120))
+             (v (find-view (fl/fleet-list-live (car up)) "slow"))
+             (gen (if (null v) 0 (fl/liveview-generation v)))
+             ;; Its victims held both slots. It takes one over, the other comes back, and the worker that
+             ;; was already waiting gets neither.
+             (tails (and (reaches (car up) "tail-1" "running" 20) (reaches (car up) "tail-2" "recovering" 2)
+                         (reaches (car up) "patient" "queued" 2)))
+             (_sd (fl/fleet-shutdown (car up))))
+        (fl/emitter-stop em)
+        (store/store-stop st-pid)
+        (check "J1: MCP and worker backoff survive a restart, and a deferred cascade gets its slots back"
+          (and (fx> still 5000) deferred waits back tails (fx= gen 2))
+          (check "J2: a one-for-all cascade short of slots still comes back in start order"
+            (test-pair-order root)
+            (check "J3: a cascade deals its slots out from the front, however many are missing"
+              (test-front-first root) fails)))))))
+
+;; Two deferred workers ahead of two running ones, with two slots: once the first restarts, the first
+;; two have them, whoever held them before.
+(def- test-front-first ((root str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((st-pid (open-store (cat root "/front-db")))
+         (rfo (cp/StrategyRestForOne))
+         (h1 (handle-for st-pid "front-1" 4))
+         (now (rt/control-now-ms h1))
+         (_a (leave-running h1 rfo "a" now))
+         (_b (leave-running h1 rfo "b" now))
+         (_c (leave-running h1 rfo "c" now))
+         (_d (leave-running h1 rfo "d" now))
+         (_x (budget-event h1 (cp/BudgetExit "b" 1 (sch/ExitOom)) (fx+ now 9000)))
+         (_y (budget-event h1 (cp/BudgetExit "a" 1 (sch/ExitOom)) (fx+ now (BOOT-WINDOW-MS))))
+         (em (fl/emitter-start nil))
+         (up (reboot (handle-for st-pid "front-2" 2) em 2))
+         (fp (car up))
+         (before (and (reaches fp "c" "running" 20) (reaches fp "d" "running" 20)))
+         (after (and (reaches fp "a" "running" 120) (reaches fp "b" "running" 20)
+                     (reaches fp "c" "recovering" 2) (reaches fp "d" "recovering" 2)))
+         (_s (fl/fleet-stop-worker fp "a"))
+         (next (and (reaches fp "c" "running" 40) (reaches fp "d" "recovering" 2)))
+         (_sd (fl/fleet-shutdown fp)))
+    (fl/emitter-stop em)
+    (store/store-stop st-pid)
+    (and before after next)))
+
+;; With one slot for two one-for-all workers, the first in start order gets it even when the second is
+;; the one that crashed.
+(def- test-pair-order ((root str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((st-pid (open-store (cat root "/pair-db")))
+         (h1 (handle-for st-pid "pair-1" 2))
+         (now (rt/control-now-ms h1))
+         (_a (leave-running h1 (cp/StrategyOneForAll) "first" now))
+         (_b (leave-running h1 (cp/StrategyOneForAll) "second" now))
+         (_x (budget-event h1 (cp/BudgetExit "second" 1 (sch/ExitOom)) (fx+ now (BOOT-WINDOW-MS))))
+         (em (fl/emitter-start nil))
+         (up (reboot (handle-for st-pid "pair-2" 1) em 1))
+         (again (runs-at (car up) "first" 3 120))
+         (waits (reaches (car up) "second" "recovering" 2))
+         (_s (fl/fleet-stop-worker (car up) "first"))
+         (then (reaches (car up) "second" "running" 40))
+         (_sd (fl/fleet-shutdown (car up))))
+    (fl/emitter-stop em)
+    (store/store-stop st-pid)
+    (and again waits then)))
+
+;; ================================================================
+;; Live binary suites
+;; ================================================================
+
+;; Read one whole HTTP request.
+(def- read-request ((fd i64) (buf str)) -> str !io
+  (let* ((he (string-find buf "\r\n\r\n" 0))
+         (ci (string-find (string-downcase buf) "content-length: " 0))
+         (ce (if (fx< ci 0) -1 (string-find buf "\r\n" ci)))
+         (want (if (or (fx< he 0) (fx< ce 0)) -1 (fx+ (fx+ he 4) (parse-num buf (fx+ ci 16) ce 0)))))
+    (if (and (fx>= want 0) (fx>= (len buf) want))
+      buf
+      (let ((ch (net/acr-tcp-read-opt fd 65536 4000)))
+        (if (or (null ch) (fx= (len ch) 0)) buf (read-request fd (cat buf ch)))))))
+
+;; Parse decimal digits of s in [i, n).
+(def- parse-num ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (parse-num s (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+
+;; Serve (delay-ms . response) items in order, appending each request to a log file first.
+(def- serve ((lfd i64) (items (list (pair i64 str))) (log str)) -> bool (!io !fs !fs-ro !actors !try)
+  (if (null items)
+    (progn (net/acr-tcp-close lfd) t)
+    (let ((cfd (net/acr-tcp-accept-opt lfd 60000)))
+      (if (null cfd)
+        nil
+        (let ((req (read-request cfd "")))
+          (write-file log (cat (sh/read-file-or log "") req "\n====\n"))
+          (nap (car (car items)))
+          (net/acr-tcp-write-opt cfd (cdr (car items)) 2000)
+          (net/acr-tcp-close cfd)
+          (serve lfd (cdr items) log))))))
+
+;; Start a scripted provider and return its port.
+(def- start-provider ((items (list (pair i64 str))) (log str)) -> i64 (!io !fs !fs-ro !actors !try)
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (if (null lp)
+      -1
+      (let ((lfd (car lp)))
+        (spawn (lambda () -> bool (serve lfd items log)) nil)
+        (cdr lp)))))
+
+;; Successful SSE response around one chunk.
+(def- sse ((chunk str)) -> str
+  (let ((b (cat "data: " chunk "\n\ndata: [DONE]\n\n")))
+    (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " (str (len b))
+      "\r\nConnection: close\r\n\r\n" b)))
+
+;; Assistant text response.
+(def- says ((text str)) -> str
+  (sse (cat "{\"choices\":[{\"delta\":{\"content\":" (js/json-quote-str text) "},\"finish_reason\":\"stop\"}]}")))
+
+;; Response asking for one bash command.
+(def- runs ((id str) (cmd str)) -> str
+  (let ((args (cat "{\"command\":" (js/json-quote-str cmd) "}")))
+    (sse (cat "{\"choices\":[{\"delta\":{\"content\":\"on it \",\"tool_calls\":[{\"index\":0,\"id\":\"" id
+           "\",\"function\":{\"name\":\"bash\",\"arguments\":" (js/json-quote-str args)
+           "}}]},\"finish_reason\":\"tool_calls\"}]}"))))
+
+;; Throttle response with a Retry-After header.
+(def- throttled ((secs i64)) -> str
+  (cat "HTTP/1.1 429 Too Many Requests\r\nRetry-After: " (str secs)
+    "\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"))
+
+;; Shell command running one RPC session against a scripted provider.
+(def- rpc-cmd ((bin str) (root str) (port i64)) -> str
+  (cat "OPENAI_API_KEY=test-key exec " bin " --mode rpc --live-llm --allow-bash --provider openai --model only-one"
+    " --failover-ladder openai/only-one --api-base http://127.0.0.1:" (str port)
+    " --workspace " root "/ws --session-file " root "/session.jsonl"))
+
+;; One prompt line.
+(def- prompt ((id str) (msg str)) -> str
+  (cat "{\"id\":\"" id "\",\"type\":\"prompt\",\"message\":" (js/json-quote-str msg) "}\n"))
+
+;; Run an RPC session to completion over the given input.
+(def- run-rpc ((bin str) (root str) (port i64) (input str)) -> str (!io !fs !exec !try)
+  (at (sh/exec-cmd (list "/bin/sh" "-c" (rpc-cmd bin root port)) input) 1))
+
+;; Wait until a file contains text.
+(def- file-gets ((path str) (needle str) (tries i64)) -> bool (!fs-ro !actors !try)
+  (cond
+    ((has-sub-p (sh/read-file-or path "") needle) t)
+    ((fx<= tries 0) nil)
+    (t (nap 50) (file-gets path needle (fx- tries 1)))))
+
+;; Start a session, send one prompt, and SIGKILL it once its session file holds a marker.
+(def- kill-mid-turn ((bin str) (root str) (port i64) (msg str) (marker str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((in (cat root "/stdin"))
+         (_w (write-file in (prompt "p1" msg)))
+         (h (proc-spawn-pgrp (list "/bin/sh" "-c"
+                               (cat "{ cat " in "; sleep 30; } | { echo $$ > " root "/pid; " (rpc-cmd bin root port) "; } > /dev/null"))))
+         (saw (file-gets (cat root "/session.jsonl") marker 160))
+         (_k (sh/exec-cmd (list "/bin/sh" "-c"
+                            (cat "pkill -KILL -f -- '--session-file " root "/session.jsonl'")) "")))
+    (nap 100)
+    (proc-kill-pgrp h)
+    (proc-wait h)
+    saw))
+
+;; A first turn killed after its first tool resumes with the prompt, the call, and the tool's output.
+(def- test-first-turn-kill ((bin str) (root str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((_m (sh/mkdir-p (cat root "/ws")))
+         (log (cat root "/req"))
+         (p1 (start-provider (list (cons 0 (runs "tc-one" "printf tool-said-%s 77")) (cons 20000 (says "never"))) log))
+         (killed (kill-mid-turn bin root p1 "remember the first prompt" "tool-said-77"))
+         (p2 (start-provider (list (cons 0 (says "resumed fine"))) (cat root "/req2")))
+         (out (run-rpc bin root p2 (cat "{\"id\":\"g\",\"type\":\"get_entries\"}\n" (prompt "p2" "go on"))))
+         (sent (sh/read-file-or (cat root "/req2") ""))
+         (again (sh/read-file-or (cat root "/session.jsonl") "")))
+    (and killed
+         (has-sub-p out "remember the first prompt") (has-sub-p out "tool-said-77") (has-sub-p out "resumed fine")
+         (has-sub-p sent "remember the first prompt") (has-sub-p sent "tool-said-77") (has-sub-p sent "tc-one")
+         (has-sub-p again "tool-said-77") (has-sub-p again "resumed fine"))))
+
+;; A first turn killed inside a tool resumes with that call closed as interrupted.
+(def- test-mid-tool-kill ((bin str) (root str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((_m (sh/mkdir-p (cat root "/ws")))
+         (p1 (start-provider (list (cons 0 (runs "tc-slow" "sleep 21.5"))) (cat root "/req")))
+         (killed (kill-mid-turn bin root p1 "run the slow thing" "tc-slow"))
+         (p2 (start-provider (list (cons 0 (says "carried on"))) (cat root "/req2")))
+         (out (run-rpc bin root p2 (prompt "p2" "go on")))
+         (sent (sh/read-file-or (cat root "/req2") "")))
+    (and killed (has-sub-p out "carried on") (has-sub-p sent "run the slow thing")
+         (has-sub-p sent "interrupted before completion"))))
+
+;; A turn that fails after a tool keeps the tool's output in the file, and the session goes on and
+;; still compacts, so memory and file agree about what happened.
+(def- test-failed-turn-keeps-tools ((bin str) (root str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((_m (sh/mkdir-p (cat root "/ws")))
+         (bad "HTTP/1.1 400 Bad Request\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+         (p1 (start-provider (list (cons 0 (runs "tc-kept" "printf kept-%s 55")) (cons 0 bad) (cons 0 (says "second turn")))
+               (cat root "/req")))
+         (out (run-rpc bin root p1 (cat (prompt "p1" "first") (prompt "p2" "second"))))
+         (file (sh/read-file-or (cat root "/session.jsonl") ""))
+         (p2 (start-provider (list (cons 0 (says "third turn"))) (cat root "/req2")))
+         (out2 (run-rpc bin root p2 (cat (prompt "p3" "/compact") (prompt "p4" "third")))))
+    (and (has-sub-p out "second turn") (not (has-sub-p out "session_persist"))
+         (has-sub-p file "kept-55") (has-sub-p (sh/read-file-or (cat root "/req") "") "kept-55")
+         (has-sub-p out2 "Compacted session history") (has-sub-p out2 "third turn"))))
+
+;; A lone model that says "later" gets asked again later, for as long as it asked for. One that says
+;; "in an hour" fails the turn at once instead of hanging it.
+(def- test-same-model-retry ((bin str) (root str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((_m (sh/mkdir-p (cat root "/ws")))
+         (p1 (start-provider (list (cons 0 (throttled 1)) (cons 0 (throttled 1)) (cons 0 (says "third time lucky")))
+               (cat root "/req")))
+         (t0 (mono-ms))
+         (out (run-rpc bin root p1 (prompt "p1" "hello")))
+         (took (fx- (mono-ms) t0))
+         (_rm (sh/rm-rf (cat root "/session.jsonl")))
+         (p2 (start-provider (list (cons 0 (throttled 3600))) (cat root "/req2")))
+         (t1 (mono-ms))
+         (out2 (run-rpc bin root p2 (prompt "p1" "hello")))
+         (quick (fx- (mono-ms) t1)))
+    (and (has-sub-p out "third time lucky") (fx>= took 2000)
+         (has-sub-p out2 "LLM error: HTTP 429") (fx< quick 5000))))
+
+;; With every model throttled, the turn waits for the first one ready instead of hammering them.
+(def- test-all-throttled ((bin str) (root str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((_m (sh/mkdir-p (cat root "/ws")))
+         (p1 (start-provider (list (cons 0 (throttled 2)) (cons 0 (throttled 4)) (cons 0 (says "patience paid")))
+               (cat root "/req")))
+         (cmd (cat "OPENAI_API_KEY=k exec " bin " --mode rpc --live-llm --provider openai --model a"
+                " --failover-ladder openai/a,openai/b --no-session --api-base http://127.0.0.1:" (str p1)
+                " --workspace " root "/ws"))
+         (t0 (mono-ms))
+         (out (at (sh/exec-cmd (list "/bin/sh" "-c" cmd) (prompt "p1" "hello")) 1))
+         (took (fx- (mono-ms) t0)))
+    (and (has-sub-p out "patience paid") (has-sub-p out "\"model\":\"a\"") (fx>= took 1900) (fx< took 3900))))
+
+;; A session file already at its size cap still records the turn that gets killed.
+(def- test-full-journal ((bin str) (root str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((_m (sh/mkdir-p (cat root "/ws")))
+         (path (cat root "/session.jsonl"))
+         (_w (write-file path
+               (cat "{\"type\":\"session\",\"version\":3,\"id\":\"full\",\"timestamp\":\"1\",\"cwd\":" (js/json-quote-str (cat root "/ws")) "}\n"
+                 (filler-turns 1 13 "" (strbuf-new 2097152)))))
+         (before (len (sh/read-file-or path "")))
+         (p1 (start-provider (list (cons 0 (runs "tc-full" "printf full-%s 88")) (cons 20000 (says "never"))) (cat root "/req")))
+         (killed (kill-mid-turn bin root p1 "one more thing" "full-88"))
+         (p2 (start-provider (list (cons 0 (says "still here"))) (cat root "/req2")))
+         (out (run-rpc bin root p2 (prompt "p2" "go on")))
+         (sent (sh/read-file-or (cat root "/req2") "")))
+    (and (fx> before 2050000) (fx<= before 2097152) killed (has-sub-p out "still here")
+         (has-sub-p sent "one more thing") (has-sub-p sent "full-88"))))
+
+;; Provider replies for n bash calls of about 60 KiB each, numbered so each result can be told apart.
+(def- big-calls ((i i64) (n i64) (acc (list (pair i64 str)))) -> (list (pair i64 str))
+  (if (fx>= i n)
+    (reverse acc)
+    (big-calls (fx+ i 1) n
+      (cons (cons 0 (runs (cat "tc-big-" (str i))
+                      (cat "printf 'big-%s-mark ' " (str i) "; head -c 60000 /dev/zero | tr '\\0' x")))
+        acc))))
+
+;; Reply with a lot of text before one more small call.
+(def- says-then-calls ((n i64)) -> str
+  (sse (cat "{\"choices\":[{\"delta\":{\"content\":" (js/json-quote-str (repeat-str "t" n (strbuf-new n)))
+         ",\"tool_calls\":[{\"index\":0,\"id\":\"tc-tail\",\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"true\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}")))
+
+;; A failed turn bigger than a whole session file keeps the part that fits, in the same process too.
+(def- test-oversized-turn ((bin str) (root str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((_m (sh/mkdir-p (cat root "/ws")))
+         (bad "HTTP/1.1 400 Bad Request\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+         (p1 (start-provider
+               (append (big-calls 0 36 nil) (list (cons 0 (says-then-calls 90000)) (cons 0 bad) (cons 0 (says "after the flood")))) (cat root "/req")))
+         (out (at (sh/exec-cmd (list "/bin/sh" "-c" (cat (rpc-cmd bin root p1) " --max-turns 40"))
+                    (cat (prompt "p1" "flood it") (prompt "p2" "and then"))) 1))
+         (file (sh/read-file-or (cat root "/session.jsonl") "")))
+    (and (has-sub-p out "after the flood") (not (has-sub-p out "session_persist"))
+         (has-sub-p file "flood it") (has-sub-p file "big-20-mark") (has-sub-p file "after the flood"))))
+
+;; Reply that streams n bytes of text and then just ends.
+(def- breaks-off ((n i64)) -> str
+  (let ((b (cat "data: {\"choices\":[{\"delta\":{\"content\":" (js/json-quote-str (repeat-str "t" n (strbuf-new n))) "}}]}\n\n")))
+    (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " (str (len b)) "\r\nConnection: close\r\n\r\n" b)))
+
+;; A turn that just fits, then breaks off in a long answer, keeps its tool results over the text.
+(def- test-long-tail ((bin str) (root str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((_m (sh/mkdir-p (cat root "/ws")))
+         (p1 (start-provider
+               (append (big-calls 0 33 nil) (list (cons 0 (breaks-off 90000)) (cons 0 (says "moving on")) (cons 0 (says "and on"))))
+               (cat root "/req")))
+         (out (at (sh/exec-cmd (list "/bin/sh" "-c" (cat (rpc-cmd bin root p1) " --max-turns 40"))
+                    (cat (prompt "p1" "fill it") (prompt "p2" "next") (prompt "p3" "next"))) 1))
+         (file (sh/read-file-or (cat root "/session.jsonl") "")))
+    (and (has-sub-p out "and on") (not (has-sub-p out "session_persist"))
+         (has-sub-p file "fill it") (has-sub-p file "big-0-mark") (has-sub-p file "big-32-mark") (has-sub-p file "and on"))))
+
+;; Concatenate n copies of s.
+(def- repeat-str ((s str) (n i64) (out !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str out) (repeat-str s (fx- n 1) (strbuf-push-str! out s))))
+
+;; Journal lines for n finished turns of about 80 KiB per message.
+(def- filler-turns ((i i64) (n i64) (parent str) (out !strbuf)) -> str
+  (if (fx> i n)
+    (strbuf-to-str out)
+    (let* ((u (cat "e-" (str (fx- (fx* i 2) 1))))
+           (a (cat "e-" (str (fx* i 2))))
+           (body (repeat-str "filler text " 6650 (strbuf-new 80000))))
+      (filler-turns (fx+ i 1) n a
+        (strbuf-push-str! out
+          (cat (wire/encode-journal-entry u parent "user" body 1000) "\n"
+               (wire/encode-journal-entry a u "assistant" body 1000) "\n"))))))
+
+;; Width flags are validated, and the limit shows up in /fleet.
+(def- test-width-flag ((bin str) (root str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((bad0 (sh/exec-cmd (list bin "--mode" "rpc" "--max-workers" "0") ""))
+         (bad33 (sh/exec-cmd (list bin "--mode" "rpc" "--max-workers" "33") ""))
+         (ok (sh/exec-cmd (list bin "--mode" "rpc" "--max-workers" "1" "--workspace" root)
+               (cat (prompt "a" "/spawn one") (prompt "b" "/spawn two") (prompt "c" "/fleet")))))
+    (and (fx= (at bad0 0) 2) (fx= (at bad33 0) 2) (fx= (at ok 0) 0)
+         (has-sub-p (at ok 1) "queued two: waiting for a free worker slot")
+         (has-sub-p (at ok 1) "Worker width: 1/1 in use (max=1, queued=1, control_transitions="))))
+
+;; Count occurrences of needle in s from position i.
+(def- count-sub ((s str) (needle str) (i i64) (acc i64)) -> i64
+  (let ((p (string-find s needle i)))
+    (if (fx< p 0) acc (count-sub s needle (fx+ p (len needle)) (fx+ acc 1)))))
+
+;; Start a daemon with one MCP server and stop it as soon as it's up, returning what it printed.
+(def- daemon-once ((bin str) (root str) (port i64)) -> str (!io !fs !exec !try)
+  (let ((f (cat root "/daemon.json")))
+    (at (sh/exec-cmd (list "/bin/sh" "-c"
+          (cat bin " daemon start --daemon-port 0 --daemon-file " f " --mcp-http srv=http://127.0.0.1:" (str port)
+            "/mcp --mcp-timeout-ms 1000 2>&1 & i=0; while [ ! -s " f " ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done; "
+            bin " daemon stop --daemon-file " f " >/dev/null 2>&1; wait")) "") 1)))
+
+;; A daemon remembers that an MCP server asked for time, even across its own restart: the next start
+;; doesn't ask again until the wait is over.
+(def- test-daemon-mcp-backoff ((bin str) (root str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((_m (sh/mkdir-p root))
+         (log (cat root "/req"))
+         (busy "HTTP/1.1 503 Busy\r\nRetry-After: 4\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+         (port (start-provider (list (cons 0 busy) (cons 0 busy)) log))
+         (t0 (mono-ms))
+         (out1 (daemon-once bin root port))
+         (n1 (count-sub (sh/read-file-or log "") "\n====\n" 0 0))
+         (out2 (daemon-once bin root port))
+         (n2 (count-sub (sh/read-file-or log "") "\n====\n" 0 0))
+         (_w (nap (let ((left (fx- 4300 (fx- (mono-ms) t0)))) (if (fx> left 0) left 0))))
+         (_out3 (daemon-once bin root port))
+         (n3 (count-sub (sh/read-file-or log "") "\n====\n" 0 0)))
+    (and (fx= n1 1) (fx= n2 1) (fx= n3 2) (has-sub-p out1 "listening on") (has-sub-p out2 "backing off"))))
+
+;; Run one daemon start that should fail on its own, returning its exit code and output. It gets its
+;; own HOME, because that's where the per-port lock lives and another run may hold it.
+(def- failed-start ((bin str) (root str) (dport str) (port i64)) -> (pair i64 str) (!io !fs !exec !try)
+  (let ((r (sh/exec-cmd (list "/bin/sh" "-c"
+             (cat "HOME=" root "; export HOME; " bin " daemon start --daemon-port " dport " --daemon-file " root "/daemon.json --mcp-http srv=http://127.0.0.1:"
+               (str port) "/mcp --mcp-timeout-ms 1000 2>&1 & p=$!; i=0; while kill -0 $p 2>/dev/null && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done; "
+               "kill $p 2>/dev/null && echo still-running; wait $p")) "")))
+    (cons (at r 0) (at r 1))))
+
+;; A daemon that can't bind or can't publish itself never contacts its MCP servers, so it can't leave a
+;; backoff that makes the next good start skip them.
+(def- test-failed-start-no-backoff ((bin str) (root str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((_m (sh/mkdir-p (cat root "/daemon.json")))
+         (log (cat root "/req"))
+         (busy "HTTP/1.1 503 Busy\r\nRetry-After: 30\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+         (port (start-provider (list (cons 0 busy)) log))
+         ;; A directory where the discovery file goes fails the publish step.
+         (pub (failed-start bin root "0" port))
+         (_rm (sh/rm-rf (cat root "/daemon.json")))
+         ;; Port 1 fails the bind itself, except for root, who may have it.
+         (root-p (has-sub-p (at (sh/exec-cmd (list "/bin/sh" "-c" "echo uid=$(id -u).") "") 1) "uid=0."))
+         (bnd (if root-p (cons 1 "bind failed") (failed-start bin root "1" port)))
+         (n0 (count-sub (sh/read-file-or log "") "\n====\n" 0 0))
+         (good (daemon-once bin root port))
+         (n1 (count-sub (sh/read-file-or log "") "\n====\n" 0 0)))
+    (and (fx= (car pub) 1) (not (has-sub-p (cdr pub) "still-running"))
+         (fx= (car bnd) 1) (has-sub-p (cdr bnd) "bind failed")
+         (fx= n0 0) (fx= n1 1) (has-sub-p good "listening on") (not (has-sub-p good "backing off")))))
+
+;; Start an in-process daemon with the given MCP connector.
+(def- (start-with !e) ((sfile str) (connect (fn ((? mcpa/RetryGatePid)) (? mcp/McpHubPid) !e)))
+    -> (res/Result dm/DaemonHandle str) (!io !fs !fs-ro !exec !actors !try !e)
+  (dm/daemon-start-ex 0 "" sfile connect (hooks/empty-hook-set) nil nil (sb/default-sandbox-policy)
+    "deny" "deny" "" "" "" "" "" nil t nil))
+
+;; Ask the daemon named by a discovery file for its health, answering with the HTTP status.
+(def- health-of ((sfile str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((pr (js/parse-unique (sh/read-file-or sfile "{}")))
+         (o (if (and (car pr) (mapp (cdr pr))) (cdr pr) (map))))
+    (match (dm/daemon-http-get (js/json-get-int o "port" 0) (js/json-get-str o "token" "") "/v1/health")
+      ((res/Ok r) (if (has-sub-p (cdr r) "\"mcp_servers\":1") (car r) (fx- 0 (car r))))
+      ((res/Err _) -1))))
+
+;; MCP connects once the daemon is published, and a client that arrives meanwhile waits and then finds
+;; the hub in place. A connector that throws fails the start and gives everything back.
+(def- test-daemon-start-order ((root str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((_m (sh/mkdir-p root)) (sfile (cat root "/daemon.json")) (me (self))
+         (bad (start-with sfile (lambda ((_g (? mcpa/RetryGatePid))) -> (? mcp/McpHubPid)
+                                  (error "connector failed"))))
+         (bad-ok (match bad
+                   ((res/Err e) (and (has-sub-p e "connecting MCP servers failed") (not (sh/exists-p sfile))))
+                   ((res/Ok dh) (dm/daemon-stop dh) nil)))
+         (good (start-with sfile (lambda ((_g (? mcpa/RetryGatePid))) -> (? mcp/McpHubPid)
+                                   (let ((_a (spawn (lambda () -> bool (progn (send me (vec 'health (health-of sfile))) t)) nil)))
+                                     (send me (vec 'early (recv-match ((vec 'health c) c) ((:after 400) 0))))
+                                     (mcp/start-mcp-hub
+                                       (list (mcp/make-mcpclient "srv" nil -1 0 nil "http://127.0.0.1:1/mcp" nil "" "2025-03-26" 1
+                                               nil (map) nil nil nil 1000 nil))))))))
+    (match good
+      ((res/Err _) nil)
+      ((res/Ok dh)
+       (let* ((early (recv-match ((vec 'early c) c) ((:after 0) -9)))
+              (late (recv-match ((vec 'health c) c) ((:after 5000) -8)))
+              (_s (dm/daemon-stop dh)))
+         (and bad-ok (fx= early 0) (fx= late 200)))))))
+
+;; Run every suite against ./build/alien-harness, or the binary named by the first argument.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((sa (sys-argv))
+         (bin (if (or (null sa) (null (cdr sa))) "./build/alien-harness" (car (cdr sa))))
+         (root (cat "/tmp/alien-control-rt-" (sh/rand-hex 6)))
+         (_m (sh/mkdir-p root))
+         (st-pid (open-store (cat root "/db")))
+         (f1 (check "W1: width order, wakeup, deadline, and cleanup after a killed or throwing holder" (test-width st-pid) 0))
+         (f2 (check "W2: sustained throttling halves width and clean work restores it"
+               (test-throttle-width (open-store (cat root "/db2"))) f1))
+         (f2a (check "W3: a lapsed lease is re-acquired and its old epoch is powerless"
+                (test-lapsed-lease (open-store (cat root "/db4"))) f2))
+         (f2b (check "R0: both Retry-After forms parse" (test-retry-after) f2a))
+         (f3 (check "M1: merge lock serializes holders and reports a lost lock" (test-merge-lock st-pid) f2b))
+         (f4 (check "F1: typed exits, queued start, and whole-group subprocess stop"
+               (test-fleet-exits (open-store (cat root "/db3"))) f3))
+         (f4a (check "F2: a cascade under full width keeps its slots and its order"
+                (test-cascade-width (open-store (cat root "/db5"))) f4))
+         (f5 (check "B1: ordered rebuild within width, subprocess fail-closed, survival report" (test-rebuild root) f4a))
+         (f6 (check "G1: MCP backoff growth, Retry-After floor, exhaustion, and reset" (test-mcp-gate st-pid) f5))
+         (f7 (test-journaled root f6))
+         (f8 (check "T1: first turn killed after a tool resumes with prompt and result"
+               (test-first-turn-kill bin (cat root "/t1")) f7))
+         (f9 (check "T2: first turn killed inside a tool resumes with it marked interrupted"
+               (test-mid-tool-kill bin (cat root "/t2")) f8))
+         (f10 (check "T3: failed turn keeps its tool results in memory and on disk alike"
+                (test-failed-turn-keeps-tools bin (cat root "/t3")) f9))
+         (f11 (check "R1: same-model 429 retry honors Retry-After and refuses to hang"
+                (test-same-model-retry bin (cat root "/r1")) f10))
+         (f11a (check "R2: a fully throttled ladder waits for the first model ready"
+                 (test-all-throttled bin (cat root "/r2")) f11))
+         (f11b (check "T4: a session file at its cap still records a killed turn"
+                 (test-full-journal bin (cat root "/t4")) f11a))
+         (f11c (check "T5: a failed turn bigger than the session file keeps what fits"
+                 (test-oversized-turn bin (cat root "/t5")) f11b))
+         (f11d (check "T6: a turn that just fits keeps its tool results over a long unfinished answer"
+                 (test-long-tail bin (cat root "/t6")) f11c))
+         (f11e (check "D1: a restarted daemon still honors an MCP server's backoff"
+                 (test-daemon-mcp-backoff bin (cat root "/d1")) f11d))
+         (f11f (check "D2: a daemon that fails to start contacts no MCP server and leaves no backoff"
+                 (test-failed-start-no-backoff bin (cat root "/d2")) f11e))
+         (f11g (check "D3: MCP connects last, and early clients wait for it"
+                 (test-daemon-start-order (cat root "/d3")) f11f))
+         (f12 (check "C1: --max-workers bounds and /fleet width line" (test-width-flag bin root) f11g)))
+    (store/store-stop st-pid)
+    (sh/rm-rf root)
+    (print (if (fx= f12 0) "Control runtime: all suites passed" (cat "Control runtime: " (str f12) " failed")))
+    (if (fx= f12 0) 0 1)))

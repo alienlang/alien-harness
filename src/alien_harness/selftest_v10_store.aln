@@ -1,0 +1,311 @@
+;;; src/alien_harness/selftest_v10_store.aln -- Runtime self-tests T44..T47 for the
+;;; table 9 store and persistent daemon control plane. Pure transitions live in
+;;; selftest_v10_cp; these suites prove the actor, journal, and daemon wiring.
+
+(module alien_harness.selftest_v10_store
+  (export run-v10-store-self-tests)
+
+  (import result :as res)
+  (import sh :as sh)
+  (import db.store :as dst)
+  (import db.storage :as stor)
+  (import alien_harness.schema :as sch)
+  (import alien_harness.control_plane :as cp)
+  (import alien_harness.store :as store)
+  (import alien_harness.daemon :as dm)
+
+  ;; Send one control request and unwrap its reply.
+  (def- ctl ((st store/StorePid) (r cp/ControlReq)) -> cp/ControlResp (!io !actors)
+    (match (store/store-call st (store/ReqControl r) 5000)
+      ((store/RespControl x) x)
+      ((store/RespErr e) (cp/CpRejected e))
+      (_ (cp/CpRejected "transport"))))
+
+  ;; Open a test store, or fail the suite loudly.
+  (def- open-store ((dir str)) -> store/StorePid (!io !fs !fs-ro !exec !actors !try)
+    (match (store/store-start dir (list (sch/make-providerentry "p" "m")
+                                        (sch/make-providerentry "q" "n")))
+      ((res/Ok st) st)
+      ((res/Err e) (error e))))
+
+  ;; Control snapshot for one scope.
+  (def- snap ((st store/StorePid) (scope str) (now i64)) -> cp/ControlSnapshot (!io !actors)
+    (match (ctl st (cp/CpSnapshot scope now))
+      ((cp/CpSnapshotDone s) s)
+      (_ (error "snapshot failed"))))
+
+  ;; A recovering worker budget.
+  (def- worker ((name str) (kind str)) -> cp/WorkerBudget
+    (cp/make-workerbudget name "role" kind "p" "m" (cp/StrategyRestForOne) (cp/PolicyPermanent)
+      3 60000 t 0 (cp/LifeRecovering) 0 nil 0 0 nil))
+
+  ;; Write one raw table 9 row into a closed journal.
+  (def- put-raw ((dir str) (pk i64) (scope str) (kind str) (json str)) -> bool (!io !fs !try)
+    (match (stor/disk-db-open-mode dir 200000 2097152 (stor/DurableTier2Sync))
+      ((res/Err _) nil)
+      ((res/Ok db)
+       (match (stor/disk-db-exec-txn-checked db
+                (lambda ((tx dst/DbTxn))
+                  (match (dst/db-txn-put tx 9
+                           (sch/control->row (sch/make-controlrec pk scope kind json 1 0)))
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok tx1) (res/Ok (cons tx1 t))))))
+         ((stor/DiskTxnOk db2 _) (stor/disk-db-close db2) t)
+         ((stor/DiskTxnErr db2 _) (stor/disk-db-close db2) nil)))))
+
+  ;; T44: overlay renewals, queued promotion, backoff timing, and budget mirroring.
+  (def- t44-store-transactions ((root str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+    (let* ((dir (cat root "/t44")) (st (open-store dir))
+           (_c (ctl st (cp/CpWidth "session" (cp/WidthConfigure 1) 0)))
+           (a (ctl st (cp/CpWidth "session" (cp/WidthRequest "a" "i" "" "o" "actor" 60000) 0)))
+           (ep (match a ((cp/CpWidthDone e _ _) e) (_ -1)))
+           (lep (match a ((cp/CpWidthDone _ s _) (cp/widthlease-epoch (car (cp/widthstate-leases s)))) (_ -1)))
+           (ren (ctl st (cp/CpWidth "session" (cp/WidthRenew "a" lep 60000) 50000)))
+           (exp (ctl st (cp/CpWidth "session" (cp/WidthExpire) 80000)))
+           (_q (ctl st (cp/CpWidth "session" (cp/WidthRequest "b" "i" "" "o" "actor" 60000) 80000)))
+           (_rel (ctl st (cp/CpWidth "session" (cp/WidthRelease "a" lep) 80001)))
+           (poll (ctl st (cp/CpWidth "session" (cp/WidthRequest "b" "i" "" "o" "actor" 60000) 80002)))
+           (width-ok (and (fx= (match ren ((cp/CpWidthDone e _ _) e) (_ -1)) ep)
+                          (match exp ((cp/CpWidthDone _ s _) (fx= (len (cp/widthstate-leases s)) 1)) (_ nil))
+                          (match poll
+                            ((cp/CpWidthDone _ _ es)
+                             (match es ((cons (cp/WidthGranted l) _)
+                                        (equal (cp/widthlease-request-id l) "b")) (_ nil)))
+                            (_ nil))))
+           (b1 (cp/initial-backoff-state "mcp:one" 200 5000 1))
+           (_f1 (ctl st (cp/CpBackoff "session" b1 (cp/BackoffFailed "" 1 1 0) 1000)))
+           (_f2 (ctl st (cp/CpBackoff "session" b1 (cp/BackoffFailed "" 1 2 0) 6000)))
+           (p1 (ctl st (cp/CpBackoff "session" b1 (cp/BackoffPoll) 6001)))
+           (b2 (cp/initial-backoff-state "mcp:two" 200 4000 2))
+           (_g1 (ctl st (cp/CpBackoff "session" b2 (cp/BackoffFailed "r:1:fail" 1 1 0) 0)))
+           (_g2 (ctl st (cp/CpBackoff "session" b2 (cp/BackoffFailed "r:2:fail" 2 1 0) 100)))
+           (g3 (ctl st (cp/CpBackoff "session" b2 (cp/BackoffFailed "r:3:fail" 6 1 0) 4100)))
+           (backoff-ok (and (match p1 ((cp/CpBackoffDone _ _ es) (equal es (list (cp/BackoffGaveUp 1)))) (_ nil))
+                            (match g3 ((cp/CpBackoffDone _ s _)
+                                       (match (cp/backoffstate-phase s)
+                                         ((cp/BackoffWaiting 1 _ _) t) (_ nil))) (_ nil))))
+           (_a (ctl st (cp/CpBudget "session" "g" (cp/BudgetAddWorker (worker "a" "actor")) 0)))
+           (_b (ctl st (cp/CpBudget "session" "g" (cp/BudgetAddWorker (worker "b" "actor")) 0)))
+           (_s (ctl st (cp/CpBudget "session" "g" (cp/BudgetSpawned "a" 0 1 "p" "m" "") 10)))
+           (_e (ctl st (cp/CpBudget "session" "g" (cp/BudgetExit "a" 1 (sch/ExitOom)) 1000)))
+           (row (match (store/store-call st (store/ReqGetWorkerByName "a") 3000)
+                  ((store/RespWorkerOpt w) w) (_ nil)))
+           (_stop (store/store-stop st)) (st2 (open-store dir)) (sn (snap st2 "session" 90000))
+           (ok (and width-ok backoff-ok (not (null row))
+                    (equal (sch/workerrec-state row) "restarting")
+                    (equal (sch/workerrec-fail-window row) "1000")
+                    (fx= (len (cp/controlsnapshot-backoffs sn)) 2)
+                    (fx> (cp/controlsnapshot-transitions sn) 0)))
+           (_stop2 (store/store-stop st2)))
+      ok))
+
+  ;; T45: boot replacement rules, persisted reports, and corrupt control rows.
+  (def- t45-boot-and-corruption ((root str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+    (let* ((dir (cat root "/t45")) (st (open-store dir))
+           (_a (ctl st (cp/CpBudget "session" "g" (cp/BudgetAddWorker (worker "a" "actor")) 0)))
+           (_b (ctl st (cp/CpBudget "session" "g" (cp/BudgetAddWorker (worker "b" "actor")) 0)))
+           (_c (ctl st (cp/CpBudget "session" "h" (cp/BudgetAddWorker (worker "c" "subproc")) 0)))
+           (_sa (ctl st (cp/CpBudget "session" "g" (cp/BudgetSpawned "a" 0 1 "p" "m" "") 10)))
+           (_sb (ctl st (cp/CpBudget "session" "g" (cp/BudgetSpawned "b" 0 1 "p" "m" "") 10)))
+           (_t1 (store/store-call st (store/ReqEnqueueTask "run" "x" 3 0) 3000))
+           (_t2 (store/store-call st (store/ReqEnqueueTask "keep" "y" 3 0) 3000))
+           (_cl (store/store-call st (store/ReqClaimTask "a" 90000 0) 3000))
+           (_m1 (store/store-call st (store/ReqPostMail "me" "remote:peer" "t" "p" 0) 3000))
+           (_m2 (store/store-call st (store/ReqPostMail "me" "local" "t" "p" 0) 3000))
+           (_f (store/store-call st (store/ReqRecordProviderFault "p" "m" "provider_429" 5000 1000) 3000))
+           (_lk (ctl st (cp/CpMerge "session" "cp:merge:ws"
+                          (cp/MergeAcquire "old" "" "h" "l" 90000) 1000)))
+           (boot (ctl st (cp/CpReconcileBoot "session" (cp/make-bootinput "new" 1 nil) 2000)))
+           (plan (match boot ((cp/CpBootDone p) p) (_ (error "boot failed"))))
+           (rep (cp/bootplan-report plan))
+           (tasks (match (store/store-call st (store/ReqListTasks) 3000) ((store/RespTasks xs) xs) (_ nil)))
+           (mail (match (store/store-call st (store/ReqPollMail "local") 3000) ((store/RespMails xs) xs) (_ nil)))
+           (evs (match (store/store-call st (store/ReqTailEvents 5) 3000) ((store/RespEvents xs) xs) (_ nil)))
+           (boot-ok (and (fx= (len (cp/bootplan-tasks plan)) 1) (fx= (len tasks) 2)
+                         (fx= (len mail) 1) (fx= (cp/bootreport-replayed-remote-mail rep) 1)
+                         (fx= (len (cp/bootreport-rebuilt-actors rep)) 1)
+                         (fx= (len (cp/bootreport-queued-actors rep)) 1)
+                         (fx= (len (cp/bootreport-fenced-merge-locks rep)) 1)
+                         (fx>= (string-find (str evs) "BOOT_REPORT" 0) 0)))
+           (_stop (store/store-stop st))
+           (dup-dir (cat root "/t45-dup")) (d1 (open-store dup-dir))
+           (_w (ctl d1 (cp/CpWidth "session" (cp/WidthConfigure 2) 0))) (_x (store/store-stop d1))
+           (_p (put-raw dup-dir 99 "session" "width" "{\"v\":1}"))
+           (dup-ok (match (store/store-start dup-dir nil)
+                     ((res/Err e) (fx>= (string-find e "duplicate" 0) 0)) (_ nil)))
+           (bad-dir (cat root "/t45-bad")) (d2 (open-store bad-dir)) (_x2 (store/store-stop d2))
+           (_p2 (put-raw bad-dir 1 "session" "width" "{\"v\":2}"))
+           (d3 (open-store bad-dir))
+           (bad (ctl d3 (cp/CpSnapshot "session" 100)))
+           (bevs (match (store/store-call d3 (store/ReqTailEvents 5) 3000) ((store/RespEvents xs) xs) (_ nil)))
+           (_x3 (store/store-stop d3)))
+      (and boot-ok dup-ok (match bad ((cp/CpRejected _) t) (_ nil))
+           (fx>= (string-find (str bevs) "CONTROL_REJECTED" 0) 0))))
+
+  ;; Recovery facts from a control reply.
+  (def- recovery-of ((r cp/ControlResp)) -> cp/DaemonRecovery
+    (match r ((cp/CpRecoveryDone x) x) (_ (cp/make-daemonrecovery "bad" nil nil))))
+
+  ;; True when a fenced lock list names one lock.
+  (def- fenced-has-p ((xs (list cp/BootFencedLock)) (name str)) -> bool
+    (and (not (null xs))
+         (or (equal (cp/bootfencedlock-name (car xs)) name) (fenced-has-p (cdr xs) name))))
+
+  ;; Claim, lock, and recover instances lo..hi at their own times.
+  (def- recovery-cycles ((st store/StorePid) (i i64) (hi i64)) -> bool (!io !actors)
+    (if (fx> i hi)
+      t
+      (let ((id (cat "daemon-" (str i))) (now (fx+ 10000 i)))
+        (ctl st (cp/CpClaimDaemonInstance "daemon" id now))
+        (ctl st (cp/CpMerge "daemon" (cat "cp:merge:w" (str i))
+                  (cp/MergeAcquire id "" "h" "l" 900000) now))
+        (ctl st (cp/CpRecoverDaemon "daemon" now))
+        (recovery-cycles st (fx+ i 1) hi))))
+
+  ;; T46: fenced branch merges and daemon recovery across crashes and claims.
+  (def- t46-fencing-and-recovery ((root str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+    (let* ((dir (cat root "/t46")) (st (open-store dir))
+           (_n (store/store-call st (store/ReqPutNote "br" "r" "note" "base" "c" 0) 3000))
+           (_fa (store/store-call st (store/ReqBranchFork "main" "a") 3000))
+           (_na (store/store-call st (store/ReqPutNote "br" "a" "note" "ka" "alpha" 10) 3000))
+           (_ca (store/store-call st (store/ReqBranchCheckpoint "a" 20) 3000))
+           (_sw (store/store-call st (store/ReqBranchSwitch "main" 25) 3000))
+           (_fb (store/store-call st (store/ReqBranchFork "main" "b") 3000))
+           (_nb (store/store-call st (store/ReqPutNote "br" "b" "note" "kb" "beta" 30) 3000))
+           (_cb (store/store-call st (store/ReqBranchCheckpoint "b" 40) 3000))
+           (bogus (store/store-call st (store/ReqBranchMerge "nope" "main" "a" "main" 50) 3000))
+           (acq (ctl st (cp/CpMerge "session" "cp:merge:branch:main"
+                          (cp/MergeAcquire "i" "" "h1" "l" 10) 100)))
+           (e1 (match acq ((cp/CpMergeDone _ s _) (cp/mergelockstate-epoch-floor s)) (_ -1)))
+           (stale (store/store-call st (store/ReqBranchMergeFenced "main" "a" "b" "main" "h1" e1 110) 5000))
+           (acq2 (ctl st (cp/CpMerge "session" "cp:merge:branch:main"
+                           (cp/MergeAcquire "i" "" "h2" "l" 90000) 111)))
+           (e2 (match acq2 ((cp/CpMergeDone _ s _) (cp/mergelockstate-epoch-floor s)) (_ -1)))
+           (busy (store/store-call st (store/ReqBranchMerge "main" "a" "b" "main" 112) 5000))
+           (good (store/store-call st (store/ReqBranchMergeFenced "main" "a" "b" "main" "h2" e2 113) 5000))
+           (merge-ok (and (match bogus ((store/RespErr _) t) (_ nil))
+                          (match stale ((store/RespErr _) t) (_ nil)) (fx= e2 (fx+ e1 2))
+                          (match busy ((store/RespErr _) t) (_ nil))
+                          (match good ((store/RespMerge t _ _) t) (_ nil))))
+           (_stop (store/store-stop st))
+           (dd (cat root "/t46-daemon")) (d (open-store dd))
+           (_c1 (ctl d (cp/CpClaimDaemonInstance "daemon" "daemon-1" 0)))
+           (_l1 (ctl d (cp/CpRate "daemon" (cp/RateAcquire "r1" "l1" "daemon-1" "sess-a"
+                         (list (sch/make-providerentry "p" "m")) 90000) 0)))
+           (_l2 (ctl d (cp/CpRate "daemon" (cp/RateAcquire "r2" "l2" "other" "sess-b"
+                         (list (sch/make-providerentry "q" "n")) 90000) 0)))
+           (_f (ctl d (cp/CpRate "daemon" (cp/RateProviderFault "p" "m" (sch/ExitProviderThrottle 0) 5000) 0)))
+           (_w1 (ctl d (cp/CpMerge "daemon" "cp:merge:aaa"
+                         (cp/MergeAcquire "daemon-1" "sess-a" "h1" "l" 90000) 0)))
+           (_w2 (ctl d (cp/CpMerge "daemon" "cp:merge:bbb"
+                         (cp/MergeAcquire "other" "sess-b" "h2" "l" 10) 0)))
+           (r1 (recovery-of (ctl d (cp/CpRecoverDaemon "daemon" 1000))))
+           (_c2 (ctl d (cp/CpClaimDaemonInstance "daemon" "daemon-2" 1000)))
+           (_stopd (store/store-stop d)) (d2 (open-store dd))
+           ;; Daemon 2 was killed before any session step 2, so daemon 3 must
+           ;; still see daemon 1's fenced lock, with cooldowns recomputed live.
+           (r2 (recovery-of (ctl d2 (cp/CpRecoverDaemon "daemon" 3000))))
+           (chain-ok (and (fenced-has-p (cp/daemonrecovery-fenced-locks r1) "cp:merge:aaa")
+                          (fenced-has-p (cp/daemonrecovery-fenced-locks r2) "cp:merge:aaa")
+                          (fx= (cp/bootcooldown-remaining-ms
+                                 (car (cp/daemonrecovery-active-cooldowns r2))) 2000)
+                          (fx= (len (cp/ratebook-leases
+                                      (cp/controlsnapshot-rates (snap d2 "daemon" 3000)))) 1)))
+           (_fin (ctl d2 (cp/CpFinishDaemonRecovery "daemon" "daemon-2" 3000)))
+           (r3 (recovery-of (ctl d2 (cp/CpRecoverDaemon "daemon" 3001))))
+           (_stopd2 (store/store-stop d2))
+           (pd (cat root "/t46-prune")) (p (open-store pd))
+           (_cycles (recovery-cycles p 0 15))
+           (_c17 (ctl p (cp/CpClaimDaemonInstance "daemon" "daemon-17" 5000)))
+           (_w17 (ctl p (cp/CpMerge "daemon" "cp:merge:w17"
+                          (cp/MergeAcquire "daemon-17" "" "h" "l" 900000) 5000)))
+           (rp1 (recovery-of (ctl p (cp/CpRecoverDaemon "daemon" 5000))))
+           (rp2 (recovery-of (ctl p (cp/CpRecoverDaemon "daemon" 5001))))
+           (_stopp (store/store-stop p))
+           (cd (cat root "/t46-corrupt")) (c1 (open-store cd)) (_xc (store/store-stop c1))
+           (_pc (put-raw cd 99 "daemon" "width" "{corrupt"))
+           (c2 (open-store cd))
+           (corrupt-ok (match (ctl c2 (cp/CpRecoverDaemon "daemon" 100))
+                         ((cp/CpRejected _) t) (_ nil)))
+           (_xc2 (store/store-stop c2)))
+      (and merge-ok chain-ok corrupt-ok (null (cp/daemonrecovery-fenced-locks r3))
+           (fenced-has-p (cp/daemonrecovery-fenced-locks rp1) "cp:merge:w17")
+           (fenced-has-p (cp/daemonrecovery-fenced-locks rp2) "cp:merge:w17"))))
+
+  ;; T47: a real daemon keeps Unix-time cooldowns and fences across restarts.
+  (def- t47-daemon-restart ((root str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+    (let* ((ws (cat root "/t47-ws")) (sfile (cat root "/t47-state/daemon.json"))
+           (_m (sh/mkdir-p ws))
+           (file-ok (match (dm/workspace-merge-lock-name sfile) ((res/Err _) t) (_ nil))))
+      (if (not (sh/dir-p "/proc/self/fd"))
+        file-ok
+        (let* ((dh (match (dm/daemon-start 0 "" sfile nil)
+                     ((res/Ok x) x) ((res/Err e) (error e))))
+               (port (dm/daemon-port dh)) (tok (dm/daemon-token dh))
+               (fresh (dm/daemon-http-get port tok "/v1/aimd"))
+               (wall (fx* (sys-wall-seconds) 1000))
+               (rep (dm/daemon-http-post port tok "/v1/aimd/report"
+                      "{\"provider\":\"p\",\"model\":\"m\",\"kind\":\"429\",\"retry_ms\":60000}"))
+               (entries (dm/aimd-snapshot (dm/daemon-aimd dh)))
+               (lock-name (match (dm/workspace-merge-lock-name ws)
+                            ((res/Ok x) x) ((res/Err e) (error e))))
+               (_lk (ctl (dm/daemon-control-store dh)
+                      (cp/CpMerge "daemon" lock-name
+                        (cp/MergeAcquire (dm/daemon-instance-id dh) "sess-a" "h" "l" 900000) wall)))
+               (wall-ok (and (match rep ((res/Ok pr) (fx= (car pr) 200)) (_ nil))
+                             (fx= (len entries) 1)
+                             (fx> (dm/aimdentry-cool-until-ms (car entries)) wall)
+                             (fx< (dm/aimdentry-cool-until-ms (car entries)) (fx+ wall 120000))))
+               (_stop (dm/daemon-stop dh))
+               ;; A startup that can't publish its discovery file must not
+               ;; claim a phantom instance over the crashed one.
+               (_dir (sh/mkdir-p sfile))
+               (failed (match (dm/daemon-start 0 "" sfile nil) ((res/Err _) t) (_ nil)))
+               (_rmdir (sh/rm-rf sfile))
+               (dh2 (match (dm/daemon-start 0 "" sfile nil)
+                      ((res/Ok x) x) ((res/Err e) (error e))))
+               (rec (dm/daemon-recovery dh2))
+               (entries2 (dm/aimd-snapshot (dm/daemon-aimd dh2)))
+               ;; Expired leases don't count as in flight for picks or snapshots.
+               (_e1 (ctl (dm/daemon-control-store dh2)
+                      (cp/CpRate "daemon" (cp/RateAcquire "x1" "x1" (dm/daemon-instance-id dh2) "s"
+                        (list (sch/make-providerentry "q" "n")) 10) (fx* (sys-wall-seconds) 1000))))
+               (_wait (recv-match ((:after 40) t)))
+               (picked (dm/aimd-pick (dm/daemon-aimd dh2) (list (cons "q" "n"))))
+               (ep (dm/daemon-http-get (dm/daemon-port dh2) (dm/daemon-token dh2) "/v1/control-plane"))
+                              (fresh-ok (match fresh
+                           ((res/Ok pr) (and (fx= (car pr) 200)
+                                              (fx>= (string-find (cdr pr) "\"entries\":[]" 0) 0)))
+                           (_ nil)))
+               (ok (and file-ok fresh-ok wall-ok failed (fenced-has-p (cp/daemonrecovery-fenced-locks rec) lock-name)
+                        (fx= (len entries2) 1) (fx= (dm/aimdentry-cwnd (car entries2)) 2)
+                        (equal picked (cons "q" "n"))
+                        (match ep ((res/Ok pr) (and (fx= (car pr) 200)
+                                                     (fx>= (string-find (cdr pr) lock-name 0) 0))) (_ nil))))
+               (_stop2 (dm/daemon-stop dh2))
+               ;; The drained shutdown consumed the old fence, so a third
+               ;; daemon doesn't report a crash its predecessor already
+               ;; reconciled and closed cleanly.
+               (dh3 (match (dm/daemon-start 0 "" sfile nil)
+                      ((res/Ok x) x) ((res/Err e) (error e))))
+               (clean-ok (null (cp/daemonrecovery-fenced-locks (dm/daemon-recovery dh3))))
+               (_stop3 (dm/daemon-stop dh3)))
+          (and ok clean-ok)))))
+
+  ;; Print one suite result and return its failure count.
+  (def- report-one ((label str) (ok bool)) -> i64 !io
+    (print (cat (if ok "[PASS] " "[FAIL] ") label))
+    (if ok 0 1))
+
+  ;; Run T44..T47 in isolated journals under root.
+  (def run-v10-store-self-tests ((root str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let* ((f1 (report-one "T44: table 9 transactions (overlay, backoff timing, budget mirror, reopen)"
+                  (t44-store-transactions root)))
+           (f2 (report-one "T45: boot replacement rules and corrupt control rows"
+                  (t45-boot-and-corruption root)))
+           (f3 (report-one "T46: fenced branch merges and daemon recovery across crashes"
+                  (t46-fencing-and-recovery root)))
+           (f4 (report-one "T47: persistent daemon control plane (Unix time, restart, expired leases)"
+                  (t47-daemon-restart root))))
+      (fx+ f1 (fx+ f2 (fx+ f3 f4)))))
+)

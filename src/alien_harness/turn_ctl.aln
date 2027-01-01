@@ -32,6 +32,7 @@
     handle-jobs-slash
     handle-mcp-slash
     handle-worktree-slash
+    workspace-lock-name
     resume-bg-note
     make-scope-key
     format-cost-report
@@ -96,6 +97,7 @@
   (import alien_harness.store :as store)
   (import alien_harness.context :as ctxmod)
   (import alien_harness.worktree :as wt)
+  (import alien_harness.control_rt :as rt)
   (import alien_harness.bg_jobs :as bgj)
   (import alien_harness.sandbox :as sb)
   (import alien_harness.os_fd :as osfd)
@@ -648,22 +650,23 @@
                (print-err (cat "alien-harness: MCP stdio '" nm "' skipped: " e))
                (connect-stdio-mcps (cdr specs) extra-env exclude-env tmo acc))))))))
 
-  ;; Connect configured --mcp-http "name=http://..." specs with timeout cleanly at startup.
-  (def connect-http-mcps ((specs (list str)) (tmo i64) (acc (list mcp/McpClient)))
+  ;; Connect configured --mcp-http "name=http://..." specs with timeout cleanly at startup. The gate
+  ;; makes every server honor the backoff its journal already holds.
+  (def connect-http-mcps ((gate (? mcpa/RetryGatePid)) (specs (list str)) (tmo i64) (acc (list mcp/McpClient)))
       -> (list mcp/McpClient) (!io !fs !fs-ro !exec !actors !try)
     (if (null specs)
       (reverse acc)
       (let* ((s (car specs))
              (eq (string-find s "=" 0)))
         (if (fx<= eq 0)
-          (connect-http-mcps (cdr specs) tmo acc)
+          (connect-http-mcps gate (cdr specs) tmo acc)
           (let ((nm (sub s 0 eq))
                 (url (sub s (fx+ eq 1) (len s))))
-            (match (mcp/mcp-connect-http-timeout nm url nil tmo)
-              ((res/Ok cl) (connect-http-mcps (cdr specs) tmo (cons cl acc)))
+            (match (mcp/mcp-connect-http-gated gate nm url nil tmo)
+              ((res/Ok cl) (connect-http-mcps gate (cdr specs) tmo (cons cl acc)))
               ((res/Err e)
                (print-err (cat "alien-harness: MCP http '" nm "' skipped: " e))
-               (connect-http-mcps (cdr specs) tmo acc))))))))
+               (connect-http-mcps gate (cdr specs) tmo acc))))))))
 
   ;; True when a custom --api-key-env collides with a core runtime env variable.
   (def core-runtime-env-p ((k str)) -> bool
@@ -764,23 +767,25 @@
                    (match (hooks/load-hook-set (co/v07opts-hooks-files v) -1 nil)
                      ((res/Err e) (print-err (cat "alien-harness daemon: hooks load failed: " e)) 2)
                      ((res/Ok hs)
-                      (let* ((mcp-env (resolve-mcp-extra-env (co/cliopts-mcp-env-keys opts) excl-env nil))
-                             (mcp-tmo (co/cliopts-mcp-timeout-ms opts))
-                             (mcps (append (connect-stdio-mcps (co/cliopts-mcp-stdio-specs opts) mcp-env excl-env mcp-tmo nil)
-                                     (connect-http-mcps (co/cliopts-mcp-http-specs opts) mcp-tmo nil)))
-                             (hub (mcp/start-mcp-hub mcps)))
+                      (let ((mcp-env (resolve-mcp-extra-env (co/cliopts-mcp-env-keys opts) excl-env nil))
+                            (mcp-tmo (co/cliopts-mcp-timeout-ms opts)))
                         (match (dm/daemon-start-ex (co/v07opts-daemon-port v)
-                                 (co/v07opts-daemon-token v) sf hub hs
+                                 (co/v07opts-daemon-token v) sf
+                                 (lambda ((gate (? mcpa/RetryGatePid))) -> (? mcp/McpHubPid)
+                                   (mcp/start-mcp-hub
+                                     (append (connect-stdio-mcps (co/cliopts-mcp-stdio-specs opts) mcp-env excl-env mcp-tmo nil)
+                                       (connect-http-mcps gate (co/cliopts-mcp-http-specs opts) mcp-tmo nil))))
+                                 hs
                                  (co/v07opts-hooks-files v) (co/v07opts-trust-repo-hooks v)
                                  sb-pol (co/cliopts-bash-mode opts) (co/cliopts-write-mode opts)
                                  (car sp-pair) (cdr sp-pair)
                                  (co/cliopts-api-base opts) (co/cliopts-api-key-env opts)
                                  emb-key-env (co/cliopts-live-llm opts) (co/v07opts-volatile-sessions v) excl-env)
-                          ((res/Err e) (mcp/mcp-hub-close hub) (print-err (cat "alien-harness daemon: " e)) 1)
+                          ((res/Err e) (print-err (cat "alien-harness daemon: " e)) 1)
                           ((res/Ok dh)
                            (print-err (cat "alien-harness daemon listening on http://127.0.0.1:"
                                         (str (dm/daemon-port dh)) " (state: " sf ")"))
-                           (dm/daemon-wait-shutdown dh) (dm/daemon-stop dh) (mcp/mcp-hub-close hub) 0))))))))))))
+                           (dm/daemon-wait-shutdown dh) (dm/daemon-stop dh) 0))))))))))))
         (t
          (match (resolve-daemon-conn opts)
            ((res/Err e) (print-err (cat "alien-harness daemon: " e)) 1)
@@ -1165,8 +1170,22 @@
                      (ctxmod/skillmeta-description sk) " (" (ctxmod/skillmeta-location sk) ")\n")))
         (fmt-skills-loop (cdr sks) (strbuf-push-str! out line)))))
 
+  ;; Name of the merge lock every merge into this workspace shares, however the path was spelled.
+  (def workspace-lock-name ((ws str)) -> str (!fs-ro !exec !try)
+    (rt/workspace-merge-lock-name (sb/canonicalize-path ws)))
+
+  ;; Merge one worktree lane under the workspace merge lock. The lock queues merges of this session;
+  ;; the kernel lock inside the merge is still what keeps other processes out.
+  (def- (merge-lane-locked !e) ((h rt/ControlHandle) (ws str) (lane wt/WorktreeHandle) (sb-pol sb/SandboxPolicy)
+                                (check-abort (fn () bool !e)))
+      -> (res/Result str str) (!io !fs !fs-ro !exec !actors !try !e)
+    (rt/with-merge-lock h (workspace-lock-name ws) (wt/worktreehandle-id lane) 10000 check-abort
+      (lambda ((k rt/LeaseKeeperPid)) -> (res/Result str str)
+        (wt/worktree-merge-cancel-ex lane sb-pol
+          (lambda () -> bool (or (check-abort) (rt/lease-lost-p k)))))))
+
   ;; Handle `/worktree create|diff|merge|remove|list [id]` slash command outside main.aln.
-  (def (handle-worktree-slash !e) ((toks (list str)) (pol tools/ToolPolicy) (sb-pol sb/SandboxPolicy)
+  (def (handle-worktree-slash !e) ((ctl rt/ControlHandle) (toks (list str)) (pol tools/ToolPolicy) (sb-pol sb/SandboxPolicy)
                                     (check-abort (fn () bool !e)))
       -> str (!io !fs !fs-ro !exec !actors !try !e)
     (let* ((op (list-at-or toks 1 "list"))
@@ -1194,7 +1213,7 @@
          (match (wt/worktree-open-ex ws wid sb-pol)
            ((res/Err e) (cat "worktree error: " e))
            ((res/Ok h)
-            (match (wt/worktree-merge-cancel-ex h sb-pol check-abort)
+            (match (merge-lane-locked ctl ws h sb-pol check-abort)
               ((res/Err e) (cat "worktree error: " e))
               ((res/Ok m) m)))))
         ((equal op "remove")
@@ -1438,7 +1457,7 @@
     (recv-match ((vec 'acp-mode m) m) ((:after 500) fallback)))
 
   ;; Execute spawn_subagent mode='worktree' actions (list/create/diff/merge/remove).
-  (def (dispatch-worktree-tool !e) ((pol tools/ToolPolicy) (sb-pol sb/SandboxPolicy) (cid str) (wn str) (args str)
+  (def (dispatch-worktree-tool !e) ((ctl rt/ControlHandle) (pol tools/ToolPolicy) (sb-pol sb/SandboxPolicy) (cid str) (wn str) (args str)
                                      (check-abort (fn () bool !e)))
       -> tools/ToolResult (!io !fs !fs-ro !exec !actors !try !e)
     (let ((act (tools/extract-json-str-arg args "action" "create"))
@@ -1471,7 +1490,7 @@
          (match (wt/worktree-open-ex ws wn sb-pol)
            ((res/Err e) (tools/make-toolresult cid nil e nil))
            ((res/Ok h)
-            (match (wt/worktree-merge-cancel-ex h sb-pol check-abort)
+            (match (merge-lane-locked ctl ws h sb-pol check-abort)
               ((res/Err e) (tools/make-toolresult cid nil e nil))
               ((res/Ok m) (tools/make-toolresult cid t m nil))))))
         ((equal act "remove")

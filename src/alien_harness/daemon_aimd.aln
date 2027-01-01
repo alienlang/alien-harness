@@ -10,13 +10,14 @@
     DaemonInfo make-daemoninfo daemoninfo-port daemoninfo-token daemoninfo-pid
     daemoninfo-started-ms daemoninfo-version
     DAEMON-MAX-SESSIONS DAEMON-MAX-HTTP-CONNS DAEMON-MAX-SSE-WAITERS
-    now-ms next-ref valid-daemon-token-p valid-session-id-p parse-nonneg-int
+    now-ms init-wall-offset-ms wall-now-ms next-ref valid-daemon-token-p valid-session-id-p parse-nonneg-int
     json-raw-str json-raw-int json-raw-bool
     abort-actor-loop abort-check-pid
-    start-global-aimd stop-global-aimd
-    aimd-acquire aimd-release aimd-release-outcome aimd-pick aimd-report-429 aimd-report-ok aimd-snapshot
+    start-global-aimd start-global-aimd-store stop-global-aimd aimd-acquire-session
+    workspace-merge-lock-name aimd-entries
+    aimd-acquire aimd-release aimd-release-outcome aimd-pick aimd-report-429 aimd-report-ok aimd-snapshot aimd-snapshot-checked
     default-daemon-file absolutize-daemon-path open-verified-dir open-private-subdir-at
-    rm-subdir-at-fd acquire-lock-at acquire-lock-file
+    rm-subdir-at-fd list-dir-fd acquire-lock-at acquire-lock-file
     write-daemon-info write-daemon-info-at read-daemon-info
     remove-daemon-info remove-daemon-info-owned remove-daemon-info-owned-at
     find-crlfcrlf tcp-read-headers tcp-read-exact
@@ -29,6 +30,10 @@
   (import acr_net :as net)
   (import acr_ref :as aref)
   (import alien_harness.tools :as tools)
+  (import alien_harness.schema :as sch)
+  (import alien_harness.memory_ext :as mext)
+  (import alien_harness.control_plane :as cp)
+  (import alien_harness.store :as store)
 
   ;; Per-(provider, model) AIMD state with generation tag and active in-flight window accounting.
   (struct AimdEntry
@@ -40,26 +45,18 @@
     (cool-until-ms i64)
     (hits-429 i64))
 
-  ;; Active one-time AIMD slot lease with req-ref back-link and renewable heartbeat timestamp.
-  (struct AimdLease
-    (prov str)
-    (mod str)
-    (gen i64)
-    (req-ref i64)
-    (last-active-ms i64))
-
   ;; Messages accepted by the global AIMD rate-limit coordinator actor.
   (data AimdMsg
-    (AimdAcquire (ref i64) (ladder (list (pair str str)))
+    (AimdAcquire (ref i64) (session-id str) (ladder (list (pair str str)))
                  (reply (pid (tuple sym i64 (res/Result (tuple str str i64) i64)))))
     (AimdRelease (prov str) (mod str) (lease-id i64) (outcome sym) (retry-ms i64))
     (AimdHeartbeat (lease-id i64))
     (AimdCancelRef (ref i64))
     (AimdPick (ref i64) (ladder (list (pair str str))) (reply (pid (tuple sym i64 str str))))
-    (AimdReport429 (prov str) (mod str) (retry-ms i64))
-    (AimdReportOk (prov str) (mod str) (gen i64))
-    (AimdSnapshot (ref i64) (reply (pid (tuple sym i64 (list AimdEntry)))))
-    (AimdStop))
+    (AimdReport429 (prov str) (mod str) (retry-ms i64) (reply (pid (tuple sym bool))))
+    (AimdReportOk (prov str) (mod str) (gen i64) (reply (pid (tuple sym bool))))
+    (AimdSnapshot (ref i64) (reply (pid (tuple sym i64 (res/Result (list AimdEntry) str)))))
+    (AimdStop (reply (pid (tuple sym bool)))))
 
   ;; Opaque actor handle to the daemon's global AIMD coordinator.
   (type GlobalAimdPid (pid AimdMsg))
@@ -82,7 +79,6 @@
     (started-ms i64)
     (version str))
 
-  (def- AIMD-MAX-ENTRIES () -> i64 64)
   (def DAEMON-MAX-SESSIONS () -> i64 64)
   (def DAEMON-MAX-SSE-WAITERS () -> i64 128)
   (def DAEMON-MAX-HTTP-CONNS () -> i64 64)
@@ -93,9 +89,19 @@
   (def next-ref () -> i64 (!io !actors)
     (let ((r (aref/acr-make-ref))) (if (null r) (sys-time-ns) r)))
 
-  ;; Current monotonic/epoch milliseconds helper.
+  ;; Monotonic milliseconds since boot, for in-process deadlines only.
+  ;; Nothing persisted may use this clock: it restarts at a reboot.
   (def now-ms () -> i64 !io
     (fx/ (sys-time-ns) 1000000))
+
+  ;; Unix epoch offset from the monotonic clock, taken once at startup.
+  (def init-wall-offset-ms () -> i64 !io
+    (let ((wall-s (sys-wall-seconds)) (mono-ms (now-ms)))
+      (if (fx<= wall-s 0) 0 (fx- (fx* wall-s 1000) mono-ms))))
+
+  ;; Unix epoch milliseconds for every persisted timestamp and deadline.
+  (def wall-now-ms ((offset-ms i64)) -> i64 !io
+    (fx+ offset-ms (now-ms)))
 
   ;; Return t iff tok contains only printable non-whitespace ASCII (33..126) and length 16..256.
   (def valid-daemon-token-p ((tok str)) -> bool
@@ -183,233 +189,235 @@
     (let ((pr (js/parse raw)))
       (if (and (car pr) (mapp (cdr pr))) (js/json-get-bool (cdr pr) k nil) nil)))
 
-  ;; === 1. Global AIMD Rate-Limit Coordinator Actor (generation-tagged + cwnd enforced) ===
+  ;; === 1. Global AIMD adapter over the daemon control-plane store ===
 
-  ;; Build map key for a (provider, model) pair.
-  (def- aimd-key ((p str) (m str)) -> str (cat p "/" m))
+  ;; The actor keeps no rate state of its own. It translates the daemon's
+  ;; numeric lease protocol to RateBook events, while the store actor runs
+  ;; each pure step and commits it, so cooldowns survive a daemon restart
+  ;; and every session sees the same windows.
 
-  ;; Lookup or synthesize default AimdEntry (initial cwnd = 4).
-  (def- aimd-get-entry ((tbl (map str AimdEntry)) (p str) (m str)) -> AimdEntry
-    (let ((k (aimd-key p m)))
-      (if (has tbl k) (get tbl k) (make-aimdentry p m 4 0 1 0 0))))
+  ;; Send one control request to the daemon store.
+  (def- aimd-control ((st store/StorePid) (r cp/ControlReq)) -> (? cp/ControlResp) (!io !actors)
+    (match (store/store-call st (store/ReqControl r) 3000)
+      ((store/RespControl x) x)
+      (_ nil)))
 
-  ;; Find first idle (in-flight == 0) key in order for LRU eviction at 64-entry cap, or "".
-  (def- aimd-find-evictable ((order (list str)) (tbl (map str AimdEntry))) -> str
-    (cond
-      ((null order) "")
-      ((and (has tbl (car order)) (fx<= (aimdentry-in-flight (get tbl (car order))) 0)) (car order))
-      (t (aimd-find-evictable (cdr order) tbl))))
-
-  ;; Remove key k from order list cleanly.
-  (def- aimd-drop-key ((ks (list str)) (k str) (acc (list str))) -> (list str)
-    (cond
-      ((null ks) (reverse acc))
-      ((equal (car ks) k) (aimd-drop-key (cdr ks) k acc))
-      (t (aimd-drop-key (cdr ks) k (cons (car ks) acc)))))
-
-  ;; Put entry into tbl/order enforcing AIMD-MAX-ENTRIES strictly (evicts an idle key or refuses).
-  (def- aimd-put-strict ((tbl (map str AimdEntry)) (order (list str)) (k str) (e AimdEntry))
-      -> (? (pair (map str AimdEntry) (list str)))
-    (cond
-      ((has tbl k) (cons (put tbl k e) order))
-      ((fx< (len order) (AIMD-MAX-ENTRIES)) (cons (put tbl k e) (append order (list k))))
-      (t
-       (let ((ev (aimd-find-evictable order tbl)))
-         (if (fx= (len ev) 0)
-           nil
-           (cons (put (del tbl ev) k e) (append (aimd-drop-key order ev nil) (list k))))))))
-
-  ;; Reclaim zombie AIMD leases inactive > 120s (removing BOTH leases and ref-to-lease entries).
-  (def- aimd-reap-zombies ((lids (list i64)) (tbl (map str AimdEntry))
-                           (leases (map i64 AimdLease)) (r2l (map i64 i64)) (now i64))
-      -> (tuple (map str AimdEntry) (map i64 AimdLease) (map i64 i64))
-    (if (null lids)
-      (vec tbl leases r2l)
-      (let* ((lid (car lids))
-             (ls (get leases lid)))
-        (if (fx>= (fx- now (aimdlease-last-active-ms ls)) 120000)
-          (let* ((k (aimd-key (aimdlease-prov ls) (aimdlease-mod ls)))
-                 (tbl2 (if (has tbl k)
-                         (let* ((c (get tbl k))
-                                (inf2 (if (fx> (aimdentry-in-flight c) 0) (fx- (aimdentry-in-flight c) 1) 0)))
-                           (put tbl k (make-aimdentry (aimdentry-provider c) (aimdentry-model c)
-                                        (aimdentry-cwnd c) inf2 (aimdentry-gen c)
-                                        (aimdentry-cool-until-ms c) (aimdentry-hits-429 c))))
-                         tbl))
-                 (rr (aimdlease-req-ref ls))
-                 (r2l2 (if (has r2l rr) (del r2l rr) r2l)))
-            (aimd-reap-zombies (cdr lids) tbl2 (del leases lid) r2l2 now))
-          (aimd-reap-zombies (cdr lids) tbl leases r2l now)))))
-
-  ;; Find first ladder candidate with cool-until <= now AND in-flight < cwnd (and capacity available).
-  (def- aimd-find-slot ((tbl (map str AimdEntry)) (order (list str))
-                        (ladder (list (pair str str))) (now i64) (min-wait i64))
-      -> (res/Result (tuple str str AimdEntry) i64)
-    (if (null ladder)
-      (res/Err (if (fx> min-wait 0) min-wait 250))
-      (let* ((cand (car ladder))
-             (k (aimd-key (car cand) (cdr cand)))
-             (e (aimd-get-entry tbl (car cand) (cdr cand)))
-             (cool-rem (fx- (aimdentry-cool-until-ms e) now))
-             (cap-ok (fx< (aimdentry-in-flight e) (aimdentry-cwnd e)))
-             (table-ok (or (has tbl k) (fx< (len order) (AIMD-MAX-ENTRIES))
-                           (fx> (len (aimd-find-evictable order tbl)) 0))))
-        (if (and (fx<= cool-rem 0) cap-ok table-ok)
-          (res/Ok (vec (car cand) (cdr cand) e))
-          (let* ((w (if (fx> cool-rem 0) cool-rem 150))
-                 (nw (if (or (fx<= min-wait 0) (fx< w min-wait)) w min-wait)))
-            (aimd-find-slot tbl order (cdr ladder) now nw))))))
-
-  ;; Collect AimdEntry values in insertion order.
-  (def- collect-aimd-entries ((ks (list str)) (tbl (map str AimdEntry)) (acc (list AimdEntry)))
-      -> (list AimdEntry)
-    (if (null ks)
+  ;; Provider ladder in control-plane form.
+  (def- aimd-ladder ((xs (list (pair str str))) (acc (list sch/ProviderEntry)))
+      -> (list sch/ProviderEntry)
+    (if (null xs)
       (reverse acc)
-      (let ((k (car ks)))
-        (if (has tbl k)
-          (collect-aimd-entries (cdr ks) tbl (cons (get tbl k) acc))
-          (collect-aimd-entries (cdr ks) tbl acc)))))
+      (aimd-ladder (cdr xs)
+        (cons (sch/make-providerentry (car (car xs)) (cdr (car xs))) acc))))
 
-  ;; Apply one-time lease release ('ok | 'hit429 | 'cancel), atomically cleaning BOTH leases & ref-to-lease.
-  (def- apply-aimd-lease-release ((tbl (map str AimdEntry)) (order (list str))
-                                  (leases (map i64 AimdLease)) (r2l (map i64 i64)) (lease-id i64)
-                                  (outcome sym) (retry-ms i64) (now i64))
-      -> (tuple (map str AimdEntry) (list str) (map i64 AimdLease) (map i64 i64))
-    (if (not (has leases lease-id))
-      (vec tbl order leases r2l)
-      (let* ((ls (get leases lease-id))
-             (leases2 (del leases lease-id))
-             (rr (aimdlease-req-ref ls))
-             (r2l2 (if (has r2l rr) (del r2l rr) r2l))
-             (p (aimdlease-prov ls))
-             (m (aimdlease-mod ls))
-             (lgen (aimdlease-gen ls))
-             (k (aimd-key p m))
-             (cur (aimd-get-entry tbl p m))
-             (inf2 (if (fx> (aimdentry-in-flight cur) 0) (fx- (aimdentry-in-flight cur) 1) 0))
-             (ne
-               (cond
-                 ((eq outcome 'hit429)
-                  (let* ((half (fx/ (aimdentry-cwnd cur) 2))
-                         (ncwnd (if (fx< half 1) 1 half))
-                         (wait-ms (cond ((fx> retry-ms 0) retry-ms)
-                                        ((fx> (aimdentry-hits-429 cur) 4) 15000)
-                                        (t (fx* 1000 (fx+ (aimdentry-hits-429 cur) 1))))))
-                    (make-aimdentry p m ncwnd inf2 (fx+ (aimdentry-gen cur) 1)
-                      (fx+ now wait-ms) (fx+ (aimdentry-hits-429 cur) 1))))
-                 ((or (eq outcome 'cancel) (not (fx= lgen (aimdentry-gen cur))))
-                  (make-aimdentry p m (aimdentry-cwnd cur) inf2 (aimdentry-gen cur)
-                    (aimdentry-cool-until-ms cur) (aimdentry-hits-429 cur)))
-                 (t
-                  (let* ((ncwnd (if (fx< (aimdentry-cwnd cur) 16) (fx+ (aimdentry-cwnd cur) 1) 16))
-                         (cool2 (if (fx<= (aimdentry-cool-until-ms cur) now) 0 (aimdentry-cool-until-ms cur))))
-                    (make-aimdentry p m ncwnd inf2 (aimdentry-gen cur) cool2 (aimdentry-hits-429 cur))))))
-             (pr (aimd-put-strict tbl order k ne)))
-        (if (null pr) (vec tbl order leases2 r2l2) (vec (car pr) (cdr pr) leases2 r2l2)))))
+  ;; Durable lease identifier for one numeric daemon lease.
+  (def- aimd-lease-id ((inst str) (lid i64)) -> str
+    (cat "lease:" inst ":" (str lid)))
 
-  ;; Global AIMD coordinator actor loop enforcing strict capacity, renewable leases, and zero index leaks.
-  (def- global-aimd-loop ((tbl (map str AimdEntry)) (order (list str))
-                          (leases (map i64 AimdLease)) (ref-to-lease (map i64 i64))
-                          (next-lid i64)) -> bool (!io !actors)
+  ;; Acquire result from rate effects.
+  (def- aimd-acquire-result ((es (list cp/RateEffect)) (lid i64))
+      -> (res/Result (tuple str str i64) i64)
+    (cond
+      ((null es) (res/Err 250))
+      (t
+       (match (car es)
+         ((cp/RateGranted l)
+          (res/Ok (vec (cp/ratelease-provider l) (cp/ratelease-model l) lid)))
+         ((cp/RateWait w) (res/Err w))
+         (_ (aimd-acquire-result (cdr es) lid))))))
+
+  ;; Rate event for one daemon lease outcome.
+  (def- aimd-outcome-event ((inst str) (lid i64) (outcome sym) (retry-ms i64)) -> cp/RateEvent
+    (let ((id (aimd-lease-id inst lid)))
+      (cond
+        ((eq outcome 'hit429) (cp/RateThrottle id retry-ms))
+        ((eq outcome 'cancel) (cp/RateCancel id))
+        ((eq outcome 'server) (cp/RateServerFault id 500))
+        ((eq outcome 'safety) (cp/RateSafetyBlock id))
+        (t (cp/RateCompleteOk id)))))
+
+  ;; Current rate book, or nil when the store can't answer. An empty book
+  ;; would look like no cooldowns, which is exactly the wrong fallback.
+  (def- aimd-book ((st store/StorePid) (clk i64)) -> (? cp/RateBook) (!io !actors)
+    (let ((r (aimd-control st (cp/CpSnapshot "daemon" (wall-now-ms clk)))))
+      (if (null r)
+        nil
+        (match r
+          ((cp/CpSnapshotDone s) (cp/controlsnapshot-rates s))
+          (_ nil)))))
+
+  ;; Rate window for a pair, or the fresh window the pure step would use.
+  (def- aimd-window ((xs (list cp/RateState)) (p str) (m str)) -> cp/RateState
+    (cond
+      ((null xs) (cp/make-ratestate p m 4 16 1 0 0 0))
+      ((and (equal (cp/ratestate-provider (car xs)) p) (equal (cp/ratestate-model (car xs)) m)) (car xs))
+      (t (aimd-window (cdr xs) p m))))
+
+  ;; Leases for a pair that haven't expired at now.
+  (def- aimd-live-in-flight ((xs (list cp/RateLease)) (p str) (m str) (now i64) (n i64)) -> i64
+    (cond
+      ((null xs) n)
+      ((and (equal (cp/ratelease-provider (car xs)) p) (equal (cp/ratelease-model (car xs)) m)
+            (fx> (cp/ratelease-expires-ms (car xs)) now))
+       (aimd-live-in-flight (cdr xs) p m now (fx+ n 1)))
+      (t (aimd-live-in-flight (cdr xs) p m now n))))
+
+  ;; First ladder pair with a healthy window and room in it.
+  (def- aimd-pick-slot ((b cp/RateBook) (ladder (list (pair str str))) (now i64)) -> (pair str str)
+    (if (null ladder)
+      (cons "" "")
+      (let* ((p (car (car ladder))) (m (cdr (car ladder)))
+             (r (aimd-window (cp/ratebook-states b) p m)))
+        (if (and (fx<= (cp/ratestate-cool-until-ms r) now)
+                 (fx< (aimd-live-in-flight (cp/ratebook-leases b) p m now 0) (cp/ratestate-cwnd r)))
+          (car ladder)
+          (aimd-pick-slot b (cdr ladder) now)))))
+
+  ;; AIMD entries with in-flight counts derived from live leases.
+  (def aimd-entries ((b cp/RateBook) (xs (list cp/RateState)) (now i64) (acc (list AimdEntry)))
+      -> (list AimdEntry)
+    (if (null xs)
+      (reverse acc)
+      (let ((r (car xs)))
+        (aimd-entries b (cdr xs) now
+          (cons (make-aimdentry (cp/ratestate-provider r) (cp/ratestate-model r)
+                  (cp/ratestate-cwnd r)
+                  (aimd-live-in-flight (cp/ratebook-leases b) (cp/ratestate-provider r) (cp/ratestate-model r) now 0)
+                  (cp/ratestate-gen r) (cp/ratestate-cool-until-ms r) (cp/ratestate-hits-429 r))
+                acc)))))
+
+  ;; Live durable lease identifiers in a book.
+  (def- aimd-live-lease-ids ((xs (list cp/RateLease)) (now i64) (m (map str bool))) -> (map str bool)
+    (cond
+      ((null xs) m)
+      ((fx> (cp/ratelease-expires-ms (car xs)) now)
+       (aimd-live-lease-ids (cdr xs) now (put m (cp/ratelease-lease-id (car xs)) t)))
+      (t (aimd-live-lease-ids (cdr xs) now m))))
+
+  ;; Drop ref entries whose leases expired or were reclaimed elsewhere.
+  (def- aimd-prune-refs ((inst str) (b cp/RateBook) (now i64) (ks (list i64))
+                         (refs (map i64 i64)) (leases (map i64 i64)))
+      -> (pair (map i64 i64) (map i64 i64))
+    (aimd-prune-live inst (aimd-live-lease-ids (cp/ratebook-leases b) now (map)) ks refs leases))
+
+  ;; Drop ref entries against one live-lease set, built once for the book.
+  (def- aimd-prune-live ((inst str) (live (map str bool)) (ks (list i64))
+                         (refs (map i64 i64)) (leases (map i64 i64)))
+      -> (pair (map i64 i64) (map i64 i64))
+    (if (null ks)
+      (cons refs leases)
+      (let ((lid (car ks)) (r (get leases (car ks))))
+        (if (has live (aimd-lease-id inst lid))
+          (aimd-prune-live inst live (cdr ks) refs leases)
+          (aimd-prune-live inst live (cdr ks)
+            (if (null r) refs (del refs r)) (del leases lid))))))
+
+  ;; True when a rate request committed.
+  (def- aimd-rate-ok-p ((r (? cp/ControlResp))) -> bool
+    (and (not (null r)) (match r ((cp/CpRateDone _ _ _) t) (_ nil))))
+
+  ;; Adapter actor loop. Ref-to-lease exists only so a caller that timed out
+  ;; waiting for a grant can still cancel the lease it never learned about.
+  (def- global-aimd-loop ((st store/StorePid) (inst str) (own-store bool)
+                          (clk i64) (ref-to-lease (map i64 i64)) (lease-to-ref (map i64 i64)) (next-lid i64))
+      -> bool (!io !actors)
     (recv-match
-      ((AimdAcquire r ladder reply)
-       (let* ((now (now-ms))
-              (reaped (aimd-reap-zombies (map-keys leases) tbl leases ref-to-lease now))
-              (tbl0 (at reaped 0))
-              (leases0 (at reaped 1))
-              (r2l0 (at reaped 2)))
-         (if (null ladder)
-           (progn (send reply (vec 'aimd-acq r (res/Err 250)))
-                  (global-aimd-loop tbl0 order leases0 r2l0 next-lid))
-           (match (aimd-find-slot tbl0 order ladder now 0)
-             ((res/Err wait-ms)
-              (send reply (vec 'aimd-acq r (res/Err wait-ms)))
-              (global-aimd-loop tbl0 order leases0 r2l0 next-lid))
-             ((res/Ok hit)
-              (let* ((p (at hit 0)) (m (at hit 1)) (e (at hit 2)) (k (aimd-key p m))
-                     (e2 (make-aimdentry p m (aimdentry-cwnd e) (fx+ (aimdentry-in-flight e) 1)
-                           (aimdentry-gen e) (aimdentry-cool-until-ms e) (aimdentry-hits-429 e)))
-                     (pr (aimd-put-strict tbl0 order k e2)))
-                (if (null pr)
-                  (progn (send reply (vec 'aimd-acq r (res/Err 500)))
-                         (global-aimd-loop tbl0 order leases0 r2l0 next-lid))
-                  (let* ((lid next-lid)
-                         (ls (make-aimdlease p m (aimdentry-gen e2) r now))
-                         (leases1 (put leases0 lid ls))
-                         (r2l1 (put r2l0 r lid)))
-                    (send reply (vec 'aimd-acq r (res/Ok (vec p m lid))))
-                    (global-aimd-loop (car pr) (cdr pr) leases1 r2l1 (fx+ lid 1))))))))))
+      ((AimdAcquire r sid ladder reply)
+       (let* ((lid next-lid)
+              (resp (aimd-control st
+                      (cp/CpRate "daemon"
+                        (cp/RateAcquire (cat "aimd:" inst ":" (str r)) (aimd-lease-id inst lid)
+                          inst sid (aimd-ladder ladder nil) 120000)
+                        (wall-now-ms clk))))
+              (out (if (null resp)
+                     (res/Err 250)
+                     (match resp
+                       ((cp/CpRateDone _ _ es) (aimd-acquire-result es lid))
+                       (_ (res/Err 250))))))
+         (send reply (vec 'aimd-acq r out))
+         (let ((maps (if (null resp)
+                       (cons ref-to-lease lease-to-ref)
+                       (match resp
+                         ((cp/CpRateDone _ b _)
+                          (aimd-prune-refs inst b (wall-now-ms clk) (map-keys lease-to-ref)
+                            ref-to-lease lease-to-ref))
+                         (_ (cons ref-to-lease lease-to-ref))))))
+           (global-aimd-loop st inst own-store clk
+             (if (or (null resp) (res/ok-p out)) (put (car maps) r lid) (car maps))
+             (if (or (null resp) (res/ok-p out)) (put (cdr maps) lid r) (cdr maps))
+             (fx+ lid 1)))))
       ((AimdHeartbeat lid)
-       (if (has leases lid)
-         (let* ((ls (get leases lid))
-                (ls2 (make-aimdlease (aimdlease-prov ls) (aimdlease-mod ls)
-                       (aimdlease-gen ls) (aimdlease-req-ref ls) (now-ms))))
-           (global-aimd-loop tbl order (put leases lid ls2) ref-to-lease next-lid))
-         (global-aimd-loop tbl order leases ref-to-lease next-lid)))
+       (aimd-control st (cp/CpRate "daemon" (cp/RateHeartbeat (aimd-lease-id inst lid) 120000) (wall-now-ms clk)))
+       (global-aimd-loop st inst own-store clk ref-to-lease lease-to-ref next-lid))
       ((AimdRelease _p _m lid outcome retry-ms)
-       (let ((res4 (apply-aimd-lease-release tbl order leases ref-to-lease lid outcome retry-ms (now-ms))))
-         (global-aimd-loop (at res4 0) (at res4 1) (at res4 2) (at res4 3) next-lid)))
+       (aimd-control st (cp/CpRate "daemon" (aimd-outcome-event inst lid outcome retry-ms) (wall-now-ms clk)))
+       (let ((r (get lease-to-ref lid)))
+         (global-aimd-loop st inst own-store clk (if (null r) ref-to-lease (del ref-to-lease r))
+           (del lease-to-ref lid) next-lid)))
       ((AimdCancelRef r)
-       (if (has ref-to-lease r)
-         (let* ((lid (get ref-to-lease r))
-                (res4 (apply-aimd-lease-release tbl order leases ref-to-lease lid 'cancel 0 (now-ms))))
-           (global-aimd-loop (at res4 0) (at res4 1) (at res4 2) (at res4 3) next-lid))
-         (global-aimd-loop tbl order leases ref-to-lease next-lid)))
+       (let ((lid (get ref-to-lease r)))
+         (if (not (null lid))
+           (aimd-control st (cp/CpRate "daemon" (cp/RateCancel (aimd-lease-id inst lid)) (wall-now-ms clk)))
+           nil)
+         (global-aimd-loop st inst own-store clk (del ref-to-lease r) (if (null lid) lease-to-ref (del lease-to-ref lid)) next-lid)))
       ((AimdPick r ladder reply)
-       (if (null ladder)
-         (progn (send reply (vec 'aimd-pick r "" ""))
-                (global-aimd-loop tbl order leases ref-to-lease next-lid))
-         (match (aimd-find-slot tbl order ladder (now-ms) 0)
-           ((res/Ok hit) (send reply (vec 'aimd-pick r (at hit 0) (at hit 1)))
-                         (global-aimd-loop tbl order leases ref-to-lease next-lid))
-           ((res/Err _) (send reply (vec 'aimd-pick r "" ""))
-                        (global-aimd-loop tbl order leases ref-to-lease next-lid)))))
-      ((AimdReport429 p m retry-ms)
-       (let* ((k (aimd-key p m))
-              (cur (aimd-get-entry tbl p m))
-              (half (fx/ (aimdentry-cwnd cur) 2))
-              (ncwnd (if (fx< half 1) 1 half))
-              (wait-ms (cond ((fx> retry-ms 0) retry-ms)
-                             ((fx> (aimdentry-hits-429 cur) 4) 15000)
-                             (t (fx* 1000 (fx+ (aimdentry-hits-429 cur) 1)))))
-              (ne (make-aimdentry p m ncwnd (aimdentry-in-flight cur) (fx+ (aimdentry-gen cur) 1)
-                    (fx+ (now-ms) wait-ms) (fx+ (aimdentry-hits-429 cur) 1)))
-              (pr (aimd-put-strict tbl order k ne)))
-         (if (null pr)
-           (global-aimd-loop tbl order leases ref-to-lease next-lid)
-           (global-aimd-loop (car pr) (cdr pr) leases ref-to-lease next-lid))))
-      ((AimdReportOk p m gen)
-       (let* ((k (aimd-key p m)) (cur (aimd-get-entry tbl p m)) (now (now-ms)))
-         (if (and (fx> gen 0) (not (fx= gen (aimdentry-gen cur))))
-           (global-aimd-loop tbl order leases ref-to-lease next-lid)
-           (let* ((ncwnd (if (fx< (aimdentry-cwnd cur) 16) (fx+ (aimdentry-cwnd cur) 1) 16))
-                  (cool2 (if (fx<= (aimdentry-cool-until-ms cur) now) 0 (aimdentry-cool-until-ms cur)))
-                  (ne (make-aimdentry p m ncwnd (aimdentry-in-flight cur) (aimdentry-gen cur)
-                        cool2 (aimdentry-hits-429 cur)))
-                  (pr (aimd-put-strict tbl order k ne)))
-             (if (null pr)
-               (global-aimd-loop tbl order leases ref-to-lease next-lid)
-               (global-aimd-loop (car pr) (cdr pr) leases ref-to-lease next-lid))))))
+       (let* ((b (aimd-book st clk))
+              (p (if (null b) (cons "" "") (aimd-pick-slot b ladder (wall-now-ms clk)))))
+         (send reply (vec 'aimd-pick r (car p) (cdr p)))
+         (global-aimd-loop st inst own-store clk ref-to-lease lease-to-ref next-lid)))
+      ((AimdReport429 p m retry-ms reply)
+       (send reply (vec 'aimd-report
+                     (aimd-rate-ok-p (aimd-control st (cp/CpRate "daemon"
+                                        (cp/RateProviderFault p m (sch/ExitProviderThrottle retry-ms) 0)
+                                        (wall-now-ms clk))))))
+       (global-aimd-loop st inst own-store clk ref-to-lease lease-to-ref next-lid))
+      ((AimdReportOk p m gen reply)
+       (send reply (vec 'aimd-report
+                     (aimd-rate-ok-p (aimd-control st (cp/CpRate "daemon" (cp/RateProviderOk p m gen)
+                                        (wall-now-ms clk))))))
+       (global-aimd-loop st inst own-store clk ref-to-lease lease-to-ref next-lid))
       ((AimdSnapshot r reply)
-       (send reply (vec 'aimd-snap r (collect-aimd-entries order tbl nil)))
-       (global-aimd-loop tbl order leases ref-to-lease next-lid))
-      ((AimdStop) t)))
+       (let ((b (aimd-book st clk)))
+         (send reply (vec 'aimd-snap r
+                       (if (null b)
+                         (res/Err "daemon control store unavailable")
+                         (res/Ok (aimd-entries b (cp/ratebook-states b) (wall-now-ms clk) nil)))))
+         (global-aimd-loop st inst own-store clk ref-to-lease lease-to-ref next-lid)))
+      ((AimdStop reply)
+       (if own-store (store/store-stop st) t)
+       (send reply (vec 'aimd-stopped t))
+       t)))
 
-  ;; Start a new GlobalAimdPid coordinator actor.
-  (def start-global-aimd () -> GlobalAimdPid (!io !actors)
-    (spawn (lambda () -> bool (global-aimd-loop (map) nil (map) (map) 1)) nil))
+  ;; Start the AIMD adapter over an existing daemon control-plane store.
+  (def start-global-aimd-store ((st store/StorePid) (inst str) (clk i64)) -> GlobalAimdPid (!io !actors)
+    (spawn (lambda () -> bool (global-aimd-loop st inst nil clk (map) (map) 1)) nil))
+
+  ;; Start an AIMD adapter over a private memory store, for standalone use.
+  (def start-global-aimd () -> GlobalAimdPid (!io !fs !fs-ro !exec !actors !try)
+    (match (store/store-start-memory nil)
+      ((res/Err e) (error e))
+      ((res/Ok st)
+       (spawn (lambda () -> bool
+                (global-aimd-loop st (cat "daemon-memory-" (sh/rand-hex 6)) t (init-wall-offset-ms) (map) (map) 1)) nil))))
 
   ;; Stop a GlobalAimdPid coordinator actor.
-  (def stop-global-aimd ((ap GlobalAimdPid)) -> bool !actors (send ap (AimdStop)) t)
+  (def stop-global-aimd ((ap GlobalAimdPid)) -> bool !actors
+    (send ap (AimdStop (self)))
+    (recv-match ((vec 'aimd-stopped _) t) ((:after 3000) nil)))
+
+  ;; Acquire a lease for one daemon session, so its crash can reclaim it alone.
+  (def aimd-acquire-session ((ap GlobalAimdPid) (sid str) (ladder (list (pair str str))))
+      -> (res/Result (tuple str str i64) i64) (!io !actors)
+    (let ((r (next-ref)))
+      (send ap (AimdAcquire r sid ladder (self)))
+      (recv-match
+        ((vec 'aimd-acq r2 rv) :when (fx= r2 r) rv)
+        ((:after 1000) (send ap (AimdCancelRef r)) (res/Err 250)))))
 
   ;; Acquire a one-time concurrency slot from the shared AIMD window (Ok (prov, mod, lease-id) or Err backoff-ms).
   (def aimd-acquire ((ap GlobalAimdPid) (ladder (list (pair str str))))
       -> (res/Result (tuple str str i64) i64) (!io !actors)
-    (let ((r (next-ref)))
-      (send ap (AimdAcquire r ladder (self)))
-      (recv-match
-        ((vec 'aimd-acq r2 rv) :when (fx= r2 r) rv)
-        ((:after 1000) (send ap (AimdCancelRef r)) (res/Err 250)))))
+    (aimd-acquire-session ap "" ladder))
 
   ;; Release an acquired one-time lease with explicit outcome ('ok | 'hit429 | 'cancel).
   (def aimd-release-outcome ((ap GlobalAimdPid) (prov str) (mod str) (lease-id i64)
@@ -429,17 +437,57 @@
 
   ;; Report HTTP 429 on (prov, mod), bumping generation and setting cooldown across all sessions.
   (def aimd-report-429 ((ap GlobalAimdPid) (prov str) (mod str) (retry-ms i64)) -> bool !actors
-    (send ap (AimdReport429 prov mod retry-ms)) t)
+    (send ap (AimdReport429 prov mod retry-ms (self)))
+    (recv-match ((vec 'aimd-report b) b) ((:after 4000) nil)))
 
   ;; Report success on (prov, mod).
   (def aimd-report-ok ((ap GlobalAimdPid) (prov str) (mod str)) -> bool !actors
-    (send ap (AimdReportOk prov mod 0)) t)
+    (send ap (AimdReportOk prov mod 0 (self)))
+    (recv-match ((vec 'aimd-report b) b) ((:after 4000) nil)))
 
   ;; Snapshot current global AIMD entries across all providers.
-  (def aimd-snapshot ((ap GlobalAimdPid)) -> (list AimdEntry) (!io !actors)
+  (def aimd-snapshot-checked ((ap GlobalAimdPid)) -> (res/Result (list AimdEntry) str) (!io !actors)
     (let ((r (next-ref)))
       (send ap (AimdSnapshot r (self)))
-      (recv-match ((vec 'aimd-snap r2 xs) :when (fx= r2 r) xs) ((:after 1000) nil))))
+      (recv-match ((vec 'aimd-snap r2 xs) :when (fx= r2 r) xs)
+        ((:after 1000) (res/Err "daemon control store unavailable")))))
+
+  ;; Snapshot entries, empty when the store can't answer. HTTP callers use
+  ;; the checked form so they can say 503 instead of pretending.
+  (def aimd-snapshot ((ap GlobalAimdPid)) -> (list AimdEntry) (!io !actors)
+    (match (aimd-snapshot-checked ap) ((res/Ok xs) xs) ((res/Err _) nil)))
+
+  ;; Canonical existing directory. Files never qualify on any host.
+  ;; POSIX resolves symlinks, with a clean-env fallback where
+  ;; realpath-existing isn't supported; Windows uses its lexical absolute
+  ;; path rules, lowercased because its filesystem identity is.
+  (def- canonical-dir ((p str)) -> (? str) (!fs-ro !exec !try)
+    (cond
+      ((not (sh/dir-p p)) nil)
+      ((osfd/windows-p)
+       (let ((a (sh/abs-path p))) (if (null a) nil (string-downcase a))))
+      (t
+       (let* ((r (xa-try (lambda () -> (? str) (sh/realpath-existing p))))
+              (v (if (eq (at r 0) 'ok) (at r 1) nil)))
+         (if (not (null v))
+           v
+           (let* ((rel-safe (if (fx= (byte p 0) 47) p (cat "./" p)))
+                  (ex (xa-try (lambda () -> (tuple i64 str str)
+                                (sh/exec-cmd
+                                  (list "/usr/bin/env" "-i" "/bin/sh" "-c"
+                                    "cd -P -- \"$1\" >/dev/null 2>&1 && pwd -P" "_" rel-safe) "")))))
+             (if (and (eq (at ex 0) 'ok) (fx= (at (at ex 1) 0) 0))
+               (let* ((out (at (at ex 1) 1)) (n (len out))
+                      (trimmed (if (and (fx> n 0) (fx= (byte out (fx- n 1)) 10)) (sub out 0 (fx- n 1)) out)))
+                 (if (and (fx> (len trimmed) 0) (fx= (byte trimmed 0) 47)) trimmed nil))
+               nil)))))))
+
+  ;; Reserved workspace merge-lock name for a canonical workspace root.
+  (def workspace-merge-lock-name ((workspace str)) -> (res/Result str str) (!fs-ro !exec !try)
+    (let ((root (canonical-dir workspace)))
+      (if (null root)
+        (res/Err (cat "cannot canonicalize workspace: " workspace))
+        (res/Ok (cat "cp:merge:" (mext/fnv1a-64-hex root))))))
 
   ;; === 2. Mode-0600 Discovery File, 0700 Private Dirs & Exclusive fd-flock ===
 
@@ -572,7 +620,7 @@
             (t (res/Ok nfd)))))))
 
   ;; Safely read directory entry names from an open dir fd via fd-readdir, returning nil on error.
-  (def- safe-readdir-fd ((dfd i64)) -> (list str) (!fs !fs-ro !try)
+  (def list-dir-fd ((dfd i64)) -> (list str) (!fs !fs-ro !try)
     (let ((dup (osfd/os-openat dfd "." 576 0)))
       (if (fx< dup 0)
         nil
@@ -604,7 +652,7 @@
                    (if (fx= cfd -2)
                      (clear-dir-fd-entries dfd (cdr ents) depth)
                      (res/Err (cat "failed to open session subdir '" nm "' for cleanup (errno " (str cfd) ")")))
-                   (match (clear-dir-fd-entries cfd (safe-readdir-fd cfd) (fx+ depth 1))
+                   (match (clear-dir-fd-entries cfd (list-dir-fd cfd) (fx+ depth 1))
                      ((res/Err e) (fd-close cfd) (res/Err e))
                      ((res/Ok _)
                       (let* ((st-c (osfd/os-fstat cfd))
@@ -638,7 +686,7 @@
              (if (not (same-dev-ino-p st-c st-p))
                (progn (if owned (fd-close cfd) 0)
                       (res/Err (cat "refusing cleanup: session directory identity changed for " child-name)))
-               (match (clear-dir-fd-entries cfd (safe-readdir-fd cfd) 0)
+               (match (clear-dir-fd-entries cfd (list-dir-fd cfd) 0)
                  ((res/Err e) (if owned (fd-close cfd) 0) (res/Err e))
                  ((res/Ok _)
                   (let ((st-p2 (osfd/os-fstatat parent-fd child-name 1)))

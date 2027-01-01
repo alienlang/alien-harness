@@ -64,7 +64,9 @@
   (claimed (list i64))
   (cursor i64)
   (mark i64)
-  (bounds (list i64)))
+  (bounds (list i64))
+  (deadline i64)
+  (barrier str))
 
 ;; State for the whole-transcript lifecycle check: turn phase, whether a message is open, the
 ;; highest contentIndex started and the one currently open, tool calls still executing, and the
@@ -322,33 +324,48 @@
 ;; Rebuild state with new frames, errors, and claimed indexes.
 (def- st-with-fec ((st St) (frames (list str)) (errs (list str)) (claimed (list i64))) -> St
   (make-st (st-cfg st) (st-name st) (st-root st) (st-port st) (st-proc st) frames errs
-    (st-caps st) (st-cmds st) claimed (st-cursor st) (st-mark st) (st-bounds st)))
+    (st-caps st) (st-cmds st) claimed (st-cursor st) (st-mark st) (st-bounds st) (st-deadline st) (st-barrier st)))
 
 ;; Rebuild state with a new child handle and mock port.
 (def- st-with-proc ((st St) (port i64) (proc i64)) -> St
   (make-st (st-cfg st) (st-name st) (st-root st) port proc (st-frames st) (st-errs st)
-    (st-caps st) (st-cmds st) (st-claimed st) (st-cursor st) (st-mark st) (st-bounds st)))
+    (st-caps st) (st-cmds st) (st-claimed st) (st-cursor st) (st-mark st) (st-bounds st) (st-deadline st) (st-barrier st)))
 
 ;; Rebuild state with new captures and sent commands.
 (def- st-with-caps ((st St) (caps (map str str)) (cmds (list (pair str str)))) -> St
   (make-st (st-cfg st) (st-name st) (st-root st) (st-port st) (st-proc st) (st-frames st)
-    (st-errs st) caps cmds (st-claimed st) (st-cursor st) (st-mark st) (st-bounds st)))
+    (st-errs st) caps cmds (st-claimed st) (st-cursor st) (st-mark st) (st-bounds st) (st-deadline st) (st-barrier st)))
 
 ;; Rebuild state with new sequence and golden cursors.
 (def- st-with-cursors ((st St) (cursor i64) (mark i64)) -> St
   (make-st (st-cfg st) (st-name st) (st-root st) (st-port st) (st-proc st) (st-frames st)
-    (st-errs st) (st-caps st) (st-cmds st) (st-claimed st) cursor mark (st-bounds st)))
+    (st-errs st) (st-caps st) (st-cmds st) (st-claimed st) cursor mark (st-bounds st) (st-deadline st) (st-barrier st)))
 
 ;; Note where a new child process begins, so per-process sequences restart cleanly.
 (def- st-boundary ((st St)) -> St
   (make-st (st-cfg st) (st-name st) (st-root st) (st-port st) (st-proc st) (st-frames st)
     (st-errs st) (st-caps st) (st-cmds st) (st-claimed st) (st-cursor st) (st-mark st)
-    (if (null (st-frames st)) (st-bounds st) (cons (len (st-frames st)) (st-bounds st)))))
+    (if (null (st-frames st)) (st-bounds st) (cons (len (st-frames st)) (st-bounds st))) (st-deadline st) (st-barrier st)))
 
 ;; Record a failure. The scenario stops at the first one, since later lines would mostly
 ;; restate it, but whole-transcript checks still run at the end.
 (def- st-err ((st St) (msg str)) -> St
   (st-with-fec st (st-frames st) (cons msg (st-errs st)) (st-claimed st)))
+
+;; Name the directive a scenario is about to run, so a deadline can say where it stalled.
+(def- st-at ((st St) (barrier str)) -> St
+  (make-st (st-cfg st) (st-name st) (st-root st) (st-port st) (st-proc st) (st-frames st)
+    (st-errs st) (st-caps st) (st-cmds st) (st-claimed st) (st-cursor st) (st-mark st)
+    (st-bounds st) (st-deadline st) barrier))
+
+;; Milliseconds left before this fixture's hard deadline.
+(def- remaining-ms ((st St)) -> i64 !io
+  (let ((r (fx/ (fx- (st-deadline st) (sys-time-ns)) 1000000))) (if (fx< r 0) 0 r)))
+
+;; Whichever deadline comes first, in nanoseconds.
+(def- capped-deadline ((st St) (ms i64)) -> i64 !io
+  (let ((want (fx+ (sys-time-ns) (fx* ms 1000000))))
+    (if (fx< want (st-deadline st)) want (st-deadline st))))
 
 ;; The transcript in emission order.
 (def- frames-of ((st St)) -> (list str) (reverse (st-frames st)))
@@ -1361,7 +1378,7 @@
 
 ;; Run one setup command and complain when it fails.
 (def- setup-cmd ((st St) (argv (list str))) -> St (!io !fs !fs-ro !exec !try)
-  (let ((r (sh/exec-env (list (cons "GIT_CONFIG_GLOBAL" "/dev/null") (cons "GIT_CONFIG_SYSTEM" "/dev/null") (cons "HOME" (cat (st-root st) "/home"))) argv "")))
+  (let ((r (sh/exec-timeout 10 (list (cons "GIT_CONFIG_GLOBAL" "/dev/null") (cons "GIT_CONFIG_SYSTEM" "/dev/null") (cons "HOME" (cat (st-root st) "/home"))) argv "")))
     (if (fx= (at r 0) 0)
       st
       (st-err st (cat "setup command failed (" (join-str argv " " t) "): " (at r 2))))))
@@ -1409,7 +1426,7 @@
     (st-err st "stop with no running child")
     (progn
       (proc-write (st-proc st) nil)
-      (let* ((s1 (drain-child st (fx+ (sys-time-ns) 15000000000)))
+      (let* ((s1 (drain-child st (fx+ (sys-time-ns) 5000000000)))
              (rc (wait-proc-bounded (st-proc s1) 5000))
              (s2 (st-with-proc s1 (st-port s1) -1)))
         (if (fx= rc (jint d "exitCode" 0))
@@ -1442,7 +1459,7 @@
 (def- (do-wait a) ((st St) (d (map str a))) -> St (!io !exec !actors !try)
   (let* ((ms (jint d "timeoutMs" 15000))
          (r (wait-frame st (get d "match") (js/json-stringify (get d "match"))
-              (fx+ (sys-time-ns) (fx* ms 1000000))))
+              (capped-deadline st ms)))
          (s1 (car r))
          (cap (jstr d "capture")))
     (if (or (fx< (cdr r) 0) (fx= (len cap) 0))
@@ -1574,11 +1591,11 @@
       ((equal k "send") (do-send st d))
       ((equal k "wait") (do-wait st d))
       ((equal k "wait_file")
-       (if (wait-file (jstr d "path") 400)
+       (if (wait-file (jstr d "path") (let ((r (remaining-ms st))) (if (fx< r 10000) (fx/ r 25) 400)))
          st
          (st-err st (cat "timed out waiting for file " (jstr d "path")))))
       ((equal k "sleep_ms")
-       (progn (recv-match ((:after (jint d "ms" 0)) t)) st))
+       (progn (recv-match ((:after (let ((r (remaining-ms st))) (if (fx< r (jint d "ms" 0)) r (jint d "ms" 0)))) t)) st))
       ((equal k "mark") (st-with-cursors st (st-cursor st) (len (st-frames st))))
       ((equal k "expect_sequence") (do-sequence st d))
       ((equal k "expect_count") (do-count st d))
@@ -1589,6 +1606,18 @@
        (do-file-check st d k))
       ((equal k "request_match") (do-request-match st d))
       (t (st-err st (cat "unknown fixture directive kind: " k))))))
+
+;; Short name for one directive, used when a deadline or failure needs to point at it.
+(def- (barrier-name a) ((d (map str a))) -> str
+  (let* ((k (jstr d "kind"))
+         (detail (cond
+                   ((has d "match") (js/json-stringify (get d "match")))
+                   ((has d "path") (jstr d "path"))
+                   ((has d "frame") (cat (jstr (get d "frame") "type") " " (jstr (get d "frame") "id")))
+                   ((has d "frames") (js/json-stringify (get d "frames")))
+                   (t "")))
+         (full (if (fx> (len detail) 0) (cat k " " detail) k)))
+    (if (fx> (len full) 240) (cat (sub full 0 240) "...") full)))
 
 ;; Run fixture lines in order, stopping at the first failure. Later lines would mostly
 ;; restate it, and a broken widget key should not take minutes of waits to say so.
@@ -1602,18 +1631,25 @@
          (st-err st (cat "fixture line is not a JSON object: " line)))
         ((fx> (len (validate-directive st (cdr p))) 0)
          (st-err st (cat "invalid fixture line (" (validate-directive st (cdr p)) "): " line)))
-        (t (run-lines (do-directive st (cdr p) bin) (cdr ls) bin))))))
+        ((fx<= (remaining-ms st) 0)
+         (st-err st (cat "fixture deadline exceeded before " (barrier-name (cdr p)))))
+        (t (let* ((s1 (st-at st (barrier-name (cdr p))))
+                  (s2 (do-directive s1 (cdr p) bin)))
+             (run-lines (if (and (null (st-errs s2)) (fx<= (remaining-ms s2) 0))
+                          (st-err s2 (cat "fixture deadline exceeded at " (st-barrier s2)))
+                          s2)
+               (cdr ls) bin)))))))
 
 ;; ---------------------------------------------------------------- scenario
 
-;; Finish a scenario: close any child the fixture left running, then apply the checks that
+;; Finish a scenario: kill any child the fixture left running (a graceful drain is what
+;; a wedged child wants), then apply the checks that
 ;; only make sense over a complete transcript.
 (def- finish-scenario ((st St)) -> St (!io !exec !actors !try)
   (let* ((s1 (if (fx>= (st-proc st) 0)
-               (do-stop (if (null (st-errs st))
+               (do-kill (if (null (st-errs st))
                           (st-err st "fixture ended with a child still running")
-                          st)
-                 (cdr (js/parse "{}")))
+                          st))
                st))
          (frames (frames-of s1))
          (extra (append (transcript-errs (st-cfg s1) frames 0 (st-bounds s1)
@@ -1630,7 +1666,7 @@
                   (str (len (st-frames st))) " frames)"))
       0)
     (progn
-      (print (cat "[FAIL] " (st-name st) " (" (cfg-label (st-cfg st)) ")"))
+      (print (cat "[FAIL] " (st-name st) " (" (cfg-label (st-cfg st)) ") at " (st-barrier st)))
       (print-err (cat "  " (join-str (reverse (st-errs st)) "\n  " t)))
       (print-err (cat "  transcript:\n" (join-str (frames-of st) "\n" t)))
       1)))
@@ -1671,22 +1707,26 @@
       ((not (sh/exists-p "/proc/self/status"))
        (print (cat "[SKIP] " fname " (" (cfg-label cfg) ", linux fixture on a non-Linux host)")) 0)
       (t
-       (let* ((root (sh/mktemp-dir (cat "alien-harness-conformance-" (cfg-label cfg) "-")))
+       (let* ((_run (print (cat "[RUN] " fname " (" (cfg-label cfg) ")")))
+              (t0 (sys-time-ns))
+              (root (sh/mktemp-dir (cat "alien-harness-conformance-" (cfg-label cfg) "-")))
               (_m (sh/mkdir-p (cat root "/ws")))
-              (st0 (make-st cfg fname root 0 -1 nil nil (map) nil nil 0 0 nil))
+              (st0 (make-st cfg fname root 0 -1 nil nil (map) nil nil 0 0 nil (fx+ t0 60000000000) "startup"))
               (port (start-mock st0 ls))
               (st1 (if (fx< port 0)
                      (st-err st0 "could not start the loopback mock provider")
                      (st-with-proc st0 port -1)))
               (done (finish-scenario (run-lines st1 ls bin)))
               (rc (report-scenario done)))
+         (print (cat "  " fname " took " (str (fx/ (fx- (sys-time-ns) t0) 1000000)) "ms"))
          (if (fx= rc 0) (sh/rm-rf root) (print-err (cat "  scratch kept at " root)))
          rc)))))
 
-;; Run the selected fixtures under the selected configurations, counting failures.
+;; Run the selected fixtures, stopping at the first failure so a hang names one fixture
+;; instead of spending a CI budget restating it twenty-four times.
 (def- run-all ((cfgs (list Cfg)) (files (list str)) (bin str) (fails i64)) -> i64
     (!io !fs !fs-ro !exec !actors !try)
-  (if (null cfgs)
+  (if (or (null cfgs) (fx> fails 0))
     fails
     (run-all (cdr cfgs) files bin
       (run-files (car cfgs) files bin fails))))
@@ -1694,7 +1734,7 @@
 ;; Run every selected fixture under one configuration.
 (def- run-files ((cfg Cfg) (files (list str)) (bin str) (fails i64)) -> i64
     (!io !fs !fs-ro !exec !actors !try)
-  (if (null files)
+  (if (or (null files) (fx> fails 0))
     fails
     (run-files cfg (cdr files) bin
       (fx+ fails (run-scenario cfg (car files) bin)))))

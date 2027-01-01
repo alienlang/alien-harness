@@ -43,6 +43,9 @@
 (import alien_harness.session_ux :as sux)
 (import alien_harness.mcp_auth :as mcpa)
 (import alien_harness.boot_ctl)
+(import alien_harness.control_plane :as cp)
+(import alien_harness.control_rt :as rt)
+(import alien_harness.turn_journal :as tj)
 
 ;; Current alien-harness release version string.
 (def- HARNESS-VERSION () -> str "0.9.2")
@@ -181,16 +184,35 @@
          (if (fx> tot-errs 0) (cat ", errors=" (str tot-errs)) "")
          ".")))
 
-;; Execute an in-process supervised green-actor subagent on a detached CoW AlienDB branch with
-;; fail-closed active parent resolution, cooperative abort propagation, 3-way merge, or rollback.
+;; Longest a branch subagent waits for a worker slot, matching the worktree batch deadline.
+(def- BRANCH-SLOT-WAIT-MS () -> i64 120000)
+
+;; Run a branch subagent once the worker width has room for it. A live one waits for a slot; an
+;; offline one never calls a provider and runs at once.
 (def- (run-branch-subagent-cmd !e) ((ctx RpcCtx) (name str) (task-prompt str)
                                     (check-abort (fn () bool !e)))
     -> (pair bool str) (!io !fs !fs-ro !exec !actors !try !e)
-  (let* ((st-pid (rpcctx-store ctx))
-         (em (rpcctx-emitter ctx))
+  (let ((h (rpcctx-control ctx)))
+    (if (not (rpcctx-live-llm ctx))
+      (run-branch-subagent ctx name task-prompt check-abort)
+      (match (rt/with-width-slot h (cat (rt/controlhandle-instance-id h) "/branch/" name "/" (sh/rand-hex 6))
+               (rpcctx-session-id ctx) "branch" (fx+ (fx/ (sys-time-ns) 1000000) (BRANCH-SLOT-WAIT-MS)) check-abort
+               (lambda () -> (pair bool str)
+                 (let ((out (run-branch-subagent ctx name task-prompt check-abort)))
+                   (if (car out) (rt/width-note-clean h) t)
+                   out)))
+        ((res/Ok out) out)
+        ((res/Err e) (cons nil (cat "Branch subagent " name " did not run: " e)))))))
+
+;; Execute an in-process supervised green-actor subagent on a detached CoW AlienDB branch with
+;; fail-closed active parent resolution, cooperative abort propagation, 3-way merge, or rollback.
+(def- (run-branch-subagent !e) ((ctx RpcCtx) (name str) (task-prompt str)
+                                    (check-abort (fn () bool !e)))
+    -> (pair bool str) (!io !fs !fs-ro !exec !actors !try !e)
+  (let* ((em (rpcctx-emitter ctx))
          (ex (rpcctx-ext ctx))
          ;; Pass "" so fleet-run-branch-subagent resolves ReqBranchActive and fails closed on lookup error!
-         (oc (fl/fleet-run-branch-subagent st-pid em (extctx-wcfg ex) (rpcctx-clock-off ctx)
+         (oc (fl/fleet-run-branch-subagent (rpcctx-control ctx) em (extctx-wcfg ex)
                name "" t
                (lambda ((bname str)) -> (pair bool str)
                  (if (rpcctx-live-llm ctx)
@@ -215,7 +237,8 @@
                                            "branch subagent restricted to read-only workspace tools" nil)))
                                      (lambda () nil)
                                      check-abort
-                                     (lambda ((_p str) (_m str) (_w str)) nil)
+                                     (lambda ((_p str) (_m str) (why str))
+                                       (retry-throttled-cfg (rpcctx-control ctx) sub-cfg why check-abort))
                                      (extctx-llm-opts ex)))
                               (out (car mpr)))
                          (cons (llm/agentturnoutcome-ok out)
@@ -283,7 +306,7 @@
            "spawn-branch error: usage: /spawn-branch <name> <task>"
            (cdr (run-branch-subagent-cmd ctx bname task check-abort)))))
       ((equal cmd "/worktree")
-       (tctl/handle-worktree-slash toks (rpcctx-tool-pol ctx) (extctx-sandbox-pol (rpcctx-ext ctx)) check-abort))
+       (tctl/handle-worktree-slash (rpcctx-control ctx) toks (rpcctx-tool-pol ctx) (extctx-sandbox-pol (rpcctx-ext ctx)) check-abort))
       ((equal cmd "/webfetch")
        (let ((u (tctl/list-at-or toks 1 "")))
          (cond
@@ -343,7 +366,7 @@
                  (st (tools/extract-json-str-arg args "strategy" "one-for-one"))
                  (cmd (tools/extract-json-str-arg args "command" "")))
             (cond
-              ((equal mode "worktree") (tctl/dispatch-worktree-tool pol (extctx-sandbox-pol ex) cid wn args (lambda () (tctl/ctl-is-aborted ctl))))
+              ((equal mode "worktree") (tctl/dispatch-worktree-tool (rpcctx-control ctx) pol (extctx-sandbox-pol ex) cid wn args (lambda () (tctl/ctl-is-aborted ctl))))
               ((equal mode "branch")
                (if (fx= (len task) 0)
                  (tools/make-toolresult cid nil "spawn_subagent mode='branch' requires non-empty 'prompt' or 'task'" nil)
@@ -516,25 +539,19 @@
       (fl/emitter-flush em)
       tr)))
 
-;; Walk AIMD failover ladder skipping any candidate providers that lack configured credentials.
-(def- pick-configured-failover ((ctx RpcCtx) (cur-p str) (cur-m str) (why str)
-                                (now i64) (tried (map str bool)) (hops i64))
+;; Decide where a failed provider request goes next: a healthy ladder entry with credentials, or, when
+;; everything usable is throttled, whichever is ready first. Nil gives the error to the user, which
+;; also happens when that wait would be too long to keep anyone hanging.
+(def- next-live-cfg ((ctx RpcCtx) (ctl tctl/TurnCtlPid) (prov str) (mod str) (why str))
     -> (? llm/LlmConfig) (!io !exec !actors)
-  (if (fx<= hops 0)
-    nil
-    (let* ((k0 (cat cur-p "/" cur-m))
-           (tried1 (put tried k0 t)))
-      (store/store-call (rpcctx-store ctx) (store/ReqRecordProviderFault cur-p cur-m why 5000 now) 3000)
-      (match (store/store-call (rpcctx-store ctx) (store/ReqPickProvider cur-p cur-m now) 3000)
-        ((store/RespProvider p2 m2)
-         (let ((k2 (cat p2 "/" m2)))
-           (if (has tried1 k2)
-             nil
-             (let ((cfg2 (resolve-live-cfg ctx p2 m2)))
-               (if (not (null cfg2))
-                 cfg2
-                 (pick-configured-failover ctx p2 m2 "no_api_key" now tried1 (fx- hops 1)))))))
-        (_ nil)))))
+  (let ((h (rpcctx-control ctx)))
+    (match (rt/choose-failover h prov mod why
+             (lambda ((p str) (m str)) -> bool (not (null (resolve-live-cfg ctx p m)))))
+      ((rt/FailoverTo e until)
+       (if (rt/wait-cooldown h until (lambda () -> bool (tctl/ctl-is-aborted ctl)))
+         (resolve-live-cfg ctx (sch/providerentry-provider e) (sch/providerentry-model e))
+         nil))
+      ((rt/FailoverNone) nil))))
 
 ;; True when live LLM inference is enabled and user-text is a normal prompt or `/skill:<name>`.
 (def- use-live-llm-p ((ctx RpcCtx) (user-text str)) -> bool
@@ -723,6 +740,70 @@
         (cons (wire/encode-journal-entry-ex uid parent "user" (sio/bound-journal-entry-text user-text) ts-start is-slash)
               (wire/encode-journal-entry-ex aid uid "assistant" (sio/bound-journal-entry-text reply-text) ts-end is-slash))))))
 
+;; Header line of this session's journal file.
+(def- session-header ((ctx RpcCtx)) -> str !io
+  (cat "{\"type\":\"session\",\"version\":3,\"id\":" (js/json-quote-str (rpcctx-session-id ctx))
+    ",\"timestamp\":\"" (str (fx* (sys-wall-seconds) 1000))
+    "\",\"cwd\":" (js/json-quote-str (tools/toolpolicy-workspace (rpcctx-tool-pol ctx))) "}\n"))
+
+;; True when this session keeps a journal file the RPC and TUI loops write themselves.
+(def- session-journaled-p ((ex ExtCtx)) -> bool
+  (and (extctx-session-writable ex) (not (extctx-no-session ex))
+       (null (extctx-acp-ev-pid ex)) (fx> (len (extctx-session-file ex)) 0)))
+
+;; Put the user's prompt in the session file before the first provider request, so a process killed
+;; during its very first turn still knows what it was asked. The file keeps what the user typed, as it
+;; does for a finished turn, while memory keeps the expanded prompt and its images. True when the
+;; turn is being recorded.
+(def- begin-turn-journal ((ctx RpcCtx) (uid str) (user-text str) (eff-prompt str) (ts-start i64)) -> bool (!io !actors)
+  (let ((ex (rpcctx-ext ctx)))
+    (and (session-journaled-p ex)
+         (tj/journal-begin (rpcctx-journal ctx)
+           (tj/make-journaltarget (extctx-scope-key ex) (extctx-session-file ex) (session-header ctx)
+             (extctx-session-stamp ex))
+           (rpcctx-entries-rev ctx) uid
+           (car (encode-turn-entries-safe uid uid (rpcctx-leaf-id ctx) user-text "" ts-start ts-start nil))
+           (llm/chatmsg-with-images (llm/make-chatmsg-ex "user" eff-prompt "" "" nil uid nil)
+             (extctx-pending-images ex))))))
+
+;; Adopt the stamp a turn's checkpoints left on the session file, so the next save recognizes it.
+(def- extctx-with-snap ((ex ExtCtx) (snap tj/TurnSnap)) -> ExtCtx
+  (let* ((st (tj/turnsnap-stamp snap))
+         (um (extctx-unconfirmed-map ex))
+         (um2 (if (tj/turnsnap-unconfirmed snap) (put um st t) um)))
+    (extctx-with-session-ex ex (extctx-session-file ex) (extctx-next-entry-id ex)
+      (extctx-session-writable ex) st (extctx-scope-key ex) (extctx-saved-leaf ex) um2)))
+
+;; Rebuild the session around an unfinished turn: everything its journal holds, then the closing
+;; assistant text if there is any. Memory ends up with the same messages a reload would produce.
+(def- ctx-with-unfinished ((ctx RpcCtx) (snap tj/TurnSnap) (aid str) (closing str) (ts i64)) -> RpcCtx
+  (let* ((has-end (fx> (len closing) 0))
+         (ents (if has-end
+                 (cons (cons aid (wire/encode-journal-entry aid (tj/turnsnap-leaf snap) "assistant"
+                                   (sio/bound-journal-entry-text closing) ts))
+                   (tj/turnsnap-entries-rev snap))
+                 (tj/turnsnap-entries-rev snap)))
+         (msgs (if has-end
+                 (append (tj/turnsnap-msgs snap)
+                   (list (llm/make-chatmsg-ex "assistant" (sio/bound-journal-entry-text closing) "" "" nil aid nil)))
+                 (tj/turnsnap-msgs snap))))
+    (ctx-with-llm
+      (ctx-with ctx (rpcctx-provider ctx) (rpcctx-model ctx) (rpcctx-thinking ctx) (len ents)
+        (if has-end aid (tj/turnsnap-leaf snap)) ents (rpcctx-steering-q ctx) (rpcctx-followup-q ctx))
+      (rpcctx-provider ctx) (rpcctx-model ctx) (append (rpcctx-chat-history ctx) msgs))))
+
+;; Pick up a turn whose worker died before it could finish. Its prompt and tool results are already
+;; in the session file; without this the next save would see a file it doesn't recognize and refuse.
+(def- adopt-crashed-turn ((ctx RpcCtx)) -> RpcCtx (!io !actors)
+  (let* ((ts (fl/wall-now-ms (rpcctx-clock-off ctx)))
+         (snap (tj/journal-take (rpcctx-journal ctx) ts)))
+    (if (or (null snap) (not (equal (tj/turnsnap-scope snap) (extctx-scope-key (rpcctx-ext ctx)))))
+      ctx
+      (let* ((ex (extctx-with-snap (rpcctx-ext ctx) snap))
+             (ctx1 (ctx-with-unfinished ctx snap "" "" ts)))
+        (ctx-with-ext ctx1
+          (extctx-with-turn ex (extctx-cost-ledger ex) (fx+ (extctx-turn-seq ex) 1) (fx+ (extctx-next-entry-id ex) 2)))))))
+
 ;; Run one live LLM streaming agentic turn, updating chat history, journal entries, and cost ledger.
 (def- run-turn-live ((ctx RpcCtx) (ctl tctl/TurnCtlPid) (user-text str) (ts-start i64))
     -> RpcCtx (!io !fs !fs-ro !exec !actors !try)
@@ -751,6 +832,8 @@
                     (progn (fl/emitter-emit em (wire/encode-assistant-start prov0 mod0 ts-start))
                            (fl/emitter-flush em))
                     t))
+             (jnl (rpcctx-journal ctx))
+             (rec-p (begin-turn-journal ctx uid user-text eff-prompt ts-start))
              (mpr (llm/run-agent-loop-tagged-mm cfg-opt (rpcctx-chat-history ctx) eff-prompt
                     (extctx-pending-images ex) specs
                     (lambda ((d llm/StreamDelta))
@@ -758,24 +841,32 @@
                         ((llm/DeltaText tx)
                          (if (not (null evp)) (send evp (tui/EvText tx)) t)
                          (if (not (null aev)) (acp/acp-emit-delta aev tx) t)
+                         (if rec-p (tj/journal-text jnl tx) t)
                          (tctl/blk-delta bp 'text tx))
                         ((llm/DeltaThinking tk)
                          (if (not (null evp)) (send evp (tui/EvThinking tk)) t)
                          (if (not (null aev)) (acp/acp-emit-note aev tk) t)
                          (tctl/blk-delta bp 'thinking tk))
                         ((llm/DeltaToolCall tc)
+                         (if rec-p (tj/journal-tool-call jnl tc) t)
                          (tctl/blk-tool-call bp (tools/toolcall-id tc) (tools/toolcall-name tc)
                            (tools/toolcall-args-json tc)))
                         (_ t)))
                     (lambda ((tc tools/ToolCall))
                       (tctl/blk-commit-tools bp)
-                      (execute-agent-tool ctx ctl tc))
-                    (lambda () (tctl/ctl-drain-steers ctl))
+                      (if rec-p (tj/journal-before-tool jnl (fl/wall-now-ms (rpcctx-clock-off ctx))) t)
+                      (let ((tr (execute-agent-tool ctx ctl tc)))
+                        (if rec-p (tj/journal-tool-result jnl tr (fl/wall-now-ms (rpcctx-clock-off ctx))) t)
+                        tr))
+                    (lambda ()
+                      (let ((ss (tctl/ctl-drain-steers ctl)))
+                        (if rec-p (tj/journal-steer jnl ss (fl/wall-now-ms (rpcctx-clock-off ctx))) t)
+                        ss))
                     (lambda () (tctl/ctl-is-aborted ctl))
                     (lambda ((p str) (m str) (why str))
                       (tctl/blk-clear-staged bp)
-                      (pick-configured-failover ctx p m why
-                        (fl/wall-now-ms (rpcctx-clock-off ctx)) (map) 8))
+                      (if rec-p (tj/journal-clear-pending jnl) t)
+                      (next-live-cfg ctx ctl p m why))
                     (extctx-llm-opts ex) uid aid))
              (out (car mpr))
              (cs (cdr mpr))
@@ -794,6 +885,8 @@
              (lat-ms (let ((d (fx- ts-end ts-start))) (if (fx< d 0) 0 d)))
              (tseq (fx+ (extctx-turn-seq ex) 1))
              (cl2 (llm/cost-ledger-record-turns (extctx-cost-ledger ex) cs (llm/agentturnoutcome-turns out)))
+             (snap (if rec-p (tj/journal-take jnl ts-end) nil))
+             (ex-end (if (null snap) ex (extctx-with-snap ex snap)))
              (epr (encode-turn-entries-safe uid aid (rpcctx-leaf-id ctx) user-text reply-text ts-start ts-end nil))
              (u-ent (car epr))
              (a-ent (cdr epr)))
@@ -823,12 +916,21 @@
               (fl/emitter-flush em))
             t)
           (ctx-with-ext
-            (ctx-with-llm
-              (ctx-with ctx prov mod (rpcctx-thinking ctx) (fx+ (rpcctx-msg-count ctx) 2)
-                aid (cons (cons aid a-ent) (cons (cons uid u-ent) (rpcctx-entries-rev ctx)))
-                (rpcctx-steering-q ctx) (rpcctx-followup-q ctx))
-              prov mod (tctl/sync-turn-asst-hist (llm/agentturnoutcome-history out) aid reply-text))
-            (extctx-with-turn-ex ex cl2 tseq (fx+ nid0 2) crossed-prov)))))))
+            ;; A turn that stopped early keeps the tool results it already has; its text so far is
+            ;; partly in those entries, so only what none of them holds is added after them.
+            (if (and (not (null snap)) (not ok-p) (fx> (tj/turnsnap-groups snap) 0))
+              (ctx-with-unfinished (ctx-with-llm ctx prov mod (rpcctx-chat-history ctx)) snap aid
+                (let ((tail (if (fx> (len (tj/turnsnap-tail snap)) 0) (tj/unfinished-tail snap) "")))
+                  (cond (aborted-p tail)
+                        ((fx> (len tail) 0) (cat tail "\n[" err-note "]"))
+                        (t err-note)))
+                ts-end)
+              (ctx-with-llm
+                (ctx-with ctx prov mod (rpcctx-thinking ctx) (fx+ (rpcctx-msg-count ctx) 2)
+                  aid (cons (cons aid a-ent) (cons (cons uid u-ent) (rpcctx-entries-rev ctx)))
+                  (rpcctx-steering-q ctx) (rpcctx-followup-q ctx))
+                prov mod (tctl/sync-turn-asst-hist (llm/agentturnoutcome-history out) aid reply-text)))
+            (extctx-with-turn-ex ex-end cl2 tseq (fx+ nid0 2) crossed-prov)))))))
 
 ;; Append an offline/slash (user, assistant) turn to ctx using whole-unless-oversized journal encoding.
 (def- append-offline-turn ((ctx RpcCtx) (user-text str) (reply-text str) (ts-start i64) (ts-end i64)) -> RpcCtx (!io)
@@ -877,8 +979,9 @@
          (append-offline-turn ctx user-text reply-text ts-start ts-end))))))
 
 ;; Execute one agent turn lifecycle (`agent_start` .. `agent_end`), emitting RPC envelopes only when RPC active.
-(def- run-turn-core ((ctx RpcCtx) (ctl tctl/TurnCtlPid) (user-text str)) -> RpcCtx (!io !fs !fs-ro !exec !actors !try)
-  (let* ((em (rpcctx-emitter ctx))
+(def- run-turn-core ((ctx0 RpcCtx) (ctl tctl/TurnCtlPid) (user-text str)) -> RpcCtx (!io !fs !fs-ro !exec !actors !try)
+  (let* ((ctx (adopt-crashed-turn ctx0))
+         (em (rpcctx-emitter ctx))
          (ex (rpcctx-ext ctx))
          (ts-start (fl/wall-now-ms (rpcctx-clock-off ctx))))
     (if (and (null (extctx-tui-ev-pid ex)) (null (extctx-acp-ev-pid ex)))
@@ -972,13 +1075,8 @@
     (if (or (not (extctx-session-writable ex)) (extctx-no-session ex)
             (not (null (extctx-acp-ev-pid ex))) (fx= (len spath) 0) (null ents))
       (vec 'ok ctx "")
-      (let* ((ws (tools/toolpolicy-workspace (rpcctx-tool-pol ctx)))
-             (sid (rpcctx-session-id ctx))
-             (hdr (cat "{\"type\":\"session\",\"version\":3,\"id\":" (js/json-quote-str sid)
-                    ",\"timestamp\":\"" (str (fx* (sys-wall-seconds) 1000))
-                    "\",\"cwd\":" (js/json-quote-str ws) "}\n"))
-             (tmp-p (cat spath ".tmp-" (sh/rand-hex 6))))
-        (match (sio/acp-build-bounded-body hdr ents 2097152 spath)
+      (let* ((tmp-p (cat spath ".tmp-" (sh/rand-hex 6))))
+        (match (sio/acp-build-bounded-body (session-header ctx) ents 2097152 spath)
           ((res/Err msg) (vec 'err ctx msg))
           ((res/Ok btu)
            (classify-journal-publish ctx btu
@@ -1173,7 +1271,14 @@
     (mcp/mcp-hub-close (rpcctx-mcp-hub ctx))
     (tctl/ctl-stop ctl)
     (tools/close-tool-policy (rpcctx-tool-pol ctx))
-    (let ((sd (fl/fleet-shutdown (rpcctx-fleet ctx))))
+    (let ((sd (fl/fleet-shutdown (rpcctx-fleet ctx)))
+          (h (rpcctx-control ctx)))
+      (tj/turn-journal-stop (rpcctx-journal ctx))
+      ;; Only a fleet that confirmed every stop may claim a clean shutdown to the next boot.
+      (match sd
+        ((fl/SupOk _)
+         (rt/cp-call h (cp/CpMarkCleanShutdown "session" (rt/controlhandle-instance-id h) (rt/control-now-ms h))))
+        (_ (cp/CpCleanShutdownDone nil)))
       (store/store-stop (rpcctx-store ctx))
       (fl/emitter-stop (rpcctx-emitter ctx))
       (if (rpcctx-cleanup-db ctx) (sh/rm-rf (rpcctx-db-dir ctx)) nil)
@@ -1211,7 +1316,7 @@
                                 (let ((_rst (tctl/ctl-crash-reset ctl)))
                                   (fl/emitter-emit em (wire/encode-agent-settled t))
                                   (fl/emitter-flush em)
-                                  (send owner (EvTurnDone tid ctx-cleared t))))))
+                                  (send owner (EvTurnDone tid (adopt-crashed-turn ctx-cleared) t))))))
                            t)
                     nil))
               (is-live (use-live-llm-p ctx-cleared message)))
@@ -1245,7 +1350,7 @@
                               (let ((_rst (tctl/ctl-crash-reset ctl)))
                                 (fl/emitter-emit em (wire/encode-agent-settled t))
                                 (fl/emitter-flush em)
-                                (send owner (EvTurnDone tid ctx t))))))
+                                (send owner (EvTurnDone tid (adopt-crashed-turn ctx) t))))))
                          t)
                   nil))
             (is-live (use-live-llm-p ctx message)))
@@ -1665,7 +1770,7 @@
         ((list 'down from _why)
          (let ((ap (rpcloopst-active-pid st1)))
            (if (and (fx> (rpcloopst-active-id st1) 0) (not (null ap)) (equal from ap))
-             (let* ((ctx (rpcloopst-ctx st1))
+             (let* ((ctx (adopt-crashed-turn (rpcloopst-ctx st1)))
                     (em (rpcctx-emitter ctx))
                     (_rst (tctl/ctl-crash-reset (rpcloopst-ctl st1))))
                (fl/emitter-emit em (wire/encode-agent-settled t))
@@ -1827,7 +1932,8 @@
     (make-rpcctx (tctl/acpsessionrec-sid rec) (rpcctx-db-dir c) (rpcctx-cleanup-db c) (rpcctx-clock-off c) (rpcctx-store c) (rpcctx-emitter c) (rpcctx-fleet c)
       (tctl/acpsessionrec-provider rec) (tctl/acpsessionrec-model rec) (rpcctx-thinking c) (len ents) leaf ents nil nil
       (rpcctx-live-llm c) (rpcctx-primary-provider c) (rpcctx-primary-api-base c) (rpcctx-primary-api-key-env c) (rpcctx-max-turns c)
-      (tctl/acpsessionrec-tool-pol rec) (tctl/acpsessionrec-chat-hist rec) (rpcctx-mcp-hub c) (rpcctx-inspector c) ex1)))
+      (tctl/acpsessionrec-tool-pol rec) (tctl/acpsessionrec-chat-hist rec) (rpcctx-mcp-hub c) (rpcctx-inspector c) ex1
+      (rpcctx-control c) (rpcctx-journal c))))
 
 ;; Durably persist ACP session journal atomically under <db-dir>/acp-<sid>.jsonl (mode 0600,
 ;; <= 2 MiB rotation, crash-safe flock + optimistic stamp verification) unless --no-session.
@@ -2159,17 +2265,23 @@
                  (match (store/store-start db-dir ladder)
                    ((res/Err msg) (tools/close-tool-policy tpol) (print-err (cat "alien-harness: " msg)) 1)
                    ((res/Ok st-pid)
-                    (match (store/store-call st-pid (store/ReqReconcileBoot (fl/wall-now-ms clk)) 5000)
-                      ((store/RespReconcile rw _)
+                    (let ((ctl-h (rt/control-start st-pid (cat "inst-" (sh/rand-hex 12)) sid clk ladder)))
+                     (match (reconcile-session-boot ctl-h (co/extopts-max-workers exto))
+                      ((res/Ok plan)
                        (let* ((em (fl/emitter-start (and (not tui-p) (not acp-p))))
-                              (fp (fl/fleet-start-ex st-pid em wcfg ladder clk sid excl-env0))
-                              (_rl (relaunch-recovered-workers fp rw))
-                              (_rm (fl/fleet-replay-remote fp))
+                              (fp (fl/fleet-start ctl-h em wcfg sid (cp/DEFAULT-GROUP-ID) excl-env0))
+                              (_rb (fl/fleet-rebuild-from-journal fp plan))
+                              (_bl (if (and tui-p (rt/boot-report-acted-p (cp/bootplan-report plan)))
+                                     (print (cat "Boot Survival Report: "
+                                              (rt/format-boot-report-line (cp/bootplan-report plan)) " (see /fleet)"))
+                                     nil))
                               (mcp-env (tctl/resolve-mcp-extra-env (co/cliopts-mcp-env-keys opts) excl-env0 nil))
                               (mcp-tmo (co/cliopts-mcp-timeout-ms opts))
+                              (http-specs (co/cliopts-mcp-http-specs opts))
+                              (gate (if (null http-specs) nil (rt/start-retry-gate ctl-h "session")))
                               (mcps (append (tctl/connect-stdio-mcps (co/cliopts-mcp-stdio-specs opts) mcp-env excl-env0 mcp-tmo nil)
-                                      (tctl/connect-http-mcps (co/cliopts-mcp-http-specs opts) mcp-tmo nil)))
-                              (hub (mcp/start-mcp-hub mcps))
+                                      (tctl/connect-http-mcps gate http-specs mcp-tmo nil)))
+                              (hub (mcp/start-gated-mcp-hub mcps gate))
                               (ctl (tctl/start-turn-ctl))
                               (bus (if (fx>= (co/cliopts-web-port opts) 1) (insp/inspector-bus-start) nil))
                               (insp-h (if (fx>= (co/cliopts-web-port opts) 1)
@@ -2205,7 +2317,8 @@
                                       (co/cliopts-provider opts) (co/cliopts-model opts) (co/cliopts-thinking opts)
                                       0 "" nil nil nil (co/cliopts-live-llm opts) (co/cliopts-provider opts)
                                       (co/cliopts-api-base opts) (co/cliopts-api-key-env opts)
-                                      (co/cliopts-max-turns opts) tpol nil hub insp-h exctx)))
+                                      (co/cliopts-max-turns opts) tpol nil hub insp-h exctx
+                                      ctl-h (tj/turn-journal-start))))
                          (match (apply-startup-session-file ctx0 sf0 no-sess)
                            ((res/Err sfe)
                             (print-err (cat "alien-harness: failed loading --session-file " sf0 ": " sfe))
@@ -2218,18 +2331,12 @@
                                 (t (let* (((me (pid RpcEv)) (self))
                                           (_rd (spawn (lambda () -> bool (stdin-reader-loop me)) nil)))
                                      (rpc-loop (make-rpcloopst ctx ctl 0 nil nil 1 nil nil nil) me))))))))
-                      ((store/RespErr e)
+                      ((res/Err e)
                        (tools/close-tool-policy tpol)
                        (store/store-stop st-pid)
                        (if (not has-db) (sh/rm-rf db-dir) nil)
                        (print-err (cat "alien-harness: boot reconciliation failed: " e))
-                       1)
-                      (_
-                       (tools/close-tool-policy tpol)
-                       (store/store-stop st-pid)
-                       (if (not has-db) (sh/rm-rf db-dir) nil)
-                       (print-err "alien-harness: boot reconciliation failed")
-                       1)))))))))))))
+                       1))))))))))))))
 
 ;; Standalone executable entry point: preserves full OS argv (including `--`) for standalone binaries,
 ;; while supporting `alien-run src/main.aln -- <args>` when launched via the interpreter.
@@ -2250,5 +2357,5 @@
       ((equal m "agentview") (tctl/run-agentview-mode opts))
       ((or (equal m "rpc") (equal m "tui") (equal m "acp")) (run-rpc-mode opts))
       (t
-       (print-err "Usage: alien-harness [--mode rpc|tui|acp] [--ui tui|web|agentview] [daemon start|status|list|new|delete|prompt|abort|approve|stop] [--sandbox off|auto|strict] [--hooks-file PATH] [--version] | [--self-test] | [--bench]")
+       (print-err "Usage: alien-harness [--mode rpc|tui|acp] [--ui tui|web|agentview] [daemon start|status|list|new|delete|prompt|abort|approve|stop] [--sandbox off|auto|strict] [--max-workers 1..32] [--hooks-file PATH] [--version] | [--self-test] | [--bench]")
        2))))

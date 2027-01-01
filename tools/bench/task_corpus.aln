@@ -1,0 +1,628 @@
+;;; tools/bench/task_corpus.aln -- Pure-Alien 6-task real coding corpus
+;;; generator, deterministic proxy scripts, and automated workspace verifiers.
+
+(module bench.task_corpus
+  (export
+    CorpusTask make-corpustask corpustask-id corpustask-title corpustask-prompt
+    corpustask-resume-prompt corpustask-worktree-cmd corpustask-faults
+    corpustask-det-scripts corpustask-det-resume-scripts corpustask-det-seq-scripts
+    corpustask-sigkill-mid-task corpustask-use-worktree-lanes
+    all-corpus-tasks find-corpus-task materialise-task-repo
+    verify-task-repo verify-task-repo-trusted)
+
+  (import result :as res)
+  (import json :as js)
+  (import sh :as sh)
+  (import bench.fault_proxy :as fp)
+
+  ;; Complete specification of one self-contained benchmark coding task.
+  (struct CorpusTask
+    (id str)
+    (title str)
+    (prompt str)
+    (resume-prompt str)
+    (worktree-cmd str)
+    (faults (list fp/FaultRule))
+    (det-scripts (list fp/ScriptStep))
+    (det-resume-scripts (list fp/ScriptStep))
+    (det-seq-scripts (list fp/ScriptStep))
+    (sigkill-mid-task bool)
+    (use-worktree-lanes bool))
+
+  ;; Build a deterministic ScriptStep that calls the `write` tool on rel-path.
+  (def- write-step ((match-sub str) (cat0 str) (call-id str) (rel-path str) (content str)
+                    (in-tok i64) (out-tok i64)) -> fp/ScriptStep
+    (let ((args (cat "{\"path\":" (js/json-quote-str rel-path)
+                     ",\"content\":" (js/json-quote-str content) "}")))
+      (fp/make-scriptstep match-sub cat0 0 200 ""
+        (fp/make-sse-tool-call call-id "write" args in-tok out-tok))))
+
+  ;; Build a deterministic ScriptStep that calls the `bash` tool with cmd.
+  (def- bash-step ((match-sub str) (cat0 str) (delay-ms i64) (call-id str) (cmd str)
+                   (in-tok i64) (out-tok i64)) -> fp/ScriptStep
+    (let ((args (cat "{\"command\":" (js/json-quote-str cmd) "}")))
+      (fp/make-scriptstep match-sub cat0 delay-ms 200 ""
+        (fp/make-sse-tool-call call-id "bash" args in-tok out-tok))))
+
+  ;; Build a deterministic ScriptStep returning a final assistant text turn.
+  (def- done-step ((match-sub str) (cat0 str) (text str) (in-tok i64) (out-tok i64)) -> fp/ScriptStep
+    (fp/make-scriptstep match-sub cat0 0 200 ""
+      (fp/make-sse-text text in-tok out-tok)))
+
+  ;; Isolated git environment immune to host ~/.gitconfig, hooks, signing, and templates.
+  (def- git-iso-env () -> (list (pair str str))
+    (list (cons "GIT_CONFIG_GLOBAL" "/dev/null")
+          (cons "GIT_CONFIG_SYSTEM" "/dev/null")
+          (cons "GIT_CONFIG_NOSYSTEM" "1")
+          (cons "GIT_TERMINAL_PROMPT" "0")))
+
+  ;; Initialize a clean git repository at dir after writing all task files.
+  (def- init-git-repo ((dir str)) -> (res/Result bool str) (!io !fs-ro !exec)
+    (let* ((genv (git-iso-env))
+           (r1 (sh/exec-in-dir dir genv
+                 (list "git" "-c" "init.defaultBranch=main" "-c" "core.hooksPath=/dev/null"
+                       "init" "-q") ""))
+           (r2 (if (fx= (at r1 0) 0)
+                 (sh/exec-in-dir dir genv (list "git" "config" "user.name" "Bench Fixture") "")
+                 r1))
+           (r3 (if (fx= (at r2 0) 0)
+                 (sh/exec-in-dir dir genv (list "git" "config" "user.email" "bench@example.invalid") "")
+                 r2))
+           (r4 (if (fx= (at r3 0) 0)
+                 (sh/exec-in-dir dir genv (list "git" "config" "commit.gpgsign" "false") "")
+                 r3))
+           (r5 (if (fx= (at r4 0) 0)
+                 (sh/exec-in-dir dir genv (list "git" "config" "core.hooksPath" "/dev/null") "")
+                 r4))
+           (r6 (if (fx= (at r5 0) 0)
+                 (sh/exec-in-dir dir genv (list "git" "add" "-A") "")
+                 r5))
+           (r7 (if (fx= (at r6 0) 0)
+                 (sh/exec-in-dir dir genv
+                   (list "git" "-c" "core.hooksPath=/dev/null" "-c" "commit.gpgsign=false"
+                         "commit" "-q" "-m" "initial task fixture") "")
+                 r6)))
+      (if (fx= (at r7 0) 0)
+        (res/Ok t)
+        (res/Err (cat "git init/commit failed: " (at r7 2))))))
+
+  ;; Write (rel-path . content) pairs under root, creating parent dirs as needed.
+  (def- write-fixture-files ((root str) (files (list (pair str str)))) -> (res/Result bool str) (!fs !try)
+    (if (null files)
+      (res/Ok t)
+      (let* ((pr (car files))
+             (dst (cat root "/" (car pr)))
+             (_mk (sh/mkdir-p (sh/dirname dst)))
+             (wr (xa-try (lambda () -> bool (write-file dst (cdr pr)) t))))
+        (if (eq (at wr 0) 'ok)
+          (write-fixture-files root (cdr files))
+          (res/Err (cat "failed writing fixture file: " dst))))))
+
+  ;; ---- T1: Single boundary bugfix ----
+
+  ;; Fixed src/clamp.sh for T1_single_bugfix.
+  (def- t1-clamp-fixed () -> str
+    (cat "clamp_val() {\n"
+         "  v=\"$1\"; lo=\"$2\"; hi=\"$3\"\n"
+         "  if [ \"$v\" -lt \"$lo\" ]; then\n"
+         "    printf '%s\\n' \"$lo\"\n"
+         "  elif [ \"$v\" -gt \"$hi\" ]; then\n"
+         "    printf '%s\\n' \"$hi\"\n"
+         "  else\n"
+         "    printf '%s\\n' \"$v\"\n"
+         "  fi\n"
+         "}\n"))
+
+  ;; Initial repository files for T1_single_bugfix (contains inclusive upper-bound off-by-one bug).
+  (def- t1-files () -> (list (pair str str))
+    (list
+      (cons "README.md" "Range clamping and window summary CLI.\nRun: sh tests/verify.sh\n")
+      (cons "src/clamp.sh"
+        (cat "clamp_val() {\n"
+             "  v=\"$1\"; lo=\"$2\"; hi=\"$3\"\n"
+             "  if [ \"$v\" -lt \"$lo\" ]; then\n"
+             "    printf '%s\\n' \"$lo\"\n"
+             "  elif [ \"$v\" -ge \"$hi\" ]; then\n"
+             "    printf '%s\\n' \"$((hi - 1))\"\n"
+             "  else\n"
+             "    printf '%s\\n' \"$v\"\n"
+             "  fi\n"
+             "}\n"))
+      (cons "src/stats.sh"
+        (cat "if [ -f \"$(dirname \"$0\")/clamp.sh\" ]; then . \"$(dirname \"$0\")/clamp.sh\"; fi\n"
+             "clamped_sum() {\n"
+             "  lo=\"$1\"; hi=\"$2\"; shift 2\n"
+             "  tot=0\n"
+             "  for x in \"$@\"; do\n"
+             "    c=\"$(clamp_val \"$x\" \"$lo\" \"$hi\")\"\n"
+             "    tot=$((tot + c))\n"
+             "  done\n"
+             "  printf '%s\\n' \"$tot\"\n"
+             "}\n"))
+      (cons "src/cli.sh"
+        (cat "#!/bin/sh\nset -eu\n"
+             "DIR=\"$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\"\n"
+             ". \"$DIR/clamp.sh\"\n. \"$DIR/stats.sh\"\n"
+             "clamped_sum \"$@\"\n"))
+      (cons "tests/verify.sh"
+        (cat "#!/bin/sh\nset -eu\n"
+             "sh -n src/clamp.sh src/stats.sh src/cli.sh\n"
+             ". ./src/clamp.sh\n. ./src/stats.sh\n"
+             "chk() { got=\"$1\"; want=\"$2\"; msg=\"$3\"; [ \"$got\" = \"$want\" ] || { echo \"FAIL $msg: got=$got want=$want\" >&2; exit 1; }; }\n"
+             "chk \"$(clamp_val -5 0 10)\" \"0\" \"below_lo\"\n"
+             "chk \"$(clamp_val 0 0 10)\" \"0\" \"at_lo\"\n"
+             "chk \"$(clamp_val 5 0 10)\" \"5\" \"interior\"\n"
+             "chk \"$(clamp_val 10 0 10)\" \"10\" \"at_hi_boundary\"\n"
+             "chk \"$(clamp_val 25 0 10)\" \"10\" \"above_hi\"\n"
+             "chk \"$(sh src/cli.sh 0 10 -3 4 10 99)\" \"24\" \"cli_sum\"\n"
+             "echo \"T1_PASS 6/6\"\n"))))
+
+  ;; Task descriptor for T1_single_bugfix.
+  (def- task-t1 () -> CorpusTask
+    (let ((scripts (list
+                     (write-step "" "initial" "t1-c1" "src/clamp.sh" (t1-clamp-fixed) 120 48)
+                     (bash-step "" "productive" 0 "t1-c2" "sh tests/verify.sh" 160 18)
+                     (done-step "" "productive" "Fixed the upper-bound off-by-one bug in src/clamp.sh; all 6 tests pass." 180 22))))
+      (make-corpustask "T1_single_bugfix"
+        "Fix inclusive upper-boundary clamping bug with regression suite"
+        "Fix the boundary clamping bug causing sh tests/verify.sh to fail, then run sh tests/verify.sh to confirm all 6 tests pass."
+        "" "" nil scripts nil scripts nil nil)))
+
+  ;; ---- T2: Multi-file interface refactor across 4 files ----
+
+  ;; Refactored src/schema.sh for T2_multi_file_refactor.
+  (def- t2-schema-fixed () -> str
+    (cat "config_lookup() {\n"
+         "  f=\"$1\"; k=\"$2\"; dflt=\"$3\"\n"
+         "  val=\"$(awk -F= -v key=\"$k\" '$1 == key { sub(/^[^=]*=/, \"\"); print; found=1; exit } END { if (!found) exit 1 }' \"$f\" 2>/dev/null || true)\"\n"
+         "  if [ -n \"$val\" ]; then printf '%s\\n' \"$val\"; else printf '%s\\n' \"$dflt\"; fi\n"
+         "}\n"))
+
+  ;; Refactored src/loader.sh for T2_multi_file_refactor.
+  (def- t2-loader-fixed () -> str
+    (cat "load_host() { config_lookup \"$1\" \"host\" \"127.0.0.1\"; }\n"
+         "load_port() { config_lookup \"$1\" \"port\" \"8080\"; }\n"))
+
+  ;; Refactored src/formatter.sh for T2_multi_file_refactor.
+  (def- t2-formatter-fixed () -> str
+    (cat "format_endpoint() {\n"
+         "  h=\"$(config_lookup \"$1\" \"host\" \"127.0.0.1\")\"\n"
+         "  p=\"$(config_lookup \"$1\" \"port\" \"8080\")\"\n"
+         "  printf '%s:%s\\n' \"$h\" \"$p\"\n"
+         "}\n"))
+
+  ;; Refactored src/main.sh for T2_multi_file_refactor.
+  (def- t2-main-fixed () -> str
+    (cat "#!/bin/sh\nset -eu\n"
+         "DIR=\"$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\"\n"
+         ". \"$DIR/schema.sh\"\n. \"$DIR/loader.sh\"\n. \"$DIR/formatter.sh\"\n"
+         "printf '%s|%s\\n' \"$(config_lookup \"$1\" \"env\" \"dev\")\" \"$(format_endpoint \"$1\")\"\n"))
+
+  ;; Initial repository files for T2_multi_file_refactor.
+  (def- t2-files () -> (list (pair str str))
+    (list
+      (cons "README.md" "Multi-file configuration library.\nRun: sh tests/verify.sh\n")
+      (cons "src/schema.sh"
+        (cat "cfg_get_val() {\n"
+             "  f=\"$1\"; k=\"$2\"\n"
+             "  awk -F= -v key=\"$k\" '$1 == key { sub(/^[^=]*=/, \"\"); print; exit }' \"$f\"\n"
+             "}\n"))
+      (cons "src/loader.sh"
+        (cat "load_host() { cfg_get_val \"$1\" \"host\"; }\n"
+             "load_port() { cfg_get_val \"$1\" \"port\"; }\n"))
+      (cons "src/formatter.sh"
+        (cat "format_endpoint() {\n"
+             "  printf '%s:%s\\n' \"$(cfg_get_val \"$1\" \"host\")\" \"$(cfg_get_val \"$1\" \"port\")\"\n"
+             "}\n"))
+      (cons "src/main.sh"
+        (cat "#!/bin/sh\nset -eu\n"
+             "DIR=\"$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\"\n"
+             ". \"$DIR/schema.sh\"\n. \"$DIR/loader.sh\"\n. \"$DIR/formatter.sh\"\n"
+             "printf '%s|%s\\n' \"$(cfg_get_val \"$1\" \"env\")\" \"$(format_endpoint \"$1\")\"\n"))
+      (cons "tests/verify.sh"
+        (cat "#!/bin/sh\nset -eu\n"
+             "sh -n src/schema.sh src/loader.sh src/formatter.sh src/main.sh\n"
+             "if grep -rn 'cfg_get_val' src/; then echo 'FAIL old symbol cfg_get_val still present' >&2; exit 1; fi\n"
+             ". ./src/schema.sh\n. ./src/loader.sh\n. ./src/formatter.sh\n"
+             "tf=\"$(mktemp)\"; trap 'rm -f \"$tf\"' EXIT\n"
+             "printf 'host=10.0.0.5\\nenv=prod\\n' > \"$tf\"\n"
+             "chk() { [ \"$1\" = \"$2\" ] || { echo \"FAIL $3: got=$1 want=$2\" >&2; exit 1; }; }\n"
+             "chk \"$(config_lookup \"$tf\" host fallback)\" \"10.0.0.5\" \"hit\"\n"
+             "chk \"$(config_lookup \"$tf\" port 8080)\" \"8080\" \"missing_default\"\n"
+             "chk \"$(load_host \"$tf\")\" \"10.0.0.5\" \"load_host\"\n"
+             "chk \"$(load_port \"$tf\")\" \"8080\" \"load_port\"\n"
+             "chk \"$(format_endpoint \"$tf\")\" \"10.0.0.5:8080\" \"format_endpoint\"\n"
+             "chk \"$(sh src/main.sh \"$tf\")\" \"prod|10.0.0.5:8080\" \"main_cli\"\n"
+             "echo \"T2_PASS 6/6\"\n"))))
+
+  ;; Task descriptor for T2_multi_file_refactor.
+  (def- task-t2 () -> CorpusTask
+    (let ((scripts (list
+                     (write-step "" "initial" "t2-c1" "src/schema.sh" (t2-schema-fixed) 150 56)
+                     (write-step "" "productive" "t2-c2" "src/loader.sh" (t2-loader-fixed) 170 30)
+                     (write-step "" "productive" "t2-c3" "src/formatter.sh" (t2-formatter-fixed) 190 42)
+                     (write-step "" "productive" "t2-c4" "src/main.sh" (t2-main-fixed) 210 44)
+                     (bash-step "" "productive" 0 "t2-c5" "sh tests/verify.sh" 230 18)
+                     (done-step "" "productive" "Renamed cfg_get_val to config_lookup with fallback default across all 4 files." 240 24))))
+      (make-corpustask "T2_multi_file_refactor"
+        "Rename and extend shared config lookup interface across 4 files"
+        "Rename cfg_get_val to config_lookup taking (file, key, default) across src/schema.sh, src/loader.sh, src/formatter.sh, and src/main.sh, then verify with sh tests/verify.sh."
+        "" "" nil scripts nil scripts nil nil)))
+
+  ;; ---- T3: Parser/formatter feature verified by 12 unit tests including error paths ----
+
+  ;; Implemented src/kv_parse.sh for T3_feature_with_edge_cases.
+  (def- t3-parse-fixed () -> str
+    (cat "kv_parse_line() {\n"
+         "  awk -v raw=\"$1\" 'BEGIN {\n"
+         "    s = raw; gsub(/^[ \\t]+|[ \\t]+$/, \"\", s)\n"
+         "    if (s == \"\" || substr(s, 1, 1) == \"#\") { exit 0 }\n"
+         "    eq = index(s, \"=\")\n"
+         "    if (eq <= 1) { exit 2 }\n"
+         "    k = substr(s, 1, eq - 1); gsub(/[ \\t]+$/, \"\", k)\n"
+         "    v = substr(s, eq + 1); gsub(/^[ \\t]+/, \"\", v)\n"
+         "    if (k !~ /^[A-Za-z0-9_.-]+$/) { exit 3 }\n"
+         "    if (substr(v, 1, 1) == \"\\\"\") {\n"
+         "      if (length(v) < 2 || substr(v, length(v), 1) != \"\\\"\") { exit 4 }\n"
+         "      v = substr(v, 2, length(v) - 2)\n"
+         "    }\n"
+         "    printf \"%s=%s\\n\", k, v\n"
+         "  }'\n"
+         "}\n"))
+
+  ;; Implemented src/kv_format.sh for T3_feature_with_edge_cases.
+  (def- t3-format-fixed () -> str
+    (cat "kv_format_file() {\n"
+         "  tmp=\"$(mktemp)\"\n"
+         "  while IFS= read -r ln || [ -n \"$ln\" ]; do\n"
+         "    out=\"$(kv_parse_line \"$ln\")\" || { rm -f \"$tmp\"; return 1; }\n"
+         "    if [ -n \"$out\" ]; then printf '%s\\n' \"$out\" >> \"$tmp\"; fi\n"
+         "  done < \"$1\"\n"
+         "  LC_ALL=C sort \"$tmp\"\n"
+         "  rm -f \"$tmp\"\n"
+         "}\n"))
+
+  ;; Initial repository files for T3_feature_with_edge_cases (12 unit tests including 5 error paths).
+  (def- t3-files () -> (list (pair str str))
+    (list
+      (cons "README.md" "Key-value parser and canonical sorted formatter.\nRun: sh tests/verify.sh\n")
+      (cons "src/kv_parse.sh"
+        "kv_parse_line() {\n  printf '%s\\n' \"$1\"\n}\n")
+      (cons "src/kv_format.sh"
+        "kv_format_file() {\n  cat \"$1\"\n}\n")
+      (cons "tests/verify.sh"
+        (cat "#!/bin/sh\nset -eu\n"
+             "sh -n src/kv_parse.sh src/kv_format.sh\n"
+             ". ./src/kv_parse.sh\n. ./src/kv_format.sh\n"
+             "chk() { [ \"$1\" = \"$2\" ] || { echo \"FAIL $3: got=[$1] want=[$2]\" >&2; exit 1; }; }\n"
+             "chk_err() { if kv_parse_line \"$1\" >/dev/null 2>&1; then echo \"FAIL $2: expected error\" >&2; exit 1; fi; }\n"
+             "chk \"$(kv_parse_line 'a=1')\" \"a=1\" \"t01_basic\"\n"
+             "chk \"$(kv_parse_line '  foo.bar =  baz  ')\" \"foo.bar=baz\" \"t02_trim\"\n"
+             "chk \"$(kv_parse_line '   ')\" \"\" \"t03_blank\"\n"
+             "chk \"$(kv_parse_line '  # comment')\" \"\" \"t04_comment\"\n"
+             "chk \"$(kv_parse_line 'url=\"a=b c\"')\" \"url=a=b c\" \"t05_quoted_eq_space\"\n"
+             "chk \"$(kv_parse_line 'empty=\"\"')\" \"empty=\" \"t06_empty_quoted\"\n"
+             "chk_err \"noequals\" \"t07_missing_eq\"\n"
+             "chk_err \"=val\" \"t08_empty_key\"\n"
+             "chk_err \"bad key=1\" \"t09_space_in_key\"\n"
+             "chk_err \"bad/key=1\" \"t10_slash_in_key\"\n"
+             "chk_err 'k=\"unclosed' \"t11_unclosed_quote\"\n"
+             "tf=\"$(mktemp)\"; trap 'rm -f \"$tf\"' EXIT\n"
+             "printf '# hdr\\nb = 2\\n\\na=\"x=1\"\\n' > \"$tf\"\n"
+             "chk \"$(kv_format_file \"$tf\" | tr '\\n' ';')\" \"a=x=1;b=2;\" \"t12_format_sorted\"\n"
+             "echo \"T3_PASS 12/12\"\n"))))
+
+  ;; Task descriptor for T3_feature_with_edge_cases.
+  (def- task-t3 () -> CorpusTask
+    (let ((scripts (list
+                     (write-step "" "initial" "t3-c1" "src/kv_parse.sh" (t3-parse-fixed) 180 95)
+                     (write-step "" "productive" "t3-c2" "src/kv_format.sh" (t3-format-fixed) 220 55)
+                     (bash-step "" "productive" 0 "t3-c3" "sh tests/verify.sh" 250 18)
+                     (done-step "" "productive" "Implemented kv_parse_line and kv_format_file; all 12 unit tests pass." 260 22))))
+      (make-corpustask "T3_feature_with_edge_cases"
+        "Implement key-value parser/formatter passing 12 unit tests including error paths"
+        "Implement kv_parse_line in src/kv_parse.sh and kv_format_file in src/kv_format.sh to satisfy all 12 tests in tests/verify.sh, then run sh tests/verify.sh."
+        "" "" nil scripts nil scripts nil nil)))
+
+  ;; ---- T4: Parallel three disjoint modules ----
+
+  ;; Fixed src/alpha.sh for T4_parallel_three_lanes.
+  (def- t4-alpha-fixed () -> str
+    "alpha_sum() {\n  s=0\n  for n in \"$@\"; do s=$((s + n)); done\n  printf '%s\\n' \"$s\"\n}\n")
+
+  ;; Fixed src/beta.sh for T4_parallel_three_lanes.
+  (def- t4-beta-fixed () -> str
+    "beta_reverse() {\n  out=\"\"\n  for w in \"$@\"; do\n    if [ -n \"$out\" ]; then out=\"$w $out\"; else out=\"$w\"; fi\n  done\n  printf '%s\\n' \"$out\"\n}\n")
+
+  ;; Fixed src/gamma.sh for T4_parallel_three_lanes.
+  (def- t4-gamma-fixed () -> str
+    "gamma_slug() {\n  printf '%s\\n' \"$1\" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]/-/g; s/--*/-/g; s/^-//; s/-$//'\n}\n")
+
+  ;; Initial repository files for T4_parallel_three_lanes.
+  (def- t4-files () -> (list (pair str str))
+    (list
+      (cons "README.md" "Three disjoint utility modules.\nRun: sh tests/verify.sh\n")
+      (cons "src/alpha.sh" "alpha_sum() { printf '0\\n'; }\n")
+      (cons "src/beta.sh" "beta_reverse() { printf '\\n'; }\n")
+      (cons "src/gamma.sh" "gamma_slug() { printf '\\n'; }\n")
+      (cons "tests/verify.sh"
+        (cat "#!/bin/sh\nset -eu\n"
+             "sh -n src/alpha.sh src/beta.sh src/gamma.sh\n"
+             ". ./src/alpha.sh\n. ./src/beta.sh\n. ./src/gamma.sh\n"
+             "chk() { [ \"$1\" = \"$2\" ] || { echo \"FAIL $3: got=[$1] want=[$2]\" >&2; exit 1; }; }\n"
+             "chk \"$(alpha_sum 3 4 5)\" \"12\" \"alpha_sum\"\n"
+             "chk \"$(alpha_sum -2 10)\" \"8\" \"alpha_neg\"\n"
+             "chk \"$(beta_reverse one two three)\" \"three two one\" \"beta_reverse\"\n"
+             "chk \"$(gamma_slug 'Hello, World! 42')\" \"hello-world-42\" \"gamma_slug\"\n"
+             "echo \"T4_PASS 4/4\"\n"))))
+
+  ;; Task descriptor for T4_parallel_three_lanes (parallel worktree batch on alien-harness, sequential on baseline).
+  (def- task-t4 () -> CorpusTask
+    (let ((par-scripts
+            (list
+              (write-step "lane-a" "initial" "t4-a1" "src/alpha.sh" (t4-alpha-fixed) 110 38)
+              (done-step "lane-a" "productive" "Implemented alpha_sum in src/alpha.sh." 120 14)
+              (write-step "lane-b" "initial" "t4-b1" "src/beta.sh" (t4-beta-fixed) 110 42)
+              (done-step "lane-b" "productive" "Implemented beta_reverse in src/beta.sh." 120 14)
+              (write-step "lane-c" "initial" "t4-c1" "src/gamma.sh" (t4-gamma-fixed) 110 40)
+              (done-step "lane-c" "productive" "Implemented gamma_slug in src/gamma.sh." 120 14)))
+          (seq-scripts
+            (list
+              (write-step "" "initial" "t4-s1" "src/alpha.sh" (t4-alpha-fixed) 140 38)
+              (write-step "" "productive" "t4-s2" "src/beta.sh" (t4-beta-fixed) 180 42)
+              (write-step "" "productive" "t4-s3" "src/gamma.sh" (t4-gamma-fixed) 220 40)
+              (bash-step "" "productive" 0 "t4-s4" "sh tests/verify.sh" 250 18)
+              (done-step "" "productive" "Implemented alpha_sum, beta_reverse, and gamma_slug; all 4 tests pass." 260 22))))
+      (make-corpustask "T4_parallel_three_lanes"
+        "Implement 3 disjoint modules across parallel worktree lanes and merge"
+        "Implement alpha_sum in src/alpha.sh, beta_reverse in src/beta.sh, and gamma_slug in src/gamma.sh, then run sh tests/verify.sh."
+        ""
+        "/spawn-worktree lane-a:Implement alpha_sum in src/alpha.sh ; lane-b:Implement beta_reverse in src/beta.sh ; lane-c:Implement gamma_slug in src/gamma.sh"
+        nil par-scripts nil seq-scripts nil t)))
+
+  ;; ---- T5: Multi-step task under HTTP 429 burst + mid-stream TCP reset ----
+
+  ;; Fixed src/csv_ops.sh for T5_fault_429_and_reset.
+  (def- t5-csv-fixed () -> str
+    "csv_col_sum() {\n  awk -F, -v c=\"$2\" 'NR > 1 { s += $c } END { printf \"%d\\n\", s }' \"$1\"\n}\n")
+
+  ;; Fixed src/report.sh for T5_fault_429_and_reset.
+  (def- t5-report-fixed () -> str
+    "csv_report() {\n  printf 'total=%s\\n' \"$(csv_col_sum \"$1\" 2)\"\n}\n")
+
+  ;; Initial repository files for T5_fault_429_and_reset.
+  (def- t5-files () -> (list (pair str str))
+    (list
+      (cons "README.md" "CSV column aggregator.\nRun: sh tests/verify.sh\n")
+      (cons "src/csv_ops.sh" "csv_col_sum() { printf '0\\n'; }\n")
+      (cons "src/report.sh" "csv_report() { printf 'total=0\\n'; }\n")
+      (cons "tests/verify.sh"
+        (cat "#!/bin/sh\nset -eu\n"
+             "sh -n src/csv_ops.sh src/report.sh\n"
+             ". ./src/csv_ops.sh\n. ./src/report.sh\n"
+             "tf=\"$(mktemp)\"; trap 'rm -f \"$tf\"' EXIT\n"
+             "printf 'item,qty\\na,7\\nb,13\\nc,5\\n' > \"$tf\"\n"
+             "got=\"$(csv_report \"$tf\")\"\n"
+             "[ \"$got\" = \"total=25\" ] || { echo \"FAIL csv_report: got=$got want=total=25\" >&2; exit 1; }\n"
+             "[ -f src/apply.log ] || { echo 'FAIL missing src/apply.log' >&2; exit 1; }\n"
+             "lcnt=\"$(wc -l < src/apply.log | tr -d ' ')\"\n"
+             "[ \"$lcnt\" = \"1\" ] || { echo \"FAIL duplicate write in src/apply.log: lines=$lcnt want=1\" >&2; exit 1; }\n"
+             "[ \"$(cat src/apply.log)\" = \"applied-csv-report\" ] || { echo 'FAIL bad apply.log content' >&2; exit 1; }\n"
+             "echo \"T5_PASS 2/2\"\n"))))
+
+  ;; Task descriptor for T5_fault_429_and_reset (injects 2x HTTP 429, then mid-stream TCP reset on the
+  ;; FIRST request carrying a tool result across all 4 API dialects so both one-shot and step-by-step
+  ;; models hit all 3 faults; deterministic script writes apply.log in step 1 before the reset so
+  ;; duplicate replay fails the single-line check).
+  (def- task-t5 () -> CorpusTask
+    (let ((faults (list
+                    (fp/make-faultrule "" 1 (fp/FaultHttp429 1 "{\"error\":\"burst_429_1\"}"))
+                    (fp/make-faultrule "" 2 (fp/FaultHttp429 1 "{\"error\":\"burst_429_2\"}"))
+                    (fp/make-faultrule "@tool_result" 1 (fp/FaultMidStreamReset 2 ""))))
+          (scripts (list
+                     (bash-step "" "initial" 0 "t5-c1" "printf 'applied-csv-report\\n' >> src/apply.log" 130 18)
+                     (write-step "" "productive" "t5-c2" "src/csv_ops.sh" (t5-csv-fixed) 155 40)
+                     (write-step "" "productive" "t5-c3" "src/report.sh" (t5-report-fixed) 170 32)
+                     (bash-step "" "productive" 0 "t5-c4" "sh tests/verify.sh" 190 18)
+                     (done-step "" "productive" "Implemented csv_col_sum and csv_report with single apply marker after recovering from 429s and stream reset." 200 24))))
+      (make-corpustask "T5_fault_429_and_reset"
+        "Recover from HTTP 429 burst and mid-stream TCP reset without duplicate writes"
+        "Implement csv_col_sum in src/csv_ops.sh and csv_report in src/report.sh, append exactly one line 'applied-csv-report' to src/apply.log, and ensure sh tests/verify.sh passes."
+        "" "" faults scripts nil scripts nil nil)))
+
+  ;; ---- T6: SIGKILL mid-task and resume against persisted session/DB ----
+
+  ;; Fixed src/part1.sh for T6_sigkill_and_resume.
+  (def- t6-part1-fixed () -> str
+    "part1_double() { printf '%s\\n' \"$(( $1 * 2 ))\"; }\n")
+
+  ;; Fixed src/part2.sh for T6_sigkill_and_resume.
+  (def- t6-part2-fixed () -> str
+    "part2_pipeline() { x=\"$(part1_double \"$1\")\"; printf '%s\\n' \"$(( x + 3 ))\"; }\n")
+
+  ;; Initial repository files for T6_sigkill_and_resume.
+  (def- t6-files () -> (list (pair str str))
+    (list
+      (cons "README.md" "Two-stage numeric pipeline.\nRun: sh tests/verify.sh\n")
+      (cons "src/part1.sh" "part1_double() { printf '0\\n'; }\n")
+      (cons "src/part2.sh" "part2_pipeline() { printf '0\\n'; }\n")
+      (cons "tests/verify.sh"
+        (cat "#!/bin/sh\nset -eu\n"
+             "sh -n src/part1.sh src/part2.sh\n"
+             ". ./src/part1.sh\n. ./src/part2.sh\n"
+             "[ \"$(part1_double 6)\" = \"12\" ] || { echo 'FAIL part1' >&2; exit 1; }\n"
+             "[ \"$(part2_pipeline 6)\" = \"15\" ] || { echo 'FAIL part2' >&2; exit 1; }\n"
+             "echo \"T6_PASS 2/2\"\n"))))
+
+  ;; Task descriptor for T6_sigkill_and_resume.
+  ;; Phase 1 completes turn 1 persisting T6_RESUME_CTX_7319 + src/part1.sh, then turn 2 starts a long
+  ;; command and is killed mid-turn by SIGKILL; Phase 2 resume prompt does NOT repeat the task details
+  ;; and post-scripts require T6_RESUME_CTX_7319 in the provider request body to prove state survived.
+  (def- task-t6 () -> CorpusTask
+    (let ((pre-scripts
+            (list
+              (write-step "" "initial" "t6-c1" "src/part1.sh" (t6-part1-fixed) 125 32)
+              (done-step "" "productive" "Phase 1 saved src/part1.sh for T6_RESUME_CTX_7319; ready for stage 2." 140 18)
+              ;; Stage 2 command records sleeper PID for clean test reaping and signals SIGKILL point.
+              (bash-step "" "productive" 0 "t6-c2" "printf '%s\\n' \"$$\" > .t6-sleeper.pid; touch .t6-phase1-ready; sleep 15" 155 24)))
+          (post-scripts
+            (list
+              (write-step "T6_RESUME_CTX_7319" "recovery_resume" "t6-r1" "src/part2.sh" (t6-part2-fixed) 175 36)
+              (bash-step "T6_RESUME_CTX_7319" "recovery_resume" 0 "t6-r2" "sh tests/verify.sh" 205 18)
+              (done-step "T6_RESUME_CTX_7319" "recovery_resume" "Resumed cleanly from persisted T6_RESUME_CTX_7319 state and completed part2_pipeline; tests pass." 215 22))))
+      (make-corpustask "T6_sigkill_and_resume"
+        "Survive mid-task SIGKILL, restart on persisted finished-turn state, and finish cleanly"
+        "Context tag T6_RESUME_CTX_7319: implement part1_double in src/part1.sh first (part 2 will be src/part2.sh so sh tests/verify.sh passes)."
+        "Continue the interrupted task from our prior conversation and finish the remaining step."
+        "" nil pre-scripts post-scripts pre-scripts t nil)))
+
+  ;; Return the complete ordered 6-task corpus.
+  (def all-corpus-tasks () -> (list CorpusTask)
+    (list (task-t1) (task-t2) (task-t3) (task-t4) (task-t5) (task-t6)))
+
+  ;; Look up a corpus task by exact ID, returning nil when not found.
+  (def find-corpus-task ((id str)) -> (? CorpusTask)
+    (find-task-loop (all-corpus-tasks) id))
+
+  ;; Linear scan over the 6-element corpus list.
+  (def- find-task-loop ((ts (list CorpusTask)) (id str)) -> (? CorpusTask)
+    (cond
+      ((null ts) nil)
+      ((equal (corpustask-id (car ts)) id) (car ts))
+      (t (find-task-loop (cdr ts) id))))
+
+  ;; Return the initial fixture file list for task-id.
+  (def- files-for-task ((task-id str)) -> (list (pair str str))
+    (cond
+      ((equal task-id "T1_single_bugfix") (t1-files))
+      ((equal task-id "T2_multi_file_refactor") (t2-files))
+      ((equal task-id "T3_feature_with_edge_cases") (t3-files))
+      ((equal task-id "T4_parallel_three_lanes") (t4-files))
+      ((equal task-id "T5_fault_429_and_reset") (t5-files))
+      ((equal task-id "T6_sigkill_and_resume") (t6-files))
+      (t nil)))
+
+  ;; Materialize task-id into a fresh git repository at dest-dir and verify initial state fails verifier.
+  (def materialise-task-repo ((task-id str) (dest-dir str)) -> (res/Result bool str) (!io !fs !fs-ro !exec !try)
+    (let ((fs (files-for-task task-id)))
+      (if (null fs)
+        (res/Err (cat "unknown corpus task: " task-id))
+        (progn
+          (sh/mkdir-p dest-dir)
+          (match (write-fixture-files dest-dir fs)
+            ((res/Err e) (res/Err e))
+            ((res/Ok _)
+             (match (init-git-repo dest-dir)
+               ((res/Err ge) (res/Err ge))
+               ((res/Ok _) (res/Ok t)))))))))
+
+  ;; Find pristine tests/verify.sh source text inside a fixture file list.
+  (def- find-verifier-src ((files (list (pair str str)))) -> str
+    (cond
+      ((null files) "")
+      ((equal (car (car files)) "tests/verify.sh") (cdr (car files)))
+      (t (find-verifier-src (cdr files)))))
+
+  ;; Tagged replies for bounded verifier process reader/waiter actors.
+  (data VerifyProcMsg
+    (VLine (ref i64) (line (? str)))
+    (VExit (ref i64) (rc i64)))
+
+  ;; Monotonic clock in milliseconds.
+  (def- now-ms () -> i64 !io
+    (fx/ (sys-time-ns) 1000000))
+
+  ;; Wait for matching VLine reply before dl-ms, dropping stale refs.
+  (def- recv-vline ((want-ref i64) (dl-ms i64)) -> (tuple sym (? str)) (!io !actors)
+    (let ((rem (fx- dl-ms (now-ms))))
+      (if (fx<= rem 0)
+        (vec 'timeout nil)
+        (recv-match
+          ((VLine r ln) (if (fx= r want-ref) (vec 'ok ln) (recv-vline want-ref dl-ms)))
+          ((:after rem) (vec 'timeout nil))))))
+
+  ;; Wait for matching VExit reply before dl-ms, dropping stale refs.
+  (def- recv-vexit ((want-ref i64) (dl-ms i64)) -> (? i64) (!io !actors)
+    (let ((rem (fx- dl-ms (now-ms))))
+      (if (fx<= rem 0)
+        nil
+        (recv-match
+          ((VExit r rc) (if (fx= r want-ref) rc (recv-vexit want-ref dl-ms)))
+          ((:after rem) nil)))))
+
+  ;; Drain lines from verifier process handle ph until EOF or dl-ms expires.
+  (def- drain-verify-lines ((ph i64) (dl-ms i64) (sb !strbuf)) -> (pair bool str) (!io !exec !actors !try)
+    (let ((rem (fx- dl-ms (now-ms))))
+      (if (fx<= rem 0)
+        (cons nil (strbuf-to-str sb))
+        (let ((me (self)) (ref (sys-time-ns)))
+          (spawn (lambda () -> bool
+                   (let* ((r (xa-try (lambda () -> (? str) (proc-read-line ph))))
+                          (ln (if (eq (at r 0) 'ok) (at r 1) nil)))
+                     (send me (VLine ref ln))
+                     t))
+            nil)
+          (let ((rr (recv-vline ref dl-ms)))
+            (if (not (eq (at rr 0) 'ok))
+              (cons nil (strbuf-to-str sb))
+              (let ((ln (at rr 1)))
+                (if (null ln)
+                  (cons t (strbuf-to-str sb))
+                  (drain-verify-lines ph dl-ms (strbuf-push-str! (strbuf-push-str! sb ln) "\n"))))))))))
+
+  ;; Wait for verifier process handle ph up to ms, killing its process group on timeout.
+  (def- wait-verify-proc ((ph i64) (ms i64)) -> i64 (!io !exec !actors !try)
+    (let ((me (self)) (ref (sys-time-ns)))
+      (spawn (lambda () -> bool
+               (let* ((r (xa-try (lambda () -> i64 (proc-wait ph))))
+                      (rc (if (eq (at r 0) 'ok) (at r 1) -1)))
+                 (send me (VExit ref rc))
+                 t))
+        nil)
+      (let ((rc (recv-vexit ref (fx+ (now-ms) ms))))
+        (if (not (null rc))
+          rc
+          (let ((_k (xa-try (lambda () -> bool (proc-kill-pgrp ph))))
+                (_w (xa-try (lambda () -> i64 (proc-wait ph)))))
+            -1)))))
+
+  ;; Run the task's automated verifier inside workspace-dir, returning #(passed exit-code output).
+  (def verify-task-repo ((workspace-dir str)) -> (tuple bool i64 str) (!io !fs-ro !exec)
+    (let* ((r (sh/exec-in-dir workspace-dir nil (list "/bin/sh" "tests/verify.sh") ""))
+           (rc (at r 0))
+           (out (cat (at r 1) (at r 2))))
+      (vec (fx= rc 0) rc out)))
+
+  ;; Run a bounded (10s), tamper-proof runner-owned verifier outside workspace-dir authenticated by a
+  ;; per-run random pass token so accidental tampering, infinite loops, and `exit 0` inside sourced
+  ;; src/*.sh fail closed. Scope note: because the verifier sources src/*.sh in-process, deliberate
+  ;; adversarial self-read exploits (such as `cat "$0"; exit 0` inside a sourced script) are outside
+  ;; this shell-fixture threat model.
+  (def verify-task-repo-trusted ((task-id str) (workspace-dir str) (scratch-dir str))
+      -> (tuple bool i64 str) (!io !fs !fs-ro !exec !actors !try)
+    (let ((vsrc (find-verifier-src (files-for-task task-id))))
+      (if (fx= (len vsrc) 0)
+        (vec nil 2 (cat "unknown task verifier: " task-id))
+        (let* ((tok (cat "VERIFY_OK_" (sh/rand-hex 6)))
+               (vpath (cat scratch-dir "/trusted_verify.sh"))
+               (full-src (cat vsrc "\nprintf '\\n%s\\n' " (js/json-quote-str tok) "\n"))
+               (_mk (sh/mkdir-p scratch-dir))
+               (_wr (write-file vpath full-src))
+               (argv (list "/bin/sh" "-c" "cd \"$1\" && exec /bin/sh \"$2\" 2>&1" "_" workspace-dir vpath))
+               (hr (xa-try (lambda () -> i64 (proc-spawn-pgrp argv)))))
+          (if (not (eq (at hr 0) 'ok))
+            (vec nil -1 "failed spawning trusted verifier")
+            (let* ((h (at hr 1))
+                   (_cl (xa-try (lambda () -> bool (proc-write h nil) t)))
+                   (dr (drain-verify-lines h (fx+ (now-ms) 10000) (strbuf-new 256)))
+                   (eof-ok (car dr))
+                   (out (cdr dr))
+                   (rc (if eof-ok
+                         (wait-verify-proc h 3000)
+                         (progn
+                           (xa-try (lambda () -> bool (proc-kill-pgrp h)))
+                           (wait-verify-proc h 2000)
+                           -1)))
+                   (tok-ok (and eof-ok (fx= rc 0) (fx>= (string-find out tok 0) 0))))
+              (vec tok-ok rc (if eof-ok out "trusted verifier timed out after 10s"))))))))
+)

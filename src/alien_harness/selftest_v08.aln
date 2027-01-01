@@ -474,7 +474,10 @@
   ;; (initialize -> session/new -> optional 0500 DB chmod -> session/prompt /help -> stdin EOF -> drain + reap).
   (def- run-acp-pipe-session ((self-bin str) (db str) (ws str) (chmod-ro-db bool))
       -> (tuple i64 str str) (!io !fs !fs-ro !exec !actors !try)
-    (let ((sp (xa-try (lambda () -> i64 (proc-spawn (list self-bin "--mode" "acp" "--db" db "--workspace" ws))))))
+    (let ((sp (let ((g (xa-try (lambda () -> i64 (proc-spawn-pgrp (list self-bin "--mode" "acp" "--db" db "--workspace" ws))))))
+                ;; The pinned macOS runtime can't create process groups this
+                ;; way, so a plain handle there beats no session at all.
+                (if (eq (at g 0) 'ok) g (xa-try (lambda () -> i64 (proc-spawn (list self-bin "--mode" "acp" "--db" db "--workspace" ws))))))))
       (if (not (eq (at sp 0) 'ok))
         (vec 1 "" "")
         (let* ((ph (at sp 1))
@@ -509,7 +512,10 @@
   ;; and confirmed reap on timeout (no unbounded blocking exec calls in T30).
   (def- run-acp-pipe-batch ((self-bin str) (db str) (ws str) (stdin-txt str))
       -> (tuple i64 str) (!io !fs-ro !exec !actors !try)
-    (let ((sp (xa-try (lambda () -> i64 (proc-spawn (list self-bin "--mode" "acp" "--db" db "--workspace" ws))))))
+    (let ((sp (let ((g (xa-try (lambda () -> i64 (proc-spawn-pgrp (list self-bin "--mode" "acp" "--db" db "--workspace" ws))))))
+                ;; The pinned macOS runtime can't create process groups this
+                ;; way, so a plain handle there beats no session at all.
+                (if (eq (at g 0) 'ok) g (xa-try (lambda () -> i64 (proc-spawn (list self-bin "--mode" "acp" "--db" db "--workspace" ws))))))))
       (if (not (eq (at sp 0) 'ok))
         (vec 1 "")
         (let* ((ph (at sp 1))

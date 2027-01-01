@@ -1,0 +1,717 @@
+;;; tests/resume_recovery_test.aln -- Reviewer-runnable Gate 4 interruption-plus-resume
+;;; test driver verifying SIGKILL mid-turn and mid-worktree-batch recovery, ordered
+;;; green-actor supervision rebuild, fail-closed KindSubproc stopping_unconfirmed + /reset,
+;;; Boot Survival Report emission, interrupted toolCall -> synthetic aborted toolResult
+;;; recovery, leak-free sleeper cleanup, and persisted-state survival verification.
+
+(import result :as res)
+(import json :as js)
+(import sh :as sh)
+(import bench.fault_proxy :as fp)
+(import db.store :as dst)
+(import db.storage :as stor)
+(import alien_harness.schema :as sch)
+(import alien_harness.control_plane :as cp)
+(import alien_harness.store :as store)
+(import alien_harness.daemon :as dm)
+
+;; Tagged replies from bounded reader/waiter helper actors.
+(data ProcMsg
+  (ProcLine (ref i64) (line (? str)))
+  (ProcExit (ref i64) (rc i64)))
+
+;; Monotonic clock in milliseconds.
+(def- now-ms () -> i64 !io
+  (fx/ (sys-time-ns) 1000000))
+
+;; True when haystack contains needle.
+(def- has-sub-p ((haystack str) (needle str)) -> bool
+  (and (fx> (len needle) 0) (fx>= (string-find haystack needle 0) 0)))
+
+;; Parse non-negative base-10 integer string, returning fallback on error.
+(def- parse-i64-fb ((s0 str) (fb i64)) -> i64
+  (parse-i64-loop s0 0 (len s0) 0 nil fb))
+
+;; Tail-recursive decimal parser skipping leading/trailing whitespace.
+(def- parse-i64-loop ((s0 str) (i i64) (n i64) (acc i64) (seen bool) (fb i64)) -> i64
+  (if (fx>= i n)
+    (if seen acc fb)
+    (let ((b (byte s0 i)))
+      (cond
+        ((and (fx>= b 48) (fx<= b 57) (fx< acc 1000000000))
+         (parse-i64-loop s0 (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)) t fb))
+        ((and (not seen) (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+         (parse-i64-loop s0 (fx+ i 1) n acc seen fb))
+        (seen acc)
+        (t fb)))))
+
+;; Wait for matching ProcLine reply before dl-ms, dropping stale refs.
+(def- recv-proc-line ((want-ref i64) (dl-ms i64)) -> (tuple sym (? str)) (!io !actors)
+  (let ((rem (fx- dl-ms (now-ms))))
+    (if (fx<= rem 0)
+      (vec 'timeout nil)
+      (recv-match
+        ((ProcLine r ln) (if (fx= r want-ref) (vec 'ok ln) (recv-proc-line want-ref dl-ms)))
+        ((:after rem) (vec 'timeout nil))))))
+
+;; Wait for matching ProcExit reply before dl-ms, dropping stale refs.
+(def- recv-proc-exit ((want-ref i64) (dl-ms i64)) -> (? i64) (!io !actors)
+  (let ((rem (fx- dl-ms (now-ms))))
+    (if (fx<= rem 0)
+      nil
+      (recv-match
+        ((ProcExit r rc) (if (fx= r want-ref) rc (recv-proc-exit want-ref dl-ms)))
+        ((:after rem) nil)))))
+
+;; Write to child stdin safely, returning nil on broken pipe.
+(def- safe-proc-write ((ph i64) (data (? str))) -> bool (!exec !try)
+  (eq (at (xa-try (lambda () -> bool (proc-write ph data) t)) 0) 'ok))
+
+;; Read one line from process handle ph within rem-ms wall-clock milliseconds.
+(def- read-line-bounded ((ph i64) (rem-ms i64)) -> (tuple sym (? str)) (!io !exec !actors !try)
+  (if (fx<= rem-ms 0)
+    (vec 'timeout nil)
+    (let ((me (self)) (ref (sys-time-ns)))
+      (spawn (lambda () -> bool
+               (let* ((r (xa-try (lambda () -> (? str) (proc-read-line ph))))
+                      (ln (if (eq (at r 0) 'ok) (at r 1) nil)))
+                 (send me (ProcLine ref ln))
+                 t))
+        nil)
+      (recv-proc-line ref (fx+ (now-ms) rem-ms)))))
+
+;; Read lines from ph until needle appears, EOF, or dl-ms expires.
+(def- read-until-needle ((ph i64) (needle str) (dl-ms i64) (sb !strbuf))
+    -> (pair bool str) (!io !exec !actors !try)
+  (let ((rem (fx- dl-ms (now-ms))))
+    (if (fx<= rem 0)
+      (cons nil (strbuf-to-str sb))
+      (let ((rr (read-line-bounded ph rem)))
+        (if (not (eq (at rr 0) 'ok))
+          (cons nil (strbuf-to-str sb))
+          (let ((ln (at rr 1)))
+            (cond
+              ((null ln) (cons nil (strbuf-to-str sb)))
+              ((has-sub-p ln needle)
+               (cons t (strbuf-to-str (strbuf-push-str! (strbuf-push-str! sb ln) "\n"))))
+              (t
+               (read-until-needle ph needle dl-ms
+                 (strbuf-push-str! (strbuf-push-str! sb ln) "\n"))))))))))
+
+;; Drain all lines from ph until EOF or dl-ms expires.
+(def- drain-lines-until ((ph i64) (dl-ms i64) (sb !strbuf)) -> (pair bool str) (!io !exec !actors !try)
+  (let ((rem (fx- dl-ms (now-ms))))
+    (if (fx<= rem 0)
+      (cons nil (strbuf-to-str sb))
+      (let ((rr (read-line-bounded ph rem)))
+        (if (not (eq (at rr 0) 'ok))
+          (cons nil (strbuf-to-str sb))
+          (let ((ln (at rr 1)))
+            (if (null ln)
+              (cons t (strbuf-to-str sb))
+              (drain-lines-until ph dl-ms (strbuf-push-str! (strbuf-push-str! sb ln) "\n")))))))))
+
+;; Wait for process ph up to ms, killing its process group on timeout.
+(def- wait-proc-bounded ((ph i64) (ms i64)) -> i64 (!io !exec !actors !try)
+  (let ((me (self)) (ref (sys-time-ns)))
+    (spawn (lambda () -> bool
+             (let* ((r (xa-try (lambda () -> i64 (proc-wait ph))))
+                    (rc (if (eq (at r 0) 'ok) (at r 1) -1)))
+               (send me (ProcExit ref rc))
+               t))
+      nil)
+    (let ((rc (recv-proc-exit ref (fx+ (now-ms) ms))))
+      (if (not (null rc))
+        rc
+        (let ((_k (xa-try (lambda () -> bool (proc-kill-pgrp ph))))
+              (_w (xa-try (lambda () -> i64 (proc-wait ph)))))
+          -1)))))
+
+;; Run command with env overrides, stdin, and strict wall-clock bound (kills pgrp on timeout).
+(def- run-cmd-bounded ((env-kv (list str)) (argv (list str)) (stdin-s str) (timeout-ms i64))
+    -> (tuple i64 str bool) (!io !exec !actors !try)
+  (let* ((full-argv (if (null env-kv) argv (append (cons "/usr/bin/env" env-kv) argv)))
+         (hr (xa-try (lambda () -> i64 (proc-spawn-pgrp full-argv)))))
+    (if (not (eq (at hr 0) 'ok))
+      (vec -1 "" nil)
+      (let* ((h (at hr 1))
+             (dl (fx+ (now-ms) timeout-ms))
+             (_w1 (if (fx> (len stdin-s) 0) (safe-proc-write h stdin-s) t))
+             (_w2 (safe-proc-write h nil))
+             (dr (drain-lines-until h dl (strbuf-new 512)))
+             (eof-ok (car dr))
+             (out (cdr dr))
+             (rc (if eof-ok
+                   (wait-proc-bounded h 3000)
+                   (progn
+                     (xa-try (lambda () -> bool (proc-kill-pgrp h)))
+                     (wait-proc-bounded h 2000)
+                     -1))))
+        (vec rc out (not eof-ok))))))
+
+;; Kill PID (and its process group) recorded in pid-file so zero sleeper orphans survive SIGKILL.
+(def- kill-pid-file ((pf str)) -> bool (!io !fs-ro !exec !try)
+  (let* ((r (xa-try (lambda () -> str (read-file pf))))
+         (p (if (eq (at r 0) 'ok) (parse-i64-fb (at r 1) 0) 0)))
+    (if (fx> p 1)
+      (progn
+        (sh/exec-cmd (list "kill" "-9" "--" (cat "-" (str p))) "")
+        (sh/exec-cmd (list "kill" "-9" (str p)) "")
+        t)
+      nil)))
+
+;; Poll until file path exists or dl-ms expires.
+(def- wait-file-until ((path str) (dl-ms i64)) -> bool (!io !fs-ro !actors)
+  (cond
+    ((sh/exists-p path) t)
+    ((fx>= (now-ms) dl-ms) nil)
+    (t (progn (recv-match ((:after 40) t)) (wait-file-until path dl-ms)))))
+
+;; Verify every non-empty line in stdout transcript parses as valid RFC 8259 JSON.
+(def- all-jsonl-valid-p ((s0 str) (pos i64) (n i64)) -> bool
+  (if (fx>= pos n)
+    t
+    (let* ((nl (string-find s0 "\n" pos))
+           (end (if (fx< nl 0) n nl))
+           (nxt (if (fx< nl 0) n (fx+ nl 1))))
+      (cond
+        ((fx= pos end) (all-jsonl-valid-p s0 nxt n))
+        ((car (js/parse (sub s0 pos end))) (all-jsonl-valid-p s0 nxt n))
+        (t nil)))))
+
+;; Isolated git environment immune to host ~/.gitconfig, hooks, signing, and templates.
+(def- git-iso-env () -> (list (pair str str))
+  (list (cons "GIT_CONFIG_GLOBAL" "/dev/null")
+        (cons "GIT_CONFIG_SYSTEM" "/dev/null")
+        (cons "GIT_CONFIG_NOSYSTEM" "1")
+        (cons "GIT_TERMINAL_PROMPT" "0")))
+
+;; Initialize a clean git repository at dir for worktree resume tests.
+(def- init-test-repo ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (sh/mkdir-p dir)
+  (write-file (cat dir "/README.md") "Gate 4 resume recovery test repo\n")
+  (let* ((genv (git-iso-env))
+         (r1 (sh/exec-in-dir dir genv
+               (list "git" "-c" "init.defaultBranch=main" "-c" "core.hooksPath=/dev/null" "init" "-q") ""))
+         (r2 (if (fx= (at r1 0) 0)
+               (sh/exec-in-dir dir genv (list "git" "config" "user.name" "Resume Test") "") r1))
+         (r3 (if (fx= (at r2 0) 0)
+               (sh/exec-in-dir dir genv (list "git" "config" "user.email" "resume@example.invalid") "") r2))
+         (r4 (if (fx= (at r3 0) 0)
+               (sh/exec-in-dir dir genv (list "git" "config" "commit.gpgsign" "false") "") r3))
+         (r5 (if (fx= (at r4 0) 0)
+               (sh/exec-in-dir dir genv (list "git" "config" "core.hooksPath" "/dev/null") "") r4))
+         (r6 (if (fx= (at r5 0) 0) (sh/exec-in-dir dir genv (list "git" "add" "-A") "") r5))
+         (r7 (if (fx= (at r6 0) 0)
+               (sh/exec-in-dir dir genv
+                 (list "git" "-c" "core.hooksPath=/dev/null" "-c" "commit.gpgsign=false"
+                       "commit" "-q" "-m" "seed") "") r6)))
+    (fx= (at r7 0) 0)))
+
+;; Build pidfile-recording exec argv so tests deliver exact SIGKILL (kill -9) to alien-harness.
+(def- wrap-pid-argv ((pid-file str) (env-kv (list str)) (cmd-argv (list str))) -> (list str)
+  (append
+    (list "/bin/sh" "-c"
+      "pf=\"$1\"; shift; printf '%s\\n' \"$$\" > \"$pf\"; exec /usr/bin/env \"$@\""
+      "_" pid-file)
+    (append env-kv cmd-argv)))
+
+;; Build scripted write-file SSE step.
+(def- write-step ((match-sub str) (cid str) (rel-p str) (content str)) -> fp/ScriptStep
+  (fp/make-scriptstep match-sub "productive" 0 200 ""
+    (fp/make-sse-tool-call cid "write"
+      (cat "{\"path\":" (js/json-quote-str rel-p) ",\"content\":" (js/json-quote-str content) "}")
+      50 25)))
+
+;; Build scripted bash SSE step.
+(def- bash-step ((match-sub str) (cid str) (cmd str)) -> fp/ScriptStep
+  (fp/make-scriptstep match-sub "productive" 0 200 ""
+    (fp/make-sse-tool-call cid "bash" (cat "{\"command\":" (js/json-quote-str cmd) "}") 55 20)))
+
+;; Build scripted assistant text SSE step.
+(def- text-step ((match-sub str) (txt str)) -> fp/ScriptStep
+  (fp/make-scriptstep match-sub "productive" 0 200 "" (fp/make-sse-text txt 40 16)))
+
+;; True when any recovery_resume proxy record request preview contains needle.
+(def- any-rec-req-has-p ((recs (list fp/ProxyRecord)) (needle str)) -> bool
+  (cond
+    ((null recs) nil)
+    ((and (equal (fp/proxyrecord-category (car recs)) "recovery_resume")
+          (has-sub-p (fp/proxyrecord-req-preview (car recs)) needle))
+     t)
+    (t (any-rec-req-has-p (cdr recs) needle))))
+
+;; Decimal number right after the first key in s, or -1.
+(def- extract-count-after ((s str) (key str)) -> i64
+  (let ((p (string-find s key 0)))
+    (if (fx< p 0) -1 (count-digits s (fx+ p (len key)) -1))))
+
+;; Parse digits of s from i on, keeping acc once they end.
+(def- count-digits ((s str) (i i64) (acc i64)) -> i64
+  (let ((c (if (fx< i (len s)) (byte s i) 0)))
+    (if (and (fx>= c 48) (fx<= c 57))
+      (count-digits s (fx+ i 1) (fx+ (if (fx< acc 0) 0 (fx* acc 10)) (fx- c 48)))
+      acc)))
+
+;; Case 1: Mid-turn SIGKILL with 2 green actors (permanent + backed-off), 1 KindSubproc,
+;; durable note (non-echoing key/value recall), persisted session-file, restart, /reset, and continuation.
+(def- test-midturn-sigkill-and-supervision-rebuild ((bin str) (strict-v10 bool))
+    -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((root (cat "/tmp/alien-resume-g4-turn-" (sh/rand-hex 6)))
+         (ws (cat root "/ws"))
+         (db (cat root "/db"))
+         (sess (cat root "/session.jsonl"))
+         (pf (cat root "/harness.pid"))
+         (sub-pf (cat root "/sub.pid"))
+         (mid-pf (cat root "/mid.pid"))
+         (ready-f (cat ws "/.mid-turn-ready"))
+         (sub-sh (cat ws "/sleep_sub.sh"))
+         (_mk (sh/mkdir-p ws))
+         ;; Record sleeper PID so test reaps the child cleanly after SIGKILL (zero leaked orphans).
+         (_ws (write-file sub-sh (cat "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"" sub-pf "\"\nexec sleep 30\n")))
+         (pre-scripts (list
+                        (text-step "" "baseline-turn-saved-ctx-811")
+                        (write-step "" "c-s1" "step1.txt" "before-sigkill\n")
+                        (bash-step "" "c-s2"
+                          (cat "printf '%s\\n' \"$$\" > \"" mid-pf "\"; touch .mid-turn-ready; exec sleep 30"))))
+         (post-scripts (list
+                         (write-step "baseline-turn-saved-ctx-811" "c-r1" "step2.txt" "after-resume\n")
+                         (text-step "baseline-turn-saved-ctx-811" "continuation-complete"))))
+    (match (fp/proxy-start (fp/make-proxyconfig "" nil pre-scripts "" 20000))
+      ((res/Err e) (print-err (cat "FAIL G4-1 proxy: " e)) (sh/rm-rf root) nil)
+      ((res/Ok ph)
+       (let* ((port (fp/proxyhandle-port ph))
+              (argv (list bin "--mode" "rpc" "--live-llm" "--allow-write" "--allow-bash"
+                          "--workspace" ws "--db" db "--session-file" sess
+                          "--provider" "openai" "--model" "slot-1"
+                          "--api-base" (cat "http://127.0.0.1:" (str port))))
+              (env-kv (list "OPENAI_API_KEY=resume-test-key"))
+              (h1 (proc-spawn-pgrp (wrap-pid-argv pf env-kv argv)))
+              (_w1 (safe-proc-write h1
+                     (cat "{\"id\":\"a1\",\"type\":\"prompt\",\"message\":\"/spawn w-perm one-for-one\"}\n"
+                          "{\"id\":\"a2\",\"type\":\"prompt\",\"message\":\"/spawn w-back one-for-one\"}\n"
+                          "{\"id\":\"a3\",\"type\":\"prompt\",\"message\":\"/crash w-back provider_500\"}\n"
+                          "{\"id\":\"a4\",\"type\":\"prompt\",\"message\":"
+                          (js/json-quote-str (cat "/spawn w-sub one-for-one /bin/sh " sub-sh)) "}\n"
+                          ;; Distinct key (k1) vs value (durable-before-kill-payload) so /recall cannot false-pass on echo.
+                          "{\"id\":\"a5\",\"type\":\"prompt\",\"message\":\"/note rec k1 durable-before-kill-payload\"}\n"
+                          "{\"id\":\"p0\",\"type\":\"prompt\",\"message\":\"save baseline turn\"}\n")))
+              (r-base (read-until-needle h1 "baseline-turn-saved-ctx-811" (fx+ (now-ms) 10000) (strbuf-new 1024)))
+              (_w2 (safe-proc-write h1 "{\"id\":\"p1\",\"type\":\"prompt\",\"message\":\"run multi-step turn\"}\n"))
+              (mid-hit (wait-file-until ready-f (fx+ (now-ms) 10000)))
+              ;; Kill harness FIRST and confirm exit before cleaning up child sleepers.
+              (_k-h1 (kill-pid-file pf))
+              (_kp (xa-try (lambda () -> bool (proc-kill-pgrp h1))))
+              (_w1r (wait-proc-bounded h1 3000))
+              (_k-mid (kill-pid-file mid-pf))
+              (_k-sub (kill-pid-file sub-pf))
+              ;; Phase 2: restart against the EXACT SAME --db and --session-file.
+              (_sp1 (fp/proxy-set-phase ph "recovery_resume"))
+              (_rp1 (fp/proxy-replace-scripts ph post-scripts))
+              ;; Strict mode comes back narrower than the two actors that were running, so the second one has
+              ;; to overflow into the queue instead of being rebuilt beside the first.
+              (argv2 (if strict-v10 (append argv (list "--max-workers" "1")) argv))
+              (h2 (proc-spawn-pgrp (wrap-pid-argv pf env-kv argv2)))
+              (_w-ge (safe-proc-write h2
+                       (cat "{\"id\":\"gs\",\"type\":\"get_state\"}\n"
+                            "{\"id\":\"ge\",\"type\":\"get_entries\"}\n")))
+              (r-ge (read-until-needle h2 "\"id\":\"ge\"" (fx+ (now-ms) 8000) (strbuf-new 1024)))
+              ;; Send /recall in isolation so get_entries cannot satisfy the recall payload assertion.
+              (_w-rc (safe-proc-write h2 "{\"id\":\"rc\",\"type\":\"prompt\",\"message\":\"/recall k1\"}\n"))
+              (r-rc (read-until-needle h2 "\"type\":\"agent_settled\"" (fx+ (now-ms) 8000) (strbuf-new 512)))
+              (_w3 (safe-proc-write h2
+                     (cat "{\"id\":\"fl\",\"type\":\"prompt\",\"message\":\"/fleet\"}\n"
+                          "{\"id\":\"sub-deny\",\"type\":\"prompt\",\"message\":\"/spawn w-sub one-for-one /bin/true\"}\n"
+                          "{\"id\":\"sub-rst\",\"type\":\"prompt\",\"message\":\"/reset w-sub\"}\n"
+                          "{\"id\":\"p2\",\"type\":\"prompt\",\"message\":\"finish remaining step\"}\n")))
+              (r-res (read-until-needle h2 "continuation-complete" (fx+ (now-ms) 12000) (strbuf-new 2048)))
+              (r-end (read-until-needle h2 "\"type\":\"agent_settled\"" (fx+ (now-ms) 4000) (strbuf-new 256)))
+              (_cl2 (safe-proc-write h2 nil))
+              (rc2 (wait-proc-bounded h2 5000))
+              ;; That process ended in good order, and a third one has to know it.
+              (clean-out (if strict-v10
+                           (let* ((h3 (proc-spawn-pgrp (wrap-pid-argv pf env-kv argv)))
+                                  (_w5 (safe-proc-write h3 "{\"id\":\"fl3\",\"type\":\"prompt\",\"message\":\"/fleet\"}\n"))
+                                  (r5 (read-until-needle h3 "\"type\":\"agent_settled\"" (fx+ (now-ms) 8000) (strbuf-new 1024)))
+                                  (_cl3 (safe-proc-write h3 nil))
+                                  (_rc3 (wait-proc-bounded h3 5000)))
+                             (cdr r5))
+                           ""))
+              (pst (fp/proxy-snapshot ph))
+              (_stp (fp/proxy-stop ph))
+              (rc-out (cdr r-rc))
+              (out2 (cat (cdr r-ge) (cat rc-out (cat (cdr r-res) (cdr r-end)))))
+              ;; Every worker in exactly one bucket, in start order, under the narrower width.
+              (report-ok (or (not strict-v10)
+                             (and (has-sub-p out2 "prior_shutdown=unclean rebuilt=1 queued=1 deferred=0 halted=1 ")
+                                  (has-sub-p out2 "- rebuilt w-perm (from generation 1)")
+                                  (has-sub-p out2 "- queued w-back (from generation 2)")
+                                  (has-sub-p out2 "- halted w-sub [stopping_unconfirmed]")
+                                  (has-sub-p out2 "Worker width: 1/1 in use (max=1, queued=1, control_transitions=")
+                                  (has-sub-p clean-out "prior_shutdown=clean rebuilt=0 queued=0 deferred=0 "))))
+              (jl-ok (all-jsonl-valid-p out2 0 (len out2)))
+              (gs-ok (and (has-sub-p (cdr r-ge) "\"id\":\"gs\"") (has-sub-p (cdr r-ge) sess)))
+              (ge-ok (and (has-sub-p (cdr r-ge) "\"id\":\"ge\"") (has-sub-p (cdr r-ge) "baseline-turn-saved-ctx-811")))
+              (perm-rebuilt (has-sub-p out2 "w-perm"))
+              (sub-failclosed (and (or (has-sub-p out2 "unconfirmed OS subprocess shutdown: w-sub")
+                                       (has-sub-p out2 "stopping_unconfirmed"))
+                                   (or (has-sub-p out2 "cleared persisted unconfirmed worker w-sub")
+                                       (has-sub-p out2 "reset worker w-sub"))))
+              ;; Verify /recall output itself carries a real BM25 hit (score=) and value payload.
+              (note-ok (and (has-sub-p rc-out "score=") (has-sub-p rc-out "durable-before-kill-payload")))
+              (req-has-ctx (any-rec-req-has-p (fp/proxystats-records pst) "baseline-turn-saved-ctx-811"))
+              (rec-ev (or (has-sub-p out2 "BOOT_REPORT") (has-sub-p out2 "RECOVER")))
+              (boot-strict (if strict-v10 (and report-ok (has-sub-p out2 "BOOT_REPORT")) rec-ev))
+              (s1-ok (and (sh/exists-p (cat ws "/step1.txt"))
+                          (equal (read-file (cat ws "/step1.txt")) "before-sigkill\n")))
+              (s2-ok (and (sh/exists-p (cat ws "/step2.txt"))
+                          (equal (read-file (cat ws "/step2.txt")) "after-resume\n")))
+              (ok (and (car r-base) mid-hit (fx= rc2 0) jl-ok gs-ok ge-ok req-has-ctx
+                       perm-rebuilt sub-failclosed note-ok boot-strict s1-ok s2-ok)))
+         (print (cat "  [G4-1] mid-turn SIGKILL + supervision rebuild + subproc fail-closed: ok="
+                     (if ok "true" "false")
+                     " perm_rebuilt=" (if perm-rebuilt "true" "false")
+                     " subproc_unconfirmed=" (if sub-failclosed "true" "false")
+                     " recall_payload=" (if note-ok "true" "false")
+                     " boot_report_exact=" (if strict-v10 (if report-ok "true" "false") "skipped-compat")
+                     " step1_step2=" (if (and s1-ok s2-ok) "true" "false")))
+         (sh/rm-rf root)
+         ok)))))
+
+;; Case 2: Mid-worktree-batch SIGKILL + restart against same DB/session + persisted-state survival + git fsck.
+(def- test-mid-worktree-batch-sigkill ((bin str) (strict-v10 bool))
+    -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((root (cat "/tmp/alien-resume-g4-wt-" (sh/rand-hex 6)))
+         (ws (cat root "/ws"))
+         (db (cat root "/db"))
+         (sess (cat root "/session.jsonl"))
+         (pf (cat root "/harness.pid"))
+         (wt-pf (cat root "/wt.pid"))
+         (repo-ok (init-test-repo ws))
+         (ready-f (cat root "/wt-mid-ready"))
+         (pre-scripts (list
+                        (text-step "" "wt-prior-fact-9021")
+                        (bash-step "lane-a" "wt-c1"
+                          (cat "printf '%s\\n' \"$$\" > \"" wt-pf "\"; touch \"" ready-f "\"; exec sleep 30"))
+                        (write-step "lane-b" "wt-c2" "wt-b.txt" "lane-b\n")
+                        (text-step "lane-b" "b-done")))
+         ;; Post-restart scripts REQUIRE wt-prior-fact-9021 in request body so wiping DB/session FAILS G4-2.
+         (post-scripts (list
+                         (write-step "wt-prior-fact-9021" "wt-r1" "after-wt-kill.txt" "recovered-cleanly\n")
+                         (text-step "wt-prior-fact-9021" "post-wt-resume-ok"))))
+    (match (fp/proxy-start (fp/make-proxyconfig "" nil pre-scripts "" 20000))
+      ((res/Err e) (print-err (cat "FAIL G4-2 proxy: " e)) (sh/rm-rf root) nil)
+      ((res/Ok ph)
+       (let* ((port (fp/proxyhandle-port ph))
+              (argv (list bin "--mode" "rpc" "--live-llm" "--allow-write" "--allow-bash"
+                          "--workspace" ws "--db" db "--session-file" sess
+                          "--provider" "openai" "--model" "slot-1"
+                          "--api-base" (cat "http://127.0.0.1:" (str port))))
+              (env-kv (list "OPENAI_API_KEY=resume-test-key"))
+              (h1 (proc-spawn-pgrp (wrap-pid-argv pf env-kv argv)))
+              ;; First save durable note + baseline turn into DB and session-file before launching worktree batch.
+              (_w0 (safe-proc-write h1
+                     (cat "{\"id\":\"n0\",\"type\":\"prompt\",\"message\":\"/note wtrec kwt wt-note-payload-9021\"}\n"
+                          "{\"id\":\"p0\",\"type\":\"prompt\",\"message\":\"persist pre-worktree state\"}\n")))
+              (r0 (read-until-needle h1 "wt-prior-fact-9021" (fx+ (now-ms) 10000) (strbuf-new 512)))
+              (_w1 (safe-proc-write h1
+                     "{\"id\":\"wt1\",\"type\":\"prompt\",\"message\":\"/spawn-worktree lane-a:long step ; lane-b:write b\"}\n"))
+              (wt-hit (wait-file-until ready-f (fx+ (now-ms) 10000)))
+              ;; Kill harness FIRST and confirm exit before cleaning up worktree sleeper child.
+              (_k-h1 (kill-pid-file pf))
+              (_kp (xa-try (lambda () -> bool (proc-kill-pgrp h1))))
+              (_w1r (wait-proc-bounded h1 3000))
+              (_k-wt (kill-pid-file wt-pf))
+              ;; Restart on SAME DB & session file after mid-worktree-batch SIGKILL.
+              (_sp1 (fp/proxy-set-phase ph "recovery_resume"))
+              (_rp1 (fp/proxy-replace-scripts ph post-scripts))
+              (h2 (proc-spawn-pgrp (wrap-pid-argv pf env-kv argv)))
+              (_w-ge (safe-proc-write h2
+                       (cat "{\"id\":\"gs\",\"type\":\"get_state\"}\n"
+                            "{\"id\":\"ge\",\"type\":\"get_entries\"}\n")))
+              (r-ge (read-until-needle h2 "\"id\":\"ge\"" (fx+ (now-ms) 8000) (strbuf-new 1024)))
+              ;; Send /recall in isolation so get_entries cannot satisfy the recall check.
+              (_w-rc (safe-proc-write h2 "{\"id\":\"rc\",\"type\":\"prompt\",\"message\":\"/recall kwt\"}\n"))
+              (r-rc (read-until-needle h2 "\"type\":\"agent_settled\"" (fx+ (now-ms) 8000) (strbuf-new 512)))
+              (_w2 (safe-proc-write h2
+                     (cat "{\"id\":\"fl\",\"type\":\"prompt\",\"message\":\"/fleet\"}\n"
+                          "{\"id\":\"p2\",\"type\":\"prompt\",\"message\":\"continue after interruption\"}\n")))
+              (r2 (read-until-needle h2 "post-wt-resume-ok" (fx+ (now-ms) 10000) (strbuf-new 1024)))
+              (r3 (read-until-needle h2 "\"type\":\"agent_settled\"" (fx+ (now-ms) 4000) (strbuf-new 256)))
+              (_cl2 (safe-proc-write h2 nil))
+              (rc2 (wait-proc-bounded h2 5000))
+              (pst (fp/proxy-snapshot ph))
+              (_stp (fp/proxy-stop ph))
+              (rc-out (cdr r-rc))
+              (out2 (cat (cdr r-ge) (cat rc-out (cat (cdr r2) (cdr r3)))))
+              (gf (sh/exec-in-dir ws (git-iso-env) (list "git" "fsck" "--no-dangling") ""))
+              (f-ok (and (sh/exists-p (cat ws "/after-wt-kill.txt"))
+                         (equal (read-file (cat ws "/after-wt-kill.txt")) "recovered-cleanly\n")))
+              (state-survived (and (has-sub-p (cdr r-ge) "wt-prior-fact-9021")
+                                   (has-sub-p rc-out "score=")
+                                   (has-sub-p rc-out "wt-note-payload-9021")
+                                   (any-rec-req-has-p (fp/proxystats-records pst) "wt-prior-fact-9021")))
+              ;; lane-a was asleep inside its tool, so its slot at least has to be reclaimed, by count.
+              (reclaimed (extract-count-after out2 "reclaimed_width_leases="))
+              (boot-ok (if strict-v10
+                         (and (fx>= reclaimed 1) (fx<= reclaimed 2) (has-sub-p out2 "Worker width: 0/4 in use (max=4, queued=0, control_transitions="))
+                         (has-sub-p out2 "AlienDB Tier-2 WAL")))
+              (ok (and repo-ok (car r0) wt-hit (fx= rc2 0) (all-jsonl-valid-p out2 0 (len out2))
+                       (fx= (at gf 0) 0) f-ok state-survived boot-ok)))
+         (print (cat "  [G4-2] mid-worktree-batch SIGKILL + restart + state survival + git fsck: ok="
+                     (if ok "true" "false")
+                     " killed_mid_batch=" (if wt-hit "true" "false")
+                     " reclaimed_leases=" (str reclaimed)
+                     " state_survived=" (if state-survived "true" "false")
+                     " git_fsck_ok=" (if (fx= (at gf 0) 0) "true" "false")))
+         (sh/rm-rf root)
+         ok)))))
+
+;; Case 3: Interrupted toolCall journal entry -> synthesized aborted toolResult sent cleanly on resume.
+(def- test-interrupted-toolcall-synthesis ((bin str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((root (cat "/tmp/alien-resume-g4-tc-" (sh/rand-hex 6)))
+         (ws (cat root "/ws"))
+         (db (cat root "/db"))
+         (sess (cat root "/interrupted.jsonl"))
+         (_mk (sh/mkdir-p ws))
+         (jbody (cat "{\"type\":\"session\",\"version\":3,\"id\":\"s-cut\",\"timestamp\":\"2026-12-31T00:00:00.000Z\",\"cwd\":"
+                     (js/json-quote-str ws) "}\n"
+                     "{\"type\":\"message\",\"id\":\"e-1\",\"parentId\":null,\"timestamp\":\"2026-12-31T00:00:01.000Z\","
+                     "\"message\":{\"role\":\"user\",\"content\":\"run build\"}}\n"
+                     "{\"type\":\"message\",\"id\":\"e-2\",\"parentId\":\"e-1\",\"timestamp\":\"2026-12-31T00:00:02.000Z\","
+                     "\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"tc-interrupted-42\",\"name\":\"bash\",\"arguments\":{\"command\":\"sleep 30\"}}]}}\n"))
+         (_wj (write-file sess jbody))
+         (scripts (list (text-step "" "resumed-after-synthetic-tool-result"))))
+    (match (fp/proxy-start (fp/make-proxyconfig "" nil scripts "" 15000))
+      ((res/Err e) (print-err (cat "FAIL G4-3 proxy: " e)) (sh/rm-rf root) nil)
+      ((res/Ok ph)
+       (let* ((port (fp/proxyhandle-port ph))
+              (r (run-cmd-bounded (list "OPENAI_API_KEY=resume-test-key")
+                   (list bin "--mode" "rpc" "--live-llm" "--workspace" ws "--db" db
+                         "--session-file" sess "--provider" "openai" "--model" "slot-1"
+                         "--api-base" (cat "http://127.0.0.1:" (str port)))
+                   (cat "{\"id\":\"gs\",\"type\":\"get_state\"}\n"
+                        "{\"id\":\"ge\",\"type\":\"get_entries\"}\n"
+                        "{\"id\":\"p1\",\"type\":\"prompt\",\"message\":\"continue now\"}\n")
+                   15000))
+              (out (at r 1))
+              (pst (fp/proxy-snapshot ph))
+              (_sp (fp/proxy-stop ph))
+              (recs (fp/proxystats-records pst))
+              (req1 (if (null recs) "" (fp/proxyrecord-req-preview (car recs))))
+              (has-synth (and (has-sub-p req1 "tc-interrupted-42")
+                              (has-sub-p req1 "\"role\":\"tool\"")))
+              (ok (and (fx= (at r 0) 0) (not (at r 2))
+                       (all-jsonl-valid-p out 0 (len out))
+                       (has-sub-p out "\"id\":\"gs\"")
+                       (has-sub-p out "\"id\":\"ge\"")
+                       (has-sub-p out "resumed-after-synthetic-tool-result")
+                       has-synth)))
+         (print (cat "  [G4-3] interrupted toolCall -> synthetic aborted toolResult: ok="
+                     (if ok "true" "false")
+                     " synth_tool_msg_in_req=" (if has-synth "true" "false")))
+         (sh/rm-rf root)
+         ok)))))
+
+
+;; Send one control request to a direct store.
+(def- ctl ((st store/StorePid) (r cp/ControlReq)) -> cp/ControlResp (!io !actors)
+  (match (store/store-call st (store/ReqControl r) 5000)
+    ((store/RespControl x) x)
+    (_ (cp/CpRejected "transport"))))
+
+;; Open a direct store in the gate driver.
+(def- open-store ((dir str)) -> store/StorePid (!io !fs !fs-ro !exec !actors !try)
+  (match (store/store-start dir nil) ((res/Ok st) st) ((res/Err e) (error e))))
+
+;; Unix epoch milliseconds, matching every persisted daemon deadline.
+(def- wall-ms () -> i64 !io (fx* (sys-wall-seconds) 1000))
+
+;; Create one daemon session over HTTP and return its identifier.
+(def- create-daemon-session ((dh dm/DaemonHandle) (name str) (ws str)) -> str (!io !actors !try)
+  (match (dm/daemon-http-post (dm/daemon-port dh) (dm/daemon-token dh) "/v1/sessions"
+           (cat "{\"name\":" (js/json-quote-str name) ",\"workspace\":" (js/json-quote-str ws)
+                ",\"sandbox\":\"off\"}"))
+    ((res/Ok pr)
+     (let ((jp (js/parse (cdr pr))))
+       (if (and (car jp) (mapp (cdr jp)) (has (cdr jp) "session") (mapp (get (cdr jp) "session")))
+         (js/json-get-str (get (cdr jp) "session") "id" "")
+         "")))
+    (_ "")))
+
+;; Seed one session journal with a running worker, width lease, task, and mail.
+(def- seed-session ((dir str) (inst str) (now i64)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((st (open-store dir))
+         (_w (ctl st (cp/CpBudget "session" "g"
+                       (cp/BudgetAddWorker
+                         (cp/make-workerbudget "a" "role" "actor" "p" "m" (cp/StrategyOneForOne)
+                           (cp/PolicyPermanent) 3 60000 t 0 (cp/LifeRecovering) 0 nil 0 0 nil)) now)))
+         (_s (ctl st (cp/CpBudget "session" "g" (cp/BudgetSpawned "a" 0 1 "p" "m" "") now)))
+         (_l (ctl st (cp/CpWidth "session" (cp/WidthRequest "lane" inst "" "o" "actor" 900000) now)))
+         (_t (store/store-call st (store/ReqEnqueueTask "run" "x" 3 now) 3000))
+         (_c (store/store-call st (store/ReqClaimTask "a" 900000 now) 3000))
+         (_m1 (store/store-call st (store/ReqPostMail "me" "local" "t" "keep" now) 3000))
+         (_m2 (store/store-call st (store/ReqPostMail "me" "remote:peer" "t" "replay" now) 3000)))
+    (store/store-stop st)))
+
+;; True when a fenced list names one lock.
+(def- fenced-has-p ((xs (list cp/BootFencedLock)) (name str)) -> bool
+  (and (not (null xs))
+       (or (equal (cp/bootfencedlock-name (car xs)) name) (fenced-has-p (cdr xs) name))))
+
+;; Persisted boot report in one session journal.
+(def- session-report ((dir str) (now i64)) -> cp/BootReport (!io !fs !fs-ro !exec !actors !try)
+  (let* ((st (open-store dir))
+         (sn (match (ctl st (cp/CpSnapshot "session" now))
+               ((cp/CpSnapshotDone s) s) (_ (error "snapshot failed"))))
+         (r (cp/controlsnapshot-boot-report sn))
+         (_x (store/store-stop st)))
+    (if (null r) (error "missing boot report") r)))
+
+;; Write one raw table 9 row into a closed session journal.
+(def- put-raw ((dir str) (pk i64) (kind str) (json str)) -> bool (!io !fs !try)
+  (match (stor/disk-db-open-mode dir 200000 2097152 (stor/DurableTier2Sync))
+    ((res/Err _) nil)
+    ((res/Ok db)
+     (match (stor/disk-db-exec-txn-checked db
+              (lambda ((tx dst/DbTxn))
+                (match (dst/db-txn-put tx 9
+                         (sch/control->row (sch/make-controlrec pk "session" kind json 1 0)))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok tx1) (res/Ok (cons tx1 t))))))
+       ((stor/DiskTxnOk db2 _) (stor/disk-db-close db2) t)
+       ((stor/DiskTxnErr db2 _) (stor/disk-db-close db2) nil)))))
+
+;; Scenario B: two live daemon sessions, a crash after step 1 commits and
+;; before any session step 2, then an idempotent restart that restores both.
+(def- test-daemon-multi-session-recovery () -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((root (cat "/tmp/alien-resume-g4-daemon-" (sh/rand-hex 6)))
+         (ws (cat root "/ws")) (sfile (cat root "/state/daemon.json"))
+         (_mk (sh/mkdir-p ws)))
+    (if (not (sh/dir-p "/proc/self/fd"))
+      (progn (print "  [G4-4] daemon multi-session recovery: linux-only, skipped elsewhere") t)
+      (let* ((dh (match (dm/daemon-start 0 "" sfile nil)
+                   ((res/Ok x) x) ((res/Err e) (error e))))
+             (inst1 (dm/daemon-instance-id dh))
+             (sid-a (create-daemon-session dh "alpha" ws))
+             (sid-b (create-daemon-session dh "beta" ws))
+             (_mk2 (sh/mkdir-p (cat root "/gone")))
+             (sid-c (create-daemon-session dh "gamma" (cat root "/gone")))
+             (sid-d (create-daemon-session dh "delta" ws))
+             (_stop (dm/daemon-stop dh))
+             (_gone (sh/rm-rf (cat root "/gone")))
+             (_bad (put-raw (cat root "/state/sessions/" sid-d) 999 "width" "{corrupt"))
+             (now (wall-ms))
+             ;; Seed the leases and locks the dead daemon left behind, plus a
+             ;; live sibling instance step 1 must not touch.
+             (d (open-store (cat root "/state/daemon-cp.db")))
+             (_l1 (ctl d (cp/CpRate "daemon" (cp/RateAcquire "r1" "l1" inst1 sid-a
+                           (list (sch/make-providerentry "p" "m")) 900000) now)))
+             (_l2 (ctl d (cp/CpRate "daemon" (cp/RateAcquire "r2" "l2" "other" sid-b
+                           (list (sch/make-providerentry "q" "n")) 900000) now)))
+             (_f (ctl d (cp/CpRate "daemon"
+                          (cp/RateProviderFault "p" "m" (sch/ExitProviderThrottle 0) 60000) now)))
+             (lock-a (match (dm/workspace-merge-lock-name ws) ((res/Ok x) x) ((res/Err e) (error e))))
+             (_w1 (ctl d (cp/CpMerge "daemon" lock-a
+                           (cp/MergeAcquire inst1 sid-a "h1" "l" 900000) now)))
+             (_w2 (ctl d (cp/CpMerge "daemon" "cp:merge:sibling"
+                           (cp/MergeAcquire "other" sid-b "h2" "l" 10) now)))
+             (_xd (store/store-stop d))
+             (_sa (seed-session (cat root "/state/sessions/" sid-a) inst1 now))
+             (_sb (seed-session (cat root "/state/sessions/" sid-b) inst1 now))
+             ;; Crash between commits: step 1 lands, then this store closes
+             ;; before any session has reconciled.
+             (d1 (open-store (cat root "/state/daemon-cp.db")))
+             (step1 (ctl d1 (cp/CpRecoverDaemon "daemon" now)))
+             (_xd1 (store/store-stop d1))
+             (dh2 (match (dm/daemon-start 0 "" sfile nil)
+                    ((res/Ok x) x) ((res/Err e) (error e))))
+             (sessions (dm/daemon-http-get (dm/daemon-port dh2) (dm/daemon-token dh2) "/v1/sessions"))
+             (control (dm/daemon-http-get (dm/daemon-port dh2) (dm/daemon-token dh2) "/v1/control-plane"))
+             (rec (dm/daemon-recovery dh2))
+             (_stop2 (dm/daemon-stop dh2))
+             (rep-a (session-report (cat root "/state/sessions/" sid-a) now))
+             (rep-b (session-report (cat root "/state/sessions/" sid-b) now))
+             (d2 (open-store (cat root "/state/daemon-cp.db")))
+             (sn (match (ctl d2 (cp/CpSnapshot "daemon" now))
+                   ((cp/CpSnapshotDone s) s) (_ (error "daemon snapshot failed"))))
+             (_xd2 (store/store-stop d2))
+             ;; A clean drained shutdown consumed the old fence, so the next
+             ;; daemon restores the sessions without reporting it again.
+             (dh3 (match (dm/daemon-start 0 "" sfile nil)
+                    ((res/Ok x) x) ((res/Err e) (error e))))
+             (sessions3 (dm/daemon-http-get (dm/daemon-port dh3) (dm/daemon-token dh3) "/v1/sessions"))
+             (clean-ok (and (null (cp/daemonrecovery-fenced-locks (dm/daemon-recovery dh3)))
+                            (match sessions3
+                              ((res/Ok pr) (and (has-sub-p (cdr pr) sid-a) (has-sub-p (cdr pr) sid-b)))
+                              (_ nil))))
+             (_stop3 (dm/daemon-stop dh3))
+             (ok (and (fx> (len sid-a) 0) (fx> (len sid-b) 0)
+                      (match step1 ((cp/CpRecoveryDone _) t) (_ nil))
+                      (fenced-has-p (cp/daemonrecovery-fenced-locks rec) lock-a)
+                      (fx= (len (cp/daemonrecovery-active-cooldowns rec)) 1)
+                      (match sessions
+                        ((res/Ok pr) (and (fx= (car pr) 200) (has-sub-p (cdr pr) sid-a)
+                                          (has-sub-p (cdr pr) sid-b)))
+                        (_ nil))
+                      (match control
+                        ((res/Ok pr) (and (fx= (car pr) 200)
+                                          (has-sub-p (cdr pr) "quarantined_sessions")
+                                          (has-sub-p (cdr pr) sid-c) (has-sub-p (cdr pr) sid-d)))
+                        (_ nil))
+                      (sh/dir-p (cat root "/state/sessions/" sid-c))
+                      (fx= (cp/bootreport-reclaimed-width-leases rep-a) 1)
+                      (fx= (cp/bootreport-reclaimed-width-leases rep-b) 1)
+                      (fenced-has-p (cp/bootreport-fenced-merge-locks rep-a) lock-a)
+                      (fx= (len (cp/bootreport-active-provider-cooldowns rep-a)) 1)
+                      (fx= (cp/bootreport-requeued-tasks rep-a) 1)
+                      (fx= (cp/bootreport-replayed-remote-mail rep-a) 1)
+                      ;; The sibling lease and its overdue lock weren't step 1's to touch.
+                      (fx= (len (cp/ratebook-leases (cp/controlsnapshot-rates sn))) 1)
+                      (fx= (len (cp/controlsnapshot-merge-locks sn)) 2)
+                      clean-ok)))
+        (print (cat "  [G4-4] daemon multi-session crash between commits: ok=" (if ok "true" "false")
+                    " sessions=" sid-a "," sid-b
+                    " fenced=" (str (len (cp/daemonrecovery-fenced-locks rec)))
+                    " clean_restart=" (if clean-ok "true" "false")))
+        (sh/rm-rf root)
+        ok))))
+
+;; Parse optional --bin PATH and --pre-v10-compat / --strict-v10 CLI args.
+;; Strict v0.10 mode is the DEFAULT and never silently disables itself.
+(def- parse-args ((args (list str)) (bin str) (strict bool)) -> (pair str bool)
+  (if (null args)
+    (cons bin strict)
+    (let ((a (car args)) (rest (cdr args)))
+      (cond
+        ((equal a "--pre-v10-compat") (parse-args rest bin nil))
+        ((equal a "--strict-v10") (parse-args rest bin t))
+        ((and (equal a "--bin") (not (null rest))) (parse-args (cdr rest) (car rest) strict))
+        (t (parse-args rest bin strict))))))
+
+;; Entry point for Gate 4 standalone interruption-plus-resume test executable.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((ca (cli-args))
+         (sa (sys-argv))
+         (via-run (and (not (null sa)) (fx>= (string-find (car sa) "alien-run" 0) 0)))
+         (raw-args (cond ((and via-run (not (null ca))) ca) ((null sa) nil) (t (cdr sa))))
+         (pr (parse-args raw-args "./build/alien-harness" t))
+         (bin (car pr))
+         (strict (cdr pr)))
+    (if (not (sh/exec-p bin))
+      (progn
+        (print-err (cat "resume-recovery-test: missing binary " bin))
+        2)
+      (progn
+        (print (cat "Gate 4: Interruption Plus Resume (bin=" bin
+                    ", v10_cp_strict=" (if strict "true" "false") ")"))
+        (if (not strict)
+          (print "  [compat] explicit --pre-v10-compat mode enabled for pre-v0.10 binary.")
+          t)
+        (let* ((c1 (test-midturn-sigkill-and-supervision-rebuild bin strict))
+               (c2 (test-mid-worktree-batch-sigkill bin strict))
+               (c3 (test-interrupted-toolcall-synthesis bin))
+               (c4 (test-daemon-multi-session-recovery))
+               (passed (fx+ (if c1 1 0) (fx+ (if c2 1 0) (fx+ (if c3 1 0) (if c4 1 0))))))
+          (print (cat "Gate 4 summary: " (str passed) "/4 passed"))
+          (if (fx= passed 4) 0 1))))))

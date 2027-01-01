@@ -45,7 +45,15 @@
     sum-rev-rows-bytes
     sweep-wait-for
     truncate-note-content-to-fit
-    try-zero-ok)
+    try-zero-ok
+    RecoveryFragment make-recoveryfragment recoveryfragment-identity-kind
+    recoveryfragment-fenced-locks recoveryfragment-pending
+    encode-width-state decode-width-state encode-rate-book decode-rate-book
+    encode-budget-state decode-budget-state encode-merge-lock decode-merge-lock
+    encode-backoff-state decode-backoff-state encode-worker-topo decode-worker-topo
+    encode-boot-marker decode-boot-marker encode-boot-report decode-boot-report
+    encode-recovery-fragment decode-recovery-fragment
+    encode-transitions decode-transitions sort-i64-asc)
 
   (import result :as res)
   (import db.types :as dbt)
@@ -57,6 +65,7 @@
   (import json :as js)
   (import alien_harness.schema :as sch)
   (import alien_harness.memory_ext :as mext)
+  (import alien_harness.control_plane :as cp)
 
   ;; Maximum in-memory row cap enforced by AlienDB across all tables.
   (def MAX-MEM-ROWS () -> i64 200000)
@@ -158,7 +167,8 @@
            (m (put m (sch/TBL-BLACKBOARD) (max-pk-plus-one (st/db-snap-all-rows snap (sch/TBL-BLACKBOARD)) 0)))
            (m (put m (sch/TBL-EVENTS) ev-next))
            (m (put m (sch/TBL-BRANCH-REVS) (max-pk-plus-one (st/db-snap-all-rows snap (sch/TBL-BRANCH-REVS)) 0)))
-           (m (put m (sch/TBL-BRANCH-META) 2)))
+           (m (put m (sch/TBL-BRANCH-META) 2))
+           (m (put m (sch/TBL-CONTROL) (max-pk-plus-one (st/db-snap-all-rows snap (sch/TBL-CONTROL)) 0))))
       m))
 
   ;; Index worker name -> pk in one linear pass at boot.
@@ -678,26 +688,36 @@
         ((res/Err e) (res/Err e))
         ((res/Ok tx1) (put-rows-txn tx1 tid (cdr rows))))))
 
-  ;; Allocate bounded <= 256 KiB chunk DbRows for one (branch-name, lsn, ts, bb-rows) revision.
+  ;; Allocate bounded <= 256 KiB chunk DbRows for one revision, consing each row onto the
+  ;; reversed accumulator rev-acc.
   (def- build-rev-chunk-rows ((bname str) (lsn i64) (ts-ms i64) (chunks (list str))
-                              (pks (map i64 i64)) (acc (list dbt/DbRow)))
+                              (pks (map i64 i64)) (rev-acc (list dbt/DbRow)))
       -> (pair (list dbt/DbRow) (map i64 i64))
     (if (null chunks)
-      (cons (reverse acc) pks)
+      (cons rev-acc pks)
       (let* ((pk-pr (alloc-pk pks (sch/TBL-BRANCH-REVS)))
              (rec (sch/make-branchrevrec (car pk-pr) bname lsn ts-ms (car chunks))))
         (build-rev-chunk-rows bname lsn ts-ms (cdr chunks) (cdr pk-pr)
-          (cons (sch/branchrev->row rec) acc)))))
+          (cons (sch/branchrev->row rec) rev-acc)))))
 
-  ;; Build chunked TBL-BRANCH-REVS rows for a list of pending revisions.
+  ;; Cons every revision's chunk rows onto rev-acc in one pass, then reverse the whole list once.
+  (def- build-all-rev-rows-loop ((revs (list (tuple str i64 i64 (list dbt/DbRow))))
+                                 (pks (map i64 i64)) (rev-acc (list dbt/DbRow)))
+      -> (pair (list dbt/DbRow) (map i64 i64))
+    (if (null revs)
+      (cons (reverse rev-acc) pks)
+      (let* ((rv (car revs))
+             (pr (build-rev-chunk-rows (at rv 0) (at rv 1) (at rv 2) (encode-notes-chunks (at rv 3)) pks rev-acc)))
+        (build-all-rev-rows-loop (cdr revs) (cdr pr) (car pr)))))
+
+  ;; Build chunked TBL-BRANCH-REVS rows for pending revisions behind acc, in revision and chunk
+  ;; order. Appending per revision recopies earlier rows, so thread a reversed accumulator instead.
   (def build-all-rev-rows ((revs (list (tuple str i64 i64 (list dbt/DbRow))))
                             (pks (map i64 i64)) (acc (list dbt/DbRow)))
       -> (pair (list dbt/DbRow) (map i64 i64))
     (if (null revs)
       (cons acc pks)
-      (let* ((rv (car revs))
-             (pr (build-rev-chunk-rows (at rv 0) (at rv 1) (at rv 2) (encode-notes-chunks (at rv 3)) pks nil)))
-        (build-all-rev-rows (cdr revs) (cdr pr) (append acc (car pr))))))
+      (build-all-rev-rows-loop revs pks (reverse acc))))
 
   ;; Collect distinct LSNs belonging to branch bname from rev rows in ascending order.
   (def branch-rev-lsns ((rows (list dbt/DbRow)) (bname str) (seen (map i64 bool)) (acc (list i64)))
@@ -750,7 +770,7 @@
       (t (reverse acc))))
 
   ;; Sort an i64 list ascending with deduplication in O(K log K) time via merge sort.
-  (def- sort-i64-asc ((xs (list i64))) -> (list i64)
+  (def sort-i64-asc ((xs (list i64))) -> (list i64)
     (let ((n (len xs)))
       (if (fx<= n 1)
         xs
@@ -916,4 +936,683 @@
 
   ;; Execute ONE atomic, WAL-fenced transaction committing revision chunks, per-branch retention prunes
   ;; (on disk and in memory), optional live TBL-BLACKBOARD swap, and TBL-BRANCH-META update together.
-)
+
+  ;; ================================================================
+  ;; Table 9 control-plane state codec
+  ;; ================================================================
+  ;;
+  ;; Every payload carries "v":1. Decoders reject duplicate JSON keys,
+  ;; unknown or missing fields, wrong types, unknown tags, and broken
+  ;; invariants instead of filling defaults, because a durable control row
+  ;; that can't be read exactly must never look like fresh state.
+
+  ;; One persisted daemon recovery fragment. Identity-kind is metadata the
+  ;; store needs to prune instance fragments without touching a pending
+  ;; session fragment; fenced locks are the only recovery facts stored.
+  (struct RecoveryFragment
+    (identity-kind str)
+    (fenced-locks (list cp/BootFencedLock))
+    (pending bool))
+
+  ;; Standard malformed-row diagnostic for a control payload.
+  (def- (bad-control a) ((label str)) -> (res/Result a str)
+    (res/Err (cat "malformed control row: " label)))
+
+  ;; True when a JSON value has the named type.
+  (def- (json-type-p v) ((x v) (kind sym)) -> bool
+    (cond
+      ((eq kind 'int) (fixnump x))
+      ((eq kind 'str) (stringp x))
+      ((eq kind 'bool) (js/json-bool-p x))
+      ((eq kind 'arr) (vecp x))
+      (t (mapp x))))
+
+  ;; True when every named field exists and has the named JSON type.
+  (def- (fields-p v) ((o v) (ks (list str)) (kind sym)) -> bool
+    (or (null ks)
+        (and (mapp o) (has o (car ks)) (json-type-p (get o (car ks)) kind)
+             (fields-p o (cdr ks) kind))))
+
+  ;; True when o is an object with exactly the named fields, each of its declared JSON type.
+  (def- (obj-p v) ((o v) (ints (list str)) (strs (list str)) (bools (list str))
+                   (arrs (list str)) (objs (list str))) -> bool
+    (and (mapp o)
+         (fx= (len (map-keys o))
+              (fx+ (len ints) (fx+ (len strs) (fx+ (len bools) (fx+ (len arrs) (len objs))))))
+         (fields-p o ints 'int) (fields-p o strs 'str)
+         (fields-p o bools 'bool) (fields-p o arrs 'arr) (fields-p o objs 'obj)))
+
+
+  ;; Integer field already proven present by obj-p.
+  (def- (ji v) ((o v) (k str)) -> i64 (js/json-get-int o k 0))
+
+  ;; String field already proven present by obj-p.
+  (def- (jstr v) ((o v) (k str)) -> str (js/json-get-str o k ""))
+
+  ;; Boolean field already proven present by obj-p.
+  (def- (jbool v) ((o v) (k str)) -> bool (js/json-get-bool o k nil))
+
+  ;; Parse a version 1 control object, rejecting duplicate keys and other versions.
+  (def- (control-root v) ((raw str) (label str)) -> (res/Result (map str v) str)
+    (let ((pr (js/parse-unique raw)))
+      (if (and (car pr) (mapp (cdr pr)) (has (cdr pr) "v") (fixnump (get (cdr pr) "v"))
+               (fx= (ji (cdr pr) "v") 1))
+        (res/Ok (cdr pr))
+        (bad-control label))))
+
+  ;; Decode every element of a JSON array, keeping order and the first error.
+  (def- (decode-arr a v) ((xs (vec v)) (i i64) (f (fn (v) (res/Result a str))) (acc (list a)))
+      -> (res/Result (list a) str)
+    (if (fx>= i (len xs))
+      (res/Ok (reverse acc))
+      (match (f (at xs i))
+        ((res/Err e) (res/Err e))
+        ((res/Ok x) (decode-arr xs (fx+ i 1) f (cons x acc))))))
+
+  ;; A JSON array of integers, decoded directly because fault windows nest
+  ;; inside worker objects where the generic array helper can't name the type.
+  (def- (decode-ints v) ((xs v) (i i64) (acc (list i64))) -> (res/Result (list i64) str)
+    (cond
+      ((not (vecp xs)) (bad-control "integer list"))
+      ((fx>= i (len xs)) (res/Ok (reverse acc)))
+      (t
+       (let ((x (at xs i)))
+         (if (fixnump x)
+           (decode-ints xs (fx+ i 1) (cons (fx+ x 0) acc))
+           (bad-control "integer list"))))))
+
+  ;; Encode a list as a JSON array with f.
+  (def- (encode-list a) ((xs (list a)) (f (fn (a) str)) (first bool) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str (strbuf-push-byte! sb 93))
+      (encode-list (cdr xs) f nil
+        (strbuf-push-str! sb (cat (if first "" ",") (f (car xs)))))))
+
+  ;; Encode a list as a JSON array.
+  (def- (jarr a) ((xs (list a)) (f (fn (a) str))) -> str
+    (encode-list xs f t (strbuf-push-byte! (strbuf-new 128) 91)))
+
+  ;; Quoted JSON string.
+  (def- q ((s str)) -> str (js/json-quote-str s))
+
+  ;; JSON boolean spelling.
+  (def- jb ((b bool)) -> str (if b "true" "false"))
+
+  ;; True when a string list has no blanks or duplicates.
+  (def- ids-ok-p ((xs (list str)) (seen (map str bool))) -> bool
+    (cond
+      ((null xs) t)
+      ((or (equal (car xs) "") (has seen (car xs))) nil)
+      (t (ids-ok-p (cdr xs) (put seen (car xs) t)))))
+
+  ;; Encode one width lease.
+  (def- encode-width-lease ((l cp/WidthLease)) -> str
+    (cat "{\"slot\":" (str (cp/widthlease-slot-id l))
+         ",\"request\":" (q (cp/widthlease-request-id l))
+         ",\"instance\":" (q (cp/widthlease-instance-id l))
+         ",\"session\":" (q (cp/widthlease-session-id l))
+         ",\"owner\":" (q (cp/widthlease-owner-id l))
+         ",\"kind\":" (q (cp/widthlease-kind l))
+         ",\"epoch\":" (str (cp/widthlease-epoch l))
+         ",\"expires\":" (str (cp/widthlease-expires-ms l)) "}"))
+
+  ;; Decode one width lease strictly.
+  (def- (decode-width-lease v) ((o v)) -> (res/Result cp/WidthLease str)
+    (if (not (obj-p o (list "slot" "epoch" "expires") (list "request" "instance" "session" "owner" "kind") nil nil nil))
+      (bad-control "width lease")
+      (let ((l (cp/make-widthlease (ji o "slot") (jstr o "request") (jstr o "instance")
+                 (jstr o "session") (jstr o "owner") (jstr o "kind") (ji o "epoch") (ji o "expires"))))
+        (if (and (fx> (cp/widthlease-slot-id l) 0) (fx> (cp/widthlease-epoch l) 0)
+                 (fx> (len (cp/widthlease-request-id l)) 0) (fx> (len (cp/widthlease-instance-id l)) 0))
+          (res/Ok l)
+          (bad-control "width lease")))))
+
+  ;; Encode one queued width request.
+  (def- encode-width-waiter ((w cp/WidthWaiter)) -> str
+    (cat "{\"request\":" (q (cp/widthwaiter-request-id w))
+         ",\"instance\":" (q (cp/widthwaiter-instance-id w))
+         ",\"session\":" (q (cp/widthwaiter-session-id w))
+         ",\"owner\":" (q (cp/widthwaiter-owner-id w))
+         ",\"kind\":" (q (cp/widthwaiter-kind w))
+         ",\"enqueued\":" (str (cp/widthwaiter-enqueued-ms w))
+         ",\"ttl\":" (str (cp/widthwaiter-ttl-ms w)) "}"))
+
+  ;; Decode one queued width request strictly.
+  (def- (decode-width-waiter v) ((o v)) -> (res/Result cp/WidthWaiter str)
+    (if (not (obj-p o (list "enqueued" "ttl") (list "request" "instance" "session" "owner" "kind") nil nil nil))
+      (bad-control "width waiter")
+      (let ((w (cp/make-widthwaiter (jstr o "request") (jstr o "instance") (jstr o "session")
+                 (jstr o "owner") (jstr o "kind") (ji o "enqueued") (ji o "ttl"))))
+        (if (and (fx> (len (cp/widthwaiter-request-id w)) 0) (fx> (len (cp/widthwaiter-instance-id w)) 0))
+          (res/Ok w)
+          (bad-control "width waiter")))))
+
+  ;; Request identifiers among leases.
+  (def- lease-requests ((xs (list cp/WidthLease)) (acc (list str))) -> (list str)
+    (if (null xs) acc (lease-requests (cdr xs) (cons (cp/widthlease-request-id (car xs)) acc))))
+
+  ;; Request identifiers among waiters, added to acc.
+  (def- waiter-requests ((xs (list cp/WidthWaiter)) (acc (list str))) -> (list str)
+    (if (null xs) acc (waiter-requests (cdr xs) (cons (cp/widthwaiter-request-id (car xs)) acc))))
+
+  ;; Encode durable worker width as a version 1 control payload.
+  (def encode-width-state ((s cp/WidthState)) -> str
+    (cat "{\"v\":1,\"configured\":" (str (cp/widthstate-configured-max s))
+         ",\"effective\":" (str (cp/widthstate-effective-width s))
+         ",\"streak\":" (str (cp/widthstate-throttle-streak s))
+         ",\"next_epoch\":" (str (cp/widthstate-next-epoch s))
+         ",\"leases\":" (jarr (cp/widthstate-leases s) encode-width-lease)
+         ",\"queue\":" (jarr (cp/widthstate-queue s) encode-width-waiter) "}"))
+
+  ;; Decode durable worker width strictly.
+  (def decode-width-state ((raw str)) -> (res/Result cp/WidthState str)
+    (match (control-root raw "width")
+      ((res/Err e) (res/Err e))
+      ((res/Ok o)
+       (if (not (obj-p o (list "v" "configured" "effective" "streak" "next_epoch") nil nil (list "leases" "queue") nil))
+         (bad-control "width")
+         (match (decode-arr (get o "leases") 0 decode-width-lease nil)
+           ((res/Err e) (res/Err e))
+           ((res/Ok leases)
+            (match (decode-arr (get o "queue") 0 decode-width-waiter nil)
+              ((res/Err e) (res/Err e))
+              ((res/Ok queue)
+               (let ((cfg (ji o "configured")) (eff (ji o "effective")))
+                 (if (and (fx>= cfg 1) (fx<= cfg (cp/WIDTH-HARD-MAX)) (fx>= eff 1) (fx<= eff cfg)
+                          (fx>= (ji o "streak") 0) (fx>= (ji o "next_epoch") 1)
+                          (ids-ok-p (waiter-requests queue (lease-requests leases nil)) (map)))
+                   (res/Ok (cp/make-widthstate cfg eff (ji o "streak") (ji o "next_epoch") leases queue))
+                   (bad-control "width")))))))))))
+
+  ;; Encode one provider rate window.
+  (def- encode-rate-state ((r cp/RateState)) -> str
+    (cat "{\"provider\":" (q (cp/ratestate-provider r)) ",\"model\":" (q (cp/ratestate-model r))
+         ",\"cwnd\":" (str (cp/ratestate-cwnd r)) ",\"max_cwnd\":" (str (cp/ratestate-max-cwnd r))
+         ",\"gen\":" (str (cp/ratestate-gen r)) ",\"streak\":" (str (cp/ratestate-streak r))
+         ",\"cool_until\":" (str (cp/ratestate-cool-until-ms r))
+         ",\"hits_429\":" (str (cp/ratestate-hits-429 r)) "}"))
+
+  ;; Decode one provider rate window strictly.
+  (def- (decode-rate-state v) ((o v)) -> (res/Result cp/RateState str)
+    (if (not (obj-p o (list "cwnd" "max_cwnd" "gen" "streak" "cool_until" "hits_429")
+               (list "provider" "model") nil nil nil))
+      (bad-control "rate state")
+      (let ((r (cp/make-ratestate (jstr o "provider") (jstr o "model") (ji o "cwnd") (ji o "max_cwnd")
+                 (ji o "gen") (ji o "streak") (ji o "cool_until") (ji o "hits_429"))))
+        (if (and (fx> (len (cp/ratestate-provider r)) 0) (fx> (len (cp/ratestate-model r)) 0)
+                 (fx>= (cp/ratestate-cwnd r) 1) (fx>= (cp/ratestate-max-cwnd r) (cp/ratestate-cwnd r))
+                 (fx>= (cp/ratestate-gen r) 1) (fx>= (cp/ratestate-streak r) 0)
+                 (fx>= (cp/ratestate-hits-429 r) 0))
+          (res/Ok r)
+          (bad-control "rate state")))))
+
+  ;; Encode one provider rate lease.
+  (def- encode-rate-lease ((l cp/RateLease)) -> str
+    (cat "{\"lease\":" (q (cp/ratelease-lease-id l)) ",\"request\":" (q (cp/ratelease-request-id l))
+         ",\"instance\":" (q (cp/ratelease-instance-id l)) ",\"session\":" (q (cp/ratelease-session-id l))
+         ",\"provider\":" (q (cp/ratelease-provider l)) ",\"model\":" (q (cp/ratelease-model l))
+         ",\"gen\":" (str (cp/ratelease-gen l)) ",\"expires\":" (str (cp/ratelease-expires-ms l)) "}"))
+
+  ;; Decode one provider rate lease strictly.
+  (def- (decode-rate-lease v) ((o v)) -> (res/Result cp/RateLease str)
+    (if (not (obj-p o (list "gen" "expires")
+               (list "lease" "request" "instance" "session" "provider" "model") nil nil nil))
+      (bad-control "rate lease")
+      (let ((l (cp/make-ratelease (jstr o "lease") (jstr o "request") (jstr o "instance")
+                 (jstr o "session") (jstr o "provider") (jstr o "model") (ji o "gen") (ji o "expires"))))
+        (if (and (fx> (len (cp/ratelease-lease-id l)) 0) (fx> (len (cp/ratelease-request-id l)) 0)
+                 (fx> (len (cp/ratelease-instance-id l)) 0) (fx> (len (cp/ratelease-provider l)) 0)
+                 (fx> (len (cp/ratelease-model l)) 0) (fx>= (cp/ratelease-gen l) 1))
+          (res/Ok l)
+          (bad-control "rate lease")))))
+
+  ;; Pair keys for rate windows, length-prefixed so names can't collide through a delimiter.
+  (def- rate-pair-keys ((xs (list cp/RateState)) (acc (list str))) -> (list str)
+    (if (null xs)
+      acc
+      (let ((p (cp/ratestate-provider (car xs))))
+        (rate-pair-keys (cdr xs) (cons (cat (str (len p)) ":" p (cp/ratestate-model (car xs))) acc)))))
+
+  ;; Lease or request identifiers from rate leases, selected by leases-p.
+  (def- rate-lease-ids ((xs (list cp/RateLease)) (leases-p bool) (acc (list str))) -> (list str)
+    (if (null xs)
+      acc
+      (rate-lease-ids (cdr xs) leases-p
+        (cons (if leases-p (cp/ratelease-lease-id (car xs)) (cp/ratelease-request-id (car xs))) acc))))
+
+  ;; Encode the provider rate book as a version 1 control payload.
+  (def encode-rate-book ((b cp/RateBook)) -> str
+    (cat "{\"v\":1,\"states\":" (jarr (cp/ratebook-states b) encode-rate-state)
+         ",\"leases\":" (jarr (cp/ratebook-leases b) encode-rate-lease) "}"))
+
+  ;; Decode the provider rate book strictly.
+  (def decode-rate-book ((raw str)) -> (res/Result cp/RateBook str)
+    (match (control-root raw "rates")
+      ((res/Err e) (res/Err e))
+      ((res/Ok o)
+       (if (not (obj-p o (list "v") nil nil (list "states" "leases") nil))
+         (bad-control "rates")
+         (match (decode-arr (get o "states") 0 decode-rate-state nil)
+           ((res/Err e) (res/Err e))
+           ((res/Ok states)
+            (match (decode-arr (get o "leases") 0 decode-rate-lease nil)
+              ((res/Err e) (res/Err e))
+              ((res/Ok leases)
+               (if (and (ids-ok-p (rate-pair-keys states nil) (map))
+                        (ids-ok-p (rate-lease-ids leases t nil) (map))
+                        (ids-ok-p (rate-lease-ids leases nil nil) (map)))
+                 (res/Ok (cp/make-ratebook states leases))
+                 (bad-control "rates"))))))))))
+
+  ;; True when s is one of the exact persisted spellings in xs.
+  (def- spelling-p ((s str) (xs (list str))) -> bool
+    (and (not (null xs)) (or (equal s (car xs)) (spelling-p s (cdr xs)))))
+
+  ;; Encode one worker's restart budget.
+  (def- encode-worker-budget ((w cp/WorkerBudget)) -> str
+    (cat "{\"name\":" (q (cp/workerbudget-name w)) ",\"role\":" (q (cp/workerbudget-role w))
+         ",\"kind\":" (q (cp/workerbudget-kind-tag w)) ",\"provider\":" (q (cp/workerbudget-provider w))
+         ",\"model\":" (q (cp/workerbudget-model w))
+         ",\"strategy\":" (q (cp/format-supervision-strategy (cp/workerbudget-strategy w)))
+         ",\"policy\":" (q (cp/format-restart-policy (cp/workerbudget-restart-policy w)))
+         ",\"max_restarts\":" (str (cp/workerbudget-max-restarts w))
+         ",\"win_ms\":" (str (cp/workerbudget-win-ms w))
+         ",\"backoff_enabled\":" (jb (cp/workerbudget-backoff-enabled w))
+         ",\"backoff_ms\":" (str (cp/workerbudget-backoff-ms w))
+         ",\"lifecycle\":" (q (cp/format-worker-lifecycle (cp/workerbudget-lifecycle w)))
+         ",\"generation\":" (str (cp/workerbudget-generation w))
+         ",\"fault_ms\":" (jarr (cp/workerbudget-fault-ms w) str)
+         ",\"restarts\":" (str (cp/workerbudget-restarts w))
+         ",\"next_eligible\":" (str (cp/workerbudget-next-eligible-ms w))
+         ",\"clean_exit_ms\":" (jarr (cp/workerbudget-clean-exit-ms w) str) "}"))
+
+  ;; Decode one worker's restart budget strictly, including exact enum spellings.
+  (def- (decode-worker-budget v) ((o v)) -> (res/Result cp/WorkerBudget str)
+    (if (or (not (mapp o)) (not (obj-p o (list "max_restarts" "win_ms" "backoff_ms" "generation" "restarts" "next_eligible")
+               (list "name" "role" "kind" "provider" "model" "strategy" "policy" "lifecycle")
+               (list "backoff_enabled") (list "fault_ms" "clean_exit_ms") nil)))
+      (bad-control "worker budget")
+      (match (decode-ints (get o "fault_ms") 0 nil)
+        ((res/Err e) (res/Err e))
+        ((res/Ok faults)
+         (match (decode-ints (get o "clean_exit_ms") 0 nil)
+           ((res/Err e) (res/Err e))
+           ((res/Ok clean)
+            (if (and (fx> (len (jstr o "name")) 0)
+                     (spelling-p (jstr o "strategy") (list "one-for-one" "rest-for-one" "one-for-all"))
+                     (spelling-p (jstr o "policy") (list "permanent" "transient" "temporary"))
+                     (spelling-p (jstr o "lifecycle")
+                       (list "queued" "running" "restarting" "recovering" "stopped"
+                             "stopping_unconfirmed" "escalated" "completed" "failed"))
+                     (fx>= (ji o "generation") 0) (fx>= (ji o "restarts") 0) (fx>= (ji o "backoff_ms") 0))
+              (res/Ok (cp/make-workerbudget (jstr o "name") (jstr o "role") (jstr o "kind")
+                        (jstr o "provider") (jstr o "model")
+                        (cp/parse-supervision-strategy (jstr o "strategy"))
+                        (cp/parse-restart-policy (jstr o "policy"))
+                        (ji o "max_restarts") (ji o "win_ms") (jbool o "backoff_enabled")
+                        (ji o "backoff_ms") (cp/parse-worker-lifecycle (jstr o "lifecycle"))
+                        (ji o "generation") faults (ji o "restarts") (ji o "next_eligible") clean))
+              (bad-control "worker budget"))))))))
+
+  ;; Worker names in a budget group.
+  (def- budget-names ((xs (list cp/WorkerBudget)) (acc (list str))) -> (list str)
+    (if (null xs) acc (budget-names (cdr xs) (cons (cp/workerbudget-name (car xs)) acc))))
+
+  ;; Encode one restart-budget group as a version 1 control payload.
+  (def encode-budget-state ((s cp/BudgetState)) -> str
+    (cat "{\"v\":1,\"group\":" (q (cp/budgetstate-group-id s))
+         ",\"workers\":" (jarr (cp/budgetstate-workers s) encode-worker-budget) "}"))
+
+  ;; Decode one restart-budget group strictly.
+  (def decode-budget-state ((raw str)) -> (res/Result cp/BudgetState str)
+    (match (control-root raw "budget")
+      ((res/Err e) (res/Err e))
+      ((res/Ok o)
+       (if (not (obj-p o (list "v") (list "group") nil (list "workers") nil))
+         (bad-control "budget")
+         (match (decode-arr (get o "workers") 0 decode-worker-budget nil)
+           ((res/Err e) (res/Err e))
+           ((res/Ok ws)
+            (if (and (fx> (len (jstr o "group")) 0) (ids-ok-p (budget-names ws nil) (map)))
+              (res/Ok (cp/make-budgetstate (jstr o "group") ws))
+              (bad-control "budget"))))))))
+
+  ;; Encode a merge-lock phase with only the fields that phase owns.
+  (def- encode-merge-phase ((p cp/MergeLockPhase)) -> str
+    (match p
+      ((cp/MergeUnlocked) "{\"tag\":\"unlocked\"}")
+      ((cp/MergeHeld inst sess holder lane epoch expires)
+       (cat "{\"tag\":\"held\",\"instance\":" (q inst) ",\"session\":" (q sess)
+            ",\"holder\":" (q holder) ",\"lane\":" (q lane)
+            ",\"epoch\":" (str epoch) ",\"expires\":" (str expires) "}"))
+      ((cp/MergeFenced holder epoch reason)
+       (cat "{\"tag\":\"fenced\",\"holder\":" (q holder)
+            ",\"epoch\":" (str epoch) ",\"reason\":" (q reason) "}"))))
+
+  ;; Decode a merge-lock phase strictly by tag.
+  (def- (decode-merge-phase v) ((o v)) -> (res/Result cp/MergeLockPhase str)
+    (cond
+      ((and (obj-p o nil (list "tag") nil nil nil) (equal (jstr o "tag") "unlocked"))
+       (res/Ok (cp/MergeUnlocked)))
+      ((obj-p o (list "epoch" "expires") (list "tag" "instance" "session" "holder" "lane") nil nil nil)
+       (if (and (equal (jstr o "tag") "held") (fx> (len (jstr o "instance")) 0)
+                (fx> (len (jstr o "holder")) 0) (fx> (ji o "epoch") 0))
+         (res/Ok (cp/MergeHeld (jstr o "instance") (jstr o "session") (jstr o "holder")
+                   (jstr o "lane") (ji o "epoch") (ji o "expires")))
+         (bad-control "merge phase")))
+      ((obj-p o (list "epoch") (list "tag" "holder" "reason") nil nil nil)
+       (if (and (equal (jstr o "tag") "fenced") (fx>= (ji o "epoch") 0))
+         (res/Ok (cp/MergeFenced (jstr o "holder") (ji o "epoch") (jstr o "reason")))
+         (bad-control "merge phase")))
+      (t (bad-control "merge phase"))))
+
+  ;; Encode one merge lock as a version 1 control payload.
+  (def encode-merge-lock ((s cp/MergeLockState)) -> str
+    (cat "{\"v\":1,\"name\":" (q (cp/mergelockstate-name s))
+         ",\"epoch_floor\":" (str (cp/mergelockstate-epoch-floor s))
+         ",\"phase\":" (encode-merge-phase (cp/mergelockstate-phase s)) "}"))
+
+  ;; Decode one merge lock strictly.
+  (def decode-merge-lock ((raw str)) -> (res/Result cp/MergeLockState str)
+    (match (control-root raw "merge")
+      ((res/Err e) (res/Err e))
+      ((res/Ok o)
+       (if (not (obj-p o (list "v" "epoch_floor") (list "name") nil nil (list "phase")))
+         (bad-control "merge")
+         (match (decode-merge-phase (get o "phase"))
+           ((res/Err e) (res/Err e))
+           ((res/Ok phase)
+            (if (and (fx> (len (jstr o "name")) 0) (fx>= (ji o "epoch_floor") 0))
+              (res/Ok (cp/make-mergelockstate (jstr o "name") (ji o "epoch_floor") phase))
+              (bad-control "merge"))))))))
+
+  ;; Encode a retry-backoff phase with only the fields that phase owns.
+  (def- encode-backoff-phase ((p cp/BackoffPhase)) -> str
+    (match p
+      ((cp/BackoffIdle) "{\"tag\":\"idle\"}")
+      ((cp/BackoffWaiting attempt delay next)
+       (cat "{\"tag\":\"waiting\",\"attempt\":" (str attempt)
+            ",\"delay\":" (str delay) ",\"next_eligible\":" (str next) "}"))
+      ((cp/BackoffExhausted attempt)
+       (cat "{\"tag\":\"exhausted\",\"attempt\":" (str attempt) "}"))))
+
+  ;; Decode a retry-backoff phase strictly by tag.
+  (def- (decode-backoff-phase v) ((o v)) -> (res/Result cp/BackoffPhase str)
+    (cond
+      ((and (obj-p o nil (list "tag") nil nil nil) (equal (jstr o "tag") "idle"))
+       (res/Ok (cp/BackoffIdle)))
+      ((obj-p o (list "attempt" "delay" "next_eligible") (list "tag") nil nil nil)
+       (if (and (equal (jstr o "tag") "waiting") (fx> (ji o "attempt") 0) (fx>= (ji o "delay") 0))
+         (res/Ok (cp/BackoffWaiting (ji o "attempt") (ji o "delay") (ji o "next_eligible")))
+         (bad-control "backoff phase")))
+      ((obj-p o (list "attempt") (list "tag") nil nil nil)
+       (if (and (equal (jstr o "tag") "exhausted") (fx> (ji o "attempt") 0))
+         (res/Ok (cp/BackoffExhausted (ji o "attempt")))
+         (bad-control "backoff phase")))
+      (t (bad-control "backoff phase"))))
+
+  ;; Encode one retry entity as a version 1 control payload.
+  (def encode-backoff-state ((s cp/BackoffState)) -> str
+    (cat "{\"v\":1,\"entity\":" (q (cp/backoffstate-entity-id s))
+         ",\"base_ms\":" (str (cp/backoffstate-base-ms s))
+         ",\"cap_ms\":" (str (cp/backoffstate-cap-ms s))
+         ",\"max_attempts\":" (str (cp/backoffstate-max-attempts s))
+         ",\"last_event\":" (q (cp/backoffstate-last-event-id s))
+         ",\"phase\":" (encode-backoff-phase (cp/backoffstate-phase s)) "}"))
+
+  ;; Decode one retry entity strictly.
+  (def decode-backoff-state ((raw str)) -> (res/Result cp/BackoffState str)
+    (match (control-root raw "backoff")
+      ((res/Err e) (res/Err e))
+      ((res/Ok o)
+       (if (not (obj-p o (list "v" "base_ms" "cap_ms" "max_attempts") (list "entity" "last_event")
+                  nil nil (list "phase")))
+         (bad-control "backoff")
+         (match (decode-backoff-phase (get o "phase"))
+           ((res/Err e) (res/Err e))
+           ((res/Ok phase)
+            (if (and (fx> (len (jstr o "entity")) 0) (fx>= (ji o "max_attempts") 1))
+              (res/Ok (cp/make-backoffstate (jstr o "entity") (ji o "base_ms") (ji o "cap_ms")
+                        (ji o "max_attempts") (jstr o "last_event") phase))
+              (bad-control "backoff"))))))))
+
+  ;; Encode worker topology fields without a version, for nesting in a boot report.
+  (def- encode-topo-obj ((t cp/WorkerTopo)) -> str
+    (cat "{\"name\":" (q (cp/workertopo-name t)) ",\"group\":" (q (cp/workertopo-group-id t))
+         ",\"start_order\":" (str (cp/workertopo-start-order t))
+         ",\"generation\":" (str (cp/workertopo-generation t))
+         ",\"next_eligible\":" (str (cp/workertopo-next-eligible-ms t)) "}"))
+
+  ;; Decode nested worker topology strictly.
+  (def- (decode-topo-obj v) ((o v)) -> (res/Result cp/WorkerTopo str)
+    (cond
+      ((not (obj-p o (list "start_order" "generation" "next_eligible") (list "name" "group") nil nil nil))
+       (bad-control "topology"))
+      ((and (fx> (len (jstr o "name")) 0) (fx> (len (jstr o "group")) 0)
+            (fx>= (ji o "start_order") 0) (fx>= (ji o "generation") 0))
+       (res/Ok (cp/make-workertopo (jstr o "name") (jstr o "group") (ji o "start_order")
+                 (ji o "generation") (ji o "next_eligible"))))
+      (t (bad-control "topology"))))
+
+  ;; Encode one topology row as a version 1 control payload.
+  (def encode-worker-topo ((t cp/WorkerTopo)) -> str
+    (let ((o (encode-topo-obj t))) (cat "{\"v\":1," (sub o 1 (len o)))))
+
+  ;; Decode one topology row strictly.
+  (def decode-worker-topo ((raw str)) -> (res/Result cp/WorkerTopo str)
+    (match (control-root raw "topology")
+      ((res/Err e) (res/Err e))
+      ((res/Ok o)
+        (cond
+          ((not (obj-p o (list "v" "start_order" "generation" "next_eligible")
+                  (list "name" "group") nil nil nil))
+           (bad-control "topology"))
+          ((and (fx> (len (jstr o "name")) 0) (fx> (len (jstr o "group")) 0)
+                (fx>= (ji o "start_order") 0) (fx>= (ji o "generation") 0))
+           (res/Ok (cp/make-workertopo (jstr o "name") (jstr o "group") (ji o "start_order")
+                     (ji o "generation") (ji o "next_eligible"))))
+          (t (bad-control "topology"))))))
+
+  ;; Encode the boot marker as a version 1 control payload.
+  (def encode-boot-marker ((m cp/BootMarker)) -> str
+    (cat "{\"v\":1,\"instance\":" (q (cp/bootmarker-instance-id m))
+         ",\"clean\":" (jb (cp/bootmarker-clean-shutdown m))
+         ",\"updated\":" (str (cp/bootmarker-updated-ms m)) "}"))
+
+  ;; Decode the boot marker strictly.
+  (def decode-boot-marker ((raw str)) -> (res/Result cp/BootMarker str)
+    (match (control-root raw "boot marker")
+      ((res/Err e) (res/Err e))
+      ((res/Ok o)
+       (if (and (obj-p o (list "v" "updated") (list "instance") (list "clean") nil nil)
+                (fx> (len (jstr o "instance")) 0))
+         (res/Ok (cp/make-bootmarker (jstr o "instance") (jbool o "clean") (ji o "updated")))
+         (bad-control "boot marker")))))
+
+  ;; Encode one worker journal row for nesting in a boot report.
+  (def- encode-worker-rec ((w sch/WorkerRec)) -> str
+    (cat "{\"pk\":" (str (sch/workerrec-pk w)) ",\"name\":" (q (sch/workerrec-name w))
+         ",\"role\":" (q (sch/workerrec-role w)) ",\"kind\":" (q (sch/workerrec-kind-tag w))
+         ",\"strategy\":" (q (sch/workerrec-strategy w))
+         ",\"policy\":" (q (sch/workerrec-restart-policy w))
+         ",\"provider\":" (q (sch/workerrec-provider w)) ",\"model\":" (q (sch/workerrec-model w))
+         ",\"state\":" (q (sch/workerrec-state w)) ",\"restarts\":" (str (sch/workerrec-restarts w))
+         ",\"win_start\":" (str (sch/workerrec-win-start-ms w))
+         ",\"max_restarts\":" (str (sch/workerrec-max-restarts w))
+         ",\"win_ms\":" (str (sch/workerrec-win-ms w))
+         ",\"backoff_ms\":" (str (sch/workerrec-backoff-ms w))
+         ",\"last_exit\":" (q (sch/workerrec-last-exit w))
+         ",\"fail_window\":" (q (sch/workerrec-fail-window w))
+         ",\"updated\":" (str (sch/workerrec-updated-ms w)) "}"))
+
+  ;; Decode one nested worker journal row strictly.
+  (def- (decode-worker-rec v) ((o v)) -> (res/Result sch/WorkerRec str)
+    (cond
+      ((not (obj-p o (list "pk" "restarts" "win_start" "max_restarts" "win_ms" "backoff_ms" "updated")
+              (list "name" "role" "kind" "strategy" "policy" "provider" "model" "state"
+                    "last_exit" "fail_window") nil nil nil))
+       (bad-control "boot worker"))
+      ((and (fx>= (ji o "pk") 0) (fx> (len (jstr o "name")) 0))
+       (res/Ok (sch/make-workerrec (ji o "pk") (jstr o "name") (jstr o "role") (jstr o "kind")
+                 (jstr o "strategy") (jstr o "policy") (jstr o "provider") (jstr o "model")
+                 (jstr o "state") (ji o "restarts") (ji o "win_start") (ji o "max_restarts")
+                 (ji o "win_ms") (ji o "backoff_ms") (jstr o "last_exit") (jstr o "fail_window")
+                 (ji o "updated"))))
+      (t (bad-control "boot worker"))))
+
+  ;; Encode one boot worker with its topology.
+  (def- encode-boot-worker ((b cp/BootWorker)) -> str
+    (cat "{\"worker\":" (encode-worker-rec (cp/bootworker-worker b))
+         ",\"topo\":" (encode-topo-obj (cp/bootworker-topo b)) "}"))
+
+  ;; Decode one boot worker strictly, requiring the row and topology to name the same worker.
+  (def- (decode-boot-worker v) ((o v)) -> (res/Result cp/BootWorker str)
+    (if (or (not (mapp o)) (not (obj-p o nil nil nil nil (list "worker" "topo"))))
+      (bad-control "boot worker")
+      (match (decode-worker-rec (get o "worker"))
+        ((res/Err e) (res/Err e))
+        ((res/Ok w)
+         (match (decode-topo-obj (get o "topo"))
+           ((res/Err e) (res/Err e))
+           ((res/Ok tp)
+            (if (equal (sch/workerrec-name w) (cp/workertopo-name tp))
+              (res/Ok (cp/make-bootworker w tp))
+              (bad-control "boot worker"))))))))
+
+  ;; Encode one deferred boot worker.
+  (def- encode-boot-deferred ((d cp/BootDeferred)) -> str
+    (cat "{\"worker\":" (encode-boot-worker (cp/bootdeferred-worker d))
+         ",\"remaining\":" (str (cp/bootdeferred-remaining-ms d)) "}"))
+
+  ;; Decode one deferred boot worker strictly.
+  (def- (decode-boot-deferred v) ((o v)) -> (res/Result cp/BootDeferred str)
+    (if (or (not (mapp o)) (not (obj-p o (list "remaining") nil nil nil (list "worker"))))
+      (bad-control "deferred worker")
+      (match (decode-boot-worker (get o "worker"))
+        ((res/Err e) (res/Err e))
+        ((res/Ok w)
+         (if (fx>= (ji o "remaining") 0)
+           (res/Ok (cp/make-bootdeferred w (ji o "remaining")))
+           (bad-control "deferred worker"))))))
+
+  ;; Encode one halted boot worker. An empty exit means the row carried an operational tag.
+  (def- encode-boot-halted ((h cp/BootHalted)) -> str
+    (cat "{\"worker\":" (encode-boot-worker (cp/boothalted-worker h)) ",\"exit\":"
+         (q (let ((e (cp/boothalted-last-exit h))) (if (null e) "" (sch/format-exit-reason e)))) "}"))
+
+  ;; Decode one halted boot worker strictly.
+  (def- (decode-boot-halted v) ((o v)) -> (res/Result cp/BootHalted str)
+    (if (or (not (mapp o)) (not (obj-p o nil (list "exit") nil nil (list "worker"))))
+      (bad-control "halted worker")
+      (match (decode-boot-worker (get o "worker"))
+        ((res/Err e) (res/Err e))
+        ((res/Ok w)
+         (let ((exit (if (equal (jstr o "exit") "") nil (sch/parse-exit-reason (jstr o "exit")))))
+           (if (and (fx> (len (jstr o "exit")) 0) (null exit))
+             (bad-control "halted worker")
+             (res/Ok (cp/make-boothalted w exit))))))))
+
+  ;; Encode one fenced merge lock from a boot report or recovery fragment.
+  (def- encode-fenced-lock ((f cp/BootFencedLock)) -> str
+    (cat "{\"name\":" (q (cp/bootfencedlock-name f)) ",\"epoch\":" (str (cp/bootfencedlock-epoch f)) "}"))
+
+  ;; Decode one fenced merge lock strictly.
+  (def- (decode-fenced-lock v) ((o v)) -> (res/Result cp/BootFencedLock str)
+    (if (and (obj-p o (list "epoch") (list "name") nil nil nil)
+             (fx> (len (jstr o "name")) 0) (fx> (ji o "epoch") 0))
+      (res/Ok (cp/make-bootfencedlock (jstr o "name") (ji o "epoch")))
+      (bad-control "fenced lock")))
+
+  ;; Encode one provider cooldown still running at boot.
+  (def- encode-boot-cooldown ((c cp/BootCooldown)) -> str
+    (cat "{\"provider\":" (q (cp/bootcooldown-provider c)) ",\"model\":" (q (cp/bootcooldown-model c))
+         ",\"remaining\":" (str (cp/bootcooldown-remaining-ms c)) "}"))
+
+  ;; Decode one boot cooldown strictly.
+  (def- (decode-boot-cooldown v) ((o v)) -> (res/Result cp/BootCooldown str)
+    (if (and (obj-p o (list "remaining") (list "provider" "model") nil nil nil)
+             (fx> (len (jstr o "provider")) 0) (fx> (len (jstr o "model")) 0) (fx> (ji o "remaining") 0))
+      (res/Ok (cp/make-bootcooldown (jstr o "provider") (jstr o "model") (ji o "remaining")))
+      (bad-control "boot cooldown")))
+
+  ;; Encode the Boot Survival Report as a version 1 control payload.
+  (def encode-boot-report ((r cp/BootReport)) -> str
+    (cat "{\"v\":1,\"clean\":" (jb (cp/bootreport-clean-prior-shutdown r))
+         ",\"rebuilt\":" (jarr (cp/bootreport-rebuilt-actors r) encode-boot-worker)
+         ",\"queued\":" (jarr (cp/bootreport-queued-actors r) encode-boot-worker)
+         ",\"deferred\":" (jarr (cp/bootreport-deferred-backoff-actors r) encode-boot-deferred)
+         ",\"halted\":" (jarr (cp/bootreport-halted-workers r) encode-boot-halted)
+         ",\"requeued_tasks\":" (str (cp/bootreport-requeued-tasks r))
+         ",\"failed_tasks\":" (str (cp/bootreport-failed-tasks r))
+         ",\"reclaimed_width\":" (str (cp/bootreport-reclaimed-width-leases r))
+         ",\"fenced_locks\":" (jarr (cp/bootreport-fenced-merge-locks r) encode-fenced-lock)
+         ",\"cooldowns\":" (jarr (cp/bootreport-active-provider-cooldowns r) encode-boot-cooldown)
+         ",\"replayed_mail\":" (str (cp/bootreport-replayed-remote-mail r)) "}"))
+
+  ;; Decode the report lists after the scalar fields have been proven.
+  (def- (decode-boot-lists v) ((o (map str v))) -> (res/Result cp/BootReport str)
+    (match (decode-arr (get o "rebuilt") 0 decode-boot-worker nil)
+      ((res/Err e) (res/Err e))
+      ((res/Ok rebuilt)
+       (match (decode-arr (get o "queued") 0 decode-boot-worker nil)
+         ((res/Err e) (res/Err e))
+         ((res/Ok queued)
+          (match (decode-arr (get o "deferred") 0 decode-boot-deferred nil)
+            ((res/Err e) (res/Err e))
+            ((res/Ok deferred)
+             (match (decode-arr (get o "halted") 0 decode-boot-halted nil)
+               ((res/Err e) (res/Err e))
+               ((res/Ok halted)
+                (match (decode-arr (get o "fenced_locks") 0 decode-fenced-lock nil)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok fenced)
+                   (match (decode-arr (get o "cooldowns") 0 decode-boot-cooldown nil)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok cools)
+                      (res/Ok (cp/make-bootreport (jbool o "clean") rebuilt deferred halted
+                                (ji o "requeued_tasks") (ji o "failed_tasks") (ji o "reclaimed_width")
+                                fenced cools (ji o "replayed_mail") queued)))))))))))))))
+
+  ;; Decode the Boot Survival Report strictly.
+  (def decode-boot-report ((raw str)) -> (res/Result cp/BootReport str)
+    (match (control-root raw "boot report")
+      ((res/Err e) (res/Err e))
+      ((res/Ok o)
+       (if (and (obj-p o (list "v" "requeued_tasks" "failed_tasks" "reclaimed_width" "replayed_mail")
+                  nil (list "clean") (list "rebuilt" "queued" "deferred" "halted" "fenced_locks" "cooldowns") nil)
+                (fx>= (ji o "requeued_tasks") 0) (fx>= (ji o "failed_tasks") 0)
+                (fx>= (ji o "reclaimed_width") 0) (fx>= (ji o "replayed_mail") 0))
+         (decode-boot-lists o)
+         (bad-control "boot report")))))
+
+  ;; Encode one daemon recovery fragment. Cooldowns never appear here.
+  (def encode-recovery-fragment ((f RecoveryFragment)) -> str
+    (cat "{\"v\":1,\"identity_kind\":" (q (recoveryfragment-identity-kind f))
+         ",\"pending\":" (jb (recoveryfragment-pending f))
+         ",\"fenced_locks\":" (jarr (recoveryfragment-fenced-locks f) encode-fenced-lock) "}"))
+
+  ;; Decode one daemon recovery fragment strictly.
+  (def decode-recovery-fragment ((raw str)) -> (res/Result RecoveryFragment str)
+    (match (control-root raw "recovery")
+      ((res/Err e) (res/Err e))
+      ((res/Ok o)
+       (if (not (and (obj-p o (list "v") (list "identity_kind") (list "pending") (list "fenced_locks") nil)
+                     (or (equal (jstr o "identity_kind") "instance")
+                         (equal (jstr o "identity_kind") "session"))))
+         (bad-control "recovery")
+         (match (decode-arr (get o "fenced_locks") 0 decode-fenced-lock nil)
+           ((res/Err e) (res/Err e))
+           ((res/Ok fenced) (res/Ok (make-recoveryfragment (jstr o "identity_kind") fenced (jbool o "pending")))))))))
+
+  ;; Encode the flushed control-plane transition count.
+  (def encode-transitions ((n i64)) -> str
+    (cat "{\"v\":1,\"count\":" (str n) "}"))
+
+  ;; Decode the flushed control-plane transition count strictly.
+  (def decode-transitions ((raw str)) -> (res/Result i64 str)
+    (match (control-root raw "transitions")
+      ((res/Err e) (res/Err e))
+      ((res/Ok o)
+       (if (and (obj-p o (list "v" "count") nil nil nil nil) (fx>= (ji o "count") 0))
+         (res/Ok (ji o "count"))
+         (bad-control "transitions"))))))

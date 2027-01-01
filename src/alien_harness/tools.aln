@@ -28,7 +28,7 @@
     scan-workspace-code-files scan-workspace-code-files-ex
     extract-json-str-arg extract-json-int-arg extract-json-bool-arg
     require-json-str-arg validate-json-object-str
-    proc-read-line-deadline proc-wait-typed sanitize-utf8-str)
+    proc-read-line-deadline proc-wait-typed sanitize-utf8-str subprocess-debug close-inherited-fds-argv)
 
   (import result :as res)
   (import alien_harness.os_fd :as osfd)
@@ -40,6 +40,22 @@
   (import alien_harness.sandbox :as sb)
   (import alien_harness.multimodal :as mm)
 
+  ;; Print one subprocess stage to stderr when ALIEN_SUBPROCESS_DEBUG is set. Hosted
+  ;; hangs have repeatedly hidden inside bounded-looking waits, and a stage line is
+  ;; the difference between knowing the barrier and guessing at it.
+  (def subprocess-debug ((msg str)) -> bool (!io !exec)
+    (let ((v (sh/getenv "ALIEN_SUBPROCESS_DEBUG")))
+      (if (and (not (null v)) (fx> (len v) 0))
+        (progn (print-err (cat "[subprocess] " msg)) t)
+        t)))
+
+  ;; Wrap an argv so inherited descriptors above stderr close before it runs, enumerating /dev/fd so
+  ;; high descriptors count too. Without perl the argv runs unchanged.
+  (def close-inherited-fds-argv ((argv (list str))) -> (list str)
+    (append (list "/bin/sh" "-c"
+                  "if [ -x /usr/bin/perl ]; then exec /usr/bin/perl -MPOSIX -e 'my @f; if (opendir(my $d, q{/dev/fd})) { @f=grep {/^[0-9]+$/} readdir($d); closedir($d); } @f=(3..1024) unless @f; for my $i (@f) { POSIX::close($i) if $i>2; } exec @ARGV or exit 127' -- \"$@\"; else exec \"$@\"; fi"
+                  "_")
+            argv))
   ;; ================================================================
   ;; Data Types & Policy
   ;; ================================================================
@@ -995,10 +1011,26 @@
   ;; Atomically SIGKILL an entire process group via POSIX shell builtin kill when pgid > 1
   ;; (avoids a SIGTERM window where an inner shell could run commands after `;` before SIGKILL).
   (def kill-pgrp! ((pgid i64)) -> bool (!fs-ro !exec !try)
-    (if (fx<= pgid 1)
-      t
-      (let ((_1 (xa-try (lambda () -> (tuple i64 str str) (sh/exec-cmd (kill-pgrp-argv "KILL" pgid) "")))))
-        t)))
+    (cond
+      ((fx<= pgid 1) t)
+      ((osfd/windows-p)
+       (let ((_1 (xa-try (lambda () -> (tuple i64 str str) (sh/exec-cmd (kill-pgrp-argv "KILL" pgid) ""))))) t))
+      (t
+       ;; One snapshot finds the tree by parent, group, and session, in either
+       ;; ps dialect. This must not go through exec-timeout: macOS ships no GNU
+       ;; timeout, so that helper refuses to run and the kill never happens.
+       (let* ((script (cat "root=$1; "
+                           "out=$(ps -eo pid=,ppid=,pgid=,sid= 2>/dev/null) || out=$(ps -ax -o pid= -o ppid= -o pgid= 2>/dev/null); "
+                           "tree=$(printf '%s\n' \"$out\" | awk -v r=\"$root\" "
+                           "'{pid[NR]=$1; pp[NR]=$2; pg[NR]=$3; si[NR]=$4} "
+                           "END { want[r]=1; for (pass=0; pass<8; pass++) for (i=1; i<=NR; i++) "
+                           "if (pg[i]==r || si[i]==r || (pp[i] in want)) want[pid[i]]=1; "
+                           "for (p in want) printf \"%s \", p }'); "
+                           "kill -s KILL -- \"-$root\" 2>/dev/null; "
+                           "for p in $tree; do kill -s KILL \"$p\" 2>/dev/null; done; true"))
+              (_1 (xa-try (lambda () -> (tuple i64 str str)
+                            (sh/exec-cmd (list "/bin/sh" "-c" script "_" (str pgid)) "")))))
+         t))))
 
   ;; Create a private 0600 temp file under /tmp via O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW (77).
   (def- make-private-tmp ((prefix str)) -> (? str) (!fs !try)
@@ -1053,7 +1085,11 @@
               (send caller (vec 'bash-rd-ans cref ans))
               t))
           nil)
-        (recv-match ((vec 'bash-rd-ans r v) :when (fx= r cref) v)))))
+        ;; The outer wait gets its own deadline too. The inner actor should
+        ;; always answer, but a wedged dirty-I/O pool or a lost timer must
+        ;; turn into a timeout here rather than hanging the turn forever.
+        (recv-match ((vec 'bash-rd-ans r v) :when (fx= r cref) v)
+                    ((:after (fx+ ms 5000)) (vec 'timeout ""))))))
 
   ;; Wait for subprocess handle ph with a bounded deadline, returning (vec 'ok rc) | (vec 'timeout 0) | (vec 'err 0).
   (def proc-wait-typed ((ph i64) (ms i64)) -> (tuple sym i64) (!io !exec !actors !try)
@@ -1077,7 +1113,8 @@
             (send caller (vec 'bash-wt-ans cref res))
             t))
         nil)
-      (recv-match ((vec 'bash-wt-ans r v) :when (fx= r cref) v))))
+      (recv-match ((vec 'bash-wt-ans r v) :when (fx= r cref) v)
+                  ((:after (fx+ ms 5000)) (vec 'timeout 0)))))
 
   ;; Check current byte size of temp file p via fd-fstatat, returning 0 on error.
   (def- tmp-file-size ((p str)) -> i64 (!fs-ro !try)
@@ -1310,10 +1347,10 @@
                (sp
                  (cond
                    ((fx> (len setsid-bin) 0)
-                    (xa-try (lambda () -> i64 (proc-spawn (cons setsid-bin argv)))))
+                    (xa-try (lambda () -> i64 (proc-spawn (close-inherited-fds-argv (cons setsid-bin argv))))))
                    ((sh/exists-p "/usr/bin/perl")
-                    (xa-try (lambda () -> i64 (proc-spawn (wrap-setsid-argv argv nil)))))
-                   (t (xa-try (lambda () -> i64 (proc-spawn-pgrp argv)))))))
+                    (xa-try (lambda () -> i64 (proc-spawn (close-inherited-fds-argv (wrap-setsid-argv argv nil))))))
+                   (t (xa-try (lambda () -> i64 (proc-spawn-pgrp (close-inherited-fds-argv argv))))))))
           (if (not (eq (at sp 0) 'ok))
             (let ((_1 (unlink-quiet out-file)) (_2 (unlink-quiet rc-file)))
               (make-toolresult "" nil (cat "failed to spawn bash: " (str (at sp 1))) nil))
@@ -1324,6 +1361,7 @@
                    (dl-ns (fx+ (sys-time-ns) (fx* secs 1000000000)))
                    (hdr-r (proc-read-line-deadline ph (if (fx< secs 2) (fx* secs 1000) 2000)))
                    (pgid (if (eq (at hdr-r 0) 'line) (parse-pos-pid (at hdr-r 1)) 0))
+                   (_dbg-hdr (subprocess-debug (cat "bash header " (str (at hdr-r 0)) " pgid=" (str pgid))))
                    (_reg (if (fx> pgid 1) (on-pgid pgid) t))
                    (me (self))
                    (dref (sys-time-ns))
@@ -1373,6 +1411,7 @@
                                   ((:after 500) nil)))))
                    (_krdr (xa-try (lambda () -> bool (sup/exit-actor rdr 'kill))))
                    (reaped-ok (and wd-stopped-ok (eq (at wres 0) 'ok) eof-ok))
+                   (_dbg-end (subprocess-debug (cat "bash done status=" (str status0) " wd=" (str wd-stopped-ok) " wait=" (str (at wres 0)) " eof=" (str eof-ok))))
                    (wrc (at wres 1)))
               (if (not reaped-ok)
                 (let ((_u1 (unlink-quiet out-file)) (_u2 (unlink-quiet rc-file)))

@@ -1,0 +1,400 @@
+;;; src/alien_harness/turn_journal.aln -- Checkpoints one running live turn into the session file:
+;;; the user prompt before the first provider request, each assistant tool call before it runs, and
+;;; each tool result as it lands, so a killed process resumes with everything that already happened.
+
+(module alien_harness.turn_journal
+  (export
+    TurnJournalPid TurnSnap turnsnap-scope turnsnap-stamp turnsnap-unconfirmed turnsnap-entries-rev
+    turnsnap-msgs turnsnap-leaf turnsnap-groups turnsnap-tail
+    JournalTarget make-journaltarget
+    turn-journal-start turn-journal-stop journal-begin journal-text journal-tool-call
+    journal-clear-pending journal-before-tool journal-tool-result journal-steer journal-take
+    unfinished-tail)
+
+  (import result :as res)
+  (import json :as js)
+  (import sh :as sh)
+  (import alien_harness.tools :as tools)
+  (import alien_harness.llm :as llm)
+  (import alien_harness.multimodal :as mm)
+  (import alien_harness.rpc_wire :as wire)
+  (import alien_harness.session_io :as sio)
+
+  ;; Where a turn's checkpoints go: the session file, its header line, and the stamp it must still
+  ;; have. The scope names the session, so a leftover can never be adopted by a different one.
+  (struct JournalTarget
+    (scope str)
+    (path str)
+    (header str)
+    (stamp str))
+
+  ;; What the session file holds for a turn that hasn't finished.
+  ;;
+  ;; The entries include everything before the turn. The messages are the same entries of this turn
+  ;; as chat messages, so history in memory and history after a reload agree. Groups counts what came
+  ;; after the prompt, and the tail is streamed text no entry holds yet.
+  (struct TurnSnap
+    (scope str)
+    (stamp str)
+    (unconfirmed bool)
+    (entries-rev (list (pair str str)))
+    (msgs (list llm/ChatMsg))
+    (leaf str)
+    (groups i64)
+    (tail str))
+
+  ;; Requests served by the turn journal. Everything that must be on disk before the caller goes on
+  ;; is acknowledged; streamed deltas are not.
+  (data JournalMsg
+    (JnlBegin (ref i64) (target JournalTarget) (ents-rev (list (pair str str))) (uid str)
+              (entry str) (msg llm/ChatMsg) (reply (pid (pair i64 bool))))
+    (JnlText (text str))
+    (JnlToolCall (call tools/ToolCall))
+    (JnlClearPending)
+    (JnlBeforeTool (ref i64) (ts-ms i64) (reply (pid (pair i64 bool))))
+    (JnlToolResult (ref i64) (id str) (ok bool) (output str) (ts-ms i64) (reply (pid (pair i64 bool))))
+    (JnlSteer (ref i64) (text str) (ts-ms i64) (reply (pid (pair i64 bool))))
+    (JnlTake (ref i64) (ts-ms i64) (reply (pid (pair i64 (? TurnSnap)))))
+    (JnlStop))
+
+  ;; Typed PID of a turn journal.
+  (type TurnJournalPid (pid JournalMsg))
+
+  ;; One turn being recorded. The msgs list is newest first here, and open holds the calls whose
+  ;; results haven't arrived. Off means a checkpoint failed, after which the turn runs on without any.
+  (struct Recording
+    (target JournalTarget)
+    (snap TurnSnap)
+    (uid str)
+    (text str)
+    (calls-rev (list tools/ToolCall))
+    (open (list tools/ToolCall))
+    (off bool))
+
+  ;; Result text for a call that was cut off, the same words the session loader uses for one.
+  (def- INTERRUPTED-TEXT () -> str "Tool execution was interrupted before completion.")
+
+  ;; Encode tool arguments as the JSON object they are, or as a string when they don't parse.
+  (def- args->json ((args str)) -> str
+    (let ((pr (js/parse args)))
+      (if (and (car pr) (mapp (cdr pr))) (js/json-stringify (cdr pr)) (js/json-quote-str args))))
+
+  ;; Append toolCall content blocks.
+  (def- push-call-blocks ((cs (list tools/ToolCall)) (first bool) (out !strbuf)) -> !strbuf
+    (if (null cs)
+      out
+      (let ((c (car cs)))
+        (push-call-blocks (cdr cs) nil
+          (strbuf-push-str! out
+            (cat (if first "" ",") "{\"type\":\"toolCall\",\"id\":" (js/json-quote-str (tools/toolcall-id c))
+              ",\"name\":" (js/json-quote-str (tools/toolcall-name c))
+              ",\"arguments\":" (args->json (tools/toolcall-args-json c)) "}"))))))
+
+  ;; Wrap one message object in a session entry.
+  (def- message-entry ((id str) (parent str) (ts-ms i64) (body str)) -> str
+    (cat "{\"type\":\"message\",\"id\":" (js/json-quote-str id)
+      ",\"parentId\":" (if (fx> (len parent) 0) (js/json-quote-str parent) "null")
+      ",\"timestamp\":" (js/json-quote-str (wire/format-iso8601-ms ts-ms))
+      ",\"message\":{" body ",\"timestamp\":" (str ts-ms) "}}"))
+
+  ;; Entry for an assistant message that asked for tools, with the text it streamed first.
+  (def- calls-entry ((id str) (parent str) (ts-ms i64) (text str) (cs (list tools/ToolCall))) -> str
+    (let* ((has-text (fx> (len text) 0))
+           ((o0 !strbuf) (if has-text
+                           (strbuf-push-str! (strbuf-new 256)
+                             (cat "{\"type\":\"text\",\"text\":" (js/json-quote-str text) "}"))
+                           (strbuf-new 256)))
+           ((o1 !strbuf) (push-call-blocks cs (not has-text) o0)))
+      (message-entry id parent ts-ms (cat "\"role\":\"assistant\",\"content\":[" (strbuf-to-str o1) "]"))))
+
+  ;; Entry for one tool result.
+  (def- result-entry ((id str) (parent str) (ts-ms i64) (c tools/ToolCall) (ok bool) (output str)) -> str
+    (message-entry id parent ts-ms
+      (cat "\"role\":\"toolResult\",\"toolCallId\":" (js/json-quote-str (tools/toolcall-id c))
+        ",\"toolName\":" (js/json-quote-str (tools/toolcall-name c))
+        ",\"content\":[{\"type\":\"text\",\"text\":" (js/json-quote-str output) "}],\"isError\":"
+        (if ok "false" "true"))))
+
+  ;; Add one entry and its chat message to the recording.
+  (def- record ((r Recording) (id str) (entry str) (msg llm/ChatMsg)) -> Recording
+    (let* ((s (recording-snap r))
+           (s1 (turnsnap-with-entries-rev s (cons (cons id entry) (turnsnap-entries-rev s))))
+           (s2 (turnsnap-with-leaf (turnsnap-with-msgs s1 (cons msg (turnsnap-msgs s1))) id)))
+      (recording-with-snap r (turnsnap-with-groups s2 (fx+ (turnsnap-groups s2) 1)))))
+
+  ;; Id for the next entry of this turn. It hangs off the prompt's id and isn't numeric, so it can't
+  ;; collide with the numbered ids later turns take.
+  (def- next-id ((r Recording)) -> str
+    (cat (recording-uid r) "." (str (fx+ (turnsnap-groups (recording-snap r)) 1))))
+
+  ;; Close every call still open, since anything recorded after it would otherwise split the group.
+  (def- close-open ((r Recording) (cs (list tools/ToolCall)) (ts-ms i64)) -> Recording
+    (if (null cs)
+      (recording-with-open r nil)
+      (let* ((c (car cs))
+             (id (next-id r)))
+        (close-open
+          (record r id (result-entry id (turnsnap-leaf (recording-snap r)) ts-ms c nil (INTERRUPTED-TEXT))
+            (llm/make-chatmsg-ex "tool" (INTERRUPTED-TEXT) (tools/toolcall-id c) (tools/toolcall-name c) nil id nil))
+          (cdr cs) ts-ms))))
+
+  ;; Open call of the given id, or nil.
+  (def- find-call ((cs (list tools/ToolCall)) (id str)) -> (? tools/ToolCall)
+    (cond
+      ((null cs) nil)
+      ((equal (tools/toolcall-id (car cs)) id) (car cs))
+      (t (find-call (cdr cs) id))))
+
+  ;; Calls that can be recorded, in arrival order. A nameless call or a repeated id would make the
+  ;; session file unloadable, which costs far more than missing one call.
+  (def- recordable-calls ((cs-rev (list tools/ToolCall)) (acc (list tools/ToolCall))) -> (list tools/ToolCall)
+    (if (null cs-rev)
+      acc
+      (let ((c (car cs-rev)))
+        (recordable-calls (cdr cs-rev)
+          (if (or (equal (tools/toolcall-id c) "") (equal (tools/toolcall-name c) "")
+                  (not (null (find-call (cdr cs-rev) (tools/toolcall-id c)))))
+            acc
+            (cons c acc))))))
+
+  ;; Drop one call from the open list.
+  (def- without-call ((cs (list tools/ToolCall)) (id str) (acc (list tools/ToolCall))) -> (list tools/ToolCall)
+    (cond
+      ((null cs) (reverse acc))
+      ((equal (tools/toolcall-id (car cs)) id) (append (reverse acc) (cdr cs)))
+      (t (without-call (cdr cs) id (cons (car cs) acc)))))
+
+  ;; Write a longer recording to the session file, or keep the last one that got there. A turn that
+  ;; can't be written any further stops growing, in memory too: what a failed turn leaves behind has to
+  ;; be something the next save can hold, or that save would drop the whole turn.
+  (def- checkpoint ((last Recording) (r Recording)) -> Recording (!io !fs !fs-ro !actors !try)
+    (if (recording-off last)
+      last
+      (let* ((tg (recording-target r))
+             (s (recording-snap r))
+             (path (journaltarget-path tg))
+             (ents (turnsnap-entries-rev s)))
+        (match (if (fx> (turn-bytes s) (TURN-MAX-BYTES))
+                 (res/Err "this turn fills the session file; what it did so far is saved")
+                 (sio/acp-build-bounded-body (journaltarget-header tg) ents 2097152 path))
+          ((res/Err e) (give-up last e))
+          ((res/Ok body)
+           ;; A full file loses its oldest turns here, never this one. The entries in memory stay whole,
+           ;; so the save at the end of the turn rotates from the same starting point.
+           (match (sio/atomic-write-session-journal-checked path (cat path ".tmp-" (sh/rand-hex 6))
+                    (sh/dirname path) (at body 0) (turnsnap-stamp s))
+             ((res/Ok stamp)
+              (recording-with-snap r (turnsnap-with-unconfirmed (turnsnap-with-stamp s stamp) nil)))
+             ((res/Err e)
+              (let ((stamp (sio/journal-durability-unconfirmed-stamp e)))
+                (if (fx> (len stamp) 0)
+                  (recording-with-snap r (turnsnap-with-unconfirmed (turnsnap-with-stamp s stamp) t))
+                  (give-up last e))))))))))
+
+  ;; Stop recording this turn and say why once. Text and calls no entry holds yet go too: whatever is
+  ;; added at the end has to fit beside what's already on disk.
+  (def- give-up ((r Recording) (why str)) -> Recording !io
+    (print-err (cat "warning: turn checkpoint skipped: " why))
+    (recording-with-off (recording-with-text (recording-with-calls-rev r nil) "") t))
+
+  ;; Most bytes one turn may take up in the session file while it runs. It leaves room under the file
+  ;; cap for a closing entry and an ordinary next turn, so neither pushes this turn out again.
+  (def- TURN-MAX-BYTES () -> i64 2031616)
+
+  ;; Bytes the newest n entries take up.
+  (def- entries-bytes ((ents-rev (list (pair str str))) (n i64) (acc i64)) -> i64
+    (if (or (null ents-rev) (fx<= n 0))
+      acc
+      (entries-bytes (cdr ents-rev) (fx- n 1) (fx+ acc (fx+ (len (cdr (car ents-rev))) 1)))))
+
+  ;; Bytes a turn takes up so far, its prompt included.
+  (def- turn-bytes ((s TurnSnap)) -> i64
+    (entries-bytes (turnsnap-entries-rev s) (fx+ (turnsnap-groups s) 1) 0))
+
+  ;; Shorten text until its JSON form fits in room bytes, never splitting a UTF-8 character.
+  (def- fit-json ((s str) (room i64)) -> str
+    (cond
+      ((fx<= (len (js/json-quote-str s)) room) s)
+      ((fx< (len s) 64) "")
+      (t (fit-json (sub s 0 (char-start s (fx/ (len s) 2))) room))))
+
+  ;; Nearest position at or before i where a UTF-8 character starts.
+  (def- char-start ((s str) (i i64)) -> i64
+    (if (and (fx> i 0) (fx= (fxand (byte s i) 192) 128)) (char-start s (fx- i 1)) i))
+
+  ;; Text a turn streamed after its last entry, as much as fits beside the entries it already has. The
+  ;; tool results are what can't be had again, so the text gives way to them.
+  (def unfinished-tail ((s TurnSnap)) -> str
+    (let* ((tail (sio/bound-journal-entry-text (turnsnap-tail s)))
+           (kept (fit-json tail (fx- (fx+ (TURN-MAX-BYTES) 24576) (turn-bytes s)))))
+      (if (fx= (len kept) (len tail)) tail (cat kept "\n... [cut off to fit the session file]"))))
+
+  ;; Record the assistant message that asked for the pending calls. Every tool of a batch asks for
+  ;; this before it runs; only the first finds anything pending.
+  (def- commit-calls ((r Recording) (ts-ms i64)) -> Recording (!io !fs !fs-ro !actors !try)
+    (let ((calls (recordable-calls (recording-calls-rev r) nil)))
+      (if (null calls)
+        r
+        (let* ((r1 (close-open r (recording-open r) ts-ms))
+               (id (next-id r1))
+               (text (sio/bound-journal-entry-text (recording-text r1)))
+               (r2 (record r1 id (calls-entry id (turnsnap-leaf (recording-snap r1)) ts-ms text calls)
+                     (llm/make-chatmsg-ex "assistant" text "" "" calls id nil))))
+          (checkpoint r (recording-with-open (recording-with-calls-rev (recording-with-text r2 "") nil) calls))))))
+
+  ;; What the provider is told about a tool result: failures are marked, and an image travels beside
+  ;; its description rather than as text.
+  (def- result-message ((c tools/ToolCall) (ok bool) (output str) (eid str)) -> llm/ChatMsg
+    (let* ((raw (if ok output (cat "ERROR: " output)))
+           (img (if (and ok (equal (tools/toolcall-name c) "read_image")) (mm/extract-tool-image-block raw) nil))
+           ;; A session file never holds image bytes, so the text says what a resumed session has to do.
+           (text (sio/bound-journal-entry-text
+                   (if (null img) raw (cat (car img) "\n(after a session resume, read the file again to see it)"))))
+           (msg (llm/make-chatmsg-ex "tool" text (tools/toolcall-id c) (tools/toolcall-name c) nil eid nil)))
+      (if (null img) msg (llm/chatmsg-with-images msg (list (cdr img))))))
+
+  ;; Record one finished tool, ignoring a result nobody asked for.
+  (def- commit-result ((r Recording) (id str) (ok bool) (output str) (ts-ms i64)) -> Recording (!io !fs !fs-ro !actors !try)
+    (let ((c (find-call (recording-open r) id)))
+      (if (null c)
+        r
+        (let* ((eid (next-id r))
+               (msg (result-message c ok output eid))
+               (r1 (record r eid
+                     (result-entry eid (turnsnap-leaf (recording-snap r)) ts-ms c ok (llm/chatmsg-content msg))
+                     msg)))
+          (checkpoint r (recording-with-open r1 (without-call (recording-open r1) id nil)))))))
+
+  ;; Record a steering message, after whatever assistant text it answers.
+  (def- commit-steer ((r Recording) (msg str) (ts-ms i64)) -> Recording (!io !fs !fs-ro !actors !try)
+    (let* ((r1 (close-open r (recording-open r) ts-ms))
+           (said (sio/bound-journal-entry-text (recording-text r1)))
+           (aid (next-id r1))
+           (r2 (if (fx= (len said) 0)
+                 r1
+                 (record r1 aid
+                   (wire/encode-journal-entry aid (turnsnap-leaf (recording-snap r1)) "assistant" said ts-ms)
+                   (llm/make-chatmsg-ex "assistant" said "" "" nil aid nil))))
+           (sid (next-id r2))
+           (text (sio/bound-journal-entry-text msg)))
+      (checkpoint r
+        (recording-with-text
+          (record r2 sid (wire/encode-journal-entry sid (turnsnap-leaf (recording-snap r2)) "user" text ts-ms)
+            (llm/make-chatmsg-ex "user" text "" "" nil sid nil))
+          ""))))
+
+  ;; Settle a recording for the caller: calls closed, messages oldest first, loose text as the tail.
+  ;; When nothing ever reached the disk there is nothing to adopt and the caller keeps its own stamp.
+  (def- settle ((r (? Recording)) (ts-ms i64)) -> (? TurnSnap)
+    (if (null r)
+      nil
+      (let* ((r1 (close-open r (recording-open r) ts-ms))
+             (s (recording-snap r1)))
+        (turnsnap-with-tail (turnsnap-with-msgs s (reverse (turnsnap-msgs s))) (recording-text r1)))))
+
+  ;; Serve one turn at a time. A new turn replaces whatever an earlier one left behind.
+  (def- journal-loop ((r (? Recording))) -> sym (!io !fs !fs-ro !actors !try)
+    (recv-match
+      ((JnlBegin ref target ents uid entry msg reply)
+       (let* ((snap (make-turnsnap (journaltarget-scope target) (journaltarget-stamp target) nil
+                      (cons (cons uid entry) ents) (list msg) uid 0 ""))
+              (r0 (make-recording target snap uid "" nil nil nil))
+              (r1 (checkpoint r0 r0)))
+         (send reply (cons ref (not (recording-off r1))))
+         ;; With no prompt on disk there is no turn to extend, so later steps have nothing to do.
+         (journal-loop (if (recording-off r1) nil r1))))
+      ((JnlText tx)
+       (journal-loop
+         (cond ((null r) nil) ((recording-off r) r) (t (recording-with-text r (cat (recording-text r) tx))))))
+      ((JnlToolCall c)
+       (journal-loop
+         (cond ((null r) nil) ((recording-off r) r) (t (recording-with-calls-rev r (cons c (recording-calls-rev r)))))))
+      ((JnlClearPending)
+       (journal-loop (if (null r) nil (recording-with-text (recording-with-calls-rev r nil) ""))))
+      ((JnlBeforeTool ref ts reply)
+       (let ((r1 (if (null r) nil (commit-calls r ts))))
+         (send reply (cons ref t))
+         (journal-loop r1)))
+      ((JnlToolResult ref id ok out ts reply)
+       (let ((r1 (if (null r) nil (commit-result r id ok out ts))))
+         (send reply (cons ref t))
+         (journal-loop r1)))
+      ((JnlSteer ref tx ts reply)
+       (let ((r1 (if (null r) nil (commit-steer r tx ts))))
+         (send reply (cons ref t))
+         (journal-loop r1)))
+      ((JnlTake ref ts reply)
+       (send reply (cons ref (settle r ts)))
+       (journal-loop nil))
+      ((JnlStop) 'stopped)))
+
+  ;; Start the journal that serves one session's turns.
+  (def turn-journal-start () -> TurnJournalPid (!io !fs !fs-ro !actors !try)
+    (spawn (lambda () (journal-loop nil)) nil))
+
+  ;; Stop the journal when its session ends.
+  (def turn-journal-stop ((j TurnJournalPid)) -> bool !actors
+    (send j (JnlStop))
+    t)
+
+  ;; Longest a turn waits for one checkpoint before it goes on without an answer.
+  (def- ACK-WAIT-MS () -> i64 15000)
+
+  ;; Wait for the acknowledgment of one request.
+  (def- await-ack ((ref i64)) -> bool !actors
+    (recv-match
+      ((cons r ok) :when (and (numberp r) (fx= r ref)) ok)
+      ((:after (ACK-WAIT-MS)) nil)))
+
+  ;; Put the user's prompt on disk before the turn does anything. True when it got there.
+  (def journal-begin ((j TurnJournalPid) (target JournalTarget) (ents-rev (list (pair str str))) (uid str)
+                      (entry str) (msg llm/ChatMsg)) -> bool (!io !actors)
+    (let (((me (pid (pair i64 bool))) (self)) (ref (sys-time-ns)))
+      (send j (JnlBegin ref target ents-rev uid entry msg me))
+      (await-ack ref)))
+
+  ;; Remember streamed assistant text until an entry can hold it.
+  (def journal-text ((j TurnJournalPid) (tx str)) -> bool !actors
+    (send j (JnlText tx))
+    t)
+
+  ;; Remember a tool call the provider finished sending.
+  (def journal-tool-call ((j TurnJournalPid) (c tools/ToolCall)) -> bool !actors
+    (send j (JnlToolCall c))
+    t)
+
+  ;; Forget text and calls from a provider attempt that is about to be retried.
+  (def journal-clear-pending ((j TurnJournalPid)) -> bool !actors
+    (send j (JnlClearPending))
+    t)
+
+  ;; Put the pending tool calls on disk before the first of them runs.
+  (def journal-before-tool ((j TurnJournalPid) (ts-ms i64)) -> bool (!io !actors)
+    (let (((me (pid (pair i64 bool))) (self)) (ref (sys-time-ns)))
+      (send j (JnlBeforeTool ref ts-ms me))
+      (await-ack ref)))
+
+  ;; Put a tool's result on disk before the provider hears about it.
+  (def journal-tool-result ((j TurnJournalPid) (tr tools/ToolResult) (ts-ms i64)) -> bool (!io !actors)
+    (let (((me (pid (pair i64 bool))) (self)) (ref (sys-time-ns)))
+      (send j (JnlToolResult ref (tools/toolresult-call-id tr) (tools/toolresult-ok tr)
+                (tools/toolresult-output tr) ts-ms me))
+      (await-ack ref)))
+
+  ;; Put steering messages on disk in the order the turn took them.
+  (def journal-steer ((j TurnJournalPid) (msgs (list str)) (ts-ms i64)) -> bool (!io !actors)
+    (if (null msgs)
+      t
+      (let (((me (pid (pair i64 bool))) (self)) (ref (sys-time-ns)))
+        (send j (JnlSteer ref (car msgs) ts-ms me))
+        (await-ack ref)
+        (journal-steer j (cdr msgs) ts-ms))))
+
+  ;; Take what the running or crashed turn left on disk, leaving the journal empty. Nil when no turn
+  ;; was being recorded.
+  (def journal-take ((j TurnJournalPid) (ts-ms i64)) -> (? TurnSnap) (!io !actors)
+    (let (((me (pid (pair i64 (? TurnSnap)))) (self)) (ref (sys-time-ns)))
+      (send j (JnlTake ref ts-ms me))
+      (recv-match
+        ((cons r snap) :when (and (numberp r) (fx= r ref)) snap)
+        ((:after (ACK-WAIT-MS)) nil)))))

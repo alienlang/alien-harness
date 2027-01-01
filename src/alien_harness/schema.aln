@@ -5,7 +5,7 @@
 (module alien_harness.schema
   (export
     TBL-WORKERS TBL-TASKS TBL-MAILBOX TBL-LOCKS TBL-BLACKBOARD TBL-EVENTS
-    TBL-BRANCH-REVS TBL-BRANCH-META
+    TBL-BRANCH-REVS TBL-BRANCH-META TBL-CONTROL
     ProviderEntry make-providerentry providerentry-provider providerentry-model
     WorkerRec make-workerrec workerrec-pk workerrec-name workerrec-role workerrec-kind-tag
     workerrec-strategy workerrec-restart-policy workerrec-provider workerrec-model
@@ -37,15 +37,17 @@
     ExitReason ExitNormal ExitShutdown ExitProviderThrottle ExitProviderServer
     ExitSafetyBlock ExitOom ExitTimeout ExitPolicyDenied ExitSpawnFailed
     ExitSubprocCode ExitActorCrash
+    exit-reason-from-code normalize-exit-reason format-exit-reason parse-exit-reason
+    exit-provider-fault-p
     ControlRec make-controlrec controlrec-pk controlrec-scope controlrec-kind
     controlrec-state-json controlrec-epoch controlrec-updated-ms
     all-table-schemas blackboard-schema init-all-tables ensure-missing-tables
     worker->row row->worker task->row row->task mail->row row->mail
     lock->row row->lock note->row row->note event->row row->event
-    branchrev->row row->branchrev branchmeta->row row->branchmeta
+    branchrev->row row->branchrev branchmeta->row row->branchmeta control->row row->control
     default-provider-ladder parse-provider-ladder ladder-find-entry ladder-find-by-provider
     ladder-next-entry provider-entry-lock-key reserved-lock-name-p parse-aimd-streak
-    eval-restart-budget)
+    parse-fault-window format-fault-window next-backoff-ms eval-restart-budget)
 
   (import result :as res)
   (import db.types :as dbt)
@@ -74,6 +76,9 @@
 
   ;; Reserved AlienDB table ID 8: durable active branch pointer, PK/LSN high-water marks, and fork ancestry.
   (def TBL-BRANCH-META () -> i64 8)
+
+  ;; Reserved AlienDB table ID 9: durable control-plane state rows keyed by scope and kind.
+  (def TBL-CONTROL () -> i64 9)
 
   ;; One (provider, model) pair on the failover ladder.
   (struct ProviderEntry
@@ -199,11 +204,9 @@
   ;; Why a supervised worker, lane, or subprocess stopped, as a closed
   ;; sum type rather than a tag string.
   ;;
-  ;; Lane 0 freezes the type only. Nothing constructs or matches on it
-  ;; yet, and the string classification in fleet.aln still decides every
-  ;; restart, so this change alters no behavior. Lane A adds
-  ;; format-exit-reason and parse-exit-reason, where the parser returns
-  ;; an optional ExitReason, and Lane C switches the supervisor over.
+  ;; format-exit-reason and parse-exit-reason below are its journal
+  ;; codec. The string classification in fleet.aln still decides every
+  ;; live restart until Lane C switches the supervisor over.
   ;;
   ;; The parser can't be total, because WorkerRec.last-exit isn't only an
   ;; exit reason. The supervisor also writes operational tags there
@@ -242,13 +245,12 @@
     (ExitSubprocCode (code i64))
     (ExitActorCrash (tag str)))
 
-  ;; One durable control-plane snapshot row for the table Lane A adds
-  ;; as ID 9 ("control_state"), keyed by scope and kind.
+  ;; One durable control-plane snapshot row in table 9
+  ;; ("control_state"), keyed by scope and kind.
   ;;
-  ;; Lane 0 freezes the record without creating the table, because
-  ;; adding a table would change what an existing journal looks like
-  ;; on reopen and Lane 0 is meant to change nothing at runtime. The
-  ;; epoch is the store's own row version, as the store seam in
+  ;; The table is created empty on first open or reopen, and nothing
+  ;; reads or writes a row until Lane B wires the store seam. The epoch
+  ;; is the store's own row version, as the store seam in
   ;; control_plane.aln describes. Clients never present one, because the
   ;; store actor runs each pure step inside the transaction that persists
   ;; it and there's no read-modify-write for a client to race.
@@ -342,11 +344,18 @@
             (col "next_lsn" 'i64) (col "ancestry_json" 'str))
       nil 'off))
 
-  ;; Ordered list of all 8 AlienDB schemas owned by alien-harness.
+  ;; Schema for table 9: durable control-plane state (one JSON row per scope, kind, and entity).
+  (def- control-schema () -> dbt/TableSchema
+    (dbt/make-tableschema (TBL-CONTROL) "control_state" 1 "pk"
+      (list (col "pk" 'i64) (col "scope" 'str) (col "kind" 'str)
+            (col "state_json" 'str) (col "epoch" 'i64) (col "updated_ms" 'i64))
+      nil 'off))
+
+  ;; Ordered list of all 9 AlienDB schemas owned by alien-harness.
   (def all-table-schemas () -> (list dbt/TableSchema)
     (list (workers-schema) (tasks-schema) (mailbox-schema)
           (locks-schema) (blackboard-schema) (events-schema)
-          (branch-revs-schema) (branch-meta-schema)))
+          (branch-revs-schema) (branch-meta-schema) (control-schema)))
 
   ;; Register every schema in a single pure AlienDB transaction.
   (def- init-tables-loop ((tx st/DbTxn) (schemas (list dbt/TableSchema)))
@@ -357,7 +366,7 @@
         ((res/Ok next) (init-tables-loop next (cdr schemas)))
         ((res/Err e) (res/Err e)))))
 
-  ;; Transaction body creating all 6 harness tables atomically.
+  ;; Transaction body creating every harness table atomically.
   (def init-all-tables ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
     (init-tables-loop tx (all-table-schemas)))
 
@@ -374,7 +383,7 @@
              ((res/Ok next) (ensure-tables-loop next (cdr schemas)))
              ((res/Err e) (res/Err e))))))))
 
-  ;; Transaction body ensuring all 6 harness tables exist after reopen or partial create.
+  ;; Transaction body ensuring every harness table exists after reopen or partial create.
   (def ensure-missing-tables ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
     (ensure-tables-loop tx (all-table-schemas)))
 
@@ -496,6 +505,19 @@
       (make-branchmetarec (dbt/dbrow-pk row) (col-str v 1) (col-i64 v 2)
         (col-i64 v 3) (col-str v 4))))
 
+  ;; Encode a ControlRec into an AlienDB row for TBL-CONTROL.
+  (def control->row ((c ControlRec)) -> dbt/DbRow
+    (dbt/make-dbrow (controlrec-pk c)
+      (vec (dbt/DbInt (controlrec-pk c)) (dbt/DbText (controlrec-scope c))
+           (dbt/DbText (controlrec-kind c)) (dbt/DbText (controlrec-state-json c))
+           (dbt/DbInt (controlrec-epoch c)) (dbt/DbInt (controlrec-updated-ms c)))))
+
+  ;; Decode an AlienDB row into a ControlRec.
+  (def row->control ((row dbt/DbRow)) -> ControlRec
+    (let ((v (dbt/dbrow-vals row)))
+      (make-controlrec (dbt/dbrow-pk row) (col-str v 1) (col-str v 2)
+        (col-str v 3) (col-i64 v 4) (col-i64 v 5))))
+
   ;; Default public multi-provider failover ladder (overridable via --failover-ladder).
   (def default-provider-ladder () -> (list ProviderEntry)
     (list (make-providerentry "google" "gemini-2.5-pro")
@@ -574,10 +596,15 @@
   (def provider-entry-lock-key ((provider str) (model str)) -> str
     (cat "aimd:provider:" provider "/" model))
 
-  ;; True when lock name belongs to an internal reserved namespace forbidden to user locks.
+  ;; True when s begins with the exact byte prefix pre.
+  (def- has-prefix-p ((s str) (pre str)) -> bool
+    (and (fx>= (len s) (len pre)) (equal (sub s 0 (len pre)) pre)))
+
+  ;; True when lock name belongs to an internal reserved namespace forbidden to user locks,
+  ;; including the control plane's fenced merge locks and worker-width leases.
   (def reserved-lock-name-p ((name str)) -> bool
-    (or (and (fx>= (len name) 5) (equal (sub name 0 5) "aimd:"))
-        (and (fx>= (len name) 9) (equal (sub name 0 9) "provider:"))))
+    (or (has-prefix-p name "aimd:") (has-prefix-p name "provider:")
+        (has-prefix-p name "cp:merge:") (has-prefix-p name "cp:width:")))
 
   ;; Parse a non-negative base-10 integer string, returning -1 on malformed input.
   (def- parse-nonneg-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
@@ -587,6 +614,133 @@
         (if (and (fx>= b 48) (fx<= b 57))
           (parse-nonneg-loop s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)))
           -1))))
+
+  ;; Longest crash tag the journal keeps, so one runaway error string can't bloat every worker row.
+  (def- MAX-CRASH-TAG-BYTES () -> i64 256)
+
+  ;; Copy a crash tag, replacing bytes outside printable ASCII so the row stays one clean text line.
+  (def- clean-tag-loop ((s str) (i i64) (n i64) (out !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str out)
+      (let ((b (byte s i)))
+        (clean-tag-loop s (fx+ i 1) n
+          (strbuf-push-byte! out (if (and (fx>= b 32) (fx<= b 126)) b 95))))))
+
+  ;; Bound and clean a crash tag for the journal, naming an empty one "crash" as the supervisor does.
+  (def- clean-crash-tag ((tag str)) -> str
+    (let ((n (if (fx> (len tag) (MAX-CRASH-TAG-BYTES)) (MAX-CRASH-TAG-BYTES) (len tag))))
+      (if (fx= n 0) "crash" (clean-tag-loop tag 0 n (strbuf-new 64)))))
+
+  ;; Classify a subprocess exit code, folding the two codes that already mean something specific:
+  ;; 137 is an out-of-memory kill and 42 is the subprocess throttle signal.
+  (def exit-reason-from-code ((code i64)) -> ExitReason
+    (cond
+      ((fx= code 0) (ExitNormal))
+      ((fx= code 137) (ExitOom))
+      ((fx= code 42) (ExitProviderThrottle 0))
+      (t (ExitSubprocCode code))))
+
+  ;; Largest magnitude an encoded delay, status, or exit code keeps, so eighteen digits always parse.
+  (def- MAX-TAG-INT () -> i64 999999999999999999)
+
+  ;; Clamp a number into the range its journal tag can carry back.
+  (def- clamp-tag-int ((n i64)) -> i64
+    (cond
+      ((fx> n (MAX-TAG-INT)) (MAX-TAG-INT))
+      ((fx< n (fx- 0 (MAX-TAG-INT))) (fx- 0 (MAX-TAG-INT)))
+      (t n)))
+
+  ;; The reason a decision must act on. A raw subprocess code means exactly what its journal tag will
+  ;; mean when it's read back, so a decision can't change across a restart.
+  (def normalize-exit-reason ((r ExitReason)) -> ExitReason
+    (match r
+      ((ExitSubprocCode code) (exit-reason-from-code (clamp-tag-int code)))
+      ((ExitProviderThrottle ms) (ExitProviderThrottle (if (fx< ms 0) 0 (clamp-tag-int ms))))
+      ((ExitProviderServer status) (ExitProviderServer (clamp-tag-int status)))
+      (other other)))
+
+  ;; True for the three exits that feed provider rate limiting and failover.
+  (def exit-provider-fault-p ((r ExitReason)) -> bool
+    (match (normalize-exit-reason r)
+      ((ExitProviderThrottle _) t)
+      ((ExitProviderServer _) t)
+      ((ExitSafetyBlock) t)
+      ((ExitNormal) nil)
+      ((ExitShutdown) nil)
+      ((ExitOom) nil)
+      ((ExitTimeout) nil)
+      ((ExitPolicyDenied) nil)
+      ((ExitSpawnFailed) nil)
+      ((ExitSubprocCode _) nil)
+      ((ExitActorCrash _) nil)))
+
+  ;; Encode an ExitReason into the canonical tag stored in WorkerRec.last-exit and audit events.
+  (def format-exit-reason ((r ExitReason)) -> str
+    (match (normalize-exit-reason r)
+      ((ExitNormal) "normal")
+      ((ExitShutdown) "shutdown")
+      ((ExitProviderThrottle ms) (cat "provider_throttle:" (str ms)))
+      ((ExitProviderServer status) (cat "provider_server:" (str status)))
+      ((ExitSafetyBlock) "safety_block")
+      ((ExitOom) "oom")
+      ((ExitTimeout) "timeout")
+      ((ExitPolicyDenied) "policy_denied")
+      ((ExitSpawnFailed) "spawn_failed")
+      ((ExitSubprocCode code) (cat "subproc_code:" (str code)))
+      ((ExitActorCrash tag) (cat "actor_crash:" (clean-crash-tag tag)))))
+
+  ;; True for the operational tags WorkerRec.last-exit also carries, which never were exit reasons.
+  (def- operational-exit-tag-p ((s str)) -> bool
+    (or (equal s "") (equal s "sibling_rest_for_one") (equal s "sibling_one_for_all")
+        (equal s "stop_unconfirmed") (equal s "sibling_stop_unconfirmed")
+        (equal s "sibling_stop_aborted") (equal s "late_down") (equal s "set_model")
+        (equal s "operator_reset") (equal s "reset_and_failover") (equal s "root_crash_recover")
+        (equal s "unclean_shutdown_subproc") (equal s "stopped") (equal s "stopping_unconfirmed")))
+
+  ;; Parse the canonical decimal after a tag prefix, or nil when it's missing, padded, signed oddly,
+  ;; or too long to be a real delay, status, or exit code.
+  (def- parse-tag-int ((s str) (pre str)) -> (? i64)
+    (if (not (has-prefix-p s pre))
+      nil
+      (let* ((body (sub s (len pre) (len s)))
+             (n (len body))
+             (neg (and (fx> n 0) (fx= (byte body 0) 45)))
+             (start (if neg 1 0))
+             (mag (if (or (fx>= start n) (fx> (fx- n start) 18)) -1 (parse-nonneg-loop body start n 0)))
+             (v (if neg (fx- 0 mag) mag)))
+        (if (and (fx>= mag 0) (equal (str v) body)) v nil))))
+
+  ;; Parse the tags that carry a number, canonical or legacy, or nil when none applies.
+  (def- parse-numeric-exit ((s str)) -> (? ExitReason)
+    (let ((ms (parse-tag-int s "provider_throttle:"))
+          (status (parse-tag-int s "provider_server:"))
+          (code (parse-tag-int s "subproc_code:"))
+          (legacy (parse-tag-int s "exit_code_")))
+      (cond
+        ((and (not (null ms)) (fx>= ms 0)) (ExitProviderThrottle ms))
+        ((not (null status)) (ExitProviderServer status))
+        ((not (null code)) (exit-reason-from-code code))
+        ((not (null legacy)) (exit-reason-from-code legacy))
+        (t nil))))
+
+  ;; Parse a WorkerRec.last-exit value written by this release or by v0.9.x. Operational tags and
+  ;; the empty string return nil; any other unrecognized tag stays visible as an actor crash.
+  (def parse-exit-reason ((s str)) -> (? ExitReason)
+    (cond
+      ((operational-exit-tag-p s) nil)
+      ((equal s "normal") (ExitNormal))
+      ((equal s "shutdown") (ExitShutdown))
+      ((equal s "provider_429") (ExitProviderThrottle 0))
+      ((equal s "provider_500") (ExitProviderServer 500))
+      ((equal s "safety_block") (ExitSafetyBlock))
+      ((equal s "oom") (ExitOom))
+      ((equal s "timeout") (ExitTimeout))
+      ((equal s "policy_denied") (ExitPolicyDenied))
+      ((equal s "spawn_failed") (ExitSpawnFailed))
+      ((equal s "actor_crash:") (ExitActorCrash "crash"))
+      ((has-prefix-p s "actor_crash:") (ExitActorCrash (sub s 12 (len s))))
+      (t (let ((numeric (parse-numeric-exit s)))
+           (if (null numeric) (ExitActorCrash s) numeric)))))
 
   ;; Extract persisted AIMD streak integer from LockRec.meta ("<reason>:streak=<N>"), or 0 if absent.
   (def parse-aimd-streak ((meta str)) -> i64
@@ -615,8 +769,16 @@
              ((o2 !strbuf) (strbuf-push-str! o1 (str (car ts)))))
         (join-ts-loop (cdr ts) nil o2))))
 
+  ;; Decode a WorkerRec.fail-window CSV into its exact fault timestamps, dropping malformed entries.
+  (def parse-fault-window ((csv str)) -> (list i64)
+    (parse-window-loop csv 0 (len csv) -1 nil))
+
+  ;; Encode fault timestamps into the CSV that WorkerRec.fail-window has always stored.
+  (def format-fault-window ((ts (list i64))) -> str
+    (join-ts-loop ts t (strbuf-new 96)))
+
   ;; Clamp exponential restart backoff between 20 ms and 30000 ms.
-  (def- next-backoff-ms ((prev-ms i64) (restarts i64)) -> i64
+  (def next-backoff-ms ((prev-ms i64) (restarts i64)) -> i64
     (let* ((base (if (fx<= prev-ms 0) 20 prev-ms))
            (scaled (if (fx<= restarts 1) 20 (fx* base 2))))
       (if (fx> scaled 30000) 30000 scaled)))
