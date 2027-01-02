@@ -18,6 +18,7 @@
 (import alien_harness.daemon :as dm)
 (import alien_harness.hooks :as hooks)
 (import alien_harness.sandbox :as sb)
+(import alien_harness.llm :as llm)
 
 ;; True when haystack contains needle.
 (def- has-sub-p ((haystack str) (needle str)) -> bool
@@ -656,6 +657,95 @@
     (and (has-sub-p out "third time lucky") (fx>= took 2000)
          (has-sub-p out2 "LLM error: HTTP 429") (fx< quick 5000))))
 
+;; A stream that dies mid-body: the framing promises more bytes than arrive.
+(def- reset-with ((chunk str)) -> str
+  (let ((b (cat "data: " chunk "\n\n")))
+    (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: "
+      (str (fx+ (len b) 2048)) "\r\nConnection: close\r\n\r\n" b)))
+
+;; Run one lone-model session under root and return its output beside the request count.
+(def- lone-run ((bin str) (root str) (items (list (pair i64 str))))
+    -> (pair str i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((_m (sh/mkdir-p (cat root "/ws")))
+         (port (start-provider items (cat root "/req")))
+         (out (run-rpc bin root port (prompt "p1" "hello"))))
+    (cons out (count-sub (sh/read-file-or (cat root "/req") "") "\n====\n" 0 0))))
+
+;; A socket that sends headers and then stalls hits the read deadline. That
+;; isn't a reset, so the error must not carry the retryable reset prefix.
+(def- stalled-stream-p () -> bool (!io !fs-ro !actors !try)
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (if (null lp)
+      nil
+      (let* ((lfd (car lp)) (port (cdr lp))
+             (_srv (spawn (lambda () -> bool
+                            (let ((cfd (net/acr-tcp-accept-opt lfd 3000)))
+                              (if (null cfd)
+                                nil
+                                (progn
+                                  (read-request cfd "")
+                                  (net/acr-tcp-write-opt cfd
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 2048\r\nConnection: close\r\n\r\n"
+                                    1000)
+                                  (nap 700)
+                                  (net/acr-tcp-close cfd)
+                                  (net/acr-tcp-close lfd)
+                                  t))))
+                     nil))
+             (cfg (llm/make-llmconfig "openai" "mock-model" "k"
+                    (cat "http://127.0.0.1:" (str port)) 64 120 "" 1))
+             (t0 (mono-ms)) (out (llm/stream-llm-completion cfg
+                    (list (llm/make-chatmsg "user" "hi" "" "" nil)) nil
+                    (lambda ((_d llm/StreamDelta)) t) (lambda () nil))))
+        (match out
+          ((res/Err e)
+           (progn (print (cat "  R3 stalled ms=" (str (fx- (mono-ms) t0)) " " (llm/llm-error-msg e))) (and (has-sub-p (llm/llm-error-msg e) "stream read deadline exceeded")
+                (not (rt/llm-why-reset-p (llm/llm-error-msg e))))))
+          (_ nil))))))
+
+;; A lone model recovers from a reset that carried nothing visible, even after a tool already ran,
+;; and it doesn't replay that tool. A reset after visible text stays final, as do a cleanly framed
+;; truncation and a server error, because only the first one is safe to reissue unchanged.
+(def- test-lone-stream-reset ((bin str) (root str)) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((empty "{\"choices\":[{\"delta\":{}}]}")
+         (ok (lone-run bin (cat root "/ok")
+               (list (cons 0 (throttled 1)) (cons 0 (throttled 1))
+                     (cons 0 (runs "tc-apply" "printf 'applied\\n' >> apply.log"))
+                     (cons 0 (reset-with empty)) (cons 0 (says "recovered from the reset")))))
+         (partial (lone-run bin (cat root "/partial")
+                    (list (cons 0 (reset-with (cat "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,"
+                                                   "\"id\":\"tc-half\",\"function\":{\"name\":\"bash\","
+                                                   "\"arguments\":\"{\\\"command\\\":\\\"touch nope\\\"}\"}}]}}]}")))
+                          (cons 0 (says "partial discarded")))))
+         (visible (lone-run bin (cat root "/visible")
+                    (list (cons 0 (reset-with "{\"choices\":[{\"delta\":{\"content\":\"half an answer\"}}]}"))
+                          (cons 0 (says "must not be asked")))))
+         (clean-b (cat "data: " empty "\n\n"))
+         (clean (lone-run bin (cat root "/clean")
+                  (list (cons 0 (cat "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: "
+                                  (str (len clean-b)) "\r\nConnection: close\r\n\r\n" clean-b))
+                        (cons 0 (says "must not be asked")))))
+         (server (lone-run bin (cat root "/server")
+                   (list (cons 0 "HTTP/1.1 500 Broken\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                         (cons 0 (says "must not be asked"))))))
+    (print (cat "  R3 counts ok=" (str (cdr ok)) " partial=" (str (cdr partial))
+                " visible=" (str (cdr visible)) " clean=" (str (cdr clean))
+                " server=" (str (cdr server)) " apply="
+                (js/json-quote-str (sh/read-file-or (cat root "/ok/ws/apply.log") ""))
+                " text=" (if (has-sub-p (car ok) "recovered from the reset") "1" "0")
+                (if (has-sub-p (car partial) "partial discarded") "1" "0")
+                (if (has-sub-p (car visible) "LLM error: stream reset:") "1" "0")
+                (if (has-sub-p (car clean) "stream ended before provider terminal event") "1" "0")
+                (if (has-sub-p (car server) "LLM error: HTTP 500") "1" "0")
+                (if (sh/exists-p (cat root "/partial/ws/nope")) "n" "-")))
+    (and (has-sub-p (car ok) "recovered from the reset") (fx= (cdr ok) 5)
+         (equal (sh/read-file-or (cat root "/ok/ws/apply.log") "") "applied\n")
+         (has-sub-p (car partial) "partial discarded") (fx= (cdr partial) 2)
+         (not (sh/exists-p (cat root "/partial/ws/nope")))
+         (has-sub-p (car visible) "LLM error: stream reset:") (fx= (cdr visible) 1)
+         (has-sub-p (car clean) "stream ended before provider terminal event") (fx= (cdr clean) 1)
+         (has-sub-p (car server) "LLM error: HTTP 500") (fx= (cdr server) 1) (stalled-stream-p))))
+
 ;; With every model throttled, the turn waits for the first one ready instead of hammering them.
 (def- test-all-throttled ((bin str) (root str)) -> bool (!io !fs !fs-ro !exec !actors !try)
   (let* ((_m (sh/mkdir-p (cat root "/ws")))
@@ -881,8 +971,10 @@
                 (test-same-model-retry bin (cat root "/r1")) f10))
          (f11a (check "R2: a fully throttled ladder waits for the first model ready"
                  (test-all-throttled bin (cat root "/r2")) f11))
+         (f11r (check "R3: a lone model recovers from a safe reset and no other fault"
+                 (test-lone-stream-reset bin (cat root "/r3")) f11a))
          (f11b (check "T4: a session file at its cap still records a killed turn"
-                 (test-full-journal bin (cat root "/t4")) f11a))
+                 (test-full-journal bin (cat root "/t4")) f11r))
          (f11c (check "T5: a failed turn bigger than the session file keeps what fits"
                  (test-oversized-turn bin (cat root "/t5")) f11b))
          (f11d (check "T6: a turn that just fits keeps its tool results over a long unfinished answer"

@@ -16,7 +16,7 @@
     start-global-aimd start-global-aimd-store stop-global-aimd aimd-acquire-session
     workspace-merge-lock-name aimd-entries
     aimd-acquire aimd-release aimd-release-outcome aimd-pick aimd-report-429 aimd-report-ok aimd-snapshot aimd-snapshot-checked
-    default-daemon-file absolutize-daemon-path open-verified-dir open-private-subdir-at
+    default-daemon-file absolutize-daemon-path open-verified-dir open-private-subdir-at open-private-subdir-at-existing
     rm-subdir-at-fd list-dir-fd acquire-lock-at acquire-lock-file
     write-daemon-info write-daemon-info-at read-daemon-info
     remove-daemon-info remove-daemon-info-owned remove-daemon-info-owned-at
@@ -599,10 +599,13 @@
                       (fd-close nfd) (res/Err (cat "unsafe non-sticky writable ancestor in path: " full)))
                      (t (walk-verified-dir nfd (cdr segs) uid strict-leaf create-p full))))))))))))
 
-  ;; Open/verify or create a child directory directly under ALREADY-PINNED dir fd parent-fd (mode 0700).
-  (def open-private-subdir-at ((parent-fd i64) (name str) (label str)) -> (res/Result i64 str) (!fs !fs-ro !exec !try)
+  ;; Open/verify a child directory under a pinned parent, creating it only when asked.
+  ;; Restore and repair pass nil, because recreating a vanished session directory
+  ;; would manufacture an empty journal and call that recovery.
+  (def- open-private-subdir-at-ex ((parent-fd i64) (name str) (label str) (create-p bool))
+      -> (res/Result i64 str) (!fs !fs-ro !exec !try)
     (let* ((fd0 (osfd/os-openat parent-fd name 576 0))
-           (created (and (fx< fd0 0) (fx= (osfd/os-mkdirat parent-fd name 448) 0)))
+           (created (and create-p (fx< fd0 0) (fx= (osfd/os-mkdirat parent-fd name 448) 0)))
            (nfd (if created (osfd/os-openat parent-fd name 576 0) fd0))
            (uid (current-uid)))
       (if (fx< nfd 0)
@@ -618,6 +621,15 @@
             ((not (fx= (fxand (at st 3) 63) 0))
              (fd-close nfd) (res/Err (cat "pinned subdir must be mode 0700: " label)))
             (t (res/Ok nfd)))))))
+
+  ;; Open/verify or create a child directory directly under ALREADY-PINNED dir fd parent-fd (mode 0700).
+  (def open-private-subdir-at ((parent-fd i64) (name str) (label str)) -> (res/Result i64 str) (!fs !fs-ro !exec !try)
+    (open-private-subdir-at-ex parent-fd name label t))
+
+  ;; Open/verify an existing child directory under a pinned parent, never creating one.
+  (def open-private-subdir-at-existing ((parent-fd i64) (name str) (label str))
+      -> (res/Result i64 str) (!fs !fs-ro !exec !try)
+    (open-private-subdir-at-ex parent-fd name label nil))
 
   ;; Safely read directory entry names from an open dir fd via fd-readdir, returning nil on error.
   (def list-dir-fd ((dfd i64)) -> (list str) (!fs !fs-ro !try)

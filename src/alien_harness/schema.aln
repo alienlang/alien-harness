@@ -5,7 +5,7 @@
 (module alien_harness.schema
   (export
     TBL-WORKERS TBL-TASKS TBL-MAILBOX TBL-LOCKS TBL-BLACKBOARD TBL-EVENTS
-    TBL-BRANCH-REVS TBL-BRANCH-META TBL-CONTROL
+    TBL-BRANCH-REVS TBL-BRANCH-META TBL-CONTROL TBL-DAEMON-IDENTITY
     ProviderEntry make-providerentry providerentry-provider providerentry-model
     WorkerRec make-workerrec workerrec-pk workerrec-name workerrec-role workerrec-kind-tag
     workerrec-strategy workerrec-restart-policy workerrec-provider workerrec-model
@@ -79,6 +79,10 @@
 
   ;; Reserved AlienDB table ID 9: durable control-plane state rows keyed by scope and kind.
   (def TBL-CONTROL () -> i64 9)
+
+  ;; Reserved AlienDB table ID 10: daemon session identity singleton. It sits
+  ;; outside branch snapshots, because switching branches must not move a workspace.
+  (def TBL-DAEMON-IDENTITY () -> i64 10)
 
   ;; One (provider, model) pair on the failover ladder.
   (struct ProviderEntry
@@ -351,11 +355,18 @@
             (col "state_json" 'str) (col "epoch" 'i64) (col "updated_ms" 'i64))
       nil 'off))
 
-  ;; Ordered list of all 9 AlienDB schemas owned by alien-harness.
+  ;; Schema for table 10: one daemon session identity JSON row at pk 1.
+  (def- daemon-identity-schema () -> dbt/TableSchema
+    (dbt/make-tableschema (TBL-DAEMON-IDENTITY) "daemon_identity" 1 "pk"
+      (list (col "pk" 'i64) (col "identity_json" 'str) (col "updated_ms" 'i64))
+      nil 'off))
+
+  ;; Ordered list of all 10 AlienDB schemas owned by alien-harness.
   (def all-table-schemas () -> (list dbt/TableSchema)
     (list (workers-schema) (tasks-schema) (mailbox-schema)
           (locks-schema) (blackboard-schema) (events-schema)
-          (branch-revs-schema) (branch-meta-schema) (control-schema)))
+          (branch-revs-schema) (branch-meta-schema) (control-schema)
+          (daemon-identity-schema)))
 
   ;; Register every schema in a single pure AlienDB transaction.
   (def- init-tables-loop ((tx st/DbTxn) (schemas (list dbt/TableSchema)))

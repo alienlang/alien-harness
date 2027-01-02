@@ -733,7 +733,7 @@
       ((res/Err e) (print-err (cat "alien-harness daemon: " e)) 1)
       ((res/Ok pr) (print (cdr pr)) (if (and (fx>= (car pr) 200) (fx< (car pr) 300)) 0 1))))
 
-  ;; Execute `alien-harness daemon <start|status|list|new|delete|prompt|abort|approve|stop>` subcommands.
+  ;; Execute `alien-harness daemon <start|status|list|new|inspect|repair|delete|prompt|abort|approve|stop>` subcommands.
   (def run-daemon-mode ((opts co/CliOpts)) -> i64 (!io !fs !fs-ro !exec !actors !try)
     (let* ((ex (co/cliopts-ext opts)) (v (co/extopts-v07 ex))
            (subcmd (co/v07opts-daemon-cmd v)) (dargs (co/v07opts-daemon-args v))
@@ -809,6 +809,22 @@
                                    ",\"model\":" (js/json-quote-str md-req)
                                    ",\"sandbox\":" (js/json-quote-str sb-req) "}")))
                    (print-daemon-http-rc (dm/daemon-http-post port tok "/v1/sessions" body))))
+                ((equal subcmd "inspect")
+                 (let ((sid (list-at-or dargs 0 "")))
+                   (if (not (dm/valid-session-id-p sid))
+                     (progn (print-err "Usage: alien-harness daemon inspect <session-id>") 2)
+                     (print-daemon-http-rc (dm/daemon-http-get port tok (cat "/v1/sessions/" sid))))))
+                ((equal subcmd "repair")
+                 (let* ((sid (list-at-or dargs 0 ""))
+                        (raw-ws (list-at-or dargs 1 ""))
+                        ;; The daemon may sit in another directory, so a named
+                        ;; workspace travels as the absolute path it is here.
+                        (ws (if (fx> (len raw-ws) 0) (sb/canonicalize-path raw-ws) "")))
+                   (if (or (not (dm/valid-session-id-p sid)) (fx> (len dargs) 2))
+                     (progn (print-err "Usage: alien-harness daemon repair <session-id> [workspace]") 2)
+                     (print-daemon-http-rc
+                       (dm/daemon-http-post port tok (cat "/v1/sessions/" sid "/repair")
+                         (cat "{\"workspace\":" (js/json-quote-str ws) "}"))))))
                 ((equal subcmd "delete")
                  (let ((sid (list-at-or dargs 0 "")))
                    (if (not (dm/valid-session-id-p sid))
@@ -853,7 +869,7 @@
                         (t 1))))))
                 (t
                  (print-err (cat "Unknown daemon subcommand: " subcmd
-                              " (expected start|status|list|new|delete|prompt|abort|approve|stop)"))
+                              " (expected start|status|list|new|inspect|repair|delete|prompt|abort|approve|stop)"))
                  2)))))))))
 
   ;; Launch `--ui agentview [--once]` connected to a running persistent alien-harness daemon.

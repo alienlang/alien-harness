@@ -1440,6 +1440,9 @@
             (drain-sse-lines dialect rest st2 on-delta))))))
 
   ;; Wrap an error as non-retryable lh/LlmMidStreamErr if visible output was already emitted to the host.
+  ;; Text, thinking, and complete tool calls are what the host saw; partial tool
+  ;; arguments never left this accumulator and no tool runs before terminal
+  ;; validation, so a reset that survives this wrap can be reissued as-is.
   (def- wrap-stream-err ((st SseAcc) (e LlmError)) -> LlmError
     (match e
       ((lh/LlmAborted _ _) e)
@@ -1503,6 +1506,21 @@
     (let ((id (fx+ (sys-time-ns) (fx* idle-ms 1000000))))
       (if (fx< id total-dl-ns) id total-dl-ns)))
 
+  ;; Type one in-stream read failure. Only the transport's own read and close
+  ;; failures count as resets; an abort-check fault, a dead reader, or a spent
+  ;; deadline keeps its plainer type, because retrying won't fix any of those.
+  (def- stream-read-err ((msg str) (dl-ns i64)) -> LlmError !io
+    (cond
+      ;; The transport truncates its remaining time to whole milliseconds,
+      ;; so a timeout can land just before the deadline it was given.
+      ((fx>= (sys-time-ns) (fx- dl-ns 5000000))
+       (lh/LlmNetErr "stream read deadline exceeded"))
+      ((or (equal msg "TCP read failed or timed out")
+         (equal msg "TLS read failed or timed out")
+         (equal msg "connection closed"))
+       (lh/LlmStreamResetErr msg))
+      (t (lh/LlmNetErr msg))))
+
   ;; Stream HTTP/1.1 body chunks with per-read idle timeout, generous total ceiling, and 50 ms abort checks.
   (def- (stream-sse-loop !e1 !e2) ((conn lh/StreamConn) (dialect str) (chunked bool) (cl i64)
                                    (raw str) (lbuf str) (seen i64) (st SseAcc)
@@ -1545,21 +1563,22 @@
                       ((fx> (len rem-raw) 1048576)
                        (res/Err (cons conn (wrap-stream-err st2 (lh/LlmParseErr "incomplete HTTP chunk buffer exceeded 1 MiB")))))
                       (t
-                       (match (lh/conn-read-chunk-abort conn (next-idle-dl idle-ms total-dl-ns) check-abort)
+                       (let ((dl-ns (next-idle-dl idle-ms total-dl-ns)))
+                         (match (lh/conn-read-chunk-abort conn dl-ns check-abort)
                          ((lh/ReadAborted c2) (res/Err (cons c2 (lh/LlmAborted (sseacc-text st2) (sseacc-thinking st2)))))
-                         ((lh/ReadErr c2 msg) (res/Err (cons c2 (wrap-stream-err st2 (lh/LlmNetErr msg)))))
+                         ((lh/ReadErr c2 msg) (res/Err (cons c2 (wrap-stream-err st2 (stream-read-err msg dl-ns)))))
                          ((lh/ReadEof c2)
                            (cond
                              (chunked
-                              (res/Err (cons c2 (wrap-stream-err st2 (lh/LlmNetErr "premature EOF in chunked SSE stream")))))
+                              (res/Err (cons c2 (wrap-stream-err st2 (lh/LlmStreamResetErr "premature EOF in chunked SSE stream")))))
                              ((and (fx>= cl 0) (fx< seen cl))
-                              (res/Err (cons c2 (wrap-stream-err st2 (lh/LlmNetErr "premature EOF before Content-Length")))))
+                              (res/Err (cons c2 (wrap-stream-err st2 (lh/LlmStreamResetErr "premature EOF before Content-Length")))))
                              (t
                               (let* ((fin-dr (drain-sse-lines dialect (cat lbuf2 rem-raw) st2 on-delta)))
                                 (finalize-sse c2 dialect (car fin-dr) (cdr fin-dr) on-delta)))))
                          ((lh/ReadData c2 bytes)
                           (stream-sse-loop c2 dialect chunked cl (cat rem-raw bytes) lbuf2
-                            (fx+ seen (len bytes)) st2 idle-ms total-dl-ns on-delta check-abort)))))))))))))))
+                            (fx+ seen (len bytes)) st2 idle-ms total-dl-ns on-delta check-abort))))))))))))))))
 
   ;; Stream one LLM completion turn honoring LlmExtOpts over native DNS+TCP/TLS with cooperative abort
   ;; and guaranteed latest-StreamConn close on every exit path.

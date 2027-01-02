@@ -19,14 +19,15 @@
     ReqBranchRewind ReqBranchDrop ReqBranchAncestry
     ReqReconcileBoot ReqCheckpoint ReqStats ReqTailEvents ReqLogEvent ReqClose
     ReqControl ReqBranchMergeFenced ReqBranchMergeForkFenced
+    ReqGetDaemonIdentity ReqPutDaemonIdentity
     RespOk RespErr RespTimeout RespWorker RespWorkerOpt RespWorkers RespDownResult
     RespTask RespTaskOpt RespTasks RespMail RespMails RespLock RespLocks
     RespProvider RespNote RespNoteDense RespNotes RespHits RespBranches RespBranchActive RespCount
     RespBranchLsn RespDiff RespMerge RespRewind
-    RespAncestry RespReconcile RespStats RespEvents RespControl
+    RespAncestry RespReconcile RespStats RespEvents RespControl RespDaemonIdentity
     MAX-NOTE-BYTES truncate-note-content-to-fit
     branch-merge-lock-name
-    store-start store-start-memory store-call store-stop)
+    store-start store-start-existing store-start-memory store-call store-stop)
 
   (import result :as res)
   (import alien_harness.os_fd :as osfd)
@@ -99,6 +100,8 @@
     (ReqStats (now-ms i64))
     (ReqTailEvents (limit i64))
     (ReqLogEvent (actor str) (kind str) (detail str) (now-ms i64))
+    (ReqGetDaemonIdentity)
+    (ReqPutDaemonIdentity (identity-json str) (now-ms i64))
     (ReqClose))
 
   ;; Typed responses returned by the AlienDB Store actor.
@@ -133,7 +136,8 @@
     (RespReconcile (workers (list sch/WorkerRec)) (requeued-tasks i64))
     (RespStats (stats sch/FleetStats))
     (RespEvents (evs (list sch/EventRec)))
-    (RespControl (resp cp/ControlResp)))
+    (RespControl (resp cp/ControlResp))
+    (RespDaemonIdentity (identity-json (? str))))
 
   ;; Asynchronous cast protocol for fire-and-forget audit logging.
   (data StoreCast
@@ -145,7 +149,7 @@
   ;; Reserved merge-lock name for one AlienDB branch target.
   (def branch-merge-lock-name ((target str)) -> str (cp-branch-lock-name target))
 
-  ;; Build initial StoreState from an open DiskDb (ensuring all 9 schemas exist and rehydrating branches).
+  ;; Build initial StoreState from an open DiskDb (ensuring all 10 schemas exist and rehydrating branches).
   ;; Maximum note payload size in bytes (delegates to store_codec).
   (def MAX-NOTE-BYTES () -> i64 (sc/MAX-NOTE-BYTES))
 
@@ -276,6 +280,17 @@
              (fd-close lfd)
              (res/Err (cat "init flock busy or failed: errno=" (str (fx* lk -1))))))))))
 
+  ;; Open only a journal that already exists. Restore and repair use this path,
+  ;; because creating a database inside an empty session directory would turn
+  ;; missing data into a session that looks successfully repaired.
+  (def- open-existing-db ((raw-dir str) (ladder (list sch/ProviderEntry)))
+      -> (res/Result StoreState str) (!fs !fs-ro !exec !actors !try)
+    (let ((dir (sc/strip-trailing-slashes raw-dir))
+          (eff-ladder (if (null ladder) (sch/default-provider-ladder) ladder)))
+      (if (not (sh/exists-p (cat dir "/MANIFEST")))
+        (res/Err (cat "session journal is missing: " dir))
+        (open-durable-and-hydrate dir eff-ladder "open db failed: "))))
+
   ;; Open an existing DurableTier2Sync AlienDB or create a fresh one without TOCTOU or trailing-slash races.
   (def- open-or-create-db ((raw-dir str) (ladder (list sch/ProviderEntry)))
       -> (res/Result StoreState str) (!fs !fs-ro !exec !actors !try)
@@ -396,6 +411,39 @@
       (storestate-oldest-note-pk s) (storestate-note-count s) (storestate-fts-tombstones s)
       pks wpks lpks pmail act-t done-t ev-lo ev-hi streaks resp))
 
+
+  ;; Read the daemon identity singleton, or nil when this journal predates it.
+  (def- handle-get-daemon-identity ((s StoreState)) -> (pair StoreState StoreResp)
+    (match (st/db-snap-get (stor/diskdb-snap (storestate-db s)) (sch/TBL-DAEMON-IDENTITY) 1)
+      ((res/Err _) (cons s (RespDaemonIdentity nil)))
+      ((res/Ok row)
+       (let ((v (dbt/dbrow-vals row)))
+         (cons s (RespDaemonIdentity
+                   (if (fx> (len v) 1)
+                     (match (at v 1) ((dbt/DbText x) x) (_ nil))
+                     nil)))))))
+
+  ;; Replace the daemon identity singleton in one transaction. Branch switch,
+  ;; merge, and rewind replace blackboard rows only, so this identity survives them.
+  (def- handle-put-daemon-identity ((s StoreState) (identity str) (now-ms i64))
+      -> (pair StoreState StoreResp) (!fs !try)
+    (match (stor/disk-db-exec-txn-checked (storestate-db s)
+             (lambda ((tx st/DbTxn))
+               (match (st/db-txn-put tx (sch/TBL-DAEMON-IDENTITY)
+                        (dbt/make-dbrow 1 (vec (dbt/DbInt 1) (dbt/DbText identity)
+                                            (dbt/DbInt now-ms))))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok tx1) (res/Ok (cons tx1 t))))))
+      ((stor/DiskTxnErr db2 e)
+       (finish-non-note s db2 (storestate-next-pks s) (storestate-worker-pks s)
+         (storestate-lock-pks s) (storestate-pending-mail s) (storestate-active-tasks s)
+         (storestate-done-tasks s) (storestate-oldest-ev-pk s) (storestate-newest-ev-pk s)
+         (storestate-aimd-streaks s) (RespErr (dbt/db-err-msg e))))
+      ((stor/DiskTxnOk db2 _)
+       (finish-non-note s db2 (storestate-next-pks s) (storestate-worker-pks s)
+         (storestate-lock-pks s) (storestate-pending-mail s) (storestate-active-tasks s)
+         (storestate-done-tasks s) (storestate-oldest-ev-pk s) (storestate-newest-ev-pk s)
+         (storestate-aimd-streaks s) (RespOk t)))))
 
   ;; Commit a worker upsert by name (always allocating monotonic PKs safely) plus bounded audit event.
   (def- handle-upsert-worker ((s StoreState) (w0 sch/WorkerRec)) -> (pair StoreState StoreResp) (!fs !try)
@@ -2095,6 +2143,8 @@
            (cons s (RespEvents (tail-events-direct (stor/diskdb-snap (storestate-db s))
                                  (storestate-newest-ev-pk s) (storestate-oldest-ev-pk s) lim nil)))))
         ((ReqLogEvent actor kind detail now-ms) (handle-log-event s actor kind detail now-ms))
+        ((ReqGetDaemonIdentity) (handle-get-daemon-identity s))
+        ((ReqPutDaemonIdentity identity now-ms) (handle-put-daemon-identity s identity now-ms))
         ((ReqClose)
          (stor/disk-db-close (storestate-db s))
          (cons (storestate-with-closed s t)
@@ -2111,6 +2161,13 @@
   (def store-start ((dir str) (ladder (list sch/ProviderEntry)))
       -> (res/Result StorePid str) (!io !fs !fs-ro !exec !actors !try)
     (match (open-or-create-db dir ladder)
+      ((res/Err msg) (res/Err msg))
+      ((res/Ok st0) (res/Ok (gen/gen-start st0 store-handle-call store-handle-cast)))))
+
+  ;; Start a store only when its journal already exists on disk.
+  (def store-start-existing ((dir str) (ladder (list sch/ProviderEntry)))
+      -> (res/Result StorePid str) (!io !fs !fs-ro !exec !actors !try)
+    (match (open-existing-db dir ladder)
       ((res/Err msg) (res/Err msg))
       ((res/Ok st0) (res/Ok (gen/gen-start st0 store-handle-call store-handle-cast)))))
 

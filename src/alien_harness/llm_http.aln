@@ -4,7 +4,7 @@
 
 (module alien_harness.llm_http
   (export
-    LlmError LlmRateLimited LlmHttpErr LlmNetErr LlmParseErr LlmMidStreamErr LlmAborted
+    LlmError LlmRateLimited LlmHttpErr LlmNetErr LlmStreamResetErr LlmParseErr LlmMidStreamErr LlmAborted
     DispatchErr make-dispatcherr dispatcherr-err dispatcherr-may-have-dispatched
     llm-error-msg llm-error-retryable-p
     StreamConn ConnPlain ConnTls ConnTlsDuplex ConnClosed
@@ -30,6 +30,10 @@
     (LlmRateLimited (status i64) (msg str))
     (LlmHttpErr (status i64) (msg str))
     (LlmNetErr (msg str))
+    ;; The transport died after response headers, before the framed body finished.
+    ;; Callers wrap this as LlmMidStreamErr once visible output reached the host,
+    ;; so a bare value is the typed proof that reissuing the request is safe.
+    (LlmStreamResetErr (msg str))
     (LlmParseErr (msg str))
     (LlmMidStreamErr (msg str) (partial-text str) (partial-thinking str))
     (LlmAborted (partial-text str) (partial-thinking str)))
@@ -61,6 +65,7 @@
       ((LlmRateLimited st m) (cat "HTTP " (str st) " rate-limited: " m))
       ((LlmHttpErr st m) (cat "HTTP " (str st) ": " m))
       ((LlmNetErr m) (cat "network error: " m))
+      ((LlmStreamResetErr m) (cat "stream reset: " m))
       ((LlmParseErr m) (cat "parse error: " m))
       ((LlmMidStreamErr m _ _) (cat "mid-stream error: " m))
       ((LlmAborted _ _) "aborted")))
@@ -71,6 +76,7 @@
       ((LlmRateLimited _ _) t)
       ((LlmHttpErr st _) (or (fx= st 429) (fx= st 500) (fx= st 502) (fx= st 503) (fx= st 529)))
       ((LlmNetErr _) t)
+      ((LlmStreamResetErr _) t)
       (_ nil)))
 
   ;; ================================================================

@@ -1,0 +1,448 @@
+;;; tools/bench/mock_provider.aln -- Stateless scripted chat-completions
+;;; provider that replays the task corpus's known solutions. It isn't a model:
+;;; the conversation itself says which step comes next, so a retried request
+;;; gets the same step instead of duplicating work, and usage stays fixed.
+
+(module bench.mock_provider
+  (export
+    MockHandle mockhandle-port mock-start mock-stop mock-chat-response)
+
+  (import result :as res)
+  (import json :as js)
+  (import acr_net :as net)
+  (import bench.fault_proxy :as fp)
+  (import bench.task_corpus :as tc)
+
+  ;; One scripted step read back from a corpus ScriptStep: either a tool call
+  ;; with its canonical arguments or the final assistant text.
+  (struct MockStep
+    (call-id str)
+    (tool str)
+    (args-json str)
+    (text str)
+    (in-tokens i64)
+    (out-tokens i64))
+
+  ;; Messages for the mock accept loop.
+  (data MockMsg
+    (MockStop (ref i64) (reply (pid (tuple sym i64 bool)))))
+
+  ;; Handle to a running loopback mock provider.
+  (struct MockHandle
+    (port i64)
+    (accept-pid (pid MockMsg))
+    (listen-fd i64)
+    (model str))
+
+  ;; Erase the representation of a parsed JSON node for strict-types narrowing.
+  (def- (jnode a b) ((value a)) -> b
+    (let ((k 1)) (vec-ref (vec 0 value) k)))
+
+  ;; Safe field lookup returning the raw JSON node or nil.
+  (def- (jget a b) ((m a) (k str)) -> b
+    (let ((node (jnode m)))
+      (if (mapp node) (jnode (get node k)) (jnode nil))))
+
+  ;; String field from any parsed JSON node, with a fallback.
+  (def- (jstr a) ((m a) (k str) (defv str)) -> str
+    (js/json-get-str m k defv))
+
+  ;; Integer field from any parsed JSON node, with a fallback.
+  (def- (jint a) ((m a) (k str) (defv i64)) -> i64
+    (js/json-get-int m k defv))
+
+  ;; True when haystack contains needle.
+  (def- has-sub-p ((haystack str) (needle str)) -> bool
+    (and (fx> (len needle) 0) (fx>= (string-find haystack needle 0) 0)))
+
+  ;; True when x is in xs.
+  (def- str-in-p ((x str) (xs (list str))) -> bool
+    (and (not (null xs)) (or (equal x (car xs)) (str-in-p x (cdr xs)))))
+
+  ;; ================================================================
+  ;; Reading the conversation a client sent
+  ;; ================================================================
+
+  ;; Text from content parts, taking the text field each part carries.
+  (def- (parts-text v) ((xs (vec v)) (i i64) (sb !strbuf)) -> str
+    (if (fx>= i (len xs))
+      (strbuf-to-str sb)
+      (let ((p (at xs i)))
+        (parts-text xs (fx+ i 1)
+          (strbuf-push-str! sb
+            (cond ((stringp p) p)
+                  ((mapp p) (cat (jstr p "text" "") (jstr p "content" "")))
+                  (t "")))))))
+
+  ;; Text of one message content value, whether it's a string or parts.
+  (def- (content-text v) ((c v)) -> str
+    (cond ((stringp c) c) ((vecp c) (parts-text c 0 (strbuf-new 256))) (t "")))
+
+  ;; Tool-call identifiers one assistant message carries.
+  (def- (call-ids-in v) ((xs (vec v)) (i i64) (acc (list str))) -> (list str)
+    (if (fx>= i (len xs))
+      acc
+      (let ((id (jstr (at xs i) "id" "")))
+        (call-ids-in xs (fx+ i 1) (if (fx> (len id) 0) (cons id acc) acc)))))
+
+  ;; User text and every tool-call identifier already in the conversation.
+  ;; System text doesn't count for task choice, because a lane's system prompt
+  ;; can name work that belongs to somebody else.
+  (def- (scan-messages v) ((xs (vec v)) (i i64) (sb !strbuf) (ids (list str)))
+      -> (pair str (list str))
+    (if (fx>= i (len xs))
+      (cons (strbuf-to-str sb) ids)
+      (let* ((m (at xs i))
+             (role (jstr m "role" ""))
+             ((sb2 !strbuf) (if (equal role "user")
+                    (strbuf-push-str! sb (cat (content-text (jget m "content")) "\n"))
+                    sb))
+             (tid (jstr m "tool_call_id" ""))
+             (ids1 (if (fx> (len tid) 0) (cons tid ids) ids))
+             (tcs (jget m "tool_calls"))
+             (ids2 (if (vecp tcs) (call-ids-in tcs 0 ids1) ids1)))
+        (scan-messages xs (fx+ i 1) sb2 ids2))))
+
+  ;; ================================================================
+  ;; Choosing the scripted step
+  ;; ================================================================
+
+  ;; One MockStep from a corpus ScriptStep body, or nil when the body isn't
+  ;; the single chat-completions chunk the corpus builds.
+  (def- parse-script-step ((step fp/ScriptStep)) -> (? MockStep)
+    (let* ((body (fp/scriptstep-body step))
+           (nl (string-find body "\n" 0))
+           (line (if (fx< nl 0) body (sub body 0 nl)))
+           (pay (if (and (fx>= (len line) 6) (equal (sub line 0 6) "data: "))
+                  (sub line 6 (len line))
+                  ""))
+           (pr (js/parse pay)))
+      (if (or (not (car pr)) (not (mapp (cdr pr))))
+        nil
+        (let* ((o (cdr pr))
+               (ch (jget o "choices"))
+               (us (jget o "usage"))
+               (dl (if (and (vecp ch) (fx> (len ch) 0)) (jget (at ch 0) "delta") (jnode nil)))
+               (tcs (jget dl "tool_calls"))
+               (call (if (and (vecp tcs) (fx> (len tcs) 0)) (at tcs 0) (jnode nil)))
+               (fn-obj (jget call "function")))
+          (make-mockstep (jstr call "id" "") (jstr fn-obj "name" "")
+            (jstr fn-obj "arguments" "") (jstr dl "content" "")
+            (jint us "prompt_tokens" 0) (jint us "completion_tokens" 0))))))
+
+  ;; Scripted steps from corpus steps, dropping anything unreadable.
+  (def- mock-steps ((steps (list fp/ScriptStep)) (acc (list MockStep))) -> (list MockStep)
+    (if (null steps)
+      (reverse acc)
+      (let ((s (parse-script-step (car steps))))
+        (mock-steps (cdr steps) (if (null s) acc (cons s acc))))))
+
+  ;; Corpus steps tagged for one worktree lane.
+  (def- lane-steps ((steps (list fp/ScriptStep)) (lane str) (acc (list fp/ScriptStep)))
+      -> (list fp/ScriptStep)
+    (cond
+      ((null steps) (reverse acc))
+      ((equal (fp/scriptstep-match-sub (car steps)) lane)
+       (lane-steps (cdr steps) lane (cons (car steps) acc)))
+      (t (lane-steps (cdr steps) lane acc))))
+
+  ;; Steps for one corpus task by identifier, or nil when it isn't in the corpus.
+  (def- task-steps ((id str) (which str)) -> (list MockStep)
+    (let ((t0 (tc/find-corpus-task id)))
+      (if (null t0)
+        nil
+        (mock-steps (cond ((equal which "seq") (tc/corpustask-det-seq-scripts t0))
+                          ((equal which "resume") (tc/corpustask-det-resume-scripts t0))
+                          (t (tc/corpustask-det-scripts t0)))
+          nil))))
+
+  ;; Steps for the kill-and-resume task. A resume redoes the interrupted first
+  ;; step under a fresh call identifier, because an interrupted tool result
+  ;; doesn't say whether that write landed before the kill.
+  (def- resume-steps ((user str)) -> (list MockStep)
+    (let ((pre (task-steps "T6_sigkill_and_resume" "det")))
+      (if (or (null pre) (not (has-sub-p user "Continue the interrupted task")))
+        pre
+        (cons (mockstep-with-call-id (car pre) "t6-r0")
+          (task-steps "T6_sigkill_and_resume" "resume")))))
+
+  ;; Steps for the three-module task: one lane's share when the prompt names
+  ;; one module, the sequential script when it names all three.
+  (def- lane-task-steps ((user str)) -> (list MockStep)
+    (let* ((a (has-sub-p user "alpha_sum")) (b (has-sub-p user "beta_reverse"))
+           (g (has-sub-p user "gamma_slug"))
+           (t0 (tc/find-corpus-task "T4_parallel_three_lanes")))
+      (cond
+        ((null t0) nil)
+        ((and a b g) (mock-steps (tc/corpustask-det-seq-scripts t0) nil))
+        (a (mock-steps (lane-steps (tc/corpustask-det-scripts t0) "lane-a" nil) nil))
+        (b (mock-steps (lane-steps (tc/corpustask-det-scripts t0) "lane-b" nil) nil))
+        (g (mock-steps (lane-steps (tc/corpustask-det-scripts t0) "lane-c" nil) nil))
+        (t nil))))
+
+  ;; Script for the task the user text names, or nil when it names none of
+  ;; them. Prompts are matched on the work they ask for, never on a fixture
+  ;; identifier a client wasn't given.
+  (def- script-for ((user str)) -> (list MockStep)
+    (cond
+      ((has-sub-p user "T6_RESUME_CTX_7319") (resume-steps user))
+      ((or (has-sub-p user "alpha_sum") (has-sub-p user "beta_reverse")
+           (has-sub-p user "gamma_slug"))
+       (lane-task-steps user))
+      ((has-sub-p user "csv_col_sum") (task-steps "T5_fault_429_and_reset" "det"))
+      ((has-sub-p user "kv_parse_line") (task-steps "T3_feature_with_edge_cases" "det"))
+      ((has-sub-p user "cfg_get_val") (task-steps "T2_multi_file_refactor" "det"))
+      ((has-sub-p user "boundary clamping") (task-steps "T1_single_bugfix" "det"))
+      (t nil)))
+
+  ;; First step whose tool call isn't already in the conversation. The final
+  ;; text step has no call identifier, so it ends the script naturally.
+  (def- next-step ((steps (list MockStep)) (ids (list str))) -> (? MockStep)
+    (cond
+      ((null steps) nil)
+      ((and (fx> (len (mockstep-call-id (car steps))) 0)
+            (str-in-p (mockstep-call-id (car steps)) ids))
+       (next-step (cdr steps) ids))
+      (t (car steps))))
+
+  ;; ================================================================
+  ;; Adapting arguments to the tools a client advertises
+  ;; ================================================================
+
+  ;; Strings in a JSON array.
+  (def- (str-items v) ((xs (vec v)) (i i64) (acc (list str))) -> (list str)
+    (if (fx>= i (len xs))
+      (reverse acc)
+      (str-items xs (fx+ i 1) (if (stringp (at xs i)) (cons (at xs i) acc) acc))))
+
+  ;; Property names a schema map carries.
+  (def- (prop-names v) ((m v)) -> (list str)
+    (if (mapp m) (jnode (map-keys m)) nil))
+
+  ;; Property and required names for one advertised tool, or nil when the
+  ;; client didn't advertise it.
+  (def- (tool-schema v) ((xs (vec v)) (i i64) (name str)) -> (? (pair (list str) (list str)))
+    (if (fx>= i (len xs))
+      nil
+      (let* ((t0 (at xs i))
+             (fn-obj (jget t0 "function"))
+             (nm (if (mapp fn-obj) (jstr fn-obj "name" "") (jstr t0 "name" "")))
+             (params (cond ((mapp fn-obj) (jget fn-obj "parameters"))
+                           ((mapp (jget t0 "parameters")) (jget t0 "parameters"))
+                           (t (jget t0 "input_schema"))))
+             (req (jget params "required")))
+        (if (equal nm name)
+          (cons (prop-names (jget params "properties"))
+            (if (vecp req) (str-items req 0 nil) nil))
+          (tool-schema xs (fx+ i 1) name)))))
+
+  ;; First candidate name a schema advertises. A schema with no properties at
+  ;; all keeps the canonical name, since it hasn't asked for anything else.
+  (def- pick-key ((props (list str)) (cands (list str))) -> str
+    (cond
+      ((null props) (car cands))
+      ((null cands) "")
+      ((str-in-p (car cands) props) (car cands))
+      (t (pick-key props (cdr cands)))))
+
+  ;; Required names outside the ones this mock knows how to fill.
+  (def- unknown-required ((req (list str)) (known (list str))) -> str
+    (cond
+      ((null req) "")
+      ((str-in-p (car req) known) (unknown-required (cdr req) known))
+      (t (car req))))
+
+  ;; One JSON object from name and value pairs.
+  (def- args-json ((pairs (list (pair str str))) (first bool) (sb !strbuf)) -> str
+    (if (null pairs)
+      (strbuf-to-str (strbuf-push-byte! sb 125))
+      (args-json (cdr pairs) nil
+        (strbuf-push-str! sb
+          (cat (if first "" ",") (js/json-quote-str (car (car pairs))) ":"
+               (js/json-quote-str (cdr (car pairs))))))))
+
+  ;; Arguments for one scripted call under the names this client advertised.
+  ;; An unknown required field is an error rather than a guess.
+  (def- adapt-args ((step MockStep) (schema (pair (list str) (list str))))
+      -> (res/Result str str)
+    (let* ((pr (js/parse (mockstep-args-json step)))
+           (src (if (and (car pr) (mapp (cdr pr))) (cdr pr) (map)))
+           (props (car schema))
+           (write-p (equal (mockstep-tool step) "write"))
+           (k1 (if write-p
+                 (pick-key props (list "path" "filePath" "filepath" "file_path" "filename" "file"))
+                 (pick-key props (list "command" "cmd" "script"))))
+           (k2 (if write-p (pick-key props (list "content" "contents" "text" "data")) ""))
+           (pairs0 (if write-p
+                     (list (cons k1 (jstr src "path" "")) (cons k2 (jstr src "content" "")))
+                     (list (cons k1 (jstr src "command" "")))))
+           (pairs (if (str-in-p "description" props)
+                    (append pairs0 (list (cons "description" "Run the scripted evaluation step")))
+                    pairs0))
+           (bad (unknown-required (cdr schema) (list k1 k2 "description"))))
+      (cond
+        ((or (fx= (len k1) 0) (and write-p (fx= (len k2) 0)))
+         (res/Err (cat "mock provider doesn't recognize the " (mockstep-tool step)
+                       " argument names this client advertised")))
+        ((fx> (len bad) 0)
+         (res/Err (cat "mock provider can't fill required " (mockstep-tool step)
+                       " argument: " bad)))
+        (t (res/Ok (args-json pairs t (strbuf-push-byte! (strbuf-new 256) 123)))))))
+
+  ;; ================================================================
+  ;; Chat-completions responses
+  ;; ================================================================
+
+  ;; Fixed usage object for one step.
+  (def- usage-json ((in-t i64) (out-t i64)) -> str
+    (cat "{\"prompt_tokens\":" (str in-t) ",\"completion_tokens\":" (str out-t)
+         ",\"total_tokens\":" (str (fx+ in-t out-t)) "}"))
+
+  ;; One tool call in chat-completions shape.
+  (def- call-json ((step MockStep) (args str) (stream bool)) -> str
+    (cat "{" (if stream "\"index\":0," "")
+         "\"id\":" (js/json-quote-str (mockstep-call-id step))
+         ",\"type\":\"function\",\"function\":{\"name\":"
+         (js/json-quote-str (mockstep-tool step))
+         ",\"arguments\":" (js/json-quote-str args) "}}"))
+
+  ;; Streaming response: one chunk, then the done marker.
+  (def- stream-body ((model str) (step MockStep) (args str)) -> str
+    (let ((tool-p (fx> (len (mockstep-tool step)) 0)))
+      (cat "data: {\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion.chunk\",\"created\":0"
+           ",\"model\":" (js/json-quote-str model)
+           ",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\""
+           (if tool-p
+             (cat ",\"tool_calls\":[" (call-json step args t) "]")
+             (cat ",\"content\":" (js/json-quote-str (mockstep-text step))))
+           "},\"finish_reason\":" (if tool-p "\"tool_calls\"" "\"stop\"")
+           "}],\"usage\":" (usage-json (mockstep-in-tokens step) (mockstep-out-tokens step))
+           "}\n\ndata: [DONE]\n\n")))
+
+  ;; Plain response for clients that didn't ask for a stream, such as a
+  ;; tool-free title request.
+  (def- plain-body ((model str) (step MockStep) (args str)) -> str
+    (let ((tool-p (fx> (len (mockstep-tool step)) 0)))
+      (cat "{\"id\":\"chatcmpl-mock\",\"object\":\"chat.completion\",\"created\":0"
+           ",\"model\":" (js/json-quote-str model)
+           ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":"
+           (if tool-p "null" (js/json-quote-str (mockstep-text step)))
+           (if tool-p (cat ",\"tool_calls\":[" (call-json step args nil) "]") "")
+           "},\"finish_reason\":" (if tool-p "\"tool_calls\"" "\"stop\"")
+           "}],\"usage\":" (usage-json (mockstep-in-tokens step) (mockstep-out-tokens step))
+           "}")))
+
+  ;; Structured error body.
+  (def- error-body ((msg str)) -> str
+    (cat "{\"error\":{\"message\":" (js/json-quote-str msg)
+         ",\"type\":\"invalid_request_error\",\"code\":\"mock_provider\"}}"))
+
+  ;; Answer one chat-completions request body with #(status body). A request
+  ;; without tools gets fixed text and can't advance a script, because the
+  ;; mock keeps no state between requests.
+  (def mock-chat-response ((body str)) -> (pair i64 str)
+    (let ((pr (js/parse body)))
+      (if (or (not (car pr)) (not (mapp (cdr pr))))
+        (cons 400 (error-body "mock provider needs a JSON object request body"))
+        (let* ((o (cdr pr))
+               (model (jstr o "model" ""))
+               (stream (js/json-true-p (jget o "stream")))
+               (msgs (jget o "messages"))
+               (tools (jget o "tools"))
+               (scanned (if (vecp msgs) (scan-messages msgs 0 (strbuf-new 512) nil) (cons "" nil)))
+               (answer (lambda ((step MockStep) (args str)) -> (pair i64 str)
+                         (cons 200 (if stream (stream-body model step args)
+                                     (plain-body model step args))))))
+          (cond
+            ((fx= (len model) 0) (cons 400 (error-body "mock provider needs a model name")))
+            ((or (not (vecp tools)) (fx= (len tools) 0))
+             (answer (make-mockstep "" "" "" "Scripted evaluation task" 8 4) ""))
+            (t
+             (let ((step (next-step (script-for (car scanned)) (cdr scanned))))
+               (cond
+                 ((null step)
+                  (cons 400 (error-body
+                              "mock provider doesn't recognize this task; it only replays the six corpus tasks")))
+                 ((fx= (len (mockstep-tool step)) 0) (answer step ""))
+                 (t
+                  (let ((schema (tool-schema tools 0 (mockstep-tool step))))
+                    (if (null schema)
+                      (cons 400 (error-body (cat "mock provider needs the "
+                                                 (mockstep-tool step) " tool this step calls")))
+                      (match (adapt-args step schema)
+                        ((res/Err e) (cons 400 (error-body e)))
+                        ((res/Ok args) (answer step args))))))))))))))
+
+  ;; ================================================================
+  ;; Loopback server
+  ;; ================================================================
+
+  ;; Monotonic milliseconds.
+  (def- now-ms () -> i64 !io
+    (fx/ (sys-time-ns) 1000000))
+
+  ;; True when a path ends in a suffix, ignoring a query string.
+  (def- path-ends-p ((path str) (suffix str)) -> bool
+    (let* ((q (string-find path "?" 0))
+           (p (if (fx< q 0) path (sub path 0 q))))
+      (and (fx>= (len p) (len suffix))
+           (equal (sub p (fx- (len p) (len suffix)) (len p)) suffix))))
+
+  ;; Serve one connection, then close it.
+  (def- handle-conn ((cfd i64) (model str)) -> bool !io
+    (let ((req (fp/read-parsed-req cfd 30000))
+          (dl (fx+ (now-ms) 30000)))
+      (if (null req)
+        (progn (net/acr-tcp-close cfd) nil)
+        (let* ((meth (fp/parsedreq-method req))
+               (path (fp/parsedreq-path req))
+               (answer
+                 (cond
+                   ((and (equal meth "POST") (path-ends-p path "/chat/completions"))
+                    (mock-chat-response (fp/parsedreq-body req)))
+                   ((and (equal meth "GET") (path-ends-p path "/health"))
+                    (cons 200 "{\"ok\":true,\"mock\":true}"))
+                   ((and (equal meth "GET") (path-ends-p path "/models"))
+                    (cons 200 (cat "{\"object\":\"list\",\"data\":[{\"id\":"
+                                   (js/json-quote-str model)
+                                   ",\"object\":\"model\",\"owned_by\":\"mock\"}]}")))
+                   (t (cons 404 (error-body (cat "mock provider has no route for " meth " " path))))))
+               (ctype (if (and (fx= (car answer) 200) (string-eq-at (cdr answer) 0 "data: "))
+                        "Content-Type: text/event-stream\r\n"
+                        "Content-Type: application/json\r\n")))
+          (fp/tcp-write-all cfd (fp/make-http-status-resp (car answer) ctype (cdr answer)) 0 dl)
+          (net/acr-tcp-close cfd)
+          t))))
+
+  ;; Accept loop spawning one actor per connection, because worktree lanes
+  ;; ask at the same time and none of them shares state with the others.
+  (def- accept-loop ((lfd i64) (model str)) -> bool (!io !actors)
+    (let ((stop (recv-match ((MockStop ref reply) (cons ref reply)) ((:after 0) nil))))
+      (if (not (null stop))
+        (progn (net/acr-tcp-close lfd) (send (cdr stop) (vec 'mock-stopped (car stop) t)) t)
+        (let ((cfd (net/acr-tcp-accept-opt lfd 200)))
+          (cond
+            ((null cfd) (accept-loop lfd model))
+            ((fx< cfd 0) t)
+            (t
+             (spawn (lambda () -> bool (handle-conn cfd model)) nil)
+             (accept-loop lfd model)))))))
+
+  ;; Start the mock on loopback. Port 0 picks a free one.
+  (def mock-start ((port i64) (model str)) -> (res/Result MockHandle str) (!io !actors)
+    (let ((lp (net/acr-tcp-listen-opt port)))
+      (if (null lp)
+        (res/Err (cat "mock provider couldn't bind 127.0.0.1:" (str port)))
+        (let* ((lfd (car lp))
+               (nm (if (fx> (len model) 0) model "mock-model"))
+               (apid (spawn (lambda () -> bool (accept-loop lfd nm)) nil)))
+          (res/Ok (make-mockhandle (cdr lp) apid lfd nm))))))
+
+  ;; Stop the mock listener and join its accept loop.
+  (def mock-stop ((h MockHandle)) -> bool (!io !actors)
+    (let ((ref (sys-time-ns)))
+      (send (mockhandle-accept-pid h) (MockStop ref (self)))
+      (recv-match
+        ((vec 'mock-stopped r ok) :when (fx= r ref) ok)
+        ((:after 3000) nil))))
+)

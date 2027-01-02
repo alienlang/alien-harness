@@ -155,7 +155,21 @@
     (diff str)
     (waiter (? (pid (tuple sym str str)))))
 
-  ;; Immutable daemon-wide startup runtime configuration passed into DaemonMgr.
+  ;; One session startup couldn't restore, with whatever identity its journal
+  ;; still proved. Empty strings stay empty here and encode as null, because an
+  ;; unreadable journal doesn't get a workspace invented for it.
+  (struct QuarantinedSession
+    (sid str)
+    (name str)
+    (workspace str)
+    (provider str)
+    (model str)
+    (sandbox str)
+    (reason str)
+    (error str))
+
+  ;; Daemon-wide runtime configuration passed into DaemonMgr. Everything is fixed
+  ;; at startup except the quarantine list, which repair and delete update.
   ;; primary-provider scopes api-base & api-key-env; sess-dir-fd pins the 0700 sessions/ directory.
   (struct DaemonCfg
     (sess-root str)
@@ -180,7 +194,7 @@
     (instance-id str)
     (recovery cp/DaemonRecovery)
     (clock i64)
-    (quarantined (list (pair str str))))
+    (quarantined (list QuarantinedSession)))
 
   ;; The same configuration with the shared MCP hub that startup connects last.
   (def- cfg-with-hub ((c DaemonCfg) (hub (? mcp/McpHubPid))) -> DaemonCfg
@@ -235,6 +249,8 @@
     (MgrCreate (ref i64) (name str) (workspace str) (prov str) (mod str) (sb-mode str)
                (reply (pid (tuple sym i64 (res/Result str str)))))
     (MgrDelete (ref i64) (sid str) (reply (pid (tuple sym i64 (res/Result str str)))))
+    (MgrRepair (ref i64) (sid str) (workspace str)
+               (reply (pid (tuple sym i64 (res/Result str str)))))
     (MgrPrompt (ref i64) (sid str) (text str)
                (reply (pid (tuple sym i64 (res/Result str str)))))
     (MgrTurnFinish (sid str) (gen i64) (ok-p bool) (summary str) (cost-add i64)
@@ -477,14 +493,29 @@
                ",\"model\":" (js/json-quote-str (cp/bootcooldown-model (car xs)))
                ",\"remaining_ms\":" (str (cp/bootcooldown-remaining-ms (car xs))) "}")))))
 
-  ;; JSON array of sessions startup quarantined, with the reason each time.
-  (def- encode-quarantined-json ((xs (list (pair str str))) (first bool) (sb !strbuf)) -> str
+  ;; JSON string for a recorded value, or null when nothing was recorded.
+  (def- json-str-or-null ((v str)) -> str
+    (if (fx> (len v) 0) (js/json-quote-str v) "null"))
+
+  ;; One quarantined session as JSON. The workspace is named whenever the
+  ;; journal proved one, which is what makes the record actionable.
+  (def- encode-quarantined-one ((q QuarantinedSession)) -> str
+    (cat "{\"id\":" (js/json-quote-str (quarantinedsession-sid q))
+         ",\"name\":" (js/json-quote-str (quarantinedsession-name q))
+         ",\"workspace\":" (json-str-or-null (quarantinedsession-workspace q))
+         ",\"provider\":" (json-str-or-null (quarantinedsession-provider q))
+         ",\"model\":" (json-str-or-null (quarantinedsession-model q))
+         ",\"sandbox\":" (json-str-or-null (quarantinedsession-sandbox q))
+         ",\"status\":\"quarantined\""
+         ",\"reason\":" (js/json-quote-str (quarantinedsession-reason q))
+         ",\"error\":" (js/json-quote-str (quarantinedsession-error q)) "}"))
+
+  ;; JSON array of sessions startup quarantined.
+  (def- encode-quarantined-json ((xs (list QuarantinedSession)) (first bool) (sb !strbuf)) -> str
     (if (null xs)
       (strbuf-to-str (strbuf-push-byte! sb 93))
       (encode-quarantined-json (cdr xs) nil
-        (strbuf-push-str! sb
-          (cat (if first "" ",") "{\"id\":" (js/json-quote-str (car (car xs)))
-               ",\"error\":" (js/json-quote-str (cdr (car xs))) "}")))))
+        (strbuf-push-str! sb (cat (if first "" ",") (encode-quarantined-one (car xs)))))))
 
   ;; Control-plane JSON from the daemon store, or an empty string on failure.
   (def- daemon-control-json ((cfg DaemonCfg)) -> str (!io !actors)
@@ -775,6 +806,22 @@
     (or (and (fx>= (len err-s) 9) (equal (sub err-s 0 9) "HTTP 429 "))
         (and (fx>= (len err-s) 9) (equal (sub err-s 0 9) "HTTP 429:"))))
 
+  ;; Pause briefly before reissuing a reset request, checking abort as we go.
+  ;; The daemon already holds this session's AIMD lease, so the retry stays
+  ;; inside the concurrency the coordinator granted instead of sneaking past it.
+  (def- daemon-reset-pause ((ab da/AbortPid) (left i64)) -> bool (!io !actors)
+    (cond
+      ((da/abort-check-pid ab) nil)
+      ((fx<= left 0) t)
+      (t (recv-match ((:after 50) t)) (daemon-reset-pause ab (fx- left 50)))))
+
+  ;; Same configuration again after a stream reset that carried no visible
+  ;; output, or nil for every other fault. A daemon session names one model,
+  ;; and the agent loop bounds this at three retries per model call.
+  (def- daemon-retry-cfg ((lcfg llm/LlmConfig) (ab da/AbortPid) (why str))
+      -> (? llm/LlmConfig) (!io !actors)
+    (if (and (rt/llm-why-reset-p why) (daemon-reset-pause ab 1000)) lcfg nil))
+
   ;; Execute a live provider agent turn through GlobalAimdPid (with lease heartbeats) + shared McpHubPid
   ;; + hooked/sandboxed tools + persistent compacted conversation history.
   ;; Strictly scopes --api-base and --api-key-env to daemon's primary provider (never leaks cross-provider).
@@ -832,7 +879,7 @@
                                 (run-daemon-tool-call mgr hub s gen tc ab))
                               (lambda () -> (list str) nil)
                               (lambda () -> bool (da/abort-check-pid ab))
-                              (lambda ((_p str) (_m str) (_r str)) -> (? llm/LlmConfig) nil)))))
+                              (lambda ((_p str) (_m str) (why str)) -> (? llm/LlmConfig) (daemon-retry-cfg lcfg ab why))))))
                       (_hbs (send hb (vec 'hb-stop t))))
                  (if (not (eq (at tr-out 0) 'ok))
                    (progn
@@ -919,7 +966,7 @@
   ;; - allow-volatile=nil (default): requires /proc/self/fd/<sfd> (FD-anchored DurableTier2Sync "durable-fd");
   ;;   fails closed when procfs descriptor path is unavailable rather than downgrading silently.
   (def- open-pinned-session-store ((srfd i64) (sfd i64) (allow-volatile bool)
-                                   (ladder (list sch/ProviderEntry)))
+                                   (ladder (list sch/ProviderEntry)) (existing-only bool))
       -> (res/Result (tuple str str st/StorePid) str) (!io !fs !fs-ro !exec !actors !try)
     (let ((fs-rc (fd-fsync srfd)))
       (cond
@@ -931,7 +978,7 @@
         (t
          (let ((proc-sfd (cat "/proc/self/fd/" (str sfd))))
            (if (sh/dir-p proc-sfd)
-             (match (st/store-start proc-sfd ladder)
+             (match (if existing-only (st/store-start-existing proc-sfd ladder) (st/store-start proc-sfd ladder))
                ((res/Err e) (res/Err e))
                ((res/Ok st) (res/Ok (vec proc-sfd "durable-fd" st))))
              (res/Err "FD-anchored durable session storage requires /proc/self/fd; pass --volatile-sessions to opt into memory-backed sessions")))))))
@@ -1026,17 +1073,17 @@
                                              (sb/sandboxpolicy-extra-rw base-sb) (sb/sandboxpolicy-extra-ro base-sb)
                                              (sb/sandboxpolicy-deny-paths base-sb)))
                                      (ladder (list (sch/make-providerentry p m))))
-                                (match (open-pinned-session-store srfd sfd (daemoncfg-allow-volatile cfg) ladder)
+                                (match (open-pinned-session-store srfd sfd (daemoncfg-allow-volatile cfg) ladder nil)
                                   ((res/Err e)
                                    (tools/close-tool-policy tpol) (rollback-subdir-fd srfd sid sfd)
                                    (vec ss order seq (res/Err (cat "failed to open session store: " e))))
                                   ((res/Ok db-st)
                                    (let* ((db-dir (at db-st 0)) (st-mode (at db-st 1)) (store (at db-st 2))
                                           (meta-r (st/store-call store
-                                                    (st/ReqPutNote "daemon" "daemon" "session-meta" sid
+                                                    (st/ReqPutDaemonIdentity
                                                       (session-meta-json sid nm workspace p m eff-sb)
                                                       (da/wall-now-ms (daemoncfg-clock cfg))) 5000))
-                                          (_meta-ok (match meta-r ((st/RespNote _) t) (_ (error "failed to persist daemon session metadata"))))
+                                          (_meta-ok (match meta-r ((st/RespOk ok) ok) (_ (error "failed to persist daemon session metadata"))))
                                           (cur-b (store-active-branch store))
                                           (s (make-daemonsession sid nm workspace db-dir st-mode sfd store tpol sess-hs
                                                p m eff-sb spol (hooks/hook-set-count sess-hs)
@@ -1167,7 +1214,11 @@
            ",\"port\":" (str port)
            ",\"mcp_servers\":" (str mcp-n)
            ",\"aimd\":" aarr
-           ",\"sessions\":" sarr "}")))
+           ",\"sessions\":" sarr
+           ",\"quarantined_sessions\":"
+           (encode-quarantined-json (daemoncfg-quarantined cfg) t
+             (strbuf-push-byte! (strbuf-new 128) 91))
+           "}")))
 
   ;; Prune expired or cancelled SSE seq-waiters (deadline <= now or ref == drop-ref).
   (def- prune-seq-waiters ((ws (list (tuple i64 i64 i64 (pid (tuple sym i64 str)))))
@@ -1242,12 +1293,20 @@
          ",\"workspace\":" (js/json-quote-str ws) ",\"provider\":" (js/json-quote-str p)
          ",\"model\":" (js/json-quote-str m) ",\"sandbox\":" (js/json-quote-str sbm) "}"))
 
-  ;; Session metadata note in a journal, or nil for a pre-metadata session.
-  (def- find-session-meta ((xs (list sch/NoteRec))) -> (? sch/NoteRec)
-    (cond
-      ((null xs) nil)
-      ((equal (sch/noterec-kind (car xs)) "session-meta") (car xs))
-      (t (find-session-meta (cdr xs)))))
+  ;; Newest session metadata note in a journal, or nil for a pre-metadata
+  ;; session. A repair appends a fresher note rather than rewriting history.
+  (def- find-session-meta ((xs (list sch/NoteRec)) (best (? sch/NoteRec))) -> (? sch/NoteRec)
+    (if (null xs)
+      best
+      (find-session-meta (cdr xs)
+        (if (and (equal (sch/noterec-kind (car xs)) "session-meta")
+                 (or (null best) (fx> (sch/noterec-pk (car xs)) (sch/noterec-pk best))))
+          (car xs)
+          best))))
+
+  ;; Quarantine record for a session whose journal proved no identity at all.
+  (def- quarantine-bare ((sid str) (reason str) (e str)) -> QuarantinedSession
+    (make-quarantinedsession sid sid "" "" "" "" reason e))
 
   ;; Chat history from durable turn notes, oldest first.
   (def- restored-history ((xs (list sch/NoteRec)) (acc (list llm/ChatMsg))) -> (list llm/ChatMsg)
@@ -1277,84 +1336,163 @@
       ((sid-less-p x (car xs) 0) (append (reverse acc) (cons x xs)))
       (t (insert-sid x (cdr xs) (cons (car xs) acc)))))
 
-  ;; Rebuild one restored session and run daemon boot step 2 in its store.
-  (def- restore-one-session ((cfg DaemonCfg) (sid str))
-      -> (res/Result (? DaemonSession) str) (!io !fs !fs-ro !exec !actors !try)
-    (match (da/open-private-subdir-at (daemoncfg-sess-dir-fd cfg) sid
+  ;; Read identity from its singleton table, falling back to the newest
+  ;; legacy blackboard note only when the singleton isn't there. The boolean
+  ;; says whether the singleton already owns it. Store failures stay errors.
+  (def- read-session-identity ((store st/StorePid))
+      -> (res/Result (pair (? str) bool) str) (!io !actors)
+    (match (st/store-call store (st/ReqGetDaemonIdentity) 5000)
+      ((st/RespDaemonIdentity some)
+       (if (not (null some))
+         (res/Ok (cons some t))
+         (match (st/store-call store (st/ReqListNotesByNs "daemon") 5000)
+           ((st/RespNotes xs)
+            (let ((meta (find-session-meta xs nil)))
+              (res/Ok (cons (if (null meta) nil (sch/noterec-content meta)) nil))))
+           ((st/RespErr e) (res/Err e))
+           ((st/RespTimeout e) (res/Err e))
+           (_ (res/Err "daemon session identity read failed")))))
+      ((st/RespErr e) (res/Err e))
+      ((st/RespTimeout e) (res/Err e))
+      (_ (res/Err "daemon session identity read failed"))))
+
+  ;; Rebuild one session and run daemon boot step 2 in its store. A named
+  ;; workspace override is how an operator repairs a session whose workspace
+  ;; moved, or one old enough to carry no metadata; it only reaches the
+  ;; journal once the session has actually come back, so a failed repair
+  ;; leaves the recorded identity exactly as it was.
+  (def- restore-one-session-ex ((cfg DaemonCfg) (sid str) (ws-override str))
+      -> (res/Result DaemonSession QuarantinedSession) (!io !fs !fs-ro !exec !actors !try)
+    (match (da/open-private-subdir-at-existing (daemoncfg-sess-dir-fd cfg) sid
              (cat (daemoncfg-sess-root cfg) "/" sid))
-      ((res/Err e) (res/Err e))
+      ((res/Err e) (res/Err (quarantine-bare sid "restore_failed" e)))
       ((res/Ok sfd)
-       (match (open-pinned-session-store (daemoncfg-sess-dir-fd cfg) sfd nil nil)
-         ((res/Err e) (close-fd-if-open sfd) (res/Err e))
+       (match (open-pinned-session-store (daemoncfg-sess-dir-fd cfg) sfd nil nil t)
+         ((res/Err e) (close-fd-if-open sfd) (res/Err (quarantine-bare sid "restore_failed" e)))
          ((res/Ok db-st)
           (let* ((store (at db-st 2))
-                 (notes (match (st/store-call store (st/ReqListNotesByNs "daemon") 5000)
-                          ((st/RespNotes xs) xs) (_ nil)))
-                 (meta (find-session-meta notes)))
-            (if (null meta)
-              ;; Sessions created before metadata existed stay on disk
-              ;; untouched; inventing a workspace for them would be worse.
-              (progn (st/store-stop store) (close-fd-if-open sfd) (res/Ok nil))
-              (let* ((pr (js/parse-unique (sch/noterec-content meta)))
-                     (o (if (and (car pr) (mapp (cdr pr))) (cdr pr) (map)))
-                     (nm (js/json-get-str o "name" sid))
-                     (ws (js/json-get-str o "workspace" ""))
-                     (p (js/json-get-str o "provider" ""))
-                     (m (js/json-get-str o "model" ""))
-                     (sbm0 (js/json-get-str o "sandbox" ""))
-                     (base-sb (daemoncfg-base-sb cfg))
-                     (base-m (sb/sandboxpolicy-mode base-sb))
-                     (sbm (if (fx< (sandbox-mode-rank sbm0) (sandbox-mode-rank base-m)) base-m sbm0)))
-                (cond
-                  ((or (not (equal (js/json-get-str o "sid" "") sid)) (not (sh/dir-p ws))
-                       (not (sb/valid-sandbox-mode-p sbm)) (fx= (len p) 0) (fx= (len m) 0))
-                   (st/store-stop store) (close-fd-if-open sfd)
-                   (res/Err (cat "malformed daemon session metadata: " sid)))
-                  (t
-                   (match (check-daemon-ws-oauth ws)
-                     ((res/Err e) (st/store-stop store) (close-fd-if-open sfd) (res/Err e))
-                     ((res/Ok _)
-                      (match (tools/open-anchored-tool-policy ws (daemoncfg-write-mode cfg)
-                               (daemoncfg-bash-mode cfg) 32768 30 (daemoncfg-exclude-env cfg))
-                        ((res/Err e) (st/store-stop store) (close-fd-if-open sfd) (res/Err e))
-                        ((res/Ok tpol0)
-                         (let* ((rfd (tools/toolpolicy-root-fd tpol0))
-                                (pc (ctxmod/load-project-config-fd rfd))
-                                (tpol (tools/make-toolpolicy (tools/toolpolicy-workspace tpol0)
-                                        (tighten-pol-mode (daemoncfg-write-mode cfg)
-                                          (ctxmod/projectconfig-write-policy pc))
-                                        (tighten-pol-mode (daemoncfg-bash-mode cfg)
-                                          (ctxmod/projectconfig-bash-policy pc))
-                                        (tools/toolpolicy-max-output-bytes tpol0)
-                                        (tools/toolpolicy-bash-timeout-s tpol0)
-                                        rfd (tools/toolpolicy-exclude-env tpol0)))
-                                (hs-r (if (daemoncfg-trust-repo-hooks cfg)
-                                        (hooks/load-hook-set (daemoncfg-hooks-files cfg) rfd t)
-                                        (res/Ok (daemoncfg-base-hs cfg)))))
-                           (match hs-r
-                             ((res/Err e)
-                              (tools/close-tool-policy tpol) (st/store-stop store)
-                              (close-fd-if-open sfd) (res/Err e))
-                             ((res/Ok sess-hs)
-                              (match (daemon-control store
-                                       (cp/CpReconcileDaemonSession "session"
-                                         (cp/make-bootinput (daemoncfg-instance-id cfg) (cp/WIDTH-DEFAULT) nil)
-                                         (daemoncfg-recovery cfg) (da/wall-now-ms (daemoncfg-clock cfg))))
-                                ((res/Err e)
-                                 (tools/close-tool-policy tpol) (st/store-stop store)
-                                 (close-fd-if-open sfd) (res/Err e))
-                                ((res/Ok _)
-                                 (let ((hist (restored-history
-                                               (match (st/store-call store (st/ReqListNotesByNs "session") 5000)
-                                                 ((st/RespNotes xs) xs) (_ nil)) nil))
-                                       (spol (sb/make-sandboxpolicy sbm (sb/sandboxpolicy-net-allow base-sb)
-                                               (sb/sandboxpolicy-extra-rw base-sb)
-                                               (sb/sandboxpolicy-extra-ro base-sb)
-                                               (sb/sandboxpolicy-deny-paths base-sb))))
-                                   (res/Ok (make-daemonsession sid nm ws (at db-st 0) (at db-st 1) sfd store tpol
-                                             sess-hs p m sbm spol (hooks/hook-set-count sess-hs)
-                                             "idle" nil nil nil nil 0 nil nil (store-active-branch store)
-                                             "restored" 0 (da/now-ms) nil hist))))))))))))))))))))))
+                 (id-r (read-session-identity store))
+                 (read-err (match id-r ((res/Err e) e) (_ "")))
+                 (meta (match id-r ((res/Ok pr0) (car pr0)) (_ nil)))
+                 (owned (match id-r ((res/Ok pr0) (cdr pr0)) (_ nil)))
+                 (pr (if (null meta) (cons nil (map)) (js/parse-unique meta)))
+                 (parsed (and (not (null meta)) (car pr) (mapp (cdr pr))))
+                 (o (if parsed (cdr pr) (map)))
+                 (base-sb (daemoncfg-base-sb cfg))
+                 (base-m (sb/sandboxpolicy-mode base-sb))
+                 (nm (if (null meta) sid (js/json-get-str o "name" sid)))
+                 (ws0 (js/json-get-str o "workspace" ""))
+                 (p (if (null meta) (daemoncfg-primary-provider cfg) (js/json-get-str o "provider" "")))
+                 (m (if (null meta) (daemoncfg-primary-model cfg) (js/json-get-str o "model" "")))
+                 (sbm0 (if (null meta) base-m (js/json-get-str o "sandbox" "")))
+                 (sbm (if (fx< (sandbox-mode-rank sbm0) (sandbox-mode-rank base-m)) base-m sbm0))
+                 (ws (if (fx> (len ws-override) 0) ws-override ws0))
+                 (bad (lambda ((reason str) (e str)) -> QuarantinedSession
+                        (if parsed
+                          (make-quarantinedsession sid nm ws0 p m sbm0 reason e)
+                          (quarantine-bare sid reason e)))))
+            (cond
+              ((fx> (len read-err) 0)
+               (st/store-stop store) (close-fd-if-open sfd)
+               (res/Err (quarantine-bare sid "restore_failed" read-err)))
+              ((and (null meta) (fx= (len ws-override) 0))
+               ;; Inventing a workspace would be worse than waiting, but the
+               ;; session still gets named so an operator can supply one.
+               (st/store-stop store) (close-fd-if-open sfd)
+               (res/Err (bad "missing_metadata"
+                          (cat "daemon session metadata is missing: " sid
+                               "; repair it with a named workspace or delete it"))))
+              ((and (not (null meta))
+                    (or (not parsed) (not (equal (js/json-get-str o "sid" "") sid))
+                        (not (sb/valid-sandbox-mode-p sbm0)) (fx= (len p) 0) (fx= (len m) 0)))
+               (st/store-stop store) (close-fd-if-open sfd)
+               (res/Err (bad "malformed_metadata" (cat "malformed daemon session metadata: " sid))))
+              ((or (fx= (len ws) 0) (not (sh/dir-p ws)))
+               (st/store-stop store) (close-fd-if-open sfd)
+               (res/Err (bad "missing_workspace"
+                          (cat "workspace directory missing: "
+                               (if (fx> (len ws) 0) ws "(none recorded)")))))
+              (t
+               (match (sio/check-provider-cred-isolation p (daemoncfg-primary-provider cfg)
+                        (daemoncfg-api-key-env cfg) (daemoncfg-embed-key-env cfg))
+                 ((res/Err e)
+                  (st/store-stop store) (close-fd-if-open sfd)
+                  (res/Err (bad "restore_failed" e)))
+                 ((res/Ok _)
+                  (match (check-daemon-ws-oauth ws)
+                    ((res/Err e)
+                     (st/store-stop store) (close-fd-if-open sfd)
+                     (res/Err (bad "restore_failed" e)))
+                    ((res/Ok _)
+                     (match (tools/open-anchored-tool-policy ws (daemoncfg-write-mode cfg)
+                              (daemoncfg-bash-mode cfg) 32768 30 (daemoncfg-exclude-env cfg))
+                       ((res/Err e)
+                        (st/store-stop store) (close-fd-if-open sfd)
+                        (res/Err (bad "restore_failed" e)))
+                       ((res/Ok tpol0)
+                        (let* ((rfd (tools/toolpolicy-root-fd tpol0))
+                               (pc (ctxmod/load-project-config-fd rfd))
+                               (tpol (tools/make-toolpolicy (tools/toolpolicy-workspace tpol0)
+                                       (tighten-pol-mode (daemoncfg-write-mode cfg)
+                                         (ctxmod/projectconfig-write-policy pc))
+                                       (tighten-pol-mode (daemoncfg-bash-mode cfg)
+                                         (ctxmod/projectconfig-bash-policy pc))
+                                       (tools/toolpolicy-max-output-bytes tpol0)
+                                       (tools/toolpolicy-bash-timeout-s tpol0)
+                                       rfd (tools/toolpolicy-exclude-env tpol0)))
+                               (hs-r (if (daemoncfg-trust-repo-hooks cfg)
+                                       (hooks/load-hook-set (daemoncfg-hooks-files cfg) rfd t)
+                                       (res/Ok (daemoncfg-base-hs cfg)))))
+                          (match hs-r
+                            ((res/Err e)
+                             (tools/close-tool-policy tpol) (st/store-stop store)
+                             (close-fd-if-open sfd) (res/Err (bad "restore_failed" e)))
+                            ((res/Ok sess-hs)
+                             (match (daemon-control store
+                                      (cp/CpReconcileDaemonSession "session"
+                                        (cp/make-bootinput (daemoncfg-instance-id cfg) (cp/WIDTH-DEFAULT) nil)
+                                        (daemoncfg-recovery cfg) (da/wall-now-ms (daemoncfg-clock cfg))))
+                               ((res/Err e)
+                                (tools/close-tool-policy tpol) (st/store-stop store)
+                                (close-fd-if-open sfd) (res/Err (bad "restore_failed" e)))
+                               ((res/Ok _)
+                                (let* ((hist-r (match (st/store-call store (st/ReqListNotesByNs "session") 5000)
+                                                 ((st/RespNotes xs) (res/Ok (restored-history xs nil)))
+                                                 ((st/RespErr e) (res/Err e))
+                                                 ((st/RespTimeout e) (res/Err e))
+                                                 (_ (res/Err "daemon session history read failed"))))
+                                       (save-p (and (res/ok-p hist-r)
+                                                    (or (not owned)
+                                                        (and (fx> (len ws-override) 0)
+                                                             (not (equal ws ws0))))))
+                                       (saved (or (not save-p)
+                                                  (match (st/store-call store
+                                                           (st/ReqPutDaemonIdentity
+                                                             (session-meta-json sid nm ws p m sbm)
+                                                             (da/wall-now-ms (daemoncfg-clock cfg))) 5000)
+                                                    ((st/RespOk ok) ok) (_ nil)))))
+                                  (if (or (not saved) (not (res/ok-p hist-r)))
+                                    (progn
+                                      (tools/close-tool-policy tpol) (st/store-stop store)
+                                      (close-fd-if-open sfd)
+                                      (res/Err (bad "restore_failed"
+                                                 (if saved
+                                                   (match hist-r ((res/Err e) e) (_ "history read failed"))
+                                                   (cat "failed to persist repaired daemon session metadata: " sid)))))
+                                    (let ((hist (match hist-r ((res/Ok xs) xs) (_ nil)))
+                                          (spol (sb/make-sandboxpolicy sbm (sb/sandboxpolicy-net-allow base-sb)
+                                                  (sb/sandboxpolicy-extra-rw base-sb)
+                                                  (sb/sandboxpolicy-extra-ro base-sb)
+                                                  (sb/sandboxpolicy-deny-paths base-sb))))
+                                      (res/Ok (make-daemonsession sid nm ws (at db-st 0) (at db-st 1) sfd store tpol
+                                                sess-hs p m sbm spol (hooks/hook-set-count sess-hs)
+                                                "idle" nil nil nil nil 0 nil nil (store-active-branch store)
+                                                "restored" 0 (da/now-ms) nil hist))))))))))))))))))))))))
+
+  ;; Rebuild one restored session at startup, with no operator override.
+  (def- restore-one-session ((cfg DaemonCfg) (sid str))
+      -> (res/Result DaemonSession QuarantinedSession) (!io !fs !fs-ro !exec !actors !try)
+    (restore-one-session-ex cfg sid ""))
 
   ;; Close restored sessions after a later one fails.
   (def- close-restored ((ss (map str DaemonSession)) (ks (list str)) (srfd i64)) -> bool
@@ -1366,8 +1504,8 @@
 
   ;; Restore sessions in identifier order.
   (def- restore-sessions-loop ((cfg DaemonCfg) (sids (list str)) (ss (map str DaemonSession))
-                               (order (list str)) (bad (list (pair str str))))
-      -> (res/Result (tuple (map str DaemonSession) (list str) (list (pair str str))) str)
+                               (order (list str)) (bad (list QuarantinedSession)))
+      -> (res/Result (tuple (map str DaemonSession) (list str) (list QuarantinedSession)) str)
          (!io !fs !fs-ro !exec !actors !try)
     (cond
       ((null sids) (res/Ok (vec ss (reverse order) (reverse bad))))
@@ -1377,16 +1515,15 @@
       (t
        (match (restore-one-session cfg (car sids))
          ;; One deleted workspace or corrupt journal stays on disk, named
-         ;; in health and control-plane output. It doesn't stop the rest.
-         ((res/Err e) (restore-sessions-loop cfg (cdr sids) ss order (cons (cons (car sids) e) bad)))
+         ;; with its workspace where the journal proved one. It doesn't stop
+         ;; the rest, and an operator can inspect, repair, or delete it.
+         ((res/Err q) (restore-sessions-loop cfg (cdr sids) ss order (cons q bad)))
          ((res/Ok s)
-          (if (null s)
-            (restore-sessions-loop cfg (cdr sids) ss order bad)
-            (restore-sessions-loop cfg (cdr sids) (put ss (car sids) s) (cons (car sids) order) bad)))))))
+          (restore-sessions-loop cfg (cdr sids) (put ss (car sids) s) (cons (car sids) order) bad))))))
 
   ;; Restore durable daemon sessions and run boot step 2 in each one.
   (def- restore-daemon-sessions ((cfg DaemonCfg))
-      -> (res/Result (tuple (map str DaemonSession) (list str) (list (pair str str))) str)
+      -> (res/Result (tuple (map str DaemonSession) (list str) (list QuarantinedSession)) str)
          (!io !fs !fs-ro !exec !actors !try)
     (if (daemoncfg-allow-volatile cfg)
       (restore-sessions-loop cfg nil (map) nil nil)
@@ -1403,13 +1540,108 @@
        (session-ids (cdr xs) (cons (car xs) acc)))
       (t (session-ids (cdr xs) acc))))
 
+  ;; Quarantined session with this identifier, or nil.
+  (def- find-quarantined ((xs (list QuarantinedSession)) (sid str)) -> (? QuarantinedSession)
+    (cond
+      ((null xs) nil)
+      ((equal (quarantinedsession-sid (car xs)) sid) (car xs))
+      (t (find-quarantined (cdr xs) sid))))
+
+  ;; Quarantine list without one identifier, order preserved.
+  (def- drop-quarantined ((xs (list QuarantinedSession)) (sid str)
+                           (acc (list QuarantinedSession))) -> (list QuarantinedSession)
+    (cond
+      ((null xs) (reverse acc))
+      ((equal (quarantinedsession-sid (car xs)) sid) (drop-quarantined (cdr xs) sid acc))
+      (t (drop-quarantined (cdr xs) sid (cons (car xs) acc)))))
+
+  ;; Quarantine list with one record replaced by its fresher version.
+  (def- replace-quarantined ((xs (list QuarantinedSession)) (q QuarantinedSession)
+                              (acc (list QuarantinedSession))) -> (list QuarantinedSession)
+    (cond
+      ((null xs) (reverse acc))
+      ((equal (quarantinedsession-sid (car xs)) (quarantinedsession-sid q))
+       (replace-quarantined (cdr xs) q (cons q acc)))
+      (t (replace-quarantined (cdr xs) q (cons (car xs) acc)))))
+
+  ;; Recover and prune one session's daemon-side control rows before deletion,
+  ;; whether the session itself is live or quarantined.
+  (def- prune-daemon-session ((cfg DaemonCfg) (sid str)) -> (res/Result bool str) (!io !actors)
+    (let ((now (da/wall-now-ms (daemoncfg-clock cfg))))
+      (match (daemon-control (daemoncfg-cp-store cfg) (cp/CpRecoverDaemonSession "daemon" sid now))
+        ((res/Err e) (res/Err (cat "daemon recovery failed: " e)))
+        ((res/Ok _)
+         (match (daemon-control (daemoncfg-cp-store cfg) (cp/CpPruneRecovery "daemon" sid now))
+           ((res/Err e) (res/Err (cat "daemon recovery pruning failed: " e)))
+           ((res/Ok _) (res/Ok t)))))))
+
+  ;; Delete one quarantined session: prune its daemon rows, then remove its
+  ;; directory strictly through the pinned sessions descriptor. A cleanup
+  ;; failure keeps the record, updated, so DELETE can be retried honestly.
+  (def- delete-quarantined ((ss (map str DaemonSession)) (order (list str)) (seq i64)
+                             (cfg DaemonCfg) (q QuarantinedSession))
+      -> (tuple (map str DaemonSession) (list str) i64 DaemonCfg (res/Result str str))
+         (!io !fs !fs-ro !exec !actors !try)
+    (let ((sid (quarantinedsession-sid q)))
+      (match (prune-daemon-session cfg sid)
+        ((res/Err e) (vec ss order seq cfg (res/Err e)))
+        ((res/Ok _)
+         (match (da/rm-subdir-at-fd (daemoncfg-sess-dir-fd cfg) sid -1)
+           ((res/Ok _)
+            (vec ss order (fx+ seq 1)
+                 (daemoncfg-with-quarantined cfg (drop-quarantined (daemoncfg-quarantined cfg) sid nil))
+                 (res/Ok (cat "{\"ok\":true,\"deleted\":" (js/json-quote-str sid)
+                              ",\"was_quarantined\":true}"))))
+           ((res/Err e)
+            (let ((msg (cat "session closed but directory cleanup failed (retry DELETE): " e)))
+              (vec ss order (fx+ seq 1)
+                   (daemoncfg-with-quarantined cfg
+                     (replace-quarantined (daemoncfg-quarantined cfg)
+                       (quarantinedsession-with-error q msg) nil))
+                   (res/Err msg)))))))))
+
+  ;; Handle MgrRepair: try restoring a quarantined session again, at a named
+  ;; absolute workspace when the operator supplies one. Repair never edits a
+  ;; corrupt journal or malformed identity into shape; those stay quarantined
+  ;; with the fresher error, and delete remains available.
+  (def- handle-mgr-repair ((ss (map str DaemonSession)) (order (list str)) (seq i64)
+                            (cfg DaemonCfg) (stopping bool) (sid str) (ws str))
+      -> (tuple (map str DaemonSession) (list str) i64 DaemonCfg (res/Result str str))
+         (!io !fs !fs-ro !exec !actors !try)
+    (let ((q (find-quarantined (daemoncfg-quarantined cfg) sid)))
+      (cond
+        (stopping (vec ss order seq cfg (res/Err "conflict: daemon shutting down")))
+        ((has ss sid)
+         (vec ss order seq cfg (res/Err (cat "conflict: session is already restored: " sid))))
+        ((null q) (vec ss order seq cfg (res/Err (cat "unknown session: " sid))))
+        ((and (fx> (len ws) 0) (not (fx= (byte ws 0) 47)))
+         (vec ss order seq cfg (res/Err (cat "repair workspace must be an absolute path: " ws))))
+        ((fx>= (len order) (da/DAEMON-MAX-SESSIONS))
+         (vec ss order seq cfg (res/Err "daemon session limit reached (64)")))
+        (t
+         (match (restore-one-session-ex cfg sid ws)
+           ((res/Ok s)
+            (vec (put ss sid s) (append order (list sid)) (fx+ seq 1)
+                 (daemoncfg-with-quarantined cfg (drop-quarantined (daemoncfg-quarantined cfg) sid nil))
+                 (res/Ok (cat "{\"ok\":true,\"repaired\":" (js/json-quote-str sid)
+                              ",\"session\":" (encode-session-json s) "}"))))
+           ((res/Err q2)
+            (vec ss order (fx+ seq 1)
+                 (daemoncfg-with-quarantined cfg (replace-quarantined (daemoncfg-quarantined cfg) q2 nil))
+                 (res/Err (cat "conflict: session is still quarantined ("
+                               (quarantinedsession-reason q2) "): "
+                               (quarantinedsession-error q2))))))))))
+
   ;; Handle MgrDelete: refuse with 409 if running (advancing seq for SSE), otherwise close pinned
   ;; ToolPolicy FD, stop AlienDB store, and delete session DB dir strictly via pinned sess-dir-fd.
   (def- handle-mgr-delete ((ss (map str DaemonSession)) (order (list str)) (seq i64)
                            (cfg DaemonCfg) (sid str))
-      -> (tuple (map str DaemonSession) (list str) i64 (res/Result str str)) (!io !fs !fs-ro !exec !actors !try)
-    (cond
-      ((not (has ss sid)) (vec ss order seq (res/Err (cat "unknown session: " sid))))
+      -> (tuple (map str DaemonSession) (list str) i64 DaemonCfg (res/Result str str))
+         (!io !fs !fs-ro !exec !actors !try)
+    (let ((q (find-quarantined (daemoncfg-quarantined cfg) sid)))
+      (cond
+        ((and (not (has ss sid)) (not (null q))) (delete-quarantined ss order seq cfg q))
+      ((not (has ss sid)) (vec ss order seq cfg (res/Err (cat "unknown session: " sid))))
       ((daemonsession-turn-running (get ss sid))
        (let* ((s (get ss sid))
               (_c (signal-session-cancel s))
@@ -1417,30 +1649,25 @@
                     (daemonsession-turn-gen s) (daemonsession-abort-pid s)
                     (daemonsession-drain-waiters s) (daemonsession-branch s)
                     "aborting before delete" (daemonsession-cost-micro-usd s) (da/now-ms) nil)))
-         (vec (put ss sid s2) order (fx+ seq 1)
+         (vec (put ss sid s2) order (fx+ seq 1) cfg
               (res/Err "conflict: session turn aborting; retry delete once drained"))))
       (t
        (let* ((s (get ss sid))
               (_c (signal-session-cancel s))
-              (now (da/wall-now-ms (daemoncfg-clock cfg)))
-              (rec (daemon-control (daemoncfg-cp-store cfg)
-                     (cp/CpRecoverDaemonSession "daemon" sid now))))
+              (rec (prune-daemon-session cfg sid)))
          (match rec
-           ((res/Err e) (vec ss order seq (res/Err (cat "daemon recovery failed: " e))))
+           ((res/Err e) (vec ss order seq cfg (res/Err e)))
            ((res/Ok _)
-            (match (daemon-control (daemoncfg-cp-store cfg) (cp/CpPruneRecovery "daemon" sid now))
-              ((res/Err e) (vec ss order seq (res/Err (cat "daemon recovery pruning failed: " e))))
+            (match (close-session-resources s (daemoncfg-sess-dir-fd cfg) t)
               ((res/Ok _)
-               (match (close-session-resources s (daemoncfg-sess-dir-fd cfg) t)
-                 ((res/Ok _)
-                  (vec (del ss sid) (remove-str-from-list order sid nil) (fx+ seq 1)
-                       (res/Ok (cat "{\"ok\":true,\"deleted\":" (js/json-quote-str sid) "}"))))
-                 ((res/Err e)
-                  (let ((s2 (sess-with s "cleanup_pending" (daemonsession-pinned s) nil nil nil
-                              (daemonsession-turn-gen s) nil nil (daemonsession-branch s)
-                              (cat "cleanup pending: " e) (daemonsession-cost-micro-usd s) (da/now-ms) nil)))
-                    (vec (put ss sid s2) order (fx+ seq 1)
-                         (res/Err (cat "session closed but directory cleanup failed (retry DELETE): " e))))))))))))))
+               (vec (del ss sid) (remove-str-from-list order sid nil) (fx+ seq 1) cfg
+                    (res/Ok (cat "{\"ok\":true,\"deleted\":" (js/json-quote-str sid) "}"))))
+              ((res/Err e)
+               (let ((s2 (sess-with s "cleanup_pending" (daemonsession-pinned s) nil nil nil
+                           (daemonsession-turn-gen s) nil nil (daemonsession-branch s)
+                           (cat "cleanup pending: " e) (daemonsession-cost-micro-usd s) (da/now-ms) nil)))
+                 (vec (put ss sid s2) order (fx+ seq 1) cfg
+                      (res/Err (cat "session closed but directory cleanup failed (retry DELETE): " e)))))))))))))
 
   ;; Handle MgrAbort: signal da/AbSet (kills PGID immediately), keep session busy/draining until worker
   ;; sends MgrTurnFinish, and register a waiter to reply once drained (refuses cleanup_pending).
@@ -1644,7 +1871,7 @@
         ((MgrHealth r reply)
          (let* ((hub (daemoncfg-hub cfg))
                 (mcp-n (if (null hub) 0 (mcp/mcp-hub-count hub)))
-                (raw (cat "{\"ok\":true,\"version\":\"0.10.0\",\"port\":" (str port)
+                (raw (cat "{\"ok\":true,\"version\":\"0.10.1\",\"port\":" (str port)
                           ",\"sessions\":" (str (len order))
                           ",\"mcp_servers\":" (str mcp-n)
                           ",\"hooks_active\":" (str (hooks/hook-set-count (daemoncfg-base-hs cfg)))
@@ -1677,9 +1904,13 @@
          (daemon-mgr-loop ss order seq port started-ms cfg stopping waiters
            (prune-seq-waiters seq-ws (da/now-ms) r nil)))
         ((MgrGet r sid reply)
-         (if (has ss sid)
-           (send reply (vec 'mgr-res r (res/Ok (cat "{\"ok\":true,\"session\":" (encode-session-json (get ss sid)) "}"))))
-           (send reply (vec 'mgr-res r (res/Err (cat "unknown session: " sid)))))
+         (let ((q (find-quarantined (daemoncfg-quarantined cfg) sid)))
+           (cond
+             ((has ss sid)
+              (send reply (vec 'mgr-res r (res/Ok (cat "{\"ok\":true,\"session\":" (encode-session-json (get ss sid)) "}")))))
+             ((not (null q))
+              (send reply (vec 'mgr-res r (res/Ok (cat "{\"ok\":true,\"session\":" (encode-quarantined-one q) "}")))))
+             (t (send reply (vec 'mgr-res r (res/Err (cat "unknown session: " sid)))))))
          (daemon-mgr-loop ss order seq port started-ms cfg stopping waiters seq-ws))
         ((MgrCreate r nm ws prov mod sbm reply)
          (if stopping
@@ -1690,8 +1921,12 @@
              (daemon-mgr-next (at cr 0) (at cr 1) (at cr 2) seq port started-ms cfg stopping waiters seq-ws))))
         ((MgrDelete r sid reply)
          (let ((dr (handle-mgr-delete ss order seq cfg sid)))
-           (send reply (vec 'mgr-res r (at dr 3)))
-           (daemon-mgr-next (at dr 0) (at dr 1) (at dr 2) seq port started-ms cfg stopping waiters seq-ws)))
+           (send reply (vec 'mgr-res r (at dr 4)))
+           (daemon-mgr-next (at dr 0) (at dr 1) (at dr 2) seq port started-ms (at dr 3) stopping waiters seq-ws)))
+        ((MgrRepair r sid ws reply)
+         (let ((rr (handle-mgr-repair ss order seq cfg stopping sid ws)))
+           (send reply (vec 'mgr-res r (at rr 4)))
+           (daemon-mgr-next (at rr 0) (at rr 1) (at rr 2) seq port started-ms (at rr 3) stopping waiters seq-ws)))
         ((MgrPrompt r sid text reply)
          (let ((pr (handle-mgr-prompt me cfg ss seq stopping sid text)))
            (send reply (vec 'mgr-res r (at pr 2)))
@@ -1924,6 +2159,16 @@
              ((eq res-st 'draining)
               (json-raw-resp 202 "{\"ok\":true,\"shutting_down\":true,\"drained\":false}"))
              (t (err-resp 503 "daemon shutdown timed out waiting for manager"))))))
+      ((fx> (len (extract-path-id path "/v1/sessions/" "/repair")) 0)
+       (let* ((sid (extract-path-id path "/v1/sessions/" "/repair"))
+              (pr (js/parse-unique raw))
+              (o (if (and (car pr) (mapp (cdr pr))) (cdr pr) (map)))
+              (wv (if (has o "workspace") (get o "workspace") nil)))
+         (if (and (has o "workspace") (not (stringp wv)) (not (js/json-null-p wv)))
+           (err-resp 400 "repair workspace must be a string path or null")
+           (mgr-call-res-ms mgr 15000
+             (lambda ((r i64) (rp (pid (tuple sym i64 (res/Result str str)))))
+               (MgrRepair r sid (if (stringp wv) wv "") rp))))))
       ((fx> (len (extract-path-id path "/v1/sessions/" "/prompt")) 0)
        (let ((sid (extract-path-id path "/v1/sessions/" "/prompt"))
              (txt (da/json-raw-str raw "prompt")))
@@ -2267,7 +2512,7 @@
                                                      (recv-match ((vec 'daemon-shutdown _) (send scoord (ShutSet)) t)))
                                               nil))
                                    (_w (send mgr (MgrWatchShutdown sbridge)))
-                                   (info (make-daemoninfo bp tok 0 started "0.10.0")))
+                                   (info (make-daemoninfo bp tok 0 started "0.10.1")))
                               (match (da/write-daemon-info-at sdfd sbase info)
                                 ((res/Err e)
                                  (net/acr-tcp-close hfd)

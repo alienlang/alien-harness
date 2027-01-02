@@ -15,9 +15,9 @@
     WIDTH-LEASE-TTL-MS WIDTH-RENEW-EVERY-MS
     workspace-merge-lock-name branch-merge-lock-name with-merge-lock
     branch-merge-locked branch-merge-fork-locked
-    note-provider-fault pick-provider llm-why->exit-reason
+    note-provider-fault pick-provider llm-why->exit-reason llm-why-reset-p
     FailoverChoice FailoverTo FailoverNone
-    choose-failover wait-cooldown
+    choose-failover wait-cooldown llm-fault-base-ms
     start-retry-gate
     boot-report-acted-p format-boot-report-line format-boot-report format-control-line)
 
@@ -577,6 +577,18 @@
         ((fx> status 0) (sch/ExitProviderServer status))
         (t (sch/ExitProviderServer 0)))))
 
+  ;; True when a transport message carries the typed stream-reset prefix. The
+  ;; stream reader only leaves that prefix on an error when no text, thinking,
+  ;; or complete tool call reached the host, so this is also the safety check.
+  (def llm-why-reset-p ((why str)) -> bool
+    (string-eq-at why 0 "stream reset: "))
+
+  ;; Cooldown base for one fault message. A throttle uses its own schedule, a
+  ;; reset starts short because the provider didn't ask anyone to slow down,
+  ;; and the streak still doubles it when resets keep coming.
+  (def llm-fault-base-ms ((why str) (throttled bool)) -> i64
+    (cond (throttled 0) ((llm-why-reset-p why) 1000) (t 5000)))
+
   ;; Cooldown deadline of a pair in a rate book, 0 when it isn't tracked.
   (def- pair-cool-until ((rs (list cp/RateState)) (prov str) (model str)) -> i64
     (cond
@@ -614,12 +626,13 @@
   ;; Record a live-turn fault and decide what comes next. A healthy ladder entry always wins. When
   ;; every usable one is cooling and this was a throttle, the one that's ready first is worth waiting
   ;; for, because its provider said "later", not "never"; a lone model is just the shortest case of
-  ;; that. Any other fault tries a cooling alternative at once, and on a lone model it's final.
+  ;; that. A stream reset that reached here carried no visible output, so a lone model gets the same
+  ;; treatment after its journaled cooldown, while any other fault stays final without an alternative.
   (def (choose-failover !e) ((h ControlHandle) (prov str) (model str) (why str)
                              (usable-p (fn (str str) bool !e))) -> FailoverChoice (!io !actors !e)
     (let* ((reason (llm-why->exit-reason why (fx/ (control-now-ms h) 1000)))
            (throttled (match reason ((sch/ExitProviderThrottle _) t) (_ nil)))
-           (own-until (note-provider-fault h prov model reason (if throttled 0 5000)))
+           (own-until (note-provider-fault h prov model reason (llm-fault-base-ms why throttled)))
            (rs (match (cp-call h (cp/CpSnapshot "session" (control-now-ms h)))
                  ((cp/CpSnapshotDone s) (cp/ratebook-states (cp/controlsnapshot-rates s)))
                  (_ nil)))
@@ -632,6 +645,9 @@
                           (pair-cool-until rs (sch/providerentry-provider other) (sch/providerentry-model other)))))
       (cond
         ((and (not (null other)) (or (not throttled) (fx<= other-until now-ms))) (FailoverTo other 0))
+        ;; No alternative is usable. A reset is safe to reissue by construction,
+        ;; so waiting for this model beats handing the user a dead turn.
+        ((and (null other) (llm-why-reset-p why) (fx> own-until 0)) (FailoverTo me own-until))
         ((or (not throttled) (fx<= own-until 0)) (FailoverNone))
         ((and (not (null other)) (fx< other-until own-until)) (FailoverTo other other-until))
         (t (FailoverTo me own-until)))))

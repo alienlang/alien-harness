@@ -331,6 +331,8 @@ test: check build build-eval-gates
 	  ./build/fault-injection-test $$V10_FLAG; \
 	  ./build/resume-recovery-test $$V10_FLAG; \
 	  ./build/eval-runner --out build/eval-evidence-deterministic; \
+	  ./build/mock-provider-test; \
+	  ./build/eval-runner --mock --tasks T5_fault_429_and_reset --trials 1 --timeout-s 60 --fleet-mem-sessions 0 --out build/eval-evidence-mock; \
 	fi
 
 # Recorded-frame RPC conformance only (fixtures are Linux-labelled and skip elsewhere).
@@ -352,7 +354,9 @@ build-eval-gates:
 	if [ "$$(uname -s)" = "Darwin" ] || printf '%s' "$(ALIEN_TARGET)" | grep -q "darwin"; then OUT_FLAG="--link-exe"; fi; \
 	"$(ALIEN)" --acr $$TARGET_ARGS --strict-types -O2 --lib-dir src/platform/posix --lib-dir src --lib-dir tools --lib-dir "$(ALIEN_LIB_DIR)" --file tests/fault_injection_test.aln $$OUT_FLAG build/fault-injection-test; \
 	"$(ALIEN)" --acr $$TARGET_ARGS --strict-types -O2 --lib-dir src/platform/posix --lib-dir src --lib-dir tools --lib-dir "$(ALIEN_LIB_DIR)" --file tests/resume_recovery_test.aln $$OUT_FLAG build/resume-recovery-test; \
-	"$(ALIEN)" --acr $$TARGET_ARGS --strict-types -O2 --lib-dir tools --lib-dir "$(ALIEN_LIB_DIR)" --file tools/bench/eval_runner.aln $$OUT_FLAG build/eval-runner
+	"$(ALIEN)" --acr $$TARGET_ARGS --strict-types -O2 --lib-dir src --lib-dir tools --lib-dir "$(ALIEN_LIB_DIR)" --file tools/bench/eval_runner.aln $$OUT_FLAG build/eval-runner; \
+	"$(ALIEN)" --acr $$TARGET_ARGS --strict-types -O2 --lib-dir tools --lib-dir "$(ALIEN_LIB_DIR)" --file tools/bench/mock_provider_main.aln $$OUT_FLAG build/mock-provider; \
+	"$(ALIEN)" --acr $$TARGET_ARGS --strict-types -O2 --lib-dir tools --lib-dir "$(ALIEN_LIB_DIR)" --file tests/mock_provider_test.aln $$OUT_FLAG build/mock-provider-test
 
 test-faults: build
 	@set -eu; \
@@ -388,7 +392,7 @@ eval-evidence-deterministic: build
 	TARGET_ARGS=""; OUT_FLAG="--out-elf"; \
 	if [ -n "$(ALIEN_TARGET)" ]; then TARGET_ARGS="--target $(ALIEN_TARGET)"; fi; \
 	if [ "$$(uname -s)" = "Darwin" ] || printf '%s' "$(ALIEN_TARGET)" | grep -q "darwin"; then OUT_FLAG="--link-exe"; fi; \
-	"$(ALIEN)" --acr $$TARGET_ARGS --strict-types -O2 --lib-dir tools --lib-dir "$(ALIEN_LIB_DIR)" --file tools/bench/eval_runner.aln $$OUT_FLAG build/eval-runner; \
+	"$(ALIEN)" --acr $$TARGET_ARGS --strict-types -O2 --lib-dir src --lib-dir tools --lib-dir "$(ALIEN_LIB_DIR)" --file tools/bench/eval_runner.aln $$OUT_FLAG build/eval-runner; \
 	if [ -n "$(ALIEN_TARGET)" ]; then \
 	  echo "Built build/eval-runner for $(ALIEN_TARGET); skipping host execution."; \
 	else \

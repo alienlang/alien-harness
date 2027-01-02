@@ -46,7 +46,7 @@
     extctx-with-images extctx-with-thinking ctx-with ctx-with-llm ctx-with-sid ctx-with-ext
     ctx-with-pol dispatch-default-prompt handle-branch-slash handle-v09-slash
     handle-fleet-slash confirm-interactive-tool resolve-live-cfg
-    retry-throttled-cfg reconcile-session-boot)
+    retry-same-model-cfg reconcile-session-boot)
 
   ;; Extended v0.5..v0.7 runtime context grouped cleanly inside RpcCtx.
   (struct ExtCtx
@@ -498,20 +498,20 @@
            (tools/make-toolresult cid ok-f
              (hooks/posthookoutcome-output po) (tools/toolresult-truncated tr0)))))))
 
-  ;; Wait out a throttled model's cooldown and hand back the same configuration to try again, or nil
-  ;; for a fault that waiting won't fix. Subagent lanes never switch models, so this is their only way
-  ;; through a burst of 429s, and each one counts toward narrowing the worker width.
-  (def (retry-throttled-cfg !e) ((h rt/ControlHandle) (cfg llm/LlmConfig) (why str) (check-abort (fn () bool !e)))
+  ;; Wait out a cooldown and hand back the same configuration for a throttle or a
+  ;; stream reset that carried no visible output. Subagent lanes never switch models,
+  ;; and only throttles count toward narrowing the worker width.
+  (def (retry-same-model-cfg !e) ((h rt/ControlHandle) (cfg llm/LlmConfig) (why str) (check-abort (fn () bool !e)))
       -> (? llm/LlmConfig) (!io !actors !e)
     (let* ((reason (rt/llm-why->exit-reason why (fx/ (rt/control-now-ms h) 1000)))
            (throttled (match reason ((sch/ExitProviderThrottle _) t) (_ nil)))
            (until (rt/note-provider-fault h (llm/llmconfig-provider cfg) (llm/llmconfig-model cfg) reason
-                    (if throttled 0 5000))))
-      (if (not throttled)
+                    (rt/llm-fault-base-ms why throttled))))
+      (if (not (or throttled (rt/llm-why-reset-p why)))
         nil
         (progn
-          (rt/width-note-throttle h)
-          (if (rt/wait-cooldown h until check-abort) cfg nil)))))
+          (if throttled (rt/width-note-throttle h) nil)
+          (if (and (fx> until 0) (rt/wait-cooldown h until check-abort)) cfg nil)))))
 
   ;; Run one isolated worktree subagent lane on its pre-created worktree, running a live LLM turn
   ;; when enabled (routing every tool call through PreToolUse/PostToolUse hooks + shared cancellation).
@@ -560,7 +560,7 @@
                                               (lambda () nil)
                                               (lambda () -> bool (wt/wt-cancel-is-tripped cpid))
                                               (lambda ((_p str) (_m str) (why str))
-                                                (retry-throttled-cfg (rpcctx-control ctx) sub-cfg why
+                                                (retry-same-model-cfg (rpcctx-control ctx) sub-cfg why
                                                   (lambda () -> bool (wt/wt-cancel-is-tripped cpid))))
                                               (extctx-llm-opts ex)))
                                        (_cl (tools/close-tool-policy wt-pol))

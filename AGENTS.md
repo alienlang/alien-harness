@@ -56,16 +56,18 @@ before making changes:
   above it, and every directory at or below 50 direct tracked files.
 - Format all `.aln` and `.als` files with `alien-fmt --check`.
 
-## Canonical Commit Identity and Review Trailers
+## Canonical Commit Identity and Review
 
 - Author and Committer identity:
   `Yariv Sadan <12111+yariv@users.noreply.github.com>`
   (or an email explicitly allowlisted via `ALIEN_ALLOWED_AUTHOR_EMAILS`).
 - Bot-authored commits must include:
   `Co-authored-by: alienlang-bot[bot] <373006809+alienlang-bot[bot]@users.noreply.github.com>`
-- Every push to `main` requires an independent review trailer on each
-  introduced commit in exact format:
-  `Reviewed-By: <model>[, ...] (0C/0H/0M[/NL])`
-  (for example `Reviewed-By: muse, independent reviewer, independent reviewer (0C/0H/0M)`).
+- Every push to `main` requires independent adversarial review first, with
+  delta-only re-review after round 1 and a five-round cap. At round 5, stop
+  opening new findings and settle what remains with an executable repro, test,
+  or bench on base versus head. Public commits carry no review trailers and no
+  model names; the gate rejects both, and review provenance belongs outside
+  this repository.
 - Pin the exact upstream `alienlang/alien` commit SHA in `ALIEN_REV` so local
   development and CI build against the same verified toolchain revision.

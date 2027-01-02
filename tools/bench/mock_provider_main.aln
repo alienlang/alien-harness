@@ -1,0 +1,46 @@
+;;; tools/bench/mock_provider_main.aln -- Standalone scripted mock provider.
+;;; The eval runner can start the same provider itself with --mock; this binary
+;;; exists for pointing a harness at the corpus by hand.
+
+(import result :as res)
+(import bench.mock_provider :as mock)
+
+;; Parse --port and --model, ignoring anything else an operator typed.
+(def- parse-args ((args (list str)) (port i64) (model str)) -> (pair i64 str)
+  (if (null args)
+    (cons port model)
+    (let ((a (car args)) (rest (cdr args)))
+      (cond
+        ((and (equal a "--port") (not (null rest)))
+         (parse-args (cdr rest) (digits (car rest) 0 0) model))
+        ((and (equal a "--model") (not (null rest)))
+         (parse-args (cdr rest) port (car rest)))
+        (t (parse-args rest port model))))))
+
+;; Decimal digits of s from i, stopping at the first byte that isn't one.
+(def- digits ((s str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len s))
+    acc
+    (let ((b (byte s i)))
+      (if (and (fx>= b 48) (fx<= b 57) (fx< acc 100000))
+        (digits s (fx+ i 1) (fx+ (fx* acc 10) (fx- b 48)))
+        acc))))
+
+;; Serve until the process is stopped from outside.
+(def- serve-forever () -> i64 !actors
+  (recv-match ((:after 60000) (serve-forever))))
+
+;; Start the mock and name the address it actually bound.
+(def xa-cli-main () -> i64 (!io !actors !try)
+  (let* ((ca (cli-args))
+         (sa (sys-argv))
+         (via-run (and (not (null sa)) (fx>= (string-find (car sa) "alien-run" 0) 0)))
+         (raw (cond ((and via-run (not (null ca))) ca) ((null sa) nil) (t (cdr sa))))
+         (cfg (parse-args raw 0 "mock-model")))
+    (match (mock/mock-start (car cfg) (cdr cfg))
+      ((res/Err e) (print-err e) 1)
+      ((res/Ok h)
+       (print (cat "scripted mock provider listening on http://127.0.0.1:"
+                   (str (mock/mockhandle-port h))
+                   " (chat completions, corpus scripts, fixed usage; not a model)"))
+       (serve-forever)))))

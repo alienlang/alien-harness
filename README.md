@@ -11,22 +11,24 @@ MCP client support, and a live SSE web inspector (`--ui web`).
 
 ## At a Glance
 
-- **~41x higher multi-session fleet memory density than Node.js Pi CLI:**
-  16 simultaneous live RPC sessions consume `85.3 MiB` total VmRSS (`5.3 MiB`
-  median per session) vs. `3.44 GiB` (`220 MiB` median per session) for
-  Node.js, compiled into a single `~5.9 MB` standalone native binary with zero
-  external runtime dependencies.
-- **~14x faster cold start (~7.6x faster 16-session P99 fleet boot):**
-  `34 ms` median single-session startup (`79 ms` P99 across 16 concurrent
-  sessions) vs. `486 ms` (`595 ms` P99) for Node.js.
+- **One native binary, and recovery you can act on (v0.10.1):**
+  A lone model now recovers from a stream reset that carried no visible
+  output, quarantined daemon sessions can be inspected, repaired at a named
+  workspace, or deleted, and the scripted mock provider behind the paired
+  comparison lives in this repository. The Linux x86-64 binary is about
+  10 MB with zero external runtime dependencies. An older v0.6.0 measurement
+  found roughly 41x fleet memory density and 14x cold start against a
+  Node.js Pi CLI on one host (16 sessions at 85.3 MiB in total, 34 ms median
+  single-session startup). That comparison hasn't been rerun on v0.10.1, so
+  don't read it as a current result.
 - **Native multi-provider streaming LLM loop + prompt caching + cost ledger:**
   Built-in HTTPS/TLS 1.3 + SSE streaming adapters for Anthropic Messages (with
   ephemeral `cache_control` breakpoints and cache-read/cache-write token
   accounting), OpenAI Chat Completions, OpenAI Responses API (`/v1/responses`
-  with reasoning effort and tool loops), Ollama/vLLM, and Google Gemini, plus
+  with reasoning effort and tool loops), Ollama/vLLM, and Google, plus
   exact integer micro-USD session cost accounting (`/cost`), cooperative
   mid-stream TLS cancellation (`acr-tls-abort!`), `steer`/`follow_up`
-  injection, history compaction, and live AIMD 429 failover.
+  injection, history compaction, and AIMD failover with bounded same-model retry after throttles and safe stream resets.
 - **Interactive ANSI TUI (`--ui tui`) + project context & skills:**
   Native streaming terminal UI with ANSI Markdown formatting, interactive
   `[y]es / [n]o / [a]lways` tool approval prompts (`--write-policy ask`,
@@ -66,7 +68,7 @@ MCP client support, and a live SSE web inspector (`--ui web`).
   Magic-byte validated PNG/JPEG/GIF/WebP attachments (5 MiB cap, SVG/HTML
   rejected fail-closed, FD-confined `O_NOFOLLOW` `read_image` tool) encoded
   natively across all four LLM dialects (Anthropic `base64`, OpenAI Chat
-  `image_url`, OpenAI Responses `input_image`, and Google Gemini `inlineData`).
+  `image_url`, OpenAI Responses `input_image`, and Google `inlineData`).
 - **Isolated git worktree subagents & cross-restart durable ACP `session/load`:**
   `spawn_subagent` `mode: "worktree"` (and `/worktree create|diff|merge|remove|list`)
   runs parallel coding subagents in detached git worktrees under
@@ -116,22 +118,32 @@ MCP client support, and a live SSE web inspector (`--ui web`).
   the retained history across process restarts. On Windows (`win64`), durable
   session journals are currently disabled fail-closed until native OS locking
   and file identity are supported (pass `--no-session` for ephemeral sessions).
-- **Durable control plane, boot survival reports, and deterministic recovery gates (v0.10.0):**
+- **Durable control plane, boot survival reports, and deterministic recovery gates (v0.10.0, trust fixes in v0.10.1):**
   Worker width, merge locking, retry backoff, restart budgets, provider
   rates, and boot reconstruction run as pure transitions that the
   single-writer store actor journals transactionally in AlienDB, so leases
   and cooldowns survive a crash with their fencing intact. Startup rebuilds
   supervision in start order and prints a Boot Survival Report, an unclean
   subprocess stays `stopping_unconfirmed` until `/reset`, and the daemon
-  restores its sessions while quarantining a deleted workspace or corrupt
-  journal in health and `/v1/control-plane` output instead of failing the
-  whole start. The gates behind this are deterministic: Gate 3 fault
-  injection, Gate 4 interruption and resume, recorded-frame RPC conformance
-  under default and overridden wire keys, and a six-task scripted evaluation
-  whose runner rejects any trial that sends another model. No live stock Pi
-  or OpenCode comparison has been run yet, and
-  [docs/v0.10.0-release.md](docs/v0.10.0-release.md) says exactly where the
-  evidence stops.
+  restores its sessions while quarantining a deleted workspace, a corrupt
+  journal, or a session old enough to carry no metadata instead of failing
+  the whole start. Health, the session list, and `/v1/control-plane` name
+  each quarantined session with its workspace where the journal proved one,
+  and `daemon inspect`, `daemon repair <id> [workspace]`, and `daemon delete`
+  give an operator the way out. Repair never edits a corrupt journal into
+  shape. A lone model also recovers from a mid-stream reset when no text,
+  thinking, or complete tool call reached the host, because reissuing that
+  request can't replay a tool; visible output, cleanly framed truncation,
+  and server errors stay final without an alternative. The gates behind this
+  are deterministic: Gate 3 fault injection, Gate 4 interruption, resume,
+  and quarantine repair, recorded-frame RPC conformance under default and
+  overridden wire keys, a six-task scripted evaluation whose lone-model fault
+  task needs no failover slot, and the same corpus against the
+  in-repository Pure Alien mock provider. A paired scripted mock comparison
+  against stock Pi and OpenCode ran for v0.10.0, while a live provider
+  comparison still hasn't. [docs/v0.10.1-release.md](docs/v0.10.1-release.md)
+  and [docs/v0.10.0-release.md](docs/v0.10.0-release.md) say exactly where
+  the evidence stops.
 - **Streaming `bash` output, background `/jobs`, parallel `/spawn-worktree`, fuzzy `/resume`, `/allow` rules & MCP resources/prompts (v0.9.0):**
   Live UTF-8-safe incremental stdout/stderr delta streaming during foreground
   `bash` (`tool_execution_update` / ACP `tool_call_update` with full post-EOF
@@ -246,8 +258,8 @@ MCP client support, and a live SSE web inspector (`--ui web`).
 
 ## Quick Start
 
-Install prebuilt static release binaries (Linux x86-64/ARM64, macOS Apple
-Silicon) via Homebrew or GitHub Releases:
+Install prebuilt release binaries (Linux x86-64/ARM64 and macOS Apple
+Silicon via Homebrew, plus a Windows x86-64 zip on GitHub Releases):
 
 ```sh
 brew install alienlang/tap/alien-harness
@@ -265,7 +277,7 @@ make ALIEN_DIR=/path/to/alien install-hooks
 make ALIEN_DIR=/path/to/alien build
 
 # 3. Run the full suite (47 self-tests at both GC sizes, control runtime, RPC E2E,
-#    recorded-frame conformance, Gate 3/4 fault and resume, deterministic eval)
+#    recorded-frame conformance, Gate 3/4, deterministic and scripted mock eval)
 make ALIEN_DIR=/path/to/alien test
 
 # 4. Run microbenchmarks
@@ -280,7 +292,7 @@ make ALIEN_DIR=/path/to/alien bench
 ANTHROPIC_API_KEY=... ./build/alien-harness --ui tui \
   --live-llm \
   --provider anthropic \
-  --model claude-sonnet-4-6 \
+  --model "$MODEL" \
   --workspace /path/to/project \
   --write-policy ask \
   --bash-policy ask
@@ -294,10 +306,10 @@ SSE web inspector with opt-in CSRF-protected Bearer write controls:
 OPENAI_API_KEY=... ./build/alien-harness --ui tui \
   --live-llm \
   --provider openai \
-  --model gpt-4.1 \
+  --model "$MODEL" \
   --api-dialect openai-responses \
   --embed-url https://api.openai.com/v1/embeddings \
-  --embed-model text-embedding-3-small \
+  --embed-model "$EMBED_MODEL" \
   --web-port 8080 --web-allow-write
 ```
 
@@ -311,7 +323,7 @@ workspace-confined relative `skills-dirs`) and may tighten tool policies
 
 ```sh
 ANTHROPIC_API_KEY=... ./build/alien-harness --ui tui \
-  --live-llm --provider anthropic --model claude-sonnet-4-6 \
+  --live-llm --provider anthropic --model "$MODEL" \
   --workspace /path/to/project \
   --allow-write --allow-bash \
   --sandbox auto --sandbox-net deny \
@@ -358,8 +370,14 @@ Sandbox and hook flags:
 
 # Create detached sessions and send async prompts (use -- before flag-like text)
 ./build/alien-harness daemon new build-lane /path/to/project
-./build/alien-harness daemon prompt <session-id> -- "/note release v0.7 ready"
+./build/alien-harness daemon prompt <session-id> -- "/note release ready"
 ./build/alien-harness daemon approve <session-id> <approval-id> allow
+
+# Inspect a session startup couldn't restore, then repair or delete it.
+# The workspace is optional when the original directory has come back.
+./build/alien-harness daemon inspect <session-id>
+./build/alien-harness daemon repair <session-id> /path/to/moved-project
+./build/alien-harness daemon delete <session-id>
 
 # Open multi-session inbox split TUI (detaches cleanly on 'q')
 ./build/alien-harness --ui agentview
@@ -376,8 +394,8 @@ Daemon sessions default to FD-anchored on-disk AlienDB (`"storage":"durable-fd"`
 ./build/alien-harness --mode rpc \
   --db /tmp/my-harness-db \
   --provider anthropic \
-  --model claude-opus-4 \
-  --failover-ladder "anthropic/claude-opus-4,openai/gpt-5,google/gemini-2.5-pro"
+  --model "$MODEL" \
+  --failover-ladder "anthropic/$MODEL,openai/$FALLBACK_MODEL"
 ```
 
 ### Live Streaming LLM Coding Mode + Tools + MCP + Web Inspector
@@ -393,7 +411,7 @@ token (`--web-token` or printed to stderr on startup):
 ANTHROPIC_API_KEY=... ./build/alien-harness --mode rpc \
   --live-llm \
   --provider anthropic \
-  --model claude-opus-4 \
+  --model "$MODEL" \
   --workspace /path/to/project \
   --allow-write --allow-bash \
   --mcp-stdio "tools=/path/to/mcp-server" \
@@ -420,7 +438,7 @@ Local OpenAI-compatible servers (Ollama, vLLM, LiteLLM):
 OLLAMA_API_KEY=local ./build/alien-harness --mode rpc \
   --api-base http://127.0.0.1:11434 \
   --provider ollama \
-  --model qwen2.5-coder \
+  --model "$LOCAL_MODEL" \
   --workspace /path/to/project
 ```
 
@@ -498,7 +516,35 @@ patching the binary:
   load and apply a skill on demand.
 - `/hooks` / `/sandbox`: Inspect active fail-closed hooks and kernel sandbox
   backend status.
-- `/mcp`: List connected MCP servers and discovered tool counts.
+- `/mcp`: List connected MCP servers and discovered tool counts, resources,
+  and prompts.
+- `/bg <cmd>` and `/jobs`: Run background shell jobs, then list, tail, or kill
+  them within the active session.
+- `/resume [query|<id>]`: Fuzzy-search persisted workspace sessions, or load
+  one directly by identifier.
+- `/allow`: Add, list, or clear session-scoped tool approval rules within the
+  startup policy ceiling.
+- `/spawn-worktree <id1:task1> ; <id2:task2>`: Run concurrent worktree
+  subagent lanes, with `/spawn-worktree merge <ids...>` for the merge.
+- `/compact`: Compact earlier history into a structured checkpoint while
+  keeping the retained tail and journal aligned.
+
+### Scripted Mock Evaluation
+
+The mock provider in `tools/bench/mock_provider.aln` isn't a model. It
+replays each corpus task's known solution from the tool-call identifiers
+already in the conversation, adapts argument names to the tools a client
+advertises, and returns fixed usage counts. The runner starts it itself and
+labels the evidence as mock, with performance ratios omitted:
+
+```sh
+make ALIEN_DIR=/path/to/alien build-eval-gates
+./build/eval-runner --mock --baseline-cmd /path/to/pi \
+  --opencode-cmd /path/to/opencode --trials 3 --out /tmp/mock-evidence
+```
+
+Drop a baseline you don't have. The runner declares the mock model as an explicit chat-completions entry for each baseline, so a catalog dialect can't send it elsewhere. `./build/mock-provider --port 0` also serves
+the same provider on its own for pointing a harness at the corpus by hand.
 
 ## Workspace Configuration (`.alien-harness.sexp`)
 
@@ -508,10 +554,10 @@ workspace config can only tighten -- never relax -- `write-policy`,
 `bash-policy`, or `max-turns`):
 
 ```lisp
-((model "claude-sonnet-4-6")
+((model "<model>")
  (prompt-cache t)
  (max-turns 10)
- (embed-model "text-embedding-3-small")
+ (embed-model "<embedding-model>")
  (skills-dirs (".alien-harness/skills" ".agents/skills")))
 ```
 
@@ -521,8 +567,9 @@ See [docs/architecture.md](docs/architecture.md) for module boundaries,
 durability invariants, streaming wire codecs, and test coverage (`T1` through
 `T47` plus the conformance, fault, resume, and deterministic evaluation
 gates), [docs/v0.10.0-design.md](docs/v0.10.0-design.md) for the control-plane
-design, and [docs/v0.10.0-release.md](docs/v0.10.0-release.md) for what
-shipped and where the evidence stops.
+design, [docs/v0.10.0-release.md](docs/v0.10.0-release.md) for that release,
+and [docs/v0.10.1-release.md](docs/v0.10.1-release.md) for the trust fixes
+that followed it.
 
 ## License
 

@@ -30,7 +30,9 @@
     proxy-start proxy-snapshot proxy-append-scripts proxy-replace-scripts proxy-set-phase
     proxy-stop proxy-stats-from-records proxy-write-transcript request-model-and-tools
     make-sse-tool-call make-sse-text make-http-sse-body make-http-429-resp
-    extract-usage-from-body)
+    extract-usage-from-body
+    ParsedReq parsedreq-method parsedreq-path parsedreq-headers parsedreq-body
+    read-parsed-req tcp-write-all make-http-status-resp)
 
   (import result :as res)
   (import json :as js)
@@ -300,7 +302,7 @@
            "\r\nConnection: close\r\nContent-Length: " (str (len b)) "\r\n\r\n" b)))
 
   ;; Build an HTTP/1.1 error response for an arbitrary status code.
-  (def- make-http-status-resp ((status i64) (extra-hdrs str) (body str)) -> str
+  (def make-http-status-resp ((status i64) (extra-hdrs str) (body str)) -> str
     (let ((reason (cond
                     ((fx= status 200) "OK")
                     ((fx= status 429) "Too Many Requests")
@@ -392,7 +394,7 @@
                 (read-chunked-body fd (cat buf ch) dl-ms))))))))
 
   ;; Parse a full incoming HTTP/1.1 request from socket fd.
-  (def- read-parsed-req ((fd i64) (timeout-ms i64)) -> (? ParsedReq) !io
+  (def read-parsed-req ((fd i64) (timeout-ms i64)) -> (? ParsedReq) !io
     (let* ((dl (fx+ (now-ms) timeout-ms))
            (raw0 (read-http-head fd "" dl))
            (sep (string-find raw0 "\r\n\r\n" 0)))
@@ -417,7 +419,7 @@
           (make-parsedreq meth path hdrs body (fx+ (fx+ sep 4) (len body)))))))
 
   ;; Write all bytes in data over TCP socket fd within timeout-ms.
-  (def- tcp-write-all ((fd i64) (data str) (off i64) (dl-ms i64)) -> bool !io
+  (def tcp-write-all ((fd i64) (data str) (off i64) (dl-ms i64)) -> bool !io
     (if (fx>= off (len data))
       t
       (let ((rem (fx- dl-ms (now-ms))))

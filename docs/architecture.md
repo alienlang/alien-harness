@@ -2,7 +2,8 @@
 
 `alien-harness` is `src/main.aln` plus 43 Pure-Alien (`.aln`) modules under
 `src/alien_harness/`, with standalone test drivers under `tests/` and the
-evaluation runner, fault proxy, and task corpus under `tools/bench/`. The
+evaluation runner, fault proxy, scripted mock provider, and task corpus
+under `tools/bench/`. The
 boundaries below cover the load-bearing modules; session, worktree,
 sandbox, multimodal, web-fetch, ACP, agentview, and self-test modules sit
 beside them under the same rules.
@@ -10,9 +11,10 @@ beside them under the same rules.
 ## Module Boundaries
 
 - `src/alien_harness/schema.aln` (`--caps none --strict-types`):
-  - Nine AlienDB table definitions (`workers`, `tasks`, `mailbox`,
-    `locks`, `blackboard`, `events`, `branch_revs`, `branch_meta`, and table 9
-    `control_state` for durable control-plane rows), strict row codecs, typed
+  - Ten AlienDB table definitions (`workers`, `tasks`, `mailbox`,
+    `locks`, `blackboard`, `events`, `branch_revs`, `branch_meta`, table 9
+    `control_state` for durable control-plane rows, and table 10
+    `daemon_identity` outside branch snapshots), strict row codecs, typed
     `ExitReason` values with their journal codec, and the v0.9.x tags older
     journals still carry.
   - Configurable provider failover ladder parser with `(provider, model)`
@@ -110,11 +112,13 @@ beside them under the same rules.
     and latest-state connection close on every exit path) + chunked/`Content-Length`
     SSE client speaking Anthropic Messages, OpenAI Responses, OpenAI Chat Completions (plus
     Groq/Ollama/vLLM with exact per-provider key/base isolation and endpoint-aware
-    `max_tokens`/`max_completion_tokens`), and Google Gemini dialects with
+    `max_tokens`/`max_completion_tokens`), and Google dialects with
     per-read idle deadlines + generous total ceilings, 50 ms cooperative abort
     checks, strict provider terminal-event + closed tool-block validation,
-    non-retryable mid-stream error protection, AIMD failover skipping
-    unconfigured providers, between-turn and text-only `steer` draining, and
+    typed stream-reset errors that stop being retryable once text, thinking,
+    or a complete tool call reaches the host, AIMD failover skipping
+    unconfigured providers, bounded same-model retry when no alternative is
+    usable, between-turn and text-only `steer` draining, and
     turn-boundary-safe history compaction.
 - `src/alien_harness/mcp.aln` (`--acr`):
   - Native JSON-RPC 2.0 MCP client and stateful `McpHub` actor supporting
@@ -148,7 +152,7 @@ beside them under the same rules.
     token-gated write controls (`--web-allow-write` enabling `POST
     /api/branch/fork`, `/api/branch/rewind`, `/api/turn/abort`,
     `/api/turn/steer`; fail-closed `403` when disabled).
-- `src/main.aln` & `src/alien_harness/selftest_ext.aln` (`--acr`):
+- `src/main.aln`, `boot_ctl.aln`, `turn_ctl.aln`, and the self-test modules (`--acr`):
   - Concurrent stdin-reader + `TurnCtl` RPC coordinator and `--ui tui` REPL
     coordinator supporting turn-scoped live `steer`, automatic mid-turn
     `follow_up` execution, cooperative `abort` cancellation (deferring
@@ -162,18 +166,33 @@ beside them under the same rules.
     `make test` runs at the default GC size and again under a 64 KiB GC. The
     same target also runs control-runtime regressions, RPC end-to-end,
     recorded-frame conformance over 12 fixtures in two wire configurations,
-    Gate 3 fault injection, Gate 4 interruption and resume, and six
-    deterministic evaluation tasks through a scripted fault proxy. No live
-    baseline comparison is part of that evidence yet.
+    Gate 3 fault injection, Gate 4 interruption, resume, and quarantine
+    repair, six deterministic evaluation tasks through a scripted fault
+    proxy on a lone model, and the fault task again through the
+    in-repository mock provider. No live baseline comparison is part of that
+    evidence yet.
 
 - `src/alien_harness/daemon.aln` and `daemon_aimd.aln` (`--acr`):
   - Persistent multi-session daemon with its own control-plane store for
     provider rates and workspace merge locks. Startup binds first, then
     restores sessions in identifier order and reconciles the daemon store
     before each session store, so a crash between those commits finishes
-    idempotently on the next start. A deleted workspace or corrupt journal
-    quarantines that one session in health and `/v1/control-plane` output
-    instead of failing the whole daemon.
+    idempotently on the next start. A deleted workspace, corrupt journal, or
+    session without metadata quarantines that one session instead of failing
+    the whole daemon. The manager keeps the identity its journal proved,
+    including the workspace where there is one, and the same actor handles
+    inspect, repair, and delete so a repaired session can't race the list it
+    joins. Repair reuses startup restore with an optional named workspace,
+    persists fresh metadata only after reconciliation succeeds, and never
+    creates a vanished session directory or edits corrupt rows.
+
+- `tools/bench/`:
+  - The task corpus owns each fixture, verifier, fault rule, and scripted
+    solution once. The fault proxy injects throttles and resets while auditing
+    the model every request sent, and `mock_provider.aln` replays those same
+    corpus steps statelessly from the conversation a client sends. That is
+    what lets one runner compare harnesses without a live provider, and why
+    its summary labels mock evidence separately and omits performance ratios.
 
 ## Design Docs
 
@@ -183,6 +202,9 @@ beside them under the same rules.
   gates. The control plane and deterministic gates shipped in `v0.10.0`; the
   live paired comparison the design asked for hasn't run, which
   [v0.10.0-release.md](v0.10.0-release.md) records rather than glossing over.
+- [v0.10.1-release.md](v0.10.1-release.md): The trust fixes that followed,
+  covering safe lone-model reset recovery, quarantined session repair, the
+  in-repository mock provider, and the stale claims this pass removed.
 
 ## Verification
 

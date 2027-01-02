@@ -7,6 +7,8 @@
 (import sh :as sh)
 (import bench.fault_proxy :as fp)
 (import bench.task_corpus :as tc)
+(import bench.mock_provider :as mock)
+(import alien_harness.schema :as sch)
 
 ;; CLI configuration for eval-runner.
 (struct EvalCfg
@@ -23,7 +25,8 @@
   (failover-ladder str)
   (task-filter (list str))
   (timeout-s i64)
-  (fleet-mem-sessions i64))
+  (fleet-mem-sessions i64)
+  (mock-mode bool))
 
 ;; Full telemetry captured for one (system, task, trial) execution.
 (struct TrialResult
@@ -510,10 +513,22 @@
   (let ((prov (evalcfg-provider cfg))
         (mod (evalcfg-model cfg))
         (custom (evalcfg-failover-ladder cfg)))
-    (cond
-      ((fx> (len custom) 0) custom)
-      ((evalcfg-live-mode cfg) (cat prov "/" mod))
-      (t (cat prov "/" mod "," prov "/eval-slot-2," prov "/eval-slot-3," prov "/eval-slot-4")))))
+    ;; Lone by default in every mode. The deterministic fault task only
+    ;; proves recovery if nobody else is there to recover onto.
+    (if (fx> (len custom) 0) custom (cat prov "/" mod))))
+
+;; True when the ladder the harness will actually use stays on the configured
+;; provider. Its own parser matters here, because a malformed ladder falls
+;; back to a multi-provider default instead of staying empty.
+(def- ladder-one-provider-p ((cfg EvalCfg)) -> bool
+  (ladder-entries-one-p (sch/parse-provider-ladder (effective-alien-ladder cfg))
+    (string-downcase (evalcfg-provider cfg))))
+
+;; True when each parsed ladder entry names prov.
+(def- ladder-entries-one-p ((xs (list sch/ProviderEntry)) (prov str)) -> bool
+  (or (null xs)
+      (and (equal (string-downcase (sch/providerentry-provider (car xs))) prov)
+           (ladder-entries-one-p (cdr xs) prov))))
 
 ;; True when sent appears in xs.
 (def- model-in-p ((sent str) (xs (list str))) -> bool
@@ -528,9 +543,8 @@
       (ladder-models (cdr slots)
         (if (fx> sl 0) (cons (sub slot (fx+ sl 1) (len slot)) acc) acc)))))
 
-;; Failover models alien-harness may legitimately send in this run. The
-;; deterministic ladder is part of the script, and a live multi-slot
-;; ladder is what the operator asked to measure, so neither is a
+;; Failover models alien-harness may legitimately send in this run. A
+;; multi-slot ladder is what the operator asked to measure, so it isn't a
 ;; mismatch. Baselines get no such allowance.
 (def- allowed-failover-models ((cfg EvalCfg) (sys-name str)) -> (list str)
   (if (equal sys-name "alien-harness")
@@ -663,14 +677,25 @@
       (t
        (cat "http://127.0.0.1:" (str port) "/v1")))))
 
+;; Pi models.json for this run. Mock mode declares the model itself as a
+;; chat-completions entry, because overriding only a base URL would leave a
+;; catalog entry speaking whatever dialect it already spoke.
+(def- pi-models-json ((cfg EvalCfg) (port i64)) -> str
+  (let ((prov (evalcfg-provider cfg)) (base-url (pi-proxy-base-url (evalcfg-provider cfg) port)))
+    (if (evalcfg-mock-mode cfg)
+      (cat "{\"providers\":{" (js/json-quote-str prov)
+           ":{\"baseUrl\":" (js/json-quote-str base-url)
+           ",\"api\":\"openai-completions\",\"apiKey\":\"eval-deterministic-key\""
+           ",\"models\":[{\"id\":" (js/json-quote-str (evalcfg-model cfg))
+           ",\"api\":\"openai-completions\",\"contextWindow\":128000,\"maxTokens\":16384}]}}}\n")
+      (cat "{\"providers\":{" (js/json-quote-str prov)
+           ":{\"baseUrl\":" (js/json-quote-str base-url) "}}}\n"))))
+
 ;; Write isolated stock Pi agent-dir models.json (0700 dirs, 0600 file) routing baseUrl through proxy.
 (def- setup-isolated-pi-agent ((root str) (cfg EvalCfg) (port i64)) -> (pair str str) (!fs !exec !try)
   (let* ((pi-home (cat root "/pi-home"))
          (pi-agent (cat root "/pi-agent"))
-         (prov (evalcfg-provider cfg))
-         (base-url (pi-proxy-base-url prov port))
-         (models-json (cat "{\"providers\":{" (js/json-quote-str prov)
-                           ":{\"baseUrl\":" (js/json-quote-str base-url) "}}}\n")))
+         (models-json (pi-models-json cfg port)))
     (sh/chmod "700" root)
     (sh/mkdir-p pi-home)
     (sh/mkdir-p pi-agent)
@@ -697,6 +722,23 @@
       (cat "http://127.0.0.1:" (str port) "/v1beta")
       (cat "http://127.0.0.1:" (str port) "/v1"))))
 
+;; OpenCode config for this run. Mock mode names the compatible package and
+;; declares the model, for the same reason Pi gets an explicit dialect.
+(def- opencode-config-json ((cfg EvalCfg) (port i64)) -> str
+  (let* ((prov (evalcfg-provider cfg)) (key-var (evalcfg-api-key-env cfg))
+         (base-url (opencode-proxy-base-url prov port))
+         (opts (cat "\"options\":{\"baseURL\":" (js/json-quote-str base-url)
+                    ",\"apiKey\":" (js/json-quote-str (cat "{env:" key-var "}")) "}")))
+    (cat "{\"$schema\":\"https://opencode.ai/config.json\","
+         "\"permission\":\"allow\","
+         "\"provider\":{" (js/json-quote-str prov) ":"
+         (if (evalcfg-mock-mode cfg)
+           (cat "{\"npm\":\"@ai-sdk/openai-compatible\"," opts
+                ",\"models\":{" (js/json-quote-str (evalcfg-model cfg))
+                ":{\"name\":" (js/json-quote-str (evalcfg-model cfg)) "}}}")
+           (cat "{" opts "}"))
+         "}}\n")))
+
 ;; Write isolated OpenCode XDG directories (0700) and opencode.json (0600) routing provider traffic
 ;; through loopback proxy via {env:VAR} reference (never writing plaintext API keys to disk).
 (def- setup-isolated-opencode ((root str) (cfg EvalCfg) (port i64)) -> (list str) (!fs !exec !try)
@@ -706,14 +748,7 @@
          (oc-state (cat root "/oc-state"))
          (oc-cache (cat root "/oc-cache"))
          (cfg-path (cat root "/opencode.json"))
-         (prov (evalcfg-provider cfg))
-         (key-var (evalcfg-api-key-env cfg))
-         (base-url (opencode-proxy-base-url prov port))
-         (cfg-json (cat "{\"$schema\":\"https://opencode.ai/config.json\","
-                        "\"permission\":\"allow\","
-                        "\"provider\":{" (js/json-quote-str prov)
-                        ":{\"options\":{\"baseURL\":" (js/json-quote-str base-url)
-                        ",\"apiKey\":" (js/json-quote-str (cat "{env:" key-var "}")) "}}}}\n")))
+         (cfg-json (opencode-config-json cfg port)))
     (sh/chmod "700" root)
     (sh/mkdir-p oc-home)
     (sh/mkdir-p oc-cfg)
@@ -744,7 +779,7 @@
 (def- build-trial-env ((cfg EvalCfg) (sys-name str) (root str) (port i64)) -> (list str) (!fs !exec !try)
   (let* ((key-var (evalcfg-api-key-env cfg))
          (live-key (let ((v (sh/getenv key-var))) (if (null v) "" v)))
-         (eff-key (if (evalcfg-live-mode cfg) live-key "eval-deterministic-key"))
+         (eff-key (if (and (evalcfg-live-mode cfg) (not (evalcfg-mock-mode cfg))) live-key "eval-deterministic-key"))
          (base-url (cat "http://127.0.0.1:" (str port) "/v1"))
          (root-url (cat "http://127.0.0.1:" (str port)))
          (common (list (cat key-var "=" eff-key)
@@ -993,7 +1028,7 @@
 (def- execute-one-trial ((cfg EvalCfg) (task tc/CorpusTask) (sys-name str)
                          (sys-ver str) (trial-num i64)) -> TrialResult (!io !fs !fs-ro !exec !actors !try)
   (let* ((tid (tc/corpustask-id task))
-         (mode-s (if (evalcfg-live-mode cfg) "live" "deterministic"))
+         (mode-s (cond ((evalcfg-mock-mode cfg) "mock") ((evalcfg-live-mode cfg) "live") (t "deterministic")))
          (tr-dir (cat (evalcfg-out-dir cfg) "/transcripts"))
          (tr-path (cat tr-dir "/" tid "_" sys-name "_t" (str trial-num) ".jsonl")))
     ;; This runner's one-shot OpenCode adapter lacks pre-tool tool_execution_start RPC events,
@@ -1426,15 +1461,15 @@
         nil
         (all-corpus-covered-p (cdr all-tasks) rs sys-name want-trials)))))
 
-;; Disclose alien-harness failover-ladder configuration and single-model HTTP 429 limitation.
+;; Disclose the alien-harness failover ladder and what a lone model retries.
 (def- build-failover-disclosure ((cfg EvalCfg)) -> str
   (let* ((lad (effective-alien-ladder cfg))
          (multi (has-sub-p lad ",")))
     (if (evalcfg-live-mode cfg)
       (if multi
-        (cat "- alien-harness live --failover-ladder: " lad " (multi-slot failover enabled)\n")
-        (cat "- Note (alien-harness live 429): single-model --failover-ladder (" lad
-             ") waits out the journaled cooldown and retries the same model, bounded at 60s per wait; it only gives up when the cooldown outlasts that bound or the hop budget runs out.\n"))
+        (cat "- alien-harness --failover-ladder: " lad " (multi-slot failover enabled)\n")
+        (cat "- Note (alien-harness lone model): single-model --failover-ladder (" lad
+             ") waits out the journaled cooldown and retries the same model after a throttle or a stream reset that carried no visible output, bounded at 60s per wait. Other faults stay final.\n"))
       "")))
 
 ;; Build honest Live Paired A/B sign-off status section requiring full 6-task corpus, trials >= 3,
@@ -1456,11 +1491,15 @@
          (disc (build-failover-disclosure cfg)))
     (cat
       (cond
+        ((evalcfg-mock-mode cfg)
+         (cat "- This was a scripted mock comparison, not live evidence. The in-repository mock replays each corpus task's known solution from the conversation, usage counts are fixed constants, and no live provider was contacted. It shows tool execution, fault recovery, and resume in the configurations that ran; it doesn't measure model quality, real tokens, or relative performance, so this summary omits performance ratios.\n"
+              "- Reproduce it with ./build/eval-runner --mock --baseline-cmd /path/to/pi --opencode-cmd /path/to/opencode --trials 3 --out /tmp/mock-evidence, dropping a baseline you don't have. The live paired run still needs a network-enabled host and provider credentials.\n"))
         ((not (evalcfg-live-mode cfg))
          (cat "- Not run in deterministic mode: the live paired comparison needs a network-enabled host, a clean upstream stock Pi binary, and runtime provider credentials, and deterministic evidence doesn't stand in for it:\n"
-              "- Command: ./build/eval-runner --live --baseline-cmd /path/to/pi --trials 3 --provider <provider> --model <model> --api-base <upstream-url> --out /tmp/v0.10-evidence\n"
+              "- Command: ./build/eval-runner --live --baseline-cmd /path/to/pi --trials 3 --provider \"$PROVIDER\" --model \"$MODEL\" --api-base \"$UPSTREAM_URL\" --api-key-env \"$KEY_ENV\" --failover-ladder \"$PROVIDER/$MODEL,$PROVIDER/$FALLBACK_MODEL\" --out /tmp/live-evidence\n"
+              "- Scripted alternative: ./build/eval-runner --mock --baseline-cmd /path/to/pi --trials 3 --out /tmp/mock-evidence runs the same corpus against the in-repository mock provider and labels the result as mock evidence.\n"
               "- Optional extra baseline: pass --opencode-cmd /path/to/opencode to also record OpenCode across T1-T5 (T6 is labelled unsupported in the one-shot adapter).\n"
-              "- Note (live 429 failover): pass --failover-ladder <p1/m1,p2/m2,...> if testing multi-slot HTTP 429 failover; a single-model ladder waits out the journaled cooldown (bounded at 60s per wait) and retries the same model.\n"))
+              "- Note (lone model): pass --failover-ladder <p1/m1,p2/m2,...> if testing multi-slot failover; the default lone model waits out the journaled cooldown and retries after a throttle or a reset that carried no visible output.\n"))
         ((not has-base)
          "- INCOMPLETE: --live ran without a --baseline-cmd stock Pi binary.\n")
         ((fx< tr 3)
@@ -1507,7 +1546,7 @@
 ;; Format optional OpenCode baseline summary bullets, comparing strictly over shared supported tasks
 ;; and omitting misleading ratios whenever either system has 0 passing trials on the shared set.
 (def- fmt-opencode-overview ((has-oc bool) (oc-ver str) (ra (list TrialResult))
-                             (rc (list TrialResult))) -> str
+                             (rc (list TrialResult)) (mock-p bool)) -> str
   (if (not has-oc)
     "- OpenCode optional baseline: not run (no --opencode-cmd binary provided on this host; optional baseline)\n"
     (let* ((sup (filter-supported rc nil))
@@ -1533,30 +1572,51 @@
            (traf-c (and (not (null sup)) (all-trials-had-traffic-p sup)))
            (inf-c (count-infra-failures sup 0))
            (inv-c (count-invalid-evidence sup 0))
-           (ratios-ok (and (fx> pc 0) (fx> pa-sh 0))))
-      (cat "- OpenCode optional baseline: present (" (if (fx> (len oc-ver) 0) oc-ver "unknown-version")
-           "; T1-T5 via one-shot `opencode run --format json`, T6 unsupported in this runner's one-shot adapter; tool-free helper calls on another model are labelled opencode_side in transcripts and their tokens stay in the totals, while a tool-carrying wrong model rejects the trial)\n"
-           "- Relative comparison (opencode / alien-harness on " (str (len shared-tids)) " shared tasks): "
-           (if ratios-ok
-             (cat "wall=" (fmt-ratio-x (at wc 1) (at wa-sh 1))
-                  " | peak_rss=" (fmt-ratio-x (at mc 1) (at ma-sh 1))
-                  " | coord_tokens=" (fmt-ratio-x ctc cta-sh))
-             "n/a (0 passing tasks on one or both systems in shared set; ratios omitted)")
-           "\n"
-           "- opencode completion: " (str pc) "/" (str nc) " supported trials"
-           (if (fx> unsup 0) (cat " (" (str unsup) " unsupported: T6_sigkill_and_resume)") "")
-           " | proxy_reqs=" (str req-c)
-           " | wall median=" (fmt-ms-as-s (at wc 1)) "s (range " (fmt-ms-as-s (at wc 0)) "s.."
-           (fmt-ms-as-s (at wc 3)) "s, p95=" (fmt-ms-as-s (at wc 2)) "s)"
-           " | coordination tokens total=" (str ctc)
-           " | store zero-LLM cp=" (str cpc)
-           " | peak VmRSS " (fmt-rss-summary sup)
-           (if (or (not traf-c) (fx> inf-c 0) (fx> inv-c 0) (fx<= pc 0))
-             (cat " [note: opencode caveats: pass=" (str pc) "/" (str nc)
-                  ", all_proxied=" (if traf-c "true" "false")
-                  ", infra_failures=" (str inf-c) ", invalid_trials=" (str inv-c) "]")
-             "")
-           "\n"))))
+           (ratios-ok (and (not mock-p) (fx> pc 0) (fx> pa-sh 0))))
+      (cat "- OpenCode optional baseline: present ("
+        (if (fx> (len oc-ver) 0) oc-ver "unknown-version")
+        "; T1-T5 via one-shot `opencode run --format json`, T6 unsupported in this runner's one-shot adapter; tool-free helper calls on another model are labelled opencode_side in transcripts and their tokens stay in the totals, while a tool-carrying wrong model rejects the trial)\n"
+        "- Relative comparison (opencode / alien-harness on "
+        (str (len shared-tids))
+        " shared tasks): "
+        (cond
+          (ratios-ok
+           (cat "wall=" (fmt-ratio-x (at wc 1) (at wa-sh 1))
+                " | peak_rss=" (fmt-ratio-x (at mc 1) (at ma-sh 1))
+                " | coord_tokens=" (fmt-ratio-x ctc cta-sh)))
+          (mock-p "n/a (scripted mock; performance ratios aren't evidence)")
+          (t
+           "n/a (0 passing tasks on one or both systems in shared set; ratios omitted)"))
+        "\n"
+        "- opencode completion: "
+        (str pc)
+        "/"
+        (str nc)
+        " supported trials"
+        (if (fx> unsup 0) (cat " (" (str unsup) " unsupported: T6_sigkill_and_resume)") "")
+        " | proxy_reqs="
+        (str req-c)
+        " | wall median="
+        (fmt-ms-as-s (at wc 1))
+        "s (range "
+        (fmt-ms-as-s (at wc 0))
+        "s.."
+        (fmt-ms-as-s (at wc 3))
+        "s, p95="
+        (fmt-ms-as-s (at wc 2))
+        "s)"
+        " | coordination tokens total="
+        (str ctc)
+        " | store zero-LLM cp="
+        (str cpc)
+        " | peak VmRSS "
+        (fmt-rss-summary sup)
+        (if (or (not traf-c) (fx> inf-c 0) (fx> inv-c 0) (fx<= pc 0))
+          (cat " [note: opencode caveats: pass=" (str pc) "/" (str nc)
+               ", all_proxied=" (if traf-c "true" "false")
+               ", infra_failures=" (str inf-c) ", invalid_trials=" (str inv-c) "]")
+          "")
+        "\n"))))
 
 ;; Build clean 7-bit ASCII bulleted eval-summary.md (zero tables, zero em dashes, zero model names).
 (def- build-eval-summary ((cfg EvalCfg) (ah-ver str) (pi-ver str) (has-base bool)
@@ -1586,7 +1646,7 @@
                                         (trialresult-zero-llm-cp-transitions r)) nil) 0))
          (cpb (sum-i64 (map-metric rb (lambda ((r TrialResult))
                                         (trialresult-zero-llm-cp-transitions r)) nil) 0))
-         (mode-s (if (evalcfg-live-mode cfg) "live paired A/B" "deterministic proxy CI")))
+         (mode-s (cond ((evalcfg-mock-mode cfg) "scripted mock comparison (not live)") ((evalcfg-live-mode cfg) "live paired A/B") (t "deterministic proxy CI"))))
     (cat "# alien-harness Evaluation Evidence Summary\n\n"
          "## At a Glance\n\n"
          "- Mode: " mode-s " (trials per task: " (str (evalcfg-trials cfg)) ")\n"
@@ -1596,7 +1656,7 @@
            (cat "present (" (if (fx> (len pi-ver) 0) pi-ver "unknown-version") ")")
            "not run (no --baseline-cmd stock Pi binary provided on this host; no baseline numbers invented)")
          "\n"
-         (fmt-opencode-overview has-oc oc-ver ra rc)
+         (fmt-opencode-overview has-oc oc-ver ra rc (evalcfg-mock-mode cfg))
          "- alien-harness completion: " (str pa) "/" (str na)
          " | proxy_reqs=" (str req-a)
          " | wall median=" (fmt-ms-as-s (at wa 1)) "s (range " (fmt-ms-as-s (at wa 0)) "s.."
@@ -1607,11 +1667,13 @@
          " | peak VmRSS " (fmt-rss-summary ra) "\n"
          (if has-base
            (cat "- Relative comparison (stock-pi / alien-harness): "
-                (if (and (fx> pb 0) (fx> pa 0))
-                  (cat "wall=" (fmt-ratio-x (at wb 1) (at wa 1))
-                       " | peak_rss=" (fmt-ratio-x (at mb 1) (at ma 1))
-                       " | coord_tokens=" (fmt-ratio-x ctb cta))
-                  "n/a (0 passing tasks on one or both systems; ratios omitted)")
+                (cond
+                  ((evalcfg-mock-mode cfg) "n/a (scripted mock; performance ratios aren't evidence)")
+                  ((and (fx> pb 0) (fx> pa 0))
+                   (cat "wall=" (fmt-ratio-x (at wb 1) (at wa 1))
+                        " | peak_rss=" (fmt-ratio-x (at mb 1) (at ma 1))
+                        " | coord_tokens=" (fmt-ratio-x ctb cta)))
+                  (t "n/a (0 passing tasks on one or both systems; ratios omitted)"))
                 "\n"
                 "- stock-pi completion: " (str pb) "/" (str nb)
                 " | proxy_reqs=" (str req-b)
@@ -1629,7 +1691,7 @@
          (str (fleetmemstats-samples fmem)) " samples)\n\n"
          "## Per-Task Metrics (Completion, Wall Time, Tokens, Fault Recovery, Memory)\n\n"
          (fmt-tasks-summary tasks rs has-base has-oc (strbuf-new 1024))
-         "\n## Live Paired A/B Sign-Off Status\n\n"
+         "\n## Evidence Status\n\n"
          (build-live-signoff-text cfg has-base pi-ver ra rb pa pb req-a req-b))))
 
 ;; One synthetic finished trial for the summary self-test, with real
@@ -1645,10 +1707,14 @@
 ;; that reads the rendered text can keep it honest.
 (def- summary-selftest-p () -> bool
   (let* ((cfg (make-evalcfg "ah" "" "oc" t 3 "/tmp/out" "openai" "m-main"
-                "http://127.0.0.1" "KEY" "" nil 60 0))
+                "http://127.0.0.1" "KEY" "" nil 60 0 nil))
          (rs (list (fake-trial "alien-harness" "T1_single_bugfix" t "passed" 3 0 0)
                    (fake-trial "opencode" "T1_single_bugfix" t "passed" 5 2 0)
                    (fake-trial "opencode" "T6_sigkill_and_resume" nil "unsupported" 0 0 0)))
+         (mtxt (build-eval-summary (evalcfg-with-mock-mode cfg t) "ah v-test" "pi v-test" t
+                 "oc v-test" t (tc/all-corpus-tasks)
+                 (append rs (list (fake-trial "stock-pi" "T1_single_bugfix" t "passed" 3 0 0)))
+                 (make-fleetmemstats 0 0 0 0 0 0)))
          (txt (build-eval-summary cfg "ah v-test" "" nil "oc v-test" t
                 (tc/all-corpus-tasks) rs (make-fleetmemstats 0 0 0 0 0 0))))
     (and (has-sub-p txt "OpenCode optional baseline: present (oc v-test; T1-T5 via one-shot")
@@ -1659,7 +1725,21 @@
          (has-sub-p txt "Relative comparison (opencode / alien-harness on 1 shared tasks): wall=1.0x")
          (has-sub-p txt "opencode_side_reqs=2 | model_mismatches=0")
          (has-sub-p txt "opencode: unsupported (this runner's one-shot opencode adapter")
-         (has-sub-p txt "Stock Pi baseline: not run"))))
+         (has-sub-p txt "Stock Pi baseline: not run")
+         (has-sub-p mtxt "Mode: scripted mock comparison (not live)")
+         (has-sub-p mtxt "This was a scripted mock comparison, not live evidence")
+         (not (has-sub-p mtxt "wall=1.0x"))
+         (has-sub-p (pi-models-json (evalcfg-with-mock-mode cfg t) 1234)
+                    "\"api\":\"openai-completions\"")
+         (has-sub-p (pi-models-json (evalcfg-with-mock-mode cfg t) 1234) "\"id\":\"m-main\"")
+         (has-sub-p (opencode-config-json (evalcfg-with-mock-mode cfg t) 1234)
+                    "@ai-sdk/openai-compatible")
+         (car (js/parse (pi-models-json (evalcfg-with-mock-mode cfg t) 1234)))
+         (car (js/parse (opencode-config-json (evalcfg-with-mock-mode cfg t) 1234)))
+         (ladder-one-provider-p (evalcfg-with-failover-ladder cfg "openai/a,openai/b"))
+         (not (ladder-one-provider-p (evalcfg-with-failover-ladder cfg "openai/a,ollama/b")))
+         (not (ladder-one-provider-p (evalcfg-with-failover-ladder cfg "openai/")))
+         (not (ladder-one-provider-p (evalcfg-with-failover-ladder cfg ","))))))
 
 ;; Rotate a list left by k positions so multi-system trial order interleaves fairly across trials 1..N.
 (def- rotate-sys-list ((xs (list (pair str str))) (k i64)) -> (list (pair str str))
@@ -1722,7 +1802,7 @@
 ;; Rebuild EvalCfg helper for clean immutable CLI parsing.
 (def- default-eval-cfg () -> EvalCfg
   (make-evalcfg "./build/alien-harness" "" "" nil 1 "/tmp/alien-eval-out"
-    "openai" "eval-proxy-model" "" "OPENAI_API_KEY" "" nil 60 4))
+    "openai" "eval-proxy-model" "" "OPENAI_API_KEY" "" nil 60 4 nil))
 
 ;; Parse CLI arguments into EvalCfg.
 (def- parse-eval-args ((args (list str)) (c EvalCfg) (trials-set bool)) -> EvalCfg
@@ -1733,7 +1813,7 @@
         (evalcfg-api-base c) (evalcfg-api-key-env c) (evalcfg-failover-ladder c)
         (evalcfg-task-filter c)
         (if (fx= (evalcfg-timeout-s c) 60) 240 (evalcfg-timeout-s c))
-        (evalcfg-fleet-mem-sessions c))
+        (evalcfg-fleet-mem-sessions c) (evalcfg-mock-mode c))
       c)
     (let ((a (car args)) (rest (cdr args)))
       (cond
@@ -1743,28 +1823,31 @@
              t (evalcfg-trials c)
              (evalcfg-out-dir c) (evalcfg-provider c) (evalcfg-model c) (evalcfg-api-base c)
              (evalcfg-api-key-env c) (evalcfg-failover-ladder c) (evalcfg-task-filter c)
-             (evalcfg-timeout-s c) (evalcfg-fleet-mem-sessions c)) trials-set))
+             (evalcfg-timeout-s c) (evalcfg-fleet-mem-sessions c) (evalcfg-mock-mode c)) trials-set))
+        ((equal a "--mock")
+         (parse-eval-args rest
+           (evalcfg-with-mock-mode (evalcfg-with-live-mode c t) t) trials-set))
         ((and (equal a "--harness-cmd") (not (null rest)))
          (parse-eval-args (cdr rest)
            (make-evalcfg (car rest) (evalcfg-baseline-cmd c) (evalcfg-opencode-cmd c)
              (evalcfg-live-mode c) (evalcfg-trials c)
              (evalcfg-out-dir c) (evalcfg-provider c) (evalcfg-model c) (evalcfg-api-base c)
              (evalcfg-api-key-env c) (evalcfg-failover-ladder c) (evalcfg-task-filter c)
-             (evalcfg-timeout-s c) (evalcfg-fleet-mem-sessions c)) trials-set))
+             (evalcfg-timeout-s c) (evalcfg-fleet-mem-sessions c) (evalcfg-mock-mode c)) trials-set))
         ((and (equal a "--baseline-cmd") (not (null rest)))
          (parse-eval-args (cdr rest)
            (make-evalcfg (evalcfg-harness-cmd c) (car rest) (evalcfg-opencode-cmd c)
              (evalcfg-live-mode c) (evalcfg-trials c)
              (evalcfg-out-dir c) (evalcfg-provider c) (evalcfg-model c) (evalcfg-api-base c)
              (evalcfg-api-key-env c) (evalcfg-failover-ladder c) (evalcfg-task-filter c)
-             (evalcfg-timeout-s c) (evalcfg-fleet-mem-sessions c)) trials-set))
+             (evalcfg-timeout-s c) (evalcfg-fleet-mem-sessions c) (evalcfg-mock-mode c)) trials-set))
         ((and (equal a "--opencode-cmd") (not (null rest)))
          (parse-eval-args (cdr rest)
            (make-evalcfg (evalcfg-harness-cmd c) (evalcfg-baseline-cmd c) (car rest)
              (evalcfg-live-mode c) (evalcfg-trials c)
              (evalcfg-out-dir c) (evalcfg-provider c) (evalcfg-model c) (evalcfg-api-base c)
              (evalcfg-api-key-env c) (evalcfg-failover-ladder c) (evalcfg-task-filter c)
-             (evalcfg-timeout-s c) (evalcfg-fleet-mem-sessions c)) trials-set))
+             (evalcfg-timeout-s c) (evalcfg-fleet-mem-sessions c) (evalcfg-mock-mode c)) trials-set))
         ((and (equal a "--trials") (not (null rest)))
          (parse-eval-args (cdr rest)
            (make-evalcfg (evalcfg-harness-cmd c) (evalcfg-baseline-cmd c) (evalcfg-opencode-cmd c)
@@ -1772,70 +1855,70 @@
              (let ((v (parse-i64-fb (car rest) 1))) (if (fx> v 0) v 1))
              (evalcfg-out-dir c) (evalcfg-provider c) (evalcfg-model c) (evalcfg-api-base c)
              (evalcfg-api-key-env c) (evalcfg-failover-ladder c) (evalcfg-task-filter c)
-             (evalcfg-timeout-s c) (evalcfg-fleet-mem-sessions c)) t))
+             (evalcfg-timeout-s c) (evalcfg-fleet-mem-sessions c) (evalcfg-mock-mode c)) t))
         ((and (equal a "--out") (not (null rest)))
          (parse-eval-args (cdr rest)
            (make-evalcfg (evalcfg-harness-cmd c) (evalcfg-baseline-cmd c) (evalcfg-opencode-cmd c)
              (evalcfg-live-mode c) (evalcfg-trials c) (car rest) (evalcfg-provider c)
              (evalcfg-model c) (evalcfg-api-base c) (evalcfg-api-key-env c)
              (evalcfg-failover-ladder c) (evalcfg-task-filter c) (evalcfg-timeout-s c)
-             (evalcfg-fleet-mem-sessions c)) trials-set))
+             (evalcfg-fleet-mem-sessions c) (evalcfg-mock-mode c)) trials-set))
         ((and (equal a "--provider") (not (null rest)))
          (parse-eval-args (cdr rest)
            (make-evalcfg (evalcfg-harness-cmd c) (evalcfg-baseline-cmd c) (evalcfg-opencode-cmd c)
              (evalcfg-live-mode c) (evalcfg-trials c) (evalcfg-out-dir c) (car rest)
              (evalcfg-model c) (evalcfg-api-base c) (evalcfg-api-key-env c)
              (evalcfg-failover-ladder c) (evalcfg-task-filter c) (evalcfg-timeout-s c)
-             (evalcfg-fleet-mem-sessions c)) trials-set))
+             (evalcfg-fleet-mem-sessions c) (evalcfg-mock-mode c)) trials-set))
         ((and (equal a "--model") (not (null rest)))
          (parse-eval-args (cdr rest)
            (make-evalcfg (evalcfg-harness-cmd c) (evalcfg-baseline-cmd c) (evalcfg-opencode-cmd c)
              (evalcfg-live-mode c) (evalcfg-trials c) (evalcfg-out-dir c) (evalcfg-provider c)
              (car rest) (evalcfg-api-base c) (evalcfg-api-key-env c) (evalcfg-failover-ladder c)
              (evalcfg-task-filter c) (evalcfg-timeout-s c)
-             (evalcfg-fleet-mem-sessions c)) trials-set))
+             (evalcfg-fleet-mem-sessions c) (evalcfg-mock-mode c)) trials-set))
         ((and (equal a "--api-base") (not (null rest)))
          (parse-eval-args (cdr rest)
            (make-evalcfg (evalcfg-harness-cmd c) (evalcfg-baseline-cmd c) (evalcfg-opencode-cmd c)
              (evalcfg-live-mode c) (evalcfg-trials c) (evalcfg-out-dir c) (evalcfg-provider c)
              (evalcfg-model c) (car rest) (evalcfg-api-key-env c) (evalcfg-failover-ladder c)
              (evalcfg-task-filter c) (evalcfg-timeout-s c)
-             (evalcfg-fleet-mem-sessions c)) trials-set))
+             (evalcfg-fleet-mem-sessions c) (evalcfg-mock-mode c)) trials-set))
         ((and (equal a "--api-key-env") (not (null rest)))
          (parse-eval-args (cdr rest)
            (make-evalcfg (evalcfg-harness-cmd c) (evalcfg-baseline-cmd c) (evalcfg-opencode-cmd c)
              (evalcfg-live-mode c) (evalcfg-trials c) (evalcfg-out-dir c) (evalcfg-provider c)
              (evalcfg-model c) (evalcfg-api-base c) (car rest) (evalcfg-failover-ladder c)
              (evalcfg-task-filter c) (evalcfg-timeout-s c)
-             (evalcfg-fleet-mem-sessions c)) trials-set))
+             (evalcfg-fleet-mem-sessions c) (evalcfg-mock-mode c)) trials-set))
         ((and (equal a "--failover-ladder") (not (null rest)))
          (parse-eval-args (cdr rest)
            (make-evalcfg (evalcfg-harness-cmd c) (evalcfg-baseline-cmd c) (evalcfg-opencode-cmd c)
              (evalcfg-live-mode c) (evalcfg-trials c) (evalcfg-out-dir c) (evalcfg-provider c)
              (evalcfg-model c) (evalcfg-api-base c) (evalcfg-api-key-env c) (car rest)
              (evalcfg-task-filter c) (evalcfg-timeout-s c)
-             (evalcfg-fleet-mem-sessions c)) trials-set))
+             (evalcfg-fleet-mem-sessions c) (evalcfg-mock-mode c)) trials-set))
         ((and (equal a "--tasks") (not (null rest)))
          (parse-eval-args (cdr rest)
            (make-evalcfg (evalcfg-harness-cmd c) (evalcfg-baseline-cmd c) (evalcfg-opencode-cmd c)
              (evalcfg-live-mode c) (evalcfg-trials c) (evalcfg-out-dir c) (evalcfg-provider c)
              (evalcfg-model c) (evalcfg-api-base c) (evalcfg-api-key-env c)
              (evalcfg-failover-ladder c) (split-csv (car rest) 0 (len (car rest)) nil)
-             (evalcfg-timeout-s c) (evalcfg-fleet-mem-sessions c)) trials-set))
+             (evalcfg-timeout-s c) (evalcfg-fleet-mem-sessions c) (evalcfg-mock-mode c)) trials-set))
         ((and (equal a "--timeout-s") (not (null rest)))
          (parse-eval-args (cdr rest)
            (make-evalcfg (evalcfg-harness-cmd c) (evalcfg-baseline-cmd c) (evalcfg-opencode-cmd c)
              (evalcfg-live-mode c) (evalcfg-trials c) (evalcfg-out-dir c) (evalcfg-provider c)
              (evalcfg-model c) (evalcfg-api-base c) (evalcfg-api-key-env c)
              (evalcfg-failover-ladder c) (evalcfg-task-filter c) (parse-i64-fb (car rest) 60)
-             (evalcfg-fleet-mem-sessions c)) trials-set))
+             (evalcfg-fleet-mem-sessions c) (evalcfg-mock-mode c)) trials-set))
         ((and (equal a "--fleet-mem-sessions") (not (null rest)))
          (parse-eval-args (cdr rest)
            (make-evalcfg (evalcfg-harness-cmd c) (evalcfg-baseline-cmd c) (evalcfg-opencode-cmd c)
              (evalcfg-live-mode c) (evalcfg-trials c) (evalcfg-out-dir c) (evalcfg-provider c)
              (evalcfg-model c) (evalcfg-api-base c) (evalcfg-api-key-env c)
              (evalcfg-failover-ladder c) (evalcfg-task-filter c) (evalcfg-timeout-s c)
-             (parse-i64-fb (car rest) 4)) trials-set))
+             (parse-i64-fb (car rest) 4) (evalcfg-mock-mode c)) trials-set))
         (t (parse-eval-args rest c trials-set))))))
 
 ;; Resolve command path (absolute, relative to cwd, or PATH lookup via `command -v`).
@@ -1857,6 +1940,40 @@
          (s2 (if has-base (append s1 (list (cons "stock-pi" pi-ver))) s1)))
     (if has-oc (append s2 (list (cons "opencode" oc-ver))) s2)))
 
+;; Run every selected trial, write the evidence, and return green only when
+;; every supported trial from every requested system passed.
+(def- run-eval ((cfg EvalCfg) (mock-h (? mock/MockHandle))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((ah-ver (probe-version (evalcfg-harness-cmd cfg)))
+         (has-base (and (fx> (len (evalcfg-baseline-cmd cfg)) 0) (sh/exec-p (evalcfg-baseline-cmd cfg))))
+         (pi-ver (if has-base (probe-version (evalcfg-baseline-cmd cfg)) ""))
+         (has-oc (and (fx> (len (evalcfg-opencode-cmd cfg)) 0) (sh/exec-p (evalcfg-opencode-cmd cfg))))
+         (oc-ver (if has-oc (probe-version (evalcfg-opencode-cmd cfg)) ""))
+         (sys-list (build-active-systems ah-ver has-base pi-ver has-oc oc-ver))
+         (tasks (select-tasks (tc/all-corpus-tasks) (evalcfg-task-filter cfg) nil))
+         (_mk (sh/mkdir-p (evalcfg-out-dir cfg)))
+         (jsonl-p (cat (evalcfg-out-dir cfg) "/eval-results.jsonl"))
+         (summ-p (cat (evalcfg-out-dir cfg) "/eval-summary.md"))
+         (_cl (write-file jsonl-p ""))
+         (results (run-all-tasks cfg tasks sys-list jsonl-p nil))
+         (fmem (probe-fleet-memory (evalcfg-harness-cmd cfg) (evalcfg-fleet-mem-sessions cfg)))
+         (summ (build-eval-summary cfg ah-ver pi-ver has-base oc-ver has-oc tasks results fmem))
+         (_w2 (write-file summ-p summ))
+         (_mock-x (if (null mock-h) t (mock/mock-stop mock-h)))
+         (ra (filter-results results "alien-harness" "" nil))
+         (pa (count-passed ra 0))
+         (na (len ra))
+         (rss-ok (fx= (len (collect-valid-rss ra nil)) na))
+         (fleet-ok (or (fx<= (fleetmemstats-requested-sessions fmem) 0)
+                       (and (fx= (fleetmemstats-alive-sessions fmem)
+                                 (fleetmemstats-requested-sessions fmem))
+                            (fx> (fleetmemstats-samples fmem) 0)))))
+    (print summ)
+    (print (cat "Artifacts written: " jsonl-p " and " summ-p))
+    (let ((sup (filter-supported results nil)))
+      (if (and (fx= pa na) (fx> na 0) (fx= (count-passed sup 0) (len sup))
+               rss-ok fleet-ok)
+        0 1))))
+
 ;; Entry point for Pure-Alien evaluation evidence runner.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((ca (cli-args))
@@ -1873,7 +1990,7 @@
                 (evalcfg-out-dir cfg0) (evalcfg-provider cfg0) (evalcfg-model cfg0)
                 (evalcfg-api-base cfg0) (evalcfg-api-key-env cfg0) (evalcfg-failover-ladder cfg0)
                 (evalcfg-task-filter cfg0) (evalcfg-timeout-s cfg0)
-                (evalcfg-fleet-mem-sessions cfg0)))
+                (evalcfg-fleet-mem-sessions cfg0) (evalcfg-mock-mode cfg0)))
          (bad-task (find-unknown-task (evalcfg-task-filter cfg) (tc/all-corpus-tasks))))
     (cond
       ((or (not (model-identity-selftest-p)) (not (summary-selftest-p)))
@@ -1893,35 +2010,26 @@
        2)
       ((and (not (evalcfg-live-mode cfg))
             (or (fx> (len raw-bcmd) 0) (fx> (len raw-ocmd) 0)))
-       (print-err "eval-runner: --baseline-cmd and --opencode-cmd require --live (deterministic proxy scripts speak OpenAI chat-completions SSE for alien-harness CI only)")
+       (print-err "eval-runner: --baseline-cmd and --opencode-cmd require --live or --mock (deterministic proxy scripts speak OpenAI chat-completions SSE for alien-harness CI only)")
        2)
-      ((and (evalcfg-live-mode cfg) (fx= (len (evalcfg-api-base cfg)) 0))
+      ((and (evalcfg-mock-mode cfg) (fx> (len (evalcfg-api-base cfg0)) 0))
+       (print-err "eval-runner: --mock starts the in-repository provider itself, so don't also pass --api-base")
+       2)
+      ((and (evalcfg-mock-mode cfg) (not (equal (string-downcase (evalcfg-provider cfg)) "openai")))
+       (print-err "eval-runner: --mock speaks chat completions, so it needs --provider openai")
+       2)
+      ((and (evalcfg-mock-mode cfg) (not (ladder-one-provider-p cfg)))
+       (print-err "eval-runner: --mock keeps every failover slot on the mock provider; a cross-provider ladder would send inference outside the mock")
+       2)
+      ((and (evalcfg-live-mode cfg) (not (evalcfg-mock-mode cfg)) (fx= (len (evalcfg-api-base cfg)) 0))
        (print-err "eval-runner: --live requires explicit --api-base <upstream-url>")
        2)
       (t
-       (let* ((ah-ver (probe-version hcmd))
-              (has-base (and (fx> (len bcmd) 0) (sh/exec-p bcmd)))
-              (pi-ver (if has-base (probe-version bcmd) ""))
-              (has-oc (and (fx> (len ocmd) 0) (sh/exec-p ocmd)))
-              (oc-ver (if has-oc (probe-version ocmd) ""))
-              (sys-list (build-active-systems ah-ver has-base pi-ver has-oc oc-ver))
-              (tasks (select-tasks (tc/all-corpus-tasks) (evalcfg-task-filter cfg) nil))
-              (_mk (sh/mkdir-p (evalcfg-out-dir cfg)))
-              (jsonl-p (cat (evalcfg-out-dir cfg) "/eval-results.jsonl"))
-              (summ-p (cat (evalcfg-out-dir cfg) "/eval-summary.md"))
-              (_cl (write-file jsonl-p ""))
-              (results (run-all-tasks cfg tasks sys-list jsonl-p nil))
-              (fmem (probe-fleet-memory hcmd (evalcfg-fleet-mem-sessions cfg)))
-              (summ (build-eval-summary cfg ah-ver pi-ver has-base oc-ver has-oc tasks results fmem))
-              (_w2 (write-file summ-p summ))
-              (ra (filter-results results "alien-harness" "" nil))
-              (pa (count-passed ra 0))
-              (na (len ra))
-              (rss-ok (fx= (len (collect-valid-rss ra nil)) na))
-              (fleet-ok (or (fx<= (fleetmemstats-requested-sessions fmem) 0)
-                            (and (fx= (fleetmemstats-alive-sessions fmem)
-                                      (fleetmemstats-requested-sessions fmem))
-                                 (fx> (fleetmemstats-samples fmem) 0)))))
-         (print summ)
-         (print (cat "Artifacts written: " jsonl-p " and " summ-p))
-         (if (and (fx= pa na) (fx> na 0) rss-ok fleet-ok) 0 1))))))
+       (if (not (evalcfg-mock-mode cfg))
+         (run-eval cfg nil)
+         (match (mock/mock-start 0 (evalcfg-model cfg))
+           ((res/Err e) (print-err (cat "eval-runner: " e)) 2)
+           ((res/Ok h)
+            (run-eval (evalcfg-with-api-base cfg
+                        (cat "http://127.0.0.1:" (str (mock/mockhandle-port h))))
+              h))))))))

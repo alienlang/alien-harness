@@ -1,0 +1,151 @@
+;;; tests/mock_provider_test.aln -- The scripted mock provider replays corpus
+;;; steps from the conversation alone, adapts argument names to each client,
+;;; and refuses work it doesn't recognize instead of inventing an answer.
+
+(import result :as res)
+(import json :as js)
+(import acr_net :as net)
+(import bench.mock_provider :as mock)
+
+;; True when haystack contains needle.
+(def- has-sub-p ((haystack str) (needle str)) -> bool
+  (and (fx> (len needle) 0) (fx>= (string-find haystack needle 0) 0)))
+
+;; Tools in the shape alien-harness advertises them.
+(def- plain-tools () -> str
+  (cat "[{\"type\":\"function\",\"function\":{\"name\":\"write\",\"parameters\":"
+       "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},"
+       "\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}}},"
+       "{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"parameters\":"
+       "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},"
+       "\"required\":[\"command\"]}}}]"))
+
+;; Tools with different argument names and a required description.
+(def- renamed-tools () -> str
+  (cat "[{\"type\":\"function\",\"function\":{\"name\":\"write\",\"parameters\":"
+       "{\"type\":\"object\",\"properties\":{\"filePath\":{\"type\":\"string\"},"
+       "\"content\":{\"type\":\"string\"}},\"required\":[\"filePath\",\"content\"]}}},"
+       "{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"parameters\":"
+       "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},"
+       "\"description\":{\"type\":\"string\"}},\"required\":[\"command\",\"description\"]}}}]"))
+
+;; One user message.
+(def- user ((text str)) -> str
+  (cat "{\"role\":\"user\",\"content\":" (js/json-quote-str text) "}"))
+
+;; An assistant tool call beside its result, as a client sends them back.
+(def- did ((id str)) -> str
+  (cat "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"id\":"
+       (js/json-quote-str id)
+       ",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"{}\"}}]},"
+       "{\"role\":\"tool\",\"tool_call_id\":" (js/json-quote-str id) ",\"content\":\"ok\"}"))
+
+;; One streaming chat-completions request.
+(def- ask ((msgs str) (tools str)) -> (pair i64 str)
+  (mock/mock-chat-response
+    (cat "{\"model\":\"mock-model\",\"stream\":true,\"messages\":[" msgs
+         "],\"tools\":" tools "}")))
+
+;; Stateless step choice, argument adaptation, lanes, resume, and refusals.
+(def- pure-cases () -> bool
+  (let* ((t5 "Implement csv_col_sum in src/csv_ops.sh and csv_report in src/report.sh, append exactly one line 'applied-csv-report' to src/apply.log, and ensure sh tests/verify.sh passes.")
+         (first (ask (user t5) (plain-tools)))
+         (again (ask (user t5) (plain-tools)))
+         (second (ask (cat (user t5) "," (did "t5-c1")) (renamed-tools)))
+         (last (ask (cat (user t5) "," (did "t5-c1") "," (did "t5-c2") ","
+                         (did "t5-c3") "," (did "t5-c4"))
+                 (plain-tools)))
+         (lane (ask (user "Implement beta_reverse in src/beta.sh") (plain-tools)))
+         (seq (ask (user "Implement alpha_sum in src/alpha.sh, beta_reverse in src/beta.sh, and gamma_slug in src/gamma.sh, then run sh tests/verify.sh.")
+                (plain-tools)))
+         (t6 "Context tag T6_RESUME_CTX_7319: implement part1_double in src/part1.sh first (part 2 will be src/part2.sh so sh tests/verify.sh passes).")
+         (resume (ask (cat (user t6) "," (did "t6-c1") ","
+                           (user "Continue the interrupted task from our prior conversation and finish the remaining step."))
+                   (plain-tools)))
+         (title (mock/mock-chat-response
+                  (cat "{\"model\":\"mock-model\",\"messages\":[" (user t5) "]}")))
+         (unknown (ask (user "Write a haiku about queues") (plain-tools)))
+         (bad-args (ask (user t5)
+                     "[{\"type\":\"function\",\"function\":{\"name\":\"bash\",\"parameters\":{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"ticket\":{\"type\":\"string\"}},\"required\":[\"command\",\"ticket\"]}}}]"))
+         (no-tool (ask (user t5) "[{\"type\":\"function\",\"function\":{\"name\":\"read\",\"parameters\":{}}}]"))
+         (junk (mock/mock-chat-response "not json")))
+    (and (fx= (car first) 200)
+         (has-sub-p (cdr first) "\"id\":\"t5-c1\"")
+         ;; A retry sends the same conversation, so it gets the same step.
+         (equal first again)
+         (has-sub-p (cdr second) "\"id\":\"t5-c2\"")
+         (has-sub-p (cdr second) "filePath")
+         (not (has-sub-p (cdr second) "\\\"path\\\""))
+         (has-sub-p (cdr last) "single apply marker")
+         (has-sub-p (cdr last) "\"finish_reason\":\"stop\"")
+         (has-sub-p (cdr lane) "\"id\":\"t4-b1\"")
+         (has-sub-p (cdr seq) "\"id\":\"t4-s1\"")
+         ;; The interrupted write comes back under a fresh identifier.
+         (has-sub-p (cdr resume) "\"id\":\"t6-r0\"")
+         (has-sub-p (cdr resume) "src/part1.sh")
+         ;; Tool-free callers get plain text and can't advance anything.
+         (fx= (car title) 200)
+         (has-sub-p (cdr title) "Scripted evaluation task")
+         (not (has-sub-p (cdr title) "data: "))
+         (fx= (car unknown) 400)
+         (fx= (car bad-args) 400) (has-sub-p (cdr bad-args) "ticket")
+         (fx= (car no-tool) 400)
+         (fx= (car junk) 400))))
+
+;; Every corpus task is recognized from its own prompt.
+(def- corpus-cases () -> bool
+  (let ((prompts (list "Fix the boundary clamping bug causing sh tests/verify.sh to fail"
+                       "Rename cfg_get_val to config_lookup across the files"
+                       "Implement kv_parse_line in src/kv_parse.sh")))
+    (and (fx= (car (ask (user (car prompts)) (plain-tools))) 200)
+         (has-sub-p (cdr (ask (user (car prompts)) (plain-tools))) "t1-c1")
+         (has-sub-p (cdr (ask (user (car (cdr prompts))) (plain-tools))) "t2-c1")
+         (has-sub-p (cdr (ask (user (car (cdr (cdr prompts)))) (plain-tools))) "t3-c1"))))
+
+;; Read a whole HTTP answer until the mock closes the connection.
+(def- read-all ((fd i64) (sb !strbuf)) -> str !io
+  (let ((ch (net/acr-tcp-read-opt fd 16384 3000)))
+    (if (or (null ch) (fx= (len ch) 0))
+      (strbuf-to-str sb)
+      (read-all fd (strbuf-push-str! sb ch)))))
+
+;; Send one raw HTTP request to the mock.
+(def- http ((port i64) (raw str)) -> str !io
+  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
+    (if (null fd)
+      ""
+      (progn
+        (net/acr-tcp-write-opt fd raw 3000)
+        (let ((out (read-all fd (strbuf-new 512))))
+          (net/acr-tcp-close fd)
+          out)))))
+
+;; The loopback server serves health, models, chat, and honest 404s.
+(def- server-cases () -> bool (!io !actors)
+  (match (mock/mock-start 0 "mock-model")
+    ((res/Err _) nil)
+    ((res/Ok h)
+     (let* ((port (mock/mockhandle-port h))
+            (health (http port "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"))
+            (models (http port "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"))
+            (body (cat "{\"model\":\"mock-model\",\"stream\":true,\"messages\":["
+                       (user "Fix the boundary clamping bug") "],\"tools\":" (plain-tools) "}"))
+            (chat (http port (cat "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                                  "Content-Type: application/json\r\nContent-Length: "
+                                  (str (len body)) "\r\nConnection: close\r\n\r\n" body)))
+            (missing (http port "GET /nope HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"))
+            (stopped (mock/mock-stop h)))
+       (and (fx> port 0)
+            (has-sub-p health "200") (has-sub-p health "\"mock\":true")
+            (has-sub-p models "mock-model")
+            (has-sub-p chat "text/event-stream") (has-sub-p chat "t1-c1")
+            (has-sub-p chat "data: [DONE]")
+            (has-sub-p missing "404")
+            stopped)))))
+
+;; Entry point for the mock provider test.
+(def xa-cli-main () -> i64 (!io !actors)
+  (let* ((a (pure-cases)) (b (corpus-cases)) (c (server-cases)))
+    (print (cat (if (and a b c) "[PASS] " "[FAIL] ") "mock provider steps=" (if a "true" "false")
+                " corpus=" (if b "true" "false") " server=" (if c "true" "false")))
+    (if (and a b c) 0 1)))
